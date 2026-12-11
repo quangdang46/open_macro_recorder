@@ -1818,6 +1818,36 @@ enum MetafileBrush {
         wrap: u32,
         copy: bool,
     },
+    /// EMF+ path-gradient brush (BrushType 3, WrapMode
+    /// Clamp), resolved into device space at fill time:
+    /// a device pixel centre maps to brush space by
+    /// `bx = inv[0]*px + inv[1]*py + inv[2]` (and `by`
+    /// likewise), and its colour interpolates between
+    /// the surrounding colour at the boundary polygon
+    /// and the centre colour by the distance along the
+    /// ray from `center_point` through the pixel to the
+    /// boundary (position 0 at the boundary, 1 at the
+    /// centre; outside the boundary Clamp holds the
+    /// boundary colour). `stops` (preset colours) or
+    /// `blend` (blend factors, the fraction of the
+    /// centre colour) remap that position when present,
+    /// `focus` scales an inner boundary inside which the
+    /// centre colour is solid, and `gamma` interpolates
+    /// channels in gamma space. Alpha interpolates with
+    /// the colour and composites source-over unless
+    /// `copy`.
+    PathGradient {
+        boundary: Arc<Vec<(f64, f64)>>,
+        center_point: (f64, f64),
+        center: ([u8; 3], u8),
+        surround: ([u8; 3], u8),
+        stops: Option<Arc<Vec<(f64, ([u8; 3], u8))>>>,
+        blend: Option<Arc<Vec<(f64, f64)>>>,
+        focus: Option<(f64, f64)>,
+        gamma: bool,
+        inv: [f64; 6],
+        copy: bool,
+    },
     /// EMF+ DrawImage / DrawImagePoints image, resolved
     /// into device space at draw time like `Texture`, but
     /// bounded by the SrcRect (`src` x/y/w/h in image
@@ -2137,6 +2167,132 @@ fn brush_pixel(
                 [*pixels.get(i)?, *pixels.get(i + 1)?, *pixels.get(i + 2)?],
                 if *copy { 255 } else { *pixels.get(i + 3)? },
             ))
+        }
+        MetafileBrush::PathGradient {
+            boundary,
+            center_point,
+            center,
+            surround,
+            stops,
+            blend,
+            focus,
+            gamma,
+            inv,
+            copy,
+        } => {
+            let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+            let point = (
+                inv[0] * px + inv[1] * py + inv[2],
+                inv[3] * px + inv[4] * py + inv[5],
+            );
+            if !point.0.is_finite() || !point.1.is_finite() {
+                return None;
+            }
+            // Smallest positive s where center + s*dir
+            // meets the boundary polygon (the pixel itself
+            // is s = 1 for dir = point - center).
+            let ray = |dir: (f64, f64)| -> Option<f64> {
+                let mut best: Option<f64> = None;
+                for i in 0..boundary.len() {
+                    let a = boundary[i];
+                    let b = boundary[(i + 1) % boundary.len()];
+                    let edge = (b.0 - a.0, b.1 - a.1);
+                    let det = dir.0 * edge.1 - dir.1 * edge.0;
+                    if det == 0.0 {
+                        continue;
+                    }
+                    let rel = (a.0 - center_point.0, a.1 - center_point.1);
+                    let s = (rel.0 * edge.1 - rel.1 * edge.0) / det;
+                    let t = (rel.0 * dir.1 - rel.1 * dir.0) / det;
+                    if s > 0.0 && (0.0..=1.0).contains(&t) {
+                        best = Some(best.map_or(s, |prev: f64| prev.min(s)));
+                    }
+                }
+                best
+            };
+            let dir = (point.0 - center_point.0, point.1 - center_point.1);
+            // Position 0 at the boundary, 1 at the centre;
+            // Clamp holds 0 outside the boundary.
+            let u = if dir == (0.0, 0.0) {
+                1.0
+            } else {
+                match ray(dir) {
+                    Some(outer) => {
+                        // The focus inner boundary is the
+                        // boundary scaled about the centre,
+                        // so along this ray it is met where
+                        // the anisotropically stretched ray
+                        // meets the outer boundary.
+                        let inner = match focus {
+                            Some((fx, fy)) => ray((dir.0 / fx, dir.1 / fy)).unwrap_or(0.0),
+                            None => 0.0,
+                        };
+                        if outer > inner {
+                            ((outer - 1.0) / (outer - inner)).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    }
+                    None => 0.0,
+                }
+            };
+            // Snap float noise so exact fractions land on
+            // their rounding boundary.
+            let u = (u * 1.0e9).round() / 1.0e9;
+            let lerp = |a: ([u8; 3], u8), b: ([u8; 3], u8), t: f64| -> ([u8; 3], u8) {
+                let rgb = std::array::from_fn(|i| {
+                    let v = if *gamma {
+                        let ga = (a.0[i] as f64 / 255.0).powf(2.2);
+                        let gb = (b.0[i] as f64 / 255.0).powf(2.2);
+                        (ga + (gb - ga) * t).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0
+                    } else {
+                        a.0[i] as f64 + (b.0[i] as f64 - a.0[i] as f64) * t
+                    };
+                    v.round().clamp(0.0, 255.0) as u8
+                });
+                let alpha = (a.1 as f64 + (b.1 as f64 - a.1 as f64) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                (rgb, if *copy { 255 } else { alpha })
+            };
+            // Piecewise-linear segment of a (position,
+            // value) table at u, as in the linear gradient.
+            let segment = |table: &[(f64, f64)]| -> f64 {
+                let mut prev = table[0];
+                for &next in &table[1..] {
+                    if u <= next.0 {
+                        if next.0 <= prev.0 {
+                            return next.1;
+                        }
+                        let t = (u - prev.0) / (next.0 - prev.0);
+                        return prev.1 + (next.1 - prev.1) * t.clamp(0.0, 1.0);
+                    }
+                    prev = next;
+                }
+                prev.1
+            };
+            if let Some(blend) = blend {
+                // The factor is the fraction of the centre
+                // colour (SetBlend semantics).
+                return Some(lerp(*surround, *center, segment(blend)));
+            }
+            if let Some(stops) = stops {
+                let mut prev = stops[0];
+                for &next in &stops[1..] {
+                    if u <= next.0 {
+                        if next.0 <= prev.0 {
+                            let (rgb, alpha) = next.1;
+                            return Some((rgb, if *copy { 255 } else { alpha }));
+                        }
+                        let t = ((u - prev.0) / (next.0 - prev.0)).clamp(0.0, 1.0);
+                        return Some(lerp(prev.1, next.1, t));
+                    }
+                    prev = next;
+                }
+                let (rgb, alpha) = prev.1;
+                return Some((rgb, if *copy { 255 } else { alpha }));
+            }
+            Some(lerp(*surround, *center, u))
         }
         MetafileBrush::Image {
             pixels,
@@ -5492,6 +5648,7 @@ fn rasterize_metafile_shape(
             | MetafileBrush::LinearGradient { .. }
             | MetafileBrush::HatchPlus { .. }
             | MetafileBrush::Texture { .. }
+            | MetafileBrush::PathGradient { .. }
             | MetafileBrush::Image { .. }
     );
     let fill_at = |x: i64, y: i64| {
@@ -6527,8 +6684,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 }
 
 /// EMF+ subset (MS-EMFPLUS) rasterized inside an EMF: the
-/// header, solid, hatch, linear-gradient and texture
-/// brush, solid
+/// header, solid, hatch, linear-gradient, texture and
+/// path-gradient (WrapMode Clamp, one surrounding
+/// colour, centre inside the boundary) brush, solid
 /// and dashed pen (LineStyle / custom dash pattern, other
 /// optional pen data only at GDI+ defaults), path, region
 /// and uncompressed-bitmap image objects (64-slot object
@@ -6552,10 +6710,13 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// ones, sharing the Save stack), and the inert
 /// property records. Anything
 /// else — text, compressed/metafile images or image
-/// attributes, path-gradient
-/// brushes, non-default optional pen data (caps, join,
+/// attributes, path-gradient brushes outside that
+/// subset (tiling WrapMode, differing surrounding
+/// colours, centre outside the boundary),
+/// non-default optional pen data (caps, join,
 /// transform, alignment, compound/custom caps, non-zero
-/// dash offset), alpha in a hatch/gradient colour or
+/// dash offset), alpha in a hatch/linear-gradient
+/// colour or
 /// Clear, multi-format sections — fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
 /// and pixel-offset modes are accepted but not reproduced:
@@ -6622,6 +6783,20 @@ enum EmfPlusBrush {
         pixels: Arc<Vec<u8>>,
         width: i64,
         height: i64,
+    },
+    PathGradient {
+        center: ([u8; 3], u8),
+        surround: ([u8; 3], u8),
+        center_point: (f64, f64),
+        /// Boundary polygon in brush space (a path figure
+        /// flattened, or closed-cardinal-spline boundary
+        /// points flattened at the GDI+ default tension).
+        boundary: Arc<Vec<(f64, f64)>>,
+        transform: Option<[f64; 6]>,
+        stops: Option<Arc<Vec<(f64, ([u8; 3], u8))>>>,
+        blend: Option<Arc<Vec<(f64, f64)>>>,
+        focus: Option<(f64, f64)>,
+        gamma: bool,
     },
 }
 
@@ -7000,6 +7175,53 @@ impl EmfPlusState {
                     u,
                     v,
                     wrap: *wrap,
+                    copy,
+                })
+            }
+            Some(EmfPlusObject::Brush(EmfPlusBrush::PathGradient {
+                center,
+                surround,
+                center_point,
+                boundary,
+                transform,
+                stops,
+                blend,
+                focus,
+                gamma,
+            })) => {
+                // As the other brushes: the brush transform
+                // maps brush space into world space, inside
+                // the fill's world/page transform; a device
+                // point samples the gradient at M^-1 (p - d).
+                let m = match transform {
+                    Some(t) => Self::compose(m, *t),
+                    None => m,
+                };
+                let det = m[0] * m[3] - m[1] * m[2];
+                if det == 0.0 || !det.is_finite() {
+                    return None;
+                }
+                let inv = [
+                    m[3] / det,
+                    -m[2] / det,
+                    (-m[3] * m[4] + m[2] * m[5]) / det,
+                    -m[1] / det,
+                    m[0] / det,
+                    (m[1] * m[4] - m[0] * m[5]) / det,
+                ];
+                if !inv.iter().all(|value| value.is_finite()) {
+                    return None;
+                }
+                Some(MetafileBrush::PathGradient {
+                    boundary: boundary.clone(),
+                    center_point: *center_point,
+                    center: *center,
+                    surround: *surround,
+                    stops: stops.clone(),
+                    blend: blend.clone(),
+                    focus: *focus,
+                    gamma: *gamma,
+                    inv,
                     copy,
                 })
             }
@@ -8101,6 +8323,283 @@ impl EmfPlusState {
         Some((Arc::new(pixels), width, height))
     }
 
+    /// EmfPlusPathGradientBrushData after the version and
+    /// BrushType (3) dwords: BrushDataFlags, WrapMode,
+    /// CenterColor, CenterPointF, SurroundingColorCount,
+    /// the surrounding colours, BoundaryData (an
+    /// EmfPlusBoundaryPathData — size plus an EmfPlusPath
+    /// — when BrushDataPath 0x01 is set, else an
+    /// EmfPlusBoundaryPointData closed cardinal spline),
+    /// then EmfPlusPathGradientBrushOptionalData in
+    /// MS-EMFPLUS order: TransformMatrix (0x02), the blend
+    /// pattern — EmfPlusBlendColors preset colours (0x04)
+    /// or EmfPlusBlendFactors blend factors (0x08), each
+    /// PositionCount, positions, then colours/factors —
+    /// and EmfPlusFocusScaleData (0x40: count 2, scales
+    /// in (0, 1)), with gamma correction (0x80) carrying
+    /// no data. Preset/blend positions run 0 at the
+    /// boundary to 1 at the centre, and a blend factor is
+    /// the fraction of the centre colour. Only WrapMode
+    /// Clamp (4), a single surrounding colour (several
+    /// equal ones collapse), a single-figure boundary,
+    /// and a centre inside the boundary are reproduced;
+    /// a tiling WrapMode, differing surrounding colours,
+    /// preset colours with blend factors, an unknown flag,
+    /// a malformed table or focus scale, a singular
+    /// transform, or trailing optional bytes returns
+    /// `None`, stored unsupported and failing cleanly if
+    /// the brush is used. Colours may carry alpha.
+    fn path_gradient_brush(data: &[u8]) -> Option<EmfPlusBrush> {
+        let flags = rd_u32(data, 8)?;
+        if flags & !0xCF != 0 || flags & 0x0C == 0x0C {
+            return None;
+        }
+        if rd_u32(data, 12)? != 4 {
+            return None; // WrapMode Clamp only
+        }
+        let center = emf_plus_argb(rd_u32(data, 16)?);
+        let center_point = (emf_plus_f32(data, 20)?, emf_plus_f32(data, 24)?);
+        let count = rd_u32(data, 28)? as usize;
+        if !(1..=1024).contains(&count) {
+            return None;
+        }
+        let surround = emf_plus_argb(rd_u32(data, 32)?);
+        for i in 1..count {
+            if emf_plus_argb(rd_u32(data, 32 + i * 4)?) != surround {
+                return None;
+            }
+        }
+        let mut off = 32 + count * 4;
+        // Flatten one cubic Bezier (brush space, unrounded)
+        // onto `line`, at the density `bezier_line` uses.
+        fn bezier(
+            line: &mut Vec<(f64, f64)>,
+            p0: (f64, f64),
+            p1: (f64, f64),
+            p2: (f64, f64),
+            p3: (f64, f64),
+        ) -> Option<()> {
+            let dist = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
+            let length = dist(p0, p1) + dist(p1, p2) + dist(p2, p3);
+            let steps = ((length / 4.0).ceil() as i64).clamp(8, 256);
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let u = 1.0 - t;
+                let point = (
+                    u * u * u * p0.0
+                        + 3.0 * u * u * t * p1.0
+                        + 3.0 * u * t * t * p2.0
+                        + t * t * t * p3.0,
+                    u * u * u * p0.1
+                        + 3.0 * u * u * t * p1.1
+                        + 3.0 * u * t * t * p2.1
+                        + t * t * t * p3.1,
+                );
+                if line.last() != Some(&point) {
+                    line.push(point);
+                    if line.len() > 0x40000 {
+                        return None;
+                    }
+                }
+            }
+            Some(())
+        }
+        let boundary: Vec<(f64, f64)> = if flags & 0x01 != 0 {
+            let size = rd_i32(data, off)? as usize;
+            off += 4;
+            let path = data.get(off..off.checked_add(size)?)?;
+            off += size;
+            let EmfPlusObject::Path { points, types, .. } = Self::parse_path(path)? else {
+                return None;
+            };
+            // One figure only: a second start (or a marker
+            // bit) is outside the subset.
+            let mut line: Vec<(f64, f64)> = Vec::new();
+            let mut i = 0;
+            while i < types.len() {
+                let kind = types[i];
+                if kind & 0x40 != 0 {
+                    return None;
+                }
+                match kind & 0x07 {
+                    0 if line.is_empty() && i == 0 => {
+                        line.push(points[i]);
+                        i += 1;
+                    }
+                    1 if !line.is_empty() => {
+                        if line.last() != Some(&points[i]) {
+                            line.push(points[i]);
+                        }
+                        i += 1;
+                    }
+                    3 if !line.is_empty() => {
+                        if i + 2 >= types.len()
+                            || types[i + 1] & 0x47 != 3
+                            || types[i + 2] & 0x07 != 3
+                        {
+                            return None;
+                        }
+                        let from = *line.last()?;
+                        bezier(&mut line, from, points[i], points[i + 1], points[i + 2])?;
+                        i += 3;
+                    }
+                    _ => return None,
+                }
+            }
+            line
+        } else {
+            let count = rd_u32(data, off)? as usize;
+            off += 4;
+            if !(3..=4096).contains(&count) {
+                return None;
+            }
+            let mut points = Vec::with_capacity(count);
+            for i in 0..count {
+                points.push((
+                    emf_plus_f32(data, off + i * 8)?,
+                    emf_plus_f32(data, off + i * 8 + 4)?,
+                ));
+            }
+            off += count * 8;
+            // Closed cardinal spline at the GDI+ default
+            // tension 0.5, as `cardinal_line` flattens it.
+            let k = 0.5 / 3.0;
+            let tangent = |i: usize| {
+                let prev = points[(i + count - 1) % count];
+                let next = points[(i + 1) % count];
+                (next.0 - prev.0, next.1 - prev.1)
+            };
+            let mut line = vec![points[0]];
+            for i in 0..count {
+                let j = (i + 1) % count;
+                let (a, b) = (points[i], points[j]);
+                let (ta, tb) = (tangent(i), tangent(j));
+                bezier(
+                    &mut line,
+                    a,
+                    (a.0 + k * ta.0, a.1 + k * ta.1),
+                    (b.0 - k * tb.0, b.1 - k * tb.1),
+                    b,
+                )?;
+            }
+            line
+        };
+        if boundary.len() < 3
+            || !boundary.iter().all(|p| {
+                p.0.is_finite() && p.1.is_finite() && p.0.abs() <= 1.0e7 && p.1.abs() <= 1.0e7
+            })
+        {
+            return None;
+        }
+        // The centre must lie strictly inside the boundary
+        // (even-odd); on or outside it the radial mapping
+        // is not reproduced.
+        let mut inside = false;
+        for i in 0..boundary.len() {
+            let a = boundary[i];
+            let b = boundary[(i + 1) % boundary.len()];
+            let cross = (center_point.0 - a.0) * (b.1 - a.1) - (center_point.1 - a.1) * (b.0 - a.0);
+            if cross == 0.0
+                && center_point.0 >= a.0.min(b.0)
+                && center_point.0 <= a.0.max(b.0)
+                && center_point.1 >= a.1.min(b.1)
+                && center_point.1 <= a.1.max(b.1)
+            {
+                return None;
+            }
+            if (a.1 > center_point.1) != (b.1 > center_point.1)
+                && center_point.0 < a.0 + (center_point.1 - a.1) / (b.1 - a.1) * (b.0 - a.0)
+            {
+                inside = !inside;
+            }
+        }
+        if !inside {
+            return None;
+        }
+        let transform = if flags & 0x02 != 0 {
+            let mut matrix = [0.0f64; 6];
+            for (i, value) in matrix.iter_mut().enumerate() {
+                *value = emf_plus_f32(data, off + i * 4)?;
+            }
+            off += 24;
+            let det = matrix[0] * matrix[3] - matrix[1] * matrix[2];
+            if det == 0.0 || !det.is_finite() {
+                return None;
+            }
+            Some(matrix)
+        } else {
+            None
+        };
+        let mut stops = None;
+        let mut blend = None;
+        if flags & 0x0C != 0 {
+            let count = rd_u32(data, off)? as usize;
+            if !(2..=1024).contains(&count) {
+                return None;
+            }
+            off += 4;
+            let mut positions = Vec::with_capacity(count);
+            for i in 0..count {
+                positions.push(emf_plus_f32(data, off + i * 4)?);
+            }
+            off += count * 4;
+            if positions[0] != 0.0
+                || positions[count - 1] != 1.0
+                || positions
+                    .windows(2)
+                    .any(|pair| pair[0] > pair[1] || !(0.0..=1.0).contains(&pair[0]))
+            {
+                return None;
+            }
+            if flags & 0x04 != 0 {
+                let mut preset = Vec::with_capacity(count);
+                for (i, &position) in positions.iter().enumerate() {
+                    preset.push((position, emf_plus_argb(rd_u32(data, off + i * 4)?)));
+                }
+                stops = Some(Arc::new(preset));
+            } else {
+                let mut factors = Vec::with_capacity(count);
+                for (i, &position) in positions.iter().enumerate() {
+                    let factor = emf_plus_f32(data, off + i * 4)?;
+                    if !(0.0..=1.0).contains(&factor) {
+                        return None;
+                    }
+                    factors.push((position, factor));
+                }
+                blend = Some(Arc::new(factors));
+            }
+            off += count * 4;
+        }
+        let focus = if flags & 0x40 != 0 {
+            if rd_u32(data, off)? != 2 {
+                return None;
+            }
+            let scales = (emf_plus_f32(data, off + 4)?, emf_plus_f32(data, off + 8)?);
+            off += 12;
+            if !(0.0 < scales.0 && scales.0 < 1.0 && 0.0 < scales.1 && scales.1 < 1.0) {
+                return None;
+            }
+            Some(scales)
+        } else {
+            None
+        };
+        // Trailing alignment padding only.
+        if data.len() - off >= 4 {
+            return None;
+        }
+        Some(EmfPlusBrush::PathGradient {
+            center,
+            surround,
+            center_point,
+            boundary: Arc::new(boundary),
+            transform,
+            stops,
+            blend,
+            focus,
+            gamma: flags & 0x80 != 0,
+        })
+    }
+
     /// EmfPlusHatchBrushData after the version and
     /// BrushType dwords: HatchStyle, ForeColor, BackColor.
     /// Unlike the gradient/texture forms it has no
@@ -8258,16 +8757,19 @@ impl EmfPlusState {
         rd_u32(data, 0)?;
         Some(match object_type {
             // EmfPlusBrush: version, BrushType, BrushData.
-            // Solid (0), hatch (1), texture (2) and linear
-            // gradient (4) are reproduced (gradient and
-            // texture including their optional data);
-            // path-gradient brushes stay unsupported.
+            // Solid (0), hatch (1), texture (2),
+            // path-gradient (3, Clamp subset) and linear
+            // gradient (4) are reproduced, including
+            // their optional data.
             1 => match rd_u32(data, 4)? {
                 0 => EmfPlusObject::Brush(EmfPlusBrush::Solid(emf_plus_argb(rd_u32(data, 8)?))),
                 1 => Self::hatch_brush(data)
                     .map(EmfPlusObject::Brush)
                     .unwrap_or(EmfPlusObject::Unsupported),
                 2 => Self::texture_brush(data)
+                    .map(EmfPlusObject::Brush)
+                    .unwrap_or(EmfPlusObject::Unsupported),
+                3 => Self::path_gradient_brush(data)
                     .map(EmfPlusObject::Brush)
                     .unwrap_or(EmfPlusObject::Unsupported),
                 4 => Self::linear_gradient_brush(data)
@@ -13595,6 +14097,260 @@ mod tests {
             texture(0, 0, None, 1, 0x0026_200A, 0, -8, &argb), // negative stride
             texture(0, 0, None, 1, 0x0026_200A, 0, 8, &argb[..8]), // truncated
             good(0, Some([0.0; 6])),                          // singular transform
+        ] {
+            assert!(scene(&bad).is_none());
+        }
+    }
+
+    /// EMF+ path-gradient brush (ENG-4, BrushType 3):
+    /// EmfPlusPathGradientBrushData (BrushDataFlags,
+    /// WrapMode, CenterColor, CenterPointF, surrounding
+    /// colours, BoundaryData, optional data). The subset
+    /// reproduced: WrapMode Clamp, one surrounding colour
+    /// (or several equal ones), a single-figure boundary
+    /// path or closed-cardinal-spline boundary points,
+    /// centre inside the boundary, and the optional
+    /// transform / preset colours / blend factors /
+    /// focus scales / gamma correction, with alpha
+    /// interpolated and composited source-over. Colour is
+    /// linear in the distance from the centre along the
+    /// ray to the boundary (position 0 at the boundary,
+    /// 1 at the centre, as preset/blend positions are
+    /// defined). A tiling WrapMode, differing surrounding
+    /// colours, a centre outside the boundary, preset
+    /// colours with blend factors, an unknown flag, a
+    /// malformed focus scale, or trailing optional bytes
+    /// fails cleanly (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_path_gradient() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Boundary path: the 4x3 canvas rectangle as one
+        // closed figure (start, three lines, closing line).
+        let boundary_path = {
+            let mut path = dwords(&[0xDBC0_1002, 4, 0]);
+            path.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 4.0, 3.0, 0.0, 3.0]));
+            path.extend_from_slice(&[0, 1, 1, 0x81]);
+            let mut v = dwords(&[path.len() as u32]);
+            v.extend_from_slice(&path);
+            v
+        };
+        // Boundary points: a diamond through the edge
+        // midpoints (closed cardinal spline).
+        let boundary_points = {
+            let mut v = dwords(&[4]);
+            v.extend_from_slice(&floats(&[2.0, 0.0, 4.0, 1.5, 2.0, 3.0, 0.0, 1.5]));
+            v
+        };
+        // Brush object 0 from its variable parts; flags
+        // gain BrushDataPath when the boundary is a path.
+        let brush = |flags: u32,
+                     wrap: u32,
+                     center: u32,
+                     center_point: [f32; 2],
+                     surround: &[u32],
+                     boundary: &[u8],
+                     optional: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 3, flags, wrap, center]);
+            data.extend_from_slice(&floats(&center_point));
+            data.extend_from_slice(&dwords(&[surround.len() as u32]));
+            data.extend_from_slice(&dwords(surround));
+            data.extend_from_slice(boundary);
+            data.extend_from_slice(optional);
+            plus(0x4008, 0x0100, &data)
+        };
+        let good = |flags: u32, optional: &[u8]| {
+            brush(
+                flags | 0x01,
+                4,
+                0xFFFF_FFFF,
+                [2.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_path,
+                optional,
+            )
+        };
+        let fill = |rect: [f32; 4]| {
+            let mut data = dwords(&[0, 1]);
+            data.extend_from_slice(&floats(&rect));
+            plus(0x400A, 0, &data)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let row = |img: &Rgb24Image, y: usize| {
+            [px(img, 0, y), px(img, 1, y), px(img, 2, y), px(img, 3, y)]
+        };
+        let gray = |v: u8| [v, v, v];
+        // Black ground, then the gradient over the canvas.
+        let scene = |brush: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0100,
+                &dwords(&[0xDBC0_1002, 0, 0xFF00_0000]),
+            ));
+            stream.extend_from_slice(&fill([0.0, 0.0, 4.0, 3.0]));
+            stream.extend_from_slice(brush);
+            stream.extend_from_slice(&fill([0.0, 0.0, 4.0, 3.0]));
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // Plain: white centre (2, 1.5), black boundary.
+        // Pixel (1,1) is 0.5 from the centre on a ray
+        // meeting the boundary 2 away: 3/4 toward white.
+        let img = scene(&good(0, &[])).unwrap();
+        assert_eq!(row(&img, 0), [gray(64), gray(85), gray(85), gray(64)]);
+        assert_eq!(row(&img, 1), [gray(64), gray(191), gray(191), gray(64)]);
+        assert_eq!(row(&img, 2), row(&img, 0));
+        // Several equal surrounding colours collapse to one.
+        let img = scene(&brush(
+            0x01,
+            4,
+            0xFFFF_FFFF,
+            [2.0, 1.5],
+            &[0xFF00_0000; 4],
+            &boundary_path,
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(row(&img, 1), [gray(64), gray(191), gray(191), gray(64)]);
+        // Boundary points (diamond spline): the middle row
+        // meets the spline at the (0, 1.5) point itself.
+        let img = scene(&brush(
+            0,
+            4,
+            0xFFFF_FFFF,
+            [2.0, 1.5],
+            &[0xFF00_0000],
+            &boundary_points,
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(row(&img, 1), [gray(64), gray(191), gray(191), gray(64)]);
+        // Brush transform: translate x by 1 (Clamp keeps
+        // the uncovered left column at the boundary colour).
+        let img = scene(&good(0x02, &floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0]))).unwrap();
+        assert_eq!(row(&img, 1), [gray(0), gray(64), gray(191), gray(191)]);
+        // Preset colours: black at the boundary, red
+        // halfway, white at the centre.
+        let mut optional = dwords(&[3]);
+        optional.extend_from_slice(&floats(&[0.0, 0.5, 1.0]));
+        optional.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_0000, 0xFFFF_FFFF]));
+        let img = scene(&good(0x04, &optional)).unwrap();
+        assert_eq!(px(&img, 0, 1), [128, 0, 0]);
+        assert_eq!(px(&img, 1, 1), [255, 128, 128]);
+        // Blend factors: full centre colour from halfway in.
+        let mut optional = dwords(&[3]);
+        optional.extend_from_slice(&floats(&[0.0, 0.5, 1.0, 0.0, 1.0, 1.0]));
+        let img = scene(&good(0x08, &optional)).unwrap();
+        assert_eq!(px(&img, 0, 1), gray(128));
+        assert_eq!(px(&img, 1, 1), gray(255));
+        // Focus scales 0.5: the inner half-size rectangle
+        // is solid centre colour, the rest remaps.
+        let mut optional = dwords(&[2]);
+        optional.extend_from_slice(&floats(&[0.5, 0.5]));
+        let img = scene(&good(0x40, &optional)).unwrap();
+        assert_eq!(row(&img, 0), [gray(128), gray(170), gray(170), gray(128)]);
+        assert_eq!(row(&img, 1), [gray(128), gray(255), gray(255), gray(128)]);
+        // Gamma correction interpolates in gamma space.
+        let img = scene(&good(0x80, &[])).unwrap();
+        assert_eq!(px(&img, 0, 1), gray(136));
+        assert_eq!(px(&img, 1, 1), gray(224));
+        // Alpha: half-alpha white centre over black
+        // boundary/ground composites source-over.
+        let img = scene(&brush(
+            0x01,
+            4,
+            0x80FF_FFFF,
+            [2.0, 1.5],
+            &[0xFF00_0000],
+            &boundary_path,
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(px(&img, 1, 1), gray(120));
+        // Unsupported forms fail cleanly when used.
+        let mut preset_and_blend = dwords(&[2]);
+        preset_and_blend.extend_from_slice(&floats(&[0.0, 1.0]));
+        preset_and_blend.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF]));
+        let mut bad_focus = dwords(&[2]);
+        bad_focus.extend_from_slice(&floats(&[0.0, 0.5]));
+        for bad in [
+            // Tiling WrapMode.
+            brush(
+                0x01,
+                0,
+                0xFFFF_FFFF,
+                [2.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_path,
+                &[],
+            ),
+            // Differing surrounding colours.
+            brush(
+                0x01,
+                4,
+                0xFFFF_FFFF,
+                [2.0, 1.5],
+                &[0xFF00_0000, 0xFFFF_0000],
+                &boundary_path,
+                &[],
+            ),
+            // Centre outside the boundary.
+            brush(
+                0x01,
+                4,
+                0xFFFF_FFFF,
+                [9.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_path,
+                &[],
+            ),
+            // No surrounding colour.
+            brush(0x01, 4, 0xFFFF_FFFF, [2.0, 1.5], &[], &boundary_path, &[]),
+            // Unknown flag (BlendFactorsV is linear-only).
+            good(0x10, &[]),
+            // Preset colours and blend factors together.
+            good(0x0C, &preset_and_blend),
+            // Focus scale outside (0, 1).
+            good(0x40, &bad_focus),
+            // Trailing optional bytes.
+            good(0, &dwords(&[0])),
+            // Singular transform.
+            good(0x02, &floats(&[0.0; 6])),
         ] {
             assert!(scene(&bad).is_none());
         }
