@@ -5942,7 +5942,8 @@ impl MetafileMapping {
 /// within the 8x8 cell are reproduced). An EMF+ payload
 /// plays through a bounded subset (header, solid brush/pen
 /// objects, Clear, FillRects/DrawRects/FillEllipse/
-/// DrawEllipse/DrawLines/FillPolygon, world/page transforms,
+/// DrawEllipse/DrawLines/FillPolygon/FillPie/DrawPie/
+/// DrawArc, world/page transforms,
 /// rect clipping, Save/Restore; the GDI fallback records of
 /// a dual metafile are suppressed unless an EmfPlusGetDC
 /// record asks for them). Anything else drawing — text with characters
@@ -6112,7 +6113,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// header, solid brush/pen and path objects (64-slot object
 /// table, continued objects reassembled), Clear, FillRects /
 /// DrawRects / FillEllipse / DrawEllipse / DrawLines /
-/// FillPolygon / FillPath / DrawPath / FillClosedCurve /
+/// FillPolygon / FillPie / DrawPie / DrawArc / FillPath /
+/// DrawPath / FillClosedCurve /
 /// DrawClosedCurve / DrawCurve / DrawBeziers (cardinal
 /// splines flattened through their Bezier form) with solid
 /// opaque colours, world/page transforms, rect and path clipping
@@ -6440,6 +6442,84 @@ impl EmfPlusState {
             .map(|(px, py)| Self::point(m, px, py))
             .collect::<Option<Vec<_>>>()?;
         Some(MetafileGeom::Polygons(vec![poly]))
+    }
+
+    /// One pie/arc geometry in device coordinates from the
+    /// GDI+ angles (degrees clockwise from the x-axis in
+    /// y-down space, start modulo 360, sweep clamped to
+    /// +/-360 with a negative sweep running
+    /// counterclockwise, per MS-EMFPLUS). Axis-aligned
+    /// transforms keep the exact Arc sector rasterizer
+    /// (mirroring flips the sweep); rotated/sheared ones
+    /// sample the arc into a polygon (pie, centre first) or
+    /// polyline (arc). A zero sweep or degenerate rect draws
+    /// nothing, except a DrawPie radius line.
+    fn arc_geom(
+        m: [f64; 6],
+        rect: (f64, f64, f64, f64),
+        start_deg: f64,
+        sweep_deg: f64,
+        kind: MetafileArcKind,
+    ) -> Option<MetafileGeom> {
+        let (x, y, w, h) = rect;
+        if ![x, y, w, h, start_deg, sweep_deg]
+            .iter()
+            .all(|v| v.is_finite())
+            || w < 0.0
+            || h < 0.0
+        {
+            return None;
+        }
+        let start = start_deg.rem_euclid(360.0).to_radians();
+        let sweep = sweep_deg.clamp(-360.0, 360.0).to_radians();
+        if w == 0.0 || h == 0.0 || sweep == 0.0 {
+            // A zero-sweep DrawPie still strokes the radius
+            // to the start point; the fill form ignores the
+            // line geometry, so one shape serves both.
+            if kind == MetafileArcKind::Pie && w > 0.0 && h > 0.0 {
+                let centre = Self::point(m, x + w / 2.0, y + h / 2.0)?;
+                let at = Self::point(
+                    m,
+                    x + w / 2.0 + w / 2.0 * start.cos(),
+                    y + h / 2.0 + h / 2.0 * start.sin(),
+                )?;
+                return Some(MetafileGeom::Lines(vec![vec![centre, at]]));
+            }
+            return Some(match kind {
+                MetafileArcKind::Arc => MetafileGeom::Lines(Vec::new()),
+                _ => MetafileGeom::Polygons(Vec::new()),
+            });
+        }
+        if m[1] == 0.0 && m[2] == 0.0 {
+            let (l, t) = Self::point(m, x, y)?;
+            let (r, b) = Self::point(m, x + w, y + h)?;
+            let (gx, gy) = (m[0].signum(), m[3].signum());
+            return Some(MetafileGeom::Arc(MetafileArc {
+                rect: (l, t, r, b),
+                start: (gy * start.sin()).atan2(gx * start.cos()),
+                sweep: sweep * gx * gy,
+                kind,
+                connect: None,
+            }));
+        }
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        let device_r =
+            ((m[0] * w / 2.0).hypot(m[1] * w / 2.0)).max((m[2] * h / 2.0).hypot(m[3] * h / 2.0));
+        let steps = ((sweep.abs() * device_r).ceil() as i64).clamp(8, 2048);
+        let mut points = (0..=steps)
+            .map(|i| {
+                let t = start + sweep * i as f64 / steps as f64;
+                Self::point(m, cx + w / 2.0 * t.cos(), cy + h / 2.0 * t.sin())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(match kind {
+            MetafileArcKind::Arc => MetafileGeom::Lines(vec![points]),
+            _ => {
+                let mut polygon = vec![Self::point(m, cx, cy)?];
+                polygon.append(&mut points);
+                MetafileGeom::Polygons(vec![polygon])
+            }
+        })
     }
 
     /// Device figures of the path object named by a
@@ -6921,6 +7001,50 @@ impl EmfPlusState {
                         let pen = self.pen(flags, m)?;
                         let rect = Self::rects(flags, body, 1)?[0];
                         draws.push(self.shape(Self::rect_geom(m, rect, true)?, None, Some(pen)));
+                    }
+                }
+                // EmfPlusFillPie: BrushId, StartAngle,
+                // SweepAngle, RectData (S inline brush, C
+                // compressed rect). EmfPlusDrawPie /
+                // EmfPlusDrawArc: StartAngle, SweepAngle,
+                // RectData, pen in the low flag byte. The
+                // DataSize is fixed per form; anything else
+                // is malformed.
+                0x4010..=0x4012 => {
+                    let m = self.xform()?;
+                    let rect_size = if flags & 0x4000 != 0 { 8 } else { 16 };
+                    if kind == 0x4010 {
+                        if flags & !0xC000 != 0 || body.len() != 12 + rect_size {
+                            return None;
+                        }
+                        let color = self.brush(flags, rd_u32(body, 0)?)?;
+                        let rect = Self::rects(flags, body.get(12..)?, 1)?[0];
+                        let geom = Self::arc_geom(
+                            m,
+                            rect,
+                            emf_plus_f32(body, 4)?,
+                            emf_plus_f32(body, 8)?,
+                            MetafileArcKind::Pie,
+                        )?;
+                        draws.push(self.shape(geom, Some(color), None));
+                    } else {
+                        if flags & !0x40FF != 0 || body.len() != 8 + rect_size {
+                            return None;
+                        }
+                        let pen = self.pen(flags, m)?;
+                        let rect = Self::rects(flags, body.get(8..)?, 1)?[0];
+                        let geom = Self::arc_geom(
+                            m,
+                            rect,
+                            emf_plus_f32(body, 0)?,
+                            emf_plus_f32(body, 4)?,
+                            if kind == 0x4011 {
+                                MetafileArcKind::Pie
+                            } else {
+                                MetafileArcKind::Arc
+                            },
+                        )?;
+                        draws.push(self.shape(geom, None, Some(pen)));
                     }
                 }
                 // EmfPlusFillPath: path id in the low flag
@@ -11495,6 +11619,155 @@ mod tests {
             plus(0x4018, 0x0001, &bad_range),
             plus(0x4017, 0x0001, &bad_closed),
             plus(0x4019, 0x2001, &bad_flag),
+        ] {
+            let mut stream = base();
+            stream.extend_from_slice(&bad);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ pie/arc (ENG-4): EmfPlusFillPie (0x4010, BrushId
+    /// + StartAngle + SweepAngle + RectData, S/C flags),
+    /// EmfPlusDrawPie (0x4011) and EmfPlusDrawArc (0x4012,
+    /// StartAngle + SweepAngle + RectData, pen in flags, C
+    /// compressed rect). Angles are degrees clockwise from
+    /// the x-axis (start modulo 360, sweep clamped to
+    /// +/-360, negative sweep counterclockwise); malformed
+    /// flags/sizes/rects fail cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pie_arc() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // Pen object 1: width 1 world unit, solid (200,0,0).
+        let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+        pen_data.extend_from_slice(&floats(&[1.0]));
+        pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+        let pen = plus(0x4008, 0x0201, &pen_data);
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let red = [200, 0, 0];
+        let blue = [0, 0, 200];
+        let white = [255, 255, 255];
+        let base = || {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&pen);
+            stream
+        };
+        // FillPie inline blue over the canvas ellipse
+        // (0,0,4,3), start 0 sweep 90: the lower-right
+        // quadrant fills, the other quadrants stay white.
+        let fill_pie = |start: f32, sweep: f32| {
+            let mut data = dwords(&[0xFF00_00C8]);
+            data.extend_from_slice(&floats(&[start, sweep, 0.0, 0.0, 4.0, 3.0]));
+            plus(0x4010, 0x8000, &data)
+        };
+        let mut stream = base();
+        stream.extend_from_slice(&fill_pie(0.0, 90.0));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 3, 1), blue);
+        assert_eq!(px(&decoded, 2, 2), blue);
+        assert_eq!(px(&decoded, 1, 2), white);
+        assert_eq!(px(&decoded, 3, 0), white);
+        // Negative sweep runs counterclockwise: start 0
+        // sweep -90 fills the upper-right quadrant. A start
+        // past 360 wraps (360 == 0) and an over-360 sweep
+        // clamps to the whole ellipse.
+        let mut stream = base();
+        stream.extend_from_slice(&fill_pie(360.0, -90.0));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 2, 0), blue);
+        assert_eq!(px(&decoded, 2, 2), white);
+        let mut stream = base();
+        stream.extend_from_slice(&fill_pie(0.0, 720.0));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 0, 1), blue);
+        assert_eq!(px(&decoded, 2, 2), blue);
+        // DrawArc with a compressed rect, start 0 sweep 180:
+        // the lower half of the ellipse outline strokes, the
+        // upper half and the interior stay white.
+        let mut stream = base();
+        let mut data = floats(&[0.0, 180.0]);
+        for n in [0i16, 0, 4, 3] {
+            data.extend_from_slice(&n.to_le_bytes());
+        }
+        stream.extend_from_slice(&plus(0x4012, 0x4001, &data));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 3, 1), red);
+        assert_eq!(px(&decoded, 1, 2), red);
+        assert_eq!(px(&decoded, 1, 0), white);
+        assert_eq!(px(&decoded, 2, 1), white);
+        // DrawPie start 90 sweep 90 (lower-left quadrant):
+        // the arc and both radials stroke, the opposite
+        // quadrant stays white.
+        let mut stream = base();
+        stream.extend_from_slice(&plus(
+            0x4011,
+            0x0001,
+            &floats(&[90.0, 90.0, 0.0, 0.0, 4.0, 3.0]),
+        ));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 2, 2), red); // radial to bottom
+        assert_eq!(px(&decoded, 0, 1), red); // arc at 180 degrees
+        assert_eq!(px(&decoded, 3, 2), white);
+        assert_eq!(px(&decoded, 3, 0), white);
+        // World transform honoured: scale 0.5 then FillPie
+        // over (0,0,8,6) lands on the same quadrant.
+        let mut stream = base();
+        stream.extend_from_slice(&plus(0x402E, 0, &floats(&[0.5, 0.5])));
+        let mut data = dwords(&[0xFF00_00C8]);
+        data.extend_from_slice(&floats(&[0.0, 90.0, 0.0, 0.0, 8.0, 6.0]));
+        stream.extend_from_slice(&plus(0x4010, 0x8000, &data));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 2, 2), blue);
+        assert_eq!(px(&decoded, 0, 0), white);
+        // Malformed: an unknown FillPie flag bit, a DrawArc
+        // body short of the rect, and a negative-width rect
+        // all fail cleanly.
+        let mut bad_flag = dwords(&[0xFF00_00C8]);
+        bad_flag.extend_from_slice(&floats(&[0.0, 90.0, 0.0, 0.0, 4.0, 3.0]));
+        let bad_size = floats(&[0.0, 90.0, 0.0, 0.0]);
+        let mut bad_rect = dwords(&[0xFF00_00C8]);
+        bad_rect.extend_from_slice(&floats(&[0.0, 90.0, 4.0, 0.0, -4.0, 3.0]));
+        for bad in [
+            plus(0x4010, 0xA000, &bad_flag),
+            plus(0x4012, 0x0001, &bad_size),
+            plus(0x4010, 0x8000, &bad_rect),
         ] {
             let mut stream = base();
             stream.extend_from_slice(&bad);
