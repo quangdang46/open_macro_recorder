@@ -1733,8 +1733,9 @@ struct MetafilePenWiden {
 /// the compound-line fractions. An
 /// EMF+ pen without the optional fields carries the
 /// GDI+ defaults (miter join, limit 10, flat caps); a
-/// GDI pen carries an infinite limit, so its joins and
-/// caps never cut.
+/// GDI pen carries an infinite limit here, and a
+/// geometric PS_JOIN_MITER pen instead takes the DC
+/// miter limit at paint time (see `gdi_miter`).
 #[derive(Clone, PartialEq)]
 struct MetafilePenStyle {
     dash_offset: i64,
@@ -3313,9 +3314,11 @@ struct MetafileDc {
     /// AD_COUNTERCLOCKWISE (1, the GDI default) or AD_CLOCKWISE
     /// (2); validated when an arc/pie/chord is drawn.
     arc_direction: u32,
-    /// Miter limit (EMR_SETMITERLIMIT, GDI default 10): a
-    /// PS_JOIN_MITER join whose miter ratio exceeds it is
-    /// beveled, in WIDENPATH's outline.
+    /// Miter limit (EMR_SETMITERLIMIT / WMF SETMITERLIMIT
+    /// escape, GDI default 10): a PS_JOIN_MITER join whose
+    /// miter ratio exceeds it is beveled, in WIDENPATH's
+    /// outline and in the direct stroke (polyline and
+    /// arc-outline vertices).
     miter_limit: f64,
     cur: (i64, i64),
     /// Brush origin the hatch pattern tiles from, in logical
@@ -4113,6 +4116,7 @@ impl MetafileState {
             text_color: self.dc.text_color,
             bk_mode: self.dc.bk_mode,
             brush_org,
+            miter_limit: self.dc.miter_limit,
             clip: self.effective_clip()?,
         }))
     }
@@ -4235,6 +4239,7 @@ impl MetafileState {
             text_color: self.dc.text_color,
             bk_mode: self.dc.bk_mode,
             brush_org,
+            miter_limit: self.dc.miter_limit,
             clip: self.effective_clip()?,
         }))
     }
@@ -4265,6 +4270,7 @@ impl MetafileState {
             text_color: self.dc.text_color,
             bk_mode: self.dc.bk_mode,
             brush_org: (0, 0),
+            miter_limit: self.dc.miter_limit,
             clip: self.effective_clip()?,
         }))
     }
@@ -4325,6 +4331,7 @@ impl MetafileState {
             bk_color: self.dc.bk_color,
             text_color: self.dc.text_color,
             bk_mode: self.dc.bk_mode,
+            miter_limit: self.dc.miter_limit,
             clip: self.effective_clip()?,
         }))
     }
@@ -4776,6 +4783,10 @@ struct MetafileShape {
     text_color: [u8; 3],
     bk_mode: u32,
     brush_org: (i64, i64),
+    /// DC miter limit snapshot (EMR_SETMITERLIMIT / WMF
+    /// SETMITERLIMIT escape, GDI default 10), for a GDI
+    /// geometric PS_JOIN_MITER pen's join cuts.
+    miter_limit: f64,
     /// Clip snapshot at record time (device coords).
     clip: Option<MetafileClip>,
 }
@@ -4950,6 +4961,17 @@ struct MetafilePenPaint<'a> {
     /// GDI geometric-pen cap/join (PS_JOIN_*), for the
     /// arc-outline join cuts; cosmetic for an EMF+ pen.
     widen: MetafilePenWiden,
+    /// A GDI geometric PS_JOIN_MITER pen: `style` carries
+    /// join 3 (bevel past the limit) with the DC miter
+    /// limit snapshot, because Microsoft Learn
+    /// ExtCreatePen specifies PS_JOIN_MITER joins are
+    /// mitered within the current SetMiterLimit limit
+    /// and beveled when they exceed it (MS-WMF PenStyle
+    /// likewise; the limit is the maximum miter-length
+    /// to line-width ratio, default 10). The finite
+    /// limit must not trigger the EMF+ cap cuts or the
+    /// EMF+ arc gates, which this flag suppresses.
+    gdi_miter: bool,
     bk_color: [u8; 3],
     bk_mode: u32,
     rop2: u32,
@@ -5790,7 +5812,7 @@ impl MetafileCanvas<'_> {
         // paints no extension.
         let saved_caps = std::mem::take(&mut self.cap_cuts);
         let mut cap_paints: Vec<MetafileCapCut> = Vec::new();
-        if !closed && paint.style.miter_limit.is_finite() {
+        if !closed && paint.style.miter_limit.is_finite() && !paint.gdi_miter {
             let unit = |p: (i64, i64), q: (i64, i64)| {
                 let (dx, dy) = ((q.0 - p.0) as f64, (q.1 - p.1) as f64);
                 let len = dx.hypot(dy);
@@ -6739,16 +6761,28 @@ fn rasterize_metafile_shape(
             style,
             widen,
             ..
-        } => Some(MetafilePenPaint {
-            color: *color,
-            alpha: *alpha,
-            width: *width,
-            dash,
-            style: style.clone(),
-            widen: *widen,
-            bk_color: shape.bk_color,
-            bk_mode: shape.bk_mode,
-            rop2: shape.rop2,
+        } => Some({
+            let mut style = style.clone();
+            let gdi_miter = style.miter_limit.is_infinite()
+                && widen.geometric
+                && widen.join == 2
+                && shape.miter_limit.is_finite();
+            if gdi_miter {
+                style.join = 3;
+                style.miter_limit = shape.miter_limit;
+            }
+            MetafilePenPaint {
+                color: *color,
+                alpha: *alpha,
+                width: *width,
+                dash,
+                style,
+                widen: *widen,
+                gdi_miter,
+                bk_color: shape.bk_color,
+                bk_mode: shape.bk_mode,
+                rop2: shape.rop2,
+            }
         }),
         _ => None,
     };
@@ -7246,13 +7280,16 @@ fn rasterize_metafile_shape(
                 // pen's PS_JOIN_* (round 0, bevel 1, miter
                 // 2) mapped onto it. A CreatePen pen keeps
                 // the square-stamp stroke (AC27 residual).
-                let emf_plus_pen = paint.style.miter_limit.is_finite();
+                let emf_plus_pen = paint.style.miter_limit.is_finite() && !paint.gdi_miter;
                 let join = if emf_plus_pen {
                     paint.style.join
                 } else if paint.widen.geometric {
                     match paint.widen.join {
                         0 => 2,
                         1 => 1,
+                        // PS_JOIN_MITER bevels past the
+                        // DC miter limit (join 3's cut).
+                        _ if paint.gdi_miter => 3,
                         _ => 0,
                     }
                 } else {
@@ -7354,8 +7391,9 @@ fn rasterize_metafile_shape(
                     // under a non-centre alignment, a tip
                     // or a compound line is unpinned (see
                     // above); the other joins are gated
-                    // before this point, and a GDI pen's
-                    // infinite limit never cuts.
+                    // before this point. A GDI geometric
+                    // PS_JOIN_MITER pen bevels past the DC
+                    // miter limit (join 3 above).
                     let miter_cut_unsupported = emf_plus_pen
                         && join == 0
                         && (paint.style.alignment != 0
@@ -9103,6 +9141,7 @@ impl EmfPlusState {
             // (no bk colour, unlike a GDI dashed pen).
             bk_mode: 1,
             brush_org: self.graphics().origin,
+            miter_limit: f64::INFINITY,
             clip: self.effective_clip(),
         })
     }
@@ -13985,7 +14024,21 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 let function = rd_u16(rec, 6)? as u32;
                 let data_len = rd_u16(rec, 8)? as usize;
                 let data = rec.get(10..10usize.checked_add(data_len)?)?;
-                if !metafile_escape_inert(function, data) {
+                if function == 23 {
+                    // SETMITERLIMIT (MS-WMF 2.3.6.42):
+                    // ByteCount MUST be 4, MiterLimit a
+                    // 32-bit signed integer setting the
+                    // limit for subsequent graphics
+                    // operations; below 1 SetMiterLimit
+                    // fails and the limit is kept.
+                    if data_len != 4 {
+                        return None;
+                    }
+                    let limit = i32::from_le_bytes(data.try_into().ok()?);
+                    if limit >= 1 {
+                        state.dc.miter_limit = limit as f64;
+                    }
+                } else if !metafile_escape_inert(function, data) {
                     return None;
                 }
             }
@@ -15734,6 +15787,18 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap_wmf(&records)).unwrap();
         assert_eq!((decoded.width, decoded.height), (2, 1));
         assert_eq!(decoded.rgb24, vec![10, 20, 30, 200, 100, 50]);
+        // SETMITERLIMIT (MS-WMF 2.3.6.42: ByteCount MUST
+        // be 4, MiterLimit a 32-bit signed integer) sets
+        // the DC miter limit for subsequent drawing
+        // instead of failing the decode; a ByteCount
+        // other than 4 is malformed and fails cleanly.
+        let mut records = wmf_stretch_dib(&dib_2x1(), 2, 1);
+        records.extend_from_slice(&wmf_escape(23, &1i32.to_le_bytes()));
+        let decoded = decode_to_rgb24(&wrap_wmf(&records)).unwrap();
+        assert_eq!(decoded.rgb24, vec![10, 20, 30, 200, 100, 50]);
+        let mut records = wmf_stretch_dib(&dib_2x1(), 2, 1);
+        records.extend_from_slice(&wmf_escape(23, &[1, 0]));
+        assert!(decode_to_rgb24(&wrap_wmf(&records)).is_none());
         // Escapes that could alter output, an unknown escape,
         // an MFCOMMENT carrying an embedded EMF
         // (CommentIdentifier 0x43464D57, CommentType 1), and
@@ -26876,6 +26941,45 @@ mod tests {
             assert_eq!(px(&decoded, 8, 4), black, "anglearc join {join:#x} body");
             assert_eq!(px(&decoded, 7, 5), black, "anglearc join {join:#x} body");
         }
+
+        // The DC miter limit also governs the direct
+        // stroke, not only WIDENPATH: Microsoft Learn
+        // ExtCreatePen specifies PS_JOIN_MITER joins are
+        // mitered within the current SetMiterLimit limit
+        // and beveled when they exceed it (the limit is
+        // the maximum miter-length to line-width ratio,
+        // default 10; MS-WMF PenStyle likewise). An L
+        // polyline (3,7)-(3,3)-(7,3), width 4 miter pen:
+        // the right-angle ratio sqrt(2) keeps the outer
+        // corner (1,1) at the default limit, and
+        // EMR_SETMITERLIMIT 1.0 (set after the pen is
+        // created, before drawing) bevels it away while
+        // (2,2) on the bevel plane stays.
+        for (limit, corner) in [(None, &black), (Some(1.0f32), &blue)] {
+            let mut recs = bg();
+            recs.extend_from_slice(&ext_pen(3, 0x1_0000 | 0x200 | 0x2000, 4));
+            if let Some(limit) = limit {
+                recs.extend_from_slice(&emf_rec(58, &limit.to_le_bytes()));
+            }
+            recs.extend_from_slice(&emf_rec(4, &i32s(&[3, 3, 7, 7, 3, 3, 7, 3, 3, 7, 3]))); // POLYLINE
+            let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+            assert_eq!(px(&decoded, 1, 1), *corner, "polyline miter {limit:?}");
+            assert_eq!(px(&decoded, 2, 2), black, "polyline body {limit:?}");
+        }
+        // The same limit bevels a PS_JOIN_MITER chord
+        // vertex past it: the chord above at width 6
+        // with EMR_SETMITERLIMIT 1.0 cuts the outer
+        // corner pixels (8,2)/(7,2) the default limit
+        // keeps, as PS_JOIN_BEVEL does.
+        let mut recs = bg();
+        recs.extend_from_slice(&ext_pen(3, 0x1_0000 | 0x200 | 0x2000, 6));
+        recs.extend_from_slice(&emf_rec(58, &1.0f32.to_le_bytes()));
+        recs.extend_from_slice(&emf_rec(57, &i32s(&[2]))); // AD_CLOCKWISE
+        recs.extend_from_slice(&emf_rec(46, &i32s(&[1, 1, 7, 7, 7, 4, 4, 7]))); // CHORD
+        let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+        assert_eq!(px(&decoded, 8, 2), blue, "chord miter past limit");
+        assert_eq!(px(&decoded, 7, 2), blue, "chord miter past limit edge");
+        assert_eq!(px(&decoded, 8, 4), black, "chord miter past limit body");
 
         // A CreatePen pen wider than 1 widens too (round caps):
         // width 3 on (2,4)-(6,4) covers rows 3..6 at x=4.
