@@ -6971,18 +6971,36 @@ fn rasterize_metafile_shape(
                             }
                         } {
                             let compound_on = paint.style.compound.is_empty() || {
+                                // Fraction 0 at the ring's
+                                // outer edge: the outline
+                                // ellipse for the inside ring
+                                // (Centre/Inset/Right), the
+                                // grown ellipse for the
+                                // outside ring (Left/Outset),
+                                // likewise under a tip.
+                                let (outer_radii, inner_radii) = match tip_radii {
+                                    Some(radii) => radii,
+                                    None if matches!(paint.style.alignment, 2 | 3) => (
+                                        (
+                                            (r - l) as f64 / 2.0 + width as f64,
+                                            (b - t) as f64 / 2.0 + width as f64,
+                                        ),
+                                        ((r - l) as f64 / 2.0, (b - t) as f64 / 2.0),
+                                    ),
+                                    None => (
+                                        ((r - l) as f64 / 2.0, (b - t) as f64 / 2.0),
+                                        (
+                                            (r - l) as f64 / 2.0 - width as f64,
+                                            (b - t) as f64 / 2.0 - width as f64,
+                                        ),
+                                    ),
+                                };
                                 compound_on(
                                     &paint.style.compound,
                                     compound_fraction_ellipse(
                                         ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0),
-                                        ((r - l) as f64 / 2.0, (b - t) as f64 / 2.0),
-                                        tip_radii.map_or(
-                                            (
-                                                (r - l) as f64 / 2.0 - width as f64,
-                                                (b - t) as f64 / 2.0 - width as f64,
-                                            ),
-                                            |(_, inner_radii)| inner_radii,
-                                        ),
+                                        outer_radii,
+                                        inner_radii,
                                         x,
                                         y,
                                     ),
@@ -8816,7 +8834,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// of the line width; likewise a miter turn past the
 /// miter limit), compound lines on a
 /// curved outline at least the smaller diameter wide or
-/// with a non-centre alignment, caps on a
+/// with Inset alignment, caps on a
 /// connecting-line arc outline or under a pen at least
 /// the smaller diameter wide, or the reserved
 /// MultiFormat records (0x4005..0x4007) —
@@ -11005,8 +11023,12 @@ impl EmfPlusState {
     /// compound line (EmfPlusCompoundLineData: an even
     /// count of strictly increasing fractions in 0..=1,
     /// alternating line/space starting points with the
-    /// final value ending the last line; centre alignment
-    /// only — GDI+ forbids combining it with Inset).
+    /// final value ending the last line; any alignment
+    /// but Inset — Microsoft Learn Pen.CompoundArray
+    /// forbids combining it with Inset and Pen.Alignment
+    /// calls an inset compound pen unreliable, while
+    /// Left/Outset/Right follow MS-EMFPLUS PenAlignment
+    /// positioning with the fractions across the width).
     /// The transform is reproduced for a similarity
     /// matrix (uniform scale with rotation/reflection,
     /// translation ignored, as Pen.Transform defines the
@@ -11225,7 +11247,15 @@ impl EmfPlusState {
         let compound: Arc<[f64]> = if flags & 0x400 != 0 {
             // EmfPlusCompoundLineData: count, then that many
             // fractions in increasing order within 0..=1.
-            if alignment != 0 {
+            // Microsoft Learn Pen.CompoundArray: do not set
+            // it with PenAlignment Inset, and Pen.Alignment
+            // says an inset pen cannot draw compound lines
+            // (unreliable, sometimes inset, sometimes
+            // centred), so Inset + compound fails cleanly;
+            // Left/Outset/Right position the pen by
+            // MS-EMFPLUS PenAlignment and the fractions
+            // measure across its width wherever it lies.
+            if alignment == 1 {
                 return None;
             }
             let count = rd_u32(data, off)? as usize;
@@ -17981,10 +18011,13 @@ mod tests {
     /// stripes separated by spaces on straight figures
     /// (fraction 0 at the left of travel), including under
     /// a dash pattern and inside a square cap extension.
-    /// A compound pen with a non-centre alignment, or
-    /// with malformed fractions
+    /// A compound pen with Inset alignment (Microsoft
+    /// Learn: an inset pen cannot draw compound lines),
+    /// or with malformed fractions
     /// (odd count, out of 0..=1, not increasing) fails
-    /// cleanly if used (AC27).
+    /// cleanly if used (AC27); Left/Outset/Right
+    /// alignment paints the stripes across the shifted
+    /// pen width (MS-EMFPLUS PenAlignment).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_compound() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -18122,8 +18155,8 @@ mod tests {
         );
         // Malformed / unsupported compound data fails
         // cleanly: odd or zero count, a fraction outside
-        // 0..=1, equal or decreasing fractions, a
-        // non-centre alignment, a curved outline.
+        // 0..=1, equal or decreasing fractions, Inset
+        // alignment, a curved outline.
         for fractions in [
             &[0.0f32][..],
             &[0.0, 0.5, 1.0][..],
@@ -18140,6 +18173,65 @@ mod tests {
         let mut optional = dwords(&[1]); // PenAlignment Inset
         optional.extend_from_slice(&compound(&[0.0, 0.25, 0.75, 1.0]));
         assert!(draw(0x600, 8.0, &optional, &east).is_none());
+        // Left/Right/Outset alignment with a compound
+        // line (MS-EMFPLUS PenAlignment positions the
+        // pen to the left/right/outside of the
+        // theoretical line; Pen.CompoundArray fractions
+        // measure across the pen width wherever it
+        // lies; only Inset is documented unreliable
+        // with compound lines): width-4 eastbound line
+        // at y 6, {0, .25, .75, 1} stripes the outer
+        // rows of the shifted body -- Left (north)
+        // rows 2 and 5, Right (south) rows 6 and 9,
+        // Outset on an open figure keeps the centre
+        // rows 4 and 7.
+        for (alignment, red_rows) in [(2u32, (2usize, 5usize)), (4, (6, 9)), (3, (4, 7))] {
+            let mut optional = dwords(&[alignment]);
+            optional.extend_from_slice(&compound(&[0.0, 0.25, 0.75, 1.0]));
+            let img = draw(0x600, 4.0, &optional, &east).unwrap();
+            for y in 0..12 {
+                let want = if y == red_rows.0 || y == red_rows.1 {
+                    red
+                } else {
+                    green
+                };
+                assert_eq!(px(&img, 8, y), want, "alignment {alignment} row {y}");
+            }
+        }
+        // Ellipse (2,2,8,8) width 2, {0, .5}: Left and
+        // Outset stroke the ring outside the outline
+        // (radii 4..6), fraction 0 at its outer edge,
+        // so the outer half paints and the half against
+        // the outline is the compound space; Right
+        // strokes the inside ring like Centre.
+        let circle = plus(0x400F, 0, &floats(&[2.0, 2.0, 8.0, 8.0]));
+        for alignment in [2u32, 3] {
+            let mut optional = dwords(&[alignment]);
+            optional.extend_from_slice(&compound(&[0.0, 0.5]));
+            let img = draw(0x600, 2.0, &optional, &circle).unwrap();
+            assert_eq!(
+                (px(&img, 5, 0), px(&img, 5, 1), px(&img, 5, 2)),
+                (red, green, green),
+                "alignment {alignment}"
+            );
+        }
+        let mut optional = dwords(&[4]);
+        optional.extend_from_slice(&compound(&[0.0, 0.5]));
+        let img = draw(0x600, 2.0, &optional, &circle).unwrap();
+        assert_eq!(
+            (px(&img, 5, 0), px(&img, 5, 2), px(&img, 5, 3)),
+            (green, red, green)
+        );
+        // Clockwise lower arc under Left alignment:
+        // the outside ring's outer half paints.
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 8.0]));
+        let mut optional = dwords(&[2]);
+        optional.extend_from_slice(&compound(&[0.0, 0.5]));
+        let img = draw(0x600, 2.0, &optional, &arc).unwrap();
+        assert_eq!(
+            (px(&img, 5, 11), px(&img, 5, 10), px(&img, 5, 9)),
+            (red, green, green)
+        );
         // A non-circular curved outline is inside the
         // subset (covered pixel-exactly by
         // `decode_to_rgb24_metafile_emf_plus_pen_compound_dash_cap_elliptical`).
@@ -19695,8 +19787,10 @@ mod tests {
     /// nominal width. On the ellipse/arc ring the
     /// fraction runs across the ring thickness between
     /// the outer ellipse and the tip-shrunk inner
-    /// ellipse. Caps, a dashed-line cap and alignment
-    /// combined with the tip still fail cleanly.
+    /// ellipse. Caps and a dashed-line cap combined
+    /// with the tip still fail cleanly; Left alignment
+    /// shifts the compound body by half the support
+    /// width like any aligned segment.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic_compound() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -19870,11 +19964,15 @@ mod tests {
             (px(&img, 11, 6), px(&img, 8, 6), px(&img, 7, 2)),
             (green, red, green)
         );
-        // The tip combined with a square start cap,
-        // left alignment or a round dashed-line cap
-        // still fails cleanly, compound or not; a
-        // compound round join strokes (the bevel
-        // fixture below pins its ellipse boundary).
+        // The tip combined with a square start cap or
+        // a round dashed-line cap still fails cleanly,
+        // compound or not; a compound round join
+        // strokes (the bevel fixture below pins its
+        // ellipse boundary). Left alignment with the
+        // compound line shifts the east body (support
+        // width 2) one row north: rows 4..5, the left
+        // compound half row 4 paints, row 5 is the
+        // space and row 6 is outside the shifted body.
         let mut optional = dwords(&[1]);
         optional.extend_from_slice(&half);
         assert!(draw(0x403, &optional, &east).is_none());
@@ -19883,7 +19981,11 @@ mod tests {
         assert!(draw(0x409, &optional, &east).is_some());
         let mut optional = dwords(&[2]);
         optional.extend_from_slice(&half);
-        assert!(draw(0x601, &optional, &east).is_none());
+        let img = draw(0x601, &optional, &east).unwrap();
+        assert_eq!(
+            (px(&img, 4, 4), px(&img, 4, 5), px(&img, 4, 6)),
+            (red, green, green)
+        );
         let mut optional = dwords(&[1, 2]);
         optional.extend_from_slice(&half);
         assert!(draw(0x461, &optional, &east).is_none());
