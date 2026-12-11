@@ -903,6 +903,13 @@ impl AppState {
     /// when already there), PageDown to `topidx + cnt - 1` (or one
     /// more page when the focus sits on that last visible row).
     pub fn navigate_key(&mut self, key: i32, mods: i32, page: f32, top: i32) {
+        // C# `ShowDialog` disables the owner — arrow/Page/Home/End keys
+        // can't move focus/selection while a dialog is open (DOC-7/UI-1:
+        // the Slint list stays clickable otherwise). Same guard as the
+        // mutation paths (`delete_selected`, `reorder_drag`).
+        if self.pending_dialog_blocks() || self.transport_live {
+            return;
+        }
         let len = self.collection.len();
         if len == 0 {
             return;
@@ -968,6 +975,12 @@ impl AppState {
     /// Ctrl, matching comctl32. No-op when nothing is focused.
     /// `mods` bits match `navigate_key` (1=Ctrl 2=Shift).
     pub fn space_key(&mut self, mods: i32) {
+        // Owner-disabled while a dialog is open (DOC-7/UI-1) — same guard
+        // as `navigate_key`; without it Space toggles the selection under
+        // an open edit dialog.
+        if self.pending_dialog_blocks() || self.transport_live {
+            return;
+        }
         let len = self.collection.len();
         let Some(cur) = self.current else {
             return;
@@ -1006,6 +1019,13 @@ impl AppState {
     /// current item — whose CommandName starts with the buffer,
     /// case-insensitively. Returns true when the key text was printable.
     pub fn type_ahead(&mut self, text: &str) -> bool {
+        // Owner-disabled while a dialog is open (DOC-7/UI-1) — the key
+        // must reach the dialog, not jump the list focus underneath it.
+        // `false` so Slint doesn't swallow the keystroke, and the
+        // type-ahead buffer/timer are left untouched.
+        if self.pending_dialog_blocks() || self.transport_live {
+            return false;
+        }
         let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
         if chars.is_empty() {
             return false;
@@ -1782,6 +1802,16 @@ impl AppState {
     /// `command-selection-changed` — WinForms ListView click semantics via
     /// [`click_selection`].
     pub fn on_selection_changed(&mut self, index: usize, control: bool, shift: bool) {
+        // C# `ShowDialog` disables the owner — a click on the list can't
+        // move the selection while a dialog is open (DOC-7/UI-1). The
+        // mutation paths already guard; selection/focus were the hole:
+        // a click (or the empty-area sentinel, which clears the whole
+        // selection) could change `selection`/`current` under an open
+        // edit dialog, so insert-at-cursor / play-from-cursor after the
+        // dialog closed acted on a different row than the one shown.
+        if self.pending_dialog_blocks() || self.transport_live {
+            return;
+        }
         // `selection-changed(-1)` is the command list's empty-area
         // sentinel (command_list.slint `empty-ta`): a plain left-down on
         // empty client space is WinForms `WM_LBUTTONDOWN` outside any
@@ -1817,6 +1847,12 @@ impl AppState {
     /// `FocusedItem` (and the shift-anchor) without touching the
     /// selection. C# `FocusedItem` follows EVERY click.
     pub fn on_focus_changed(&mut self, index: usize) {
+        // Owner-disabled while a dialog is open (DOC-7/UI-1) — same guard
+        // as `on_selection_changed`; a click on an already-selected row
+        // must not move `FocusedItem` under the dialog.
+        if self.pending_dialog_blocks() || self.transport_live {
+            return;
+        }
         if self.collection.is_empty() {
             self.current = None;
             return;
@@ -3513,6 +3549,73 @@ mod tests {
         // Saturating close — a stray extra close can't underflow.
         state.modal_dialog_closed();
         assert!(!state.pending_dialog_blocks());
+    }
+
+    #[test]
+    fn list_input_frozen_while_modal_dialog_open() {
+        let mut state = state_with_commands(&[
+            "DELAY : 1",
+            "DELAY : 2",
+            "DELAY : 3",
+            "DELAY : 4",
+            "DELAY : 5",
+        ]);
+        // Focus row 1 so every input path has visible state to move.
+        state.navigate_key(1, 0, 3.0, 0);
+        state.navigate_key(1, 0, 3.0, 0);
+        assert_eq!(state.current_index(), Some(1));
+        assert_eq!(state.selection(), &[1]);
+
+        // Misc dialog (modal count, no `pending_dialog`): clicks, focus
+        // moves, arrows, Space and type-ahead must all leave the
+        // selection/focus untouched — C# `ShowDialog` disables the owner
+        // (DOC-7/UI-1).
+        state.modal_dialog_opened();
+        assert!(state.pending_dialog_blocks());
+        state.on_selection_changed(3, false, false);
+        assert_eq!(state.selection(), &[1]);
+        assert_eq!(state.current_index(), Some(1));
+        state.on_focus_changed(4);
+        assert_eq!(state.current_index(), Some(1));
+        state.navigate_key(1, 0, 3.0, 0);
+        assert_eq!(state.current_index(), Some(1));
+        assert_eq!(state.selection(), &[1]);
+        state.space_key(0);
+        assert_eq!(state.selection(), &[1]);
+        assert!(!state.type_ahead("DELAY"));
+        assert_eq!(state.current_index(), Some(1));
+        // The empty-area sentinel must not clear the selection either.
+        state.on_selection_changed(usize::MAX, false, false);
+        assert_eq!(state.selection(), &[1]);
+        state.modal_dialog_closed();
+        assert!(!state.pending_dialog_blocks());
+        // Unblocked again: arrows move as before.
+        state.navigate_key(1, 0, 3.0, 0);
+        assert_eq!(state.current_index(), Some(2));
+
+        // Edit dialog (`pending_dialog`): same freeze. DELAY is
+        // editable, so `edit_command` arms the pending state.
+        assert!(matches!(
+            state.edit_command(2),
+            MenuOutcome::ShowEditDialog { .. }
+        ));
+        assert!(state.pending_dialog_blocks());
+        state.on_selection_changed(0, false, false);
+        assert_eq!(state.selection(), &[2]);
+        assert_eq!(state.current_index(), Some(2));
+        state.navigate_key(0, 0, 3.0, 0);
+        assert_eq!(state.current_index(), Some(2));
+        let _ = state.cancel_dialog();
+
+        // Record/play transport hides the owner too.
+        state.transport_live = true;
+        state.on_selection_changed(4, false, false);
+        assert_eq!(state.selection(), &[2]);
+        state.navigate_key(1, 0, 3.0, 0);
+        assert_eq!(state.current_index(), Some(2));
+        state.transport_live = false;
+        state.navigate_key(1, 0, 3.0, 0);
+        assert_eq!(state.current_index(), Some(3));
     }
 
     #[test]
