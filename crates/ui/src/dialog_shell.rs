@@ -1893,16 +1893,7 @@ fn launch_hotkey_launcher(ctx: &ShellCtx) {
             let _ = std::process::Command::new(&path).arg("nominimize").spawn();
             // C# `Application.Exit()` runs `MainForm_FormClosing`:
             // dirty prompt + geometry write-back, same as `file.exit`.
-            match ctx.window.upgrade() {
-                Some(w) => {
-                    let _ = close_app(ctx, w.window(), ctx.autoclose);
-                }
-                None => {
-                    if confirm_app_close(ctx) {
-                        let _ = slint::quit_event_loop();
-                    }
-                }
-            }
+            exit_app(ctx);
             return;
         }
     }
@@ -2090,16 +2081,7 @@ fn apply_register_result(
             // C# `LicenseChecker.Register` calls `Application.Exit`,
             // which runs `MainForm_FormClosing` — dirty prompt +
             // geometry write-back — before the app quits.
-            match ctx.window.upgrade() {
-                Some(w) => {
-                    let _ = close_app(ctx, w.window(), ctx.autoclose);
-                }
-                None => {
-                    if confirm_app_close(ctx) {
-                        let _ = slint::quit_event_loop();
-                    }
-                }
-            }
+            exit_app(ctx);
         }
         dialogs_misc::LicenseVerify::Invalid => {
             message_dialog()
@@ -2428,16 +2410,7 @@ fn open_startup_trial_gate(ctx: &ShellCtx) {
 /// Gate close (`DialogResult != OK`): exit without releasing the main
 /// window. Mirrors the Register-`Ok` exit in `apply_register_result`.
 fn exit_from_startup_gate(ctx: &ShellCtx) {
-    match ctx.window.upgrade() {
-        Some(w) => {
-            let _ = close_app(ctx, w.window(), ctx.autoclose);
-        }
-        None => {
-            if confirm_app_close(ctx) {
-                let _ = slint::quit_event_loop();
-            }
-        }
-    }
+    exit_app(ctx);
 }
 
 /// `Updater.UpdateApplication` + `PromptAndInstallUpdates` reduced to
@@ -3899,16 +3872,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             // `exitToolStripMenuItem1_Click` -> `Application.Exit()` runs
             // `MainForm_FormClosing`: dirty prompt AND the geometry
             // write-back, same as the OS close path.
-            match ctx.window.upgrade() {
-                Some(w) => {
-                    let _ = close_app(ctx, w.window(), ctx.autoclose);
-                }
-                None => {
-                    if confirm_app_close(ctx) {
-                        let _ = slint::quit_event_loop();
-                    }
-                }
-            }
+            exit_app(ctx);
         }
     }
 }
@@ -4048,6 +4012,26 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window, component_ma
     drop(state);
     if let Err(e) = eng::save_settings(&settings) {
         eprintln!("openrecorder: cannot persist window geometry: {e}");
+    }
+}
+
+/// Programmatic exit (`file.exit`, register-`Ok`, hotkey-launcher
+/// hand-off, startup-gate close): C# `Application.Exit()` runs
+/// `MainForm_FormClosing`, so route through [`close_app`] whenever the
+/// main window is alive. The dead-weak fallback applies the same
+/// pending-dialog gate as `close_app` — without it a quit could kill a
+/// pending edit dialog and serialize its uncommitted insert row, which
+/// the C# modal owner-disable made unreachable (AD12).
+fn exit_app(ctx: &ShellCtx) {
+    match ctx.window.upgrade() {
+        Some(w) => {
+            let _ = close_app(ctx, w.window(), ctx.autoclose);
+        }
+        None => {
+            if !ctx.state.borrow_mut().pending_dialog_blocks() && confirm_app_close(ctx) {
+                let _ = slint::quit_event_loop();
+            }
+        }
     }
 }
 
