@@ -2855,12 +2855,9 @@ mod tests {
         // can't end without a watch fire or stop, so this is
         // deterministic.
         assert!(wait_for(
-            || f
-                .events
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|e| matches!(e, PlaybackEvent::StatusChanged(t) if t == "Waiting for user...")),
+            || f.events.lock().unwrap().iter().any(
+                |e| matches!(e, PlaybackEvent::StatusChanged(t) if t == "Waiting for user...")
+            ),
             3000
         ));
         // C# `tbtnPlayPause.Enabled = false` during the wait
@@ -2868,7 +2865,10 @@ mod tests {
         // dropped, not honored. The compiled-runner strip's button
         // stays clickable, so the engine guards it.
         f.engine.pause();
-        assert!(!f.engine.is_paused(), "pause during WAIT FOR USER must be dropped");
+        assert!(
+            !f.engine.is_paused(),
+            "pause during WAIT FOR USER must be dropped"
+        );
         // Now release the wait with user input — retry until the watch
         // is registered (the status emit precedes `watch_any_input`).
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

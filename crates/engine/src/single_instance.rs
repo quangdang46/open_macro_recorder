@@ -589,9 +589,7 @@ pub fn forward_to_instance(kind: InstanceKind, request: &ShowMeRequest) -> io::R
 /// Windows broadcast listener can dispatch into the same UI callback.
 type RequestHandler = Arc<Mutex<Box<dyn Fn(ShowMeRequest) + Send>>>;
 
-fn boxed_handler(
-    on_request: impl Fn(ShowMeRequest) + Send + 'static,
-) -> RequestHandler {
+fn boxed_handler(on_request: impl Fn(ShowMeRequest) + Send + 'static) -> RequestHandler {
     Arc::new(Mutex::new(Box::new(on_request)))
 }
 
@@ -714,11 +712,7 @@ impl Drop for InstanceServer {
     }
 }
 
-fn accept_loop(
-    listener: TcpListener,
-    shutdown: Arc<AtomicBool>,
-    on_request: RequestHandler,
-) {
+fn accept_loop(listener: TcpListener, shutdown: Arc<AtomicBool>, on_request: RequestHandler) {
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _peer)) => {
@@ -742,8 +736,7 @@ fn accept_loop(
                     .name("instance-client".into())
                     .spawn(move || {
                         let dispatch = |req: ShowMeRequest| {
-                            let guard =
-                                on_request.lock().unwrap_or_else(|e| e.into_inner());
+                            let guard = on_request.lock().unwrap_or_else(|e| e.into_inner());
                             (*guard)(req);
                         };
                         // A malformed or truncated request is dropped;
@@ -860,6 +853,7 @@ mod win32 {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
+    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_ABANDONED, WAIT_OBJECT_0,
         WAIT_TIMEOUT, WPARAM,
@@ -867,11 +861,10 @@ mod win32 {
     use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetWindowLongPtrW, GWLP_USERDATA, HWND_BROADCAST, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassW, RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage, WM_CLOSE,
-        WM_DESTROY, WM_NCCREATE, WNDCLASSW, WNDCLASS_STYLES, WINDOW_EX_STYLE, WS_OVERLAPPED,
+        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+        SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HWND_BROADCAST, MSG, WINDOW_EX_STYLE,
+        WM_CLOSE, WM_DESTROY, WM_NCCREATE, WNDCLASSW, WNDCLASS_STYLES, WS_OVERLAPPED,
     };
-    use windows::core::PCWSTR;
 
     use super::{dispatch_request, AcquireError, InstanceKind, RequestHandler, ShowMeRequest};
 
@@ -959,8 +952,8 @@ mod win32 {
     /// value)` — C# writes a REG_SZ; an empty string clears the slot
     /// (the first-instance startup clear in `Program.Main`).
     pub fn write_last_open_file(value: &str) {
-        let Ok((key, _)) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-            .create_subkey(REGISTRY_SUBKEY)
+        let Ok((key, _)) =
+            winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(REGISTRY_SUBKEY)
         else {
             return;
         };
@@ -1074,8 +1067,12 @@ mod win32 {
             // SAFETY: `hwnd` was created by `start` and the listener
             // thread owns it; posting WM_CLOSE is the standard close.
             unsafe {
-                let _ =
-                    PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(
+                    Some(HWND(self.hwnd as *mut _)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
             }
             if let Some(t) = self.thread.take() {
                 let _ = t.join();
@@ -1086,8 +1083,12 @@ mod win32 {
     impl Drop for BroadcastListener {
         fn drop(&mut self) {
             unsafe {
-                let _ =
-                    PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(
+                    Some(HWND(self.hwnd as *mut _)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
             }
             if let Some(t) = self.thread.take() {
                 let _ = t.join();
@@ -1113,10 +1114,7 @@ mod win32 {
         }
     }
 
-    fn create_listener_window(
-        kind: InstanceKind,
-        on_request: RequestHandler,
-    ) -> io::Result<HWND> {
+    fn create_listener_window(kind: InstanceKind, on_request: RequestHandler) -> io::Result<HWND> {
         static REGISTER_CLASS: std::sync::Once = std::sync::Once::new();
         REGISTER_CLASS.call_once(|| unsafe {
             let class_w = widez(LISTENER_CLASS);

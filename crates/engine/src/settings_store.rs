@@ -652,8 +652,7 @@ pub fn parse_record_lenient<T>(text: &str) -> T
 where
     T: serde::de::DeserializeOwned + Default,
 {
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text)
-    else {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
         return T::default();
     };
     let mut clean = serde_json::Map::with_capacity(map.len());
@@ -1443,11 +1442,7 @@ mod tests {
     #[test]
     fn recent_files_lenient_per_element() {
         let path = temp_file("recent-lenient");
-        fs::write(
-            &path,
-            br#"["/a.mcr", 42, null, "/b.mcr", {"x":1}, ""]"#,
-        )
-        .unwrap();
+        fs::write(&path, br#"["/a.mcr", 42, null, "/b.mcr", {"x":1}, ""]"#).unwrap();
         // `42`/`null`/`{...}` dropped per element; `""` dropped by the
         // C# IsNullOrEmpty skip; strings keep order.
         assert_eq!(load_recent_files_from(&path), vec!["/a.mcr", "/b.mcr"]);

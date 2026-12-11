@@ -18,7 +18,8 @@ use openrecorder_engine::mcr;
 use openrecorder_engine::mcr_write::serialize_commands;
 
 fn parse_one(line: &str) -> SharedCommand {
-    let cmds = mcr::parse_commands(line).unwrap_or_else(|e| panic!("{line:?} failed to parse: {e}"));
+    let cmds =
+        mcr::parse_commands(line).unwrap_or_else(|e| panic!("{line:?} failed to parse: {e}"));
     assert_eq!(cmds.len(), 1, "{line:?} must parse to exactly one command");
     cmds.into_iter().next().unwrap()
 }
@@ -96,7 +97,10 @@ fn set_clipboard_literal_separator_rewritten_on_reload_like_csharp() {
         set_clipboard_fields(&cmd),
         ("a : b".to_string(), false, String::new())
     );
-    assert_eq!(cmd.lock().unwrap().to_line(), "SET CLIPBOARD : a : b : 0 : ");
+    assert_eq!(
+        cmd.lock().unwrap().to_line(),
+        "SET CLIPBOARD : a : b : 0 : "
+    );
     let reloaded = roundtrip("SET CLIPBOARD : a :: b : 0 : ");
     // The raw `" : "` re-splits: text "a", flag from "b" (not "1"),
     // prompt text from the "0" field.
@@ -113,7 +117,10 @@ fn set_clipboard_literal_separator_rewritten_on_reload_like_csharp() {
 fn if_window_exists_caption_separator_rewritten_on_reload_like_csharp() {
     let cmd = parse_one("IF WINDOW EXISTS : a :: b : 0");
     assert_eq!(window_fields(&cmd), ("a : b".to_string(), false));
-    assert_eq!(cmd.lock().unwrap().to_line(), "IF WINDOW EXISTS : a : b : 0");
+    assert_eq!(
+        cmd.lock().unwrap().to_line(),
+        "IF WINDOW EXISTS : a : b : 0"
+    );
     let reloaded = roundtrip("IF WINDOW EXISTS : a :: b : 0");
     assert_eq!(window_fields(&reloaded), ("a".to_string(), false));
 }

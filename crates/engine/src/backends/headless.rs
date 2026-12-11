@@ -197,8 +197,7 @@ impl PlatformHost for HeadlessHost {
     fn open_url_checked(&self, url: &str) -> Result<(), String> {
         let mut cmd = std::process::Command::new("xdg-open");
         cmd.arg(url);
-        run_bounded(cmd, std::time::Duration::from_secs(5))
-        .map_err(|e| e.to_string())
+        run_bounded(cmd, std::time::Duration::from_secs(5)).map_err(|e| e.to_string())
     }
     #[cfg(target_os = "linux")]
     fn open_file(&self, path: &str, arguments: &str, _run_as_admin: bool) {
