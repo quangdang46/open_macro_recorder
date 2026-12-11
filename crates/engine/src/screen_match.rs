@@ -5528,6 +5528,99 @@ impl MetafileCanvas<'_> {
             self.plot(x, y, paint.bk_color, paint.rop2);
         }
     }
+
+    /// One circular-outline ring pixel under a dashed pen
+    /// with a round/triangle DashedLineCap (MS-EMFPLUS
+    /// DashedLineCapType: the shape at both ends of each
+    /// dash; Microsoft Learn, Pen.DashCap). A gap pixel
+    /// paints when its centre lies inside the cap shape
+    /// centred on a dash boundary point of the ring's
+    /// centreline (`mid_radius` from `centre`): the disc
+    /// of diameter the pen width for Round, the isosceles
+    /// triangle of base the pen width pointing into the
+    /// gap along the tangent for Triangle — the same
+    /// shapes `segment` paints on a straight figure, with
+    /// the pixel centre decomposed into tangent (`s`,
+    /// into the gap) and radial (`u`, across the width)
+    /// offsets from the boundary point. `theta_of` maps a
+    /// figure dash distance to the boundary's parametric
+    /// angle and `travel` is the sweep direction (+1
+    /// clockwise, -1 counterclockwise). Only boundaries
+    /// inside `range` (the circular portion's own dash
+    /// distances) paint: a boundary before the figure (or
+    /// in a connecting/closing straight segment, whose
+    /// stamps paint their own caps) or past its end is
+    /// the line cap's business, as on a straight figure,
+    /// and a cap crossing the closed ellipse's seam at
+    /// angle 0 is not painted (AC27).
+    #[allow(clippy::too_many_arguments)]
+    fn dash_plot_circular(
+        &mut self,
+        x: i64,
+        y: i64,
+        paint: &MetafilePenPaint<'_>,
+        distance: f64,
+        centre: (f64, f64),
+        mid_radius: f64,
+        range: (f64, f64),
+        travel: f64,
+        theta_of: impl Fn(f64) -> f64,
+    ) {
+        let at = distance - paint.style.dash_offset as f64;
+        if dash_on(paint.dash, at) {
+            self.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
+            return;
+        }
+        let period: i64 = paint.dash.iter().sum();
+        let mut pos = at.rem_euclid(period as f64);
+        let mut gap = None;
+        for (i, run) in paint.dash.iter().enumerate() {
+            if pos < *run as f64 {
+                if i % 2 == 1 {
+                    gap = Some((pos, *run as f64 - pos));
+                }
+                break;
+            }
+            pos -= *run as f64;
+        }
+        let half = paint.width as f64 / 2.0;
+        let cap_on = gap.is_some_and(|(before, after)| {
+            // The preceding dash's end boundary (cap
+            // pointing forward, with travel) and the
+            // following dash's start boundary (cap
+            // pointing back, against travel).
+            [(distance - before, 1.0), (distance + after, -1.0)]
+                .into_iter()
+                .any(|(boundary, into_gap)| {
+                    if boundary < range.0 - 1e-9 || boundary > range.1 + 1e-9 {
+                        return false;
+                    }
+                    let theta = theta_of(boundary);
+                    let (sin, cos) = theta.sin_cos();
+                    let v = (
+                        x as f64 + 0.5 - (centre.0 + mid_radius * cos),
+                        y as f64 + 0.5 - (centre.1 + mid_radius * sin),
+                    );
+                    // Tangent of travel is (-sin, cos)
+                    // clockwise, flipped counterclockwise;
+                    // the radial component is across the
+                    // pen width.
+                    let s = into_gap * travel * (-v.0 * sin + v.1 * cos);
+                    let u = v.0 * cos + v.1 * sin;
+                    s >= -1e-9
+                        && match paint.style.dash_cap {
+                            2 => s * s + u * u <= half * half,
+                            3 => s <= half - u.abs(),
+                            _ => false,
+                        }
+                })
+        });
+        if cap_on {
+            self.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
+        } else if paint.bk_mode == 2 {
+            self.plot(x, y, paint.bk_color, paint.rop2);
+        }
+    }
 }
 
 /// Dash distance of a roundrect outline pixel: arc length
@@ -6302,19 +6395,30 @@ fn rasterize_metafile_shape(
                 // dashed pen's phase is the arc length from
                 // angle 0 (the rightmost point) clockwise, as
                 // `flatten_ellipse` records the figure. A
-                // round/triangle dashed-line cap on the
-                // curved outline is not reproduced. A
-                // compound line (fractions across the pen
-                // width, Pen.CompoundArray) is reproduced
-                // on a circular outline narrower than the
-                // diameter: fraction 0 at the left of the
-                // clockwise travel is the ring's outer
-                // edge, so a pixel centre's fraction is
+                // round/triangle dashed-line cap
+                // (DashedLineCapType) is reproduced on a
+                // circular outline narrower than the
+                // diameter under Centre/Inset alignment:
+                // each dash boundary paints its cap shape
+                // centred on the ring's centreline along
+                // the tangent (see `dash_plot_circular`),
+                // inside the compound line stripes when
+                // both are set. A compound line (fractions
+                // across the pen width, Pen.CompoundArray)
+                // is likewise reproduced on a circular
+                // outline narrower than the diameter:
+                // fraction 0 at the left of the clockwise
+                // travel is the ring's outer edge, so a
+                // pixel centre's fraction is
                 // (radius - centre radius) / width. A
                 // non-circular outline (the shrunk-ellipse
-                // ring is then not a constant-width offset)
+                // ring is then not a constant-width offset),
+                // a pen at least the diameter wide, or a
+                // dashed-line cap under Outset alignment
                 // still fails cleanly.
-                if (!paint.dash.is_empty() && paint.style.dash_cap != 0)
+                let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
+                if (dash_cap_on
+                    && ((r - l) != (b - t) || width >= r - l || paint.style.alignment == 3))
                     || (!paint.style.compound.is_empty() && ((r - l) != (b - t) || width >= r - l))
                 {
                     return None;
@@ -6357,7 +6461,22 @@ fn rasterize_metafile_shape(
                                         .atan2((x as f64 + 0.5 - cx) / ((r - l) as f64 / 2.0));
                                     let distance = arc_len
                                         .traversed(0.0, theta.rem_euclid(std::f64::consts::TAU));
-                                    cv.dash_plot(x, y, &paint, distance);
+                                    if dash_cap_on {
+                                        let radius = (r - l) as f64 / 2.0;
+                                        cv.dash_plot_circular(
+                                            x,
+                                            y,
+                                            &paint,
+                                            distance,
+                                            (cx, cy),
+                                            radius - width as f64 / 2.0,
+                                            (0.0, arc_len.perimeter()),
+                                            1.0,
+                                            |boundary| boundary / radius,
+                                        );
+                                    } else {
+                                        cv.dash_plot(x, y, &paint, distance);
+                                    }
                                 }
                             }
                         }
@@ -6535,10 +6654,19 @@ fn rasterize_metafile_shape(
                 }
             }
             if let Some(paint) = pen {
-                // PenAlignment, a non-miter join and a
-                // round/triangle dashed-line cap are not
+                // PenAlignment and a non-miter join are not
                 // reproduced on an arc/pie/chord outline.
-                // Non-flat line caps (MS-EMFPLUS
+                // A round/triangle dashed-line cap
+                // (DashedLineCapType) is reproduced on the
+                // circular arc portion narrower than the
+                // diameter, as on the ellipse ring (see
+                // `dash_plot_circular`), for arc, pie and
+                // chord alike; the connecting/closing
+                // straight segments paint their own dash
+                // caps through `segment`. A non-circular
+                // outline, a pen at least the diameter
+                // wide, or a zero sweep still fails
+                // cleanly. Non-flat line caps (MS-EMFPLUS
                 // LineCapType: square centred on the last
                 // point with the line width, round disc of
                 // diameter the width, triangle of base the
@@ -6561,11 +6689,13 @@ fn rasterize_metafile_shape(
                 // stripes from `segment`, and a cap
                 // extension paints only the line stripes.
                 let caps = paint.style.start_cap != 0 || paint.style.end_cap != 0;
+                let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
                 if paint.style.alignment != 0
                     || (!paint.style.compound.is_empty()
                         && ((r - l) != (b - t) || paint.width >= r - l))
                     || paint.style.join != 0
-                    || (!paint.dash.is_empty() && paint.style.dash_cap != 0)
+                    || (dash_cap_on
+                        && ((r - l) != (b - t) || paint.width >= r - l || arc.sweep == 0.0))
                     || (caps
                         && (arc.kind != MetafileArcKind::Arc
                             || arc.connect.is_some()
@@ -6625,7 +6755,28 @@ fn rasterize_metafile_shape(
                                         -((arc.start - theta).rem_euclid(std::f64::consts::TAU))
                                     };
                                     let distance = phase + arc_len.traversed(arc.start, delta);
-                                    cv.dash_plot(x, y, &paint, distance);
+                                    if dash_cap_on {
+                                        let (cx, cy, radius, _) = arc.centre_radii();
+                                        let travel = if arc.sweep >= 0.0 { 1.0 } else { -1.0 };
+                                        cv.dash_plot_circular(
+                                            x,
+                                            y,
+                                            &paint,
+                                            distance,
+                                            (cx, cy),
+                                            radius - width as f64 / 2.0,
+                                            (
+                                                phase,
+                                                phase + arc_len.traversed(arc.start, arc.sweep),
+                                            ),
+                                            travel,
+                                            |boundary| {
+                                                arc.start + travel * (boundary - phase) / radius
+                                            },
+                                        );
+                                    } else {
+                                        cv.dash_plot(x, y, &paint, distance);
+                                    }
                                 }
                             }
                         }
@@ -15196,9 +15347,11 @@ mod tests {
     /// The wider anchor caps, NoAnchor, Custom and unknown
     /// cap values stay unsupported and fail cleanly if
     /// used, as do caps on a non-circular arc outline
-    /// and a dashed-line cap on a curved outline (AC27;
-    /// caps on a circular arc are covered by
-    /// `decode_to_rgb24_metafile_emf_plus_pen_arc_caps`).
+    /// and a dashed-line cap on a non-circular curved
+    /// outline (AC27; caps on a circular arc are covered
+    /// by `decode_to_rgb24_metafile_emf_plus_pen_arc_caps`
+    /// and dashed-line caps on a circular outline by
+    /// `decode_to_rgb24_metafile_emf_plus_pen_dash_cap_circle`).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_caps() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -15381,11 +15534,11 @@ mod tests {
         assert!(draw(0x40, 5.0, &dwords(&[4]), &east).is_none());
         // A square cap on a non-circular DrawArc outline
         // and a round dashed-line cap on a dashed
-        // DrawEllipse are not reproduced.
+        // non-circular DrawEllipse are not reproduced.
         let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
         assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &arc).is_none());
         assert!(draw(0x06, 2.0, &dwords(&[0, 0]), &arc).is_some());
-        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 8.0, 8.0]));
+        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
         let mut optional = dwords(&[5, 2, 2]);
         optional.extend_from_slice(&floats(&[1.0, 1.0]));
         assert!(draw(0x160, 2.0, &optional, &ellipse).is_none());
@@ -15532,6 +15685,207 @@ mod tests {
         assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &pie).is_none());
         let full = plus(0x4012, 0, &floats(&[0.0, 360.0, 2.0, 2.0, 8.0, 8.0]));
         assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &full).is_none());
+    }
+
+    /// EMF+ dashed-line cap on a circular outline
+    /// (ENG-4): a Round/Triangle DashedLineCap
+    /// (MS-EMFPLUS DashedLineCapType — the shape at both
+    /// ends of each dash, Microsoft Learn Pen.DashCap)
+    /// paints into each dash gap on a circular
+    /// DrawEllipse/DrawArc/DrawPie ring narrower than
+    /// the diameter, centred on the dash boundary point
+    /// of the ring centreline along the tangent, under
+    /// the dash pattern/offset and inside compound line
+    /// stripes. A non-circular outline, a pen at least
+    /// the diameter wide, or Outset alignment fails
+    /// cleanly (AC27). Before this, every
+    /// such outline decoded to `None`.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_dash_cap_circle() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        // Red pen object 0 on a 16x12 canvas, as in the
+        // straight-figure cap test.
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+        let draw = |flags: u32, width: f32, optional: &[u8], record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[width]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        // Circle (2,2,8,8), centre (6,6), radius 4.
+        // Width 2, custom {2, 2} (4 on, 4 gap along the
+        // outline from angle 0 clockwise). Flags
+        // LineStyle | DashedLineCap | DashedLineData.
+        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 8.0, 8.0]));
+        let dashed = |dash_cap: u32, record: &[u8]| {
+            let mut optional = dwords(&[5, dash_cap, 2]);
+            optional.extend_from_slice(&floats(&[2.0, 2.0]));
+            draw(0x160, 2.0, &optional, record).unwrap()
+        };
+        // Flat: the gaps stay green.
+        let img = dashed(0, &ellipse);
+        assert_eq!(
+            (px(&img, 7, 2), px(&img, 3, 3), px(&img, 6, 8)),
+            (green, green, green)
+        );
+        // Round: the disc of diameter the width at each
+        // dash boundary reaches into the gap, further
+        // along the centreline than across it.
+        let img = dashed(2, &ellipse);
+        assert_eq!(
+            (
+                px(&img, 7, 2),
+                px(&img, 3, 3),
+                px(&img, 8, 3),
+                px(&img, 3, 4),
+                px(&img, 2, 4),
+                px(&img, 5, 8),
+                px(&img, 6, 8),
+                px(&img, 7, 8),
+                px(&img, 4, 9),
+                px(&img, 5, 9),
+                px(&img, 7, 9)
+            ),
+            (red, red, green, red, green, red, green, red, red, green, red)
+        );
+        // Triangle: the point reaches only along the
+        // centreline, so (7,2), (3,4) and (5,8) stay
+        // green while the centreline pixels paint.
+        let img = dashed(3, &ellipse);
+        assert_eq!(
+            (
+                px(&img, 7, 2),
+                px(&img, 3, 3),
+                px(&img, 3, 4),
+                px(&img, 7, 4),
+                px(&img, 8, 4),
+                px(&img, 5, 8),
+                px(&img, 7, 8),
+                px(&img, 4, 9),
+                px(&img, 7, 9)
+            ),
+            (green, red, green, green, red, green, red, red, green)
+        );
+        // Clockwise arc (lower half) and pie share the
+        // arc portion's dash caps; a counterclockwise
+        // arc's caps point against the reversed travel.
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 8.0]));
+        let img = dashed(2, &arc);
+        assert_eq!(
+            (px(&img, 5, 8), px(&img, 6, 8), px(&img, 4, 9)),
+            (red, green, red)
+        );
+        let pie = plus(0x4011, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 8.0]));
+        let img = dashed(2, &pie);
+        assert_eq!((px(&img, 5, 8), px(&img, 6, 8)), (red, green));
+        let arc_ccw = plus(0x4012, 0, &floats(&[0.0, -180.0, 2.0, 2.0, 8.0, 8.0]));
+        let img = dashed(3, &arc_ccw);
+        assert_eq!(
+            (px(&img, 4, 2), px(&img, 5, 2), px(&img, 7, 3)),
+            (red, green, red)
+        );
+        // DashOffset 1 (one pen width, shifting the
+        // pattern 2 along the outline) moves the
+        // boundaries and their caps with it. Flags add
+        // DashOffset (0x80) between DashedLineCap and
+        // DashedLineData.
+        let mut optional = dwords(&[5, 2]);
+        optional.extend_from_slice(&floats(&[1.0]));
+        optional.extend_from_slice(&dwords(&[2]));
+        optional.extend_from_slice(&floats(&[2.0, 2.0]));
+        let img = draw(0x1E0, 2.0, &optional, &ellipse).unwrap();
+        assert_eq!(
+            (
+                px(&img, 4, 2),
+                px(&img, 4, 3),
+                px(&img, 2, 4),
+                px(&img, 4, 8),
+                px(&img, 5, 8)
+            ),
+            (green, red, red, green, red)
+        );
+        // Compound {0, .5} at width 4 under a round dash
+        // cap (custom {1, 1}: 4 on, 4 gap): the cap
+        // paints only in the outer line stripe, the
+        // inner compound space stays green even inside
+        // the cap disc. Flags add CompoundLine (0x400).
+        let mut optional = dwords(&[5, 2, 2]);
+        optional.extend_from_slice(&floats(&[1.0, 1.0]));
+        optional.extend_from_slice(&dwords(&[2]));
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        let img = draw(0x560, 4.0, &optional, &ellipse).unwrap();
+        assert_eq!(
+            (
+                px(&img, 7, 2),
+                px(&img, 3, 4),
+                px(&img, 5, 4),
+                px(&img, 8, 4)
+            ),
+            (red, red, green, red)
+        );
+        // Outside the subset, dashed-line caps fail
+        // cleanly: a non-circular ellipse/arc, a pen as
+        // wide as the diameter, and Outset alignment.
+        let wide_ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
+        let mut optional = dwords(&[5, 2, 2]);
+        optional.extend_from_slice(&floats(&[2.0, 2.0]));
+        assert!(draw(0x160, 2.0, &optional, &wide_ellipse).is_none());
+        let wide_arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
+        assert!(draw(0x160, 2.0, &optional, &wide_arc).is_none());
+        assert!(draw(0x160, 8.0, &optional, &ellipse).is_none());
+        // PenAlignment Outset (3) after DashedLineData.
+        let mut optional = dwords(&[5, 2, 2]);
+        optional.extend_from_slice(&floats(&[2.0, 2.0]));
+        optional.extend_from_slice(&dwords(&[3]));
+        assert!(draw(0x360, 2.0, &optional, &ellipse).is_none());
     }
 
     /// EMF+ compound line (ENG-4): EmfPlusCompoundLineData
