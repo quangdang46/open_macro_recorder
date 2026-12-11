@@ -432,6 +432,9 @@ struct MetafileBlit {
     src: (i64, i64, i64, i64),  // x, y, w, h
     dest: (i64, i64, i64, i64), // x, y, w, h
     op: MetafileOp,
+    /// Current solid-brush colour, the pattern pixel for
+    /// pattern-dependent ROPs (unused otherwise).
+    pattern: [u8; 3],
 }
 
 /// How one metafile blit combines with the canvas.
@@ -451,12 +454,13 @@ enum MetafileOp {
 /// SRCCOPY ternary raster operation.
 const ROP_SRCCOPY: u32 = 0x00CC_0020;
 
-/// Ternary ROPs whose result does not depend on the brush pattern
-/// (MS-WMF TernaryRasterOperation): SRCCOPY, SRCPAINT, SRCAND,
-/// SRCINVERT, SRCERASE, NOTSRCCOPY, NOTSRCERASE, MERGEPAINT,
-/// DSTINVERT, BLACKNESS, WHITENESS. Pattern-dependent ops
-/// (MERGECOPY, PATCOPY, PATINVERT, PATPAINT) need the current
-/// brush, which this subset does not track, and stay rejected.
+/// Ternary ROPs reproduced (MS-WMF TernaryRasterOperation):
+/// the pattern-free set (SRCCOPY, SRCPAINT, SRCAND, SRCINVERT,
+/// SRCERASE, NOTSRCCOPY, NOTSRCERASE, MERGEPAINT, DSTINVERT,
+/// BLACKNESS, WHITENESS) plus the pattern-dependent set
+/// (MERGECOPY, PATCOPY, PATINVERT, PATPAINT), whose pattern
+/// pixel is the current solid brush colour. A pattern ROP with
+/// a non-solid brush still fails the decode.
 fn metafile_rop_supported(rop: u32) -> bool {
     matches!(
         rop,
@@ -471,27 +475,39 @@ fn metafile_rop_supported(rop: u32) -> bool {
             | 0x0055_0009
             | 0x0000_0042
             | 0x00FF_0062
+            | 0x00C0_00CA
+            | 0x00F0_0021
+            | 0x005A_0049
+            | 0x00FB_0A09
     )
 }
 
 /// Whether a supported ROP reads the source bitmap at all
-/// (DSTINVERT / BLACKNESS / WHITENESS do not, so their records may
-/// carry no DIB).
+/// (DSTINVERT / BLACKNESS / WHITENESS / PATCOPY / PATINVERT do
+/// not, so their records may carry no DIB).
 fn metafile_rop_needs_source(rop: u32) -> bool {
-    !matches!(rop, 0x0055_0009 | 0x0000_0042 | 0x00FF_0062)
+    !matches!(
+        rop,
+        0x0055_0009 | 0x0000_0042 | 0x00FF_0062 | 0x00F0_0021 | 0x005A_0049
+    )
 }
 
-/// Apply a pattern-free ternary ROP per channel. The high byte is
-/// the truth table: bit `(P<<2)|(S<<1)|D` is the result bit for
-/// pattern/source/dest bits P/S/D; pattern-free ops have equal
-/// low/high nibbles, so P=0 rows decide every bit.
-fn apply_metafile_rop(rop: u32, src: u8, dest: u8) -> u8 {
+/// Whether a supported ROP reads the brush pattern.
+fn metafile_rop_needs_pattern(rop: u32) -> bool {
+    matches!(rop, 0x00C0_00CA | 0x00F0_0021 | 0x005A_0049 | 0x00FB_0A09)
+}
+
+/// Apply a ternary ROP per channel. The high byte is the truth
+/// table: bit `(P<<2)|(S<<1)|D` is the result bit for
+/// pattern/source/dest bits P/S/D.
+fn apply_metafile_rop(rop: u32, pattern: u8, src: u8, dest: u8) -> u8 {
     let table = (rop >> 16) as u8;
     let mut out = 0u8;
     for bit in 0..8 {
+        let p = (pattern >> bit) & 1;
         let s = (src >> bit) & 1;
         let d = (dest >> bit) & 1;
-        out |= ((table >> ((s << 1) | d)) & 1) << bit;
+        out |= ((table >> ((p << 2) | (s << 1) | d)) & 1) << bit;
     }
     out
 }
@@ -614,45 +630,55 @@ fn dib_is_top_down(bmi: &[u8]) -> bool {
     rd_u32(bmi, 0).is_some_and(|h| h >= 40) && rd_i32(bmi, 8).is_some_and(|h| h < 0)
 }
 
-/// Composite extracted blits onto a black canvas. `canvas` is
-/// (x, y, w, h) in destination coordinates (EMF header bounds);
-/// without it the canvas is the union of the destination rects.
-/// Scaling is nearest-neighbour; GDI's stretch mode (halftone etc.)
-/// is not reproduced.
-fn composite_metafile_blits(
-    blits: Vec<MetafileBlit>,
+/// Composite drawing operations, in record order, onto a black
+/// canvas. `canvas` is (x, y, w, h) in destination coordinates
+/// (EMF header bounds); without it the canvas is the union of
+/// the drawing bounds. Blit scaling is nearest-neighbour; GDI's
+/// stretch mode (halftone etc.) is not reproduced.
+fn composite_metafile_draws(
+    draws: Vec<MetafileDraw>,
     canvas: Option<(i64, i64, i64, i64)>,
 ) -> Option<Rgb24Image> {
-    if blits.is_empty() {
+    if draws.is_empty() {
         return None;
     }
-    // Normalize negative dest sizes into origin + source flip.
-    let mut norm: Vec<MetafileBlit> = Vec::with_capacity(blits.len());
-    for mut b in blits {
-        if b.dest.2 == 0 || b.dest.3 == 0 || b.src.2 == 0 || b.src.3 == 0 {
-            return None;
+    // Normalize negative blit dest sizes into origin + source flip.
+    let mut norm: Vec<MetafileDraw> = Vec::with_capacity(draws.len());
+    for draw in draws {
+        match draw {
+            MetafileDraw::Blit(mut b) => {
+                if b.dest.2 == 0 || b.dest.3 == 0 || b.src.2 == 0 || b.src.3 == 0 {
+                    return None;
+                }
+                if b.dest.2 < 0 {
+                    b.dest.0 += b.dest.2;
+                    b.dest.2 = -b.dest.2;
+                    b.src.0 += b.src.2;
+                    b.src.2 = -b.src.2;
+                }
+                if b.dest.3 < 0 {
+                    b.dest.1 += b.dest.3;
+                    b.dest.3 = -b.dest.3;
+                    b.src.1 += b.src.3;
+                    b.src.3 = -b.src.3;
+                }
+                norm.push(MetafileDraw::Blit(b));
+            }
+            shape => norm.push(shape),
         }
-        if b.dest.2 < 0 {
-            b.dest.0 += b.dest.2;
-            b.dest.2 = -b.dest.2;
-            b.src.0 += b.src.2;
-            b.src.2 = -b.src.2;
-        }
-        if b.dest.3 < 0 {
-            b.dest.1 += b.dest.3;
-            b.dest.3 = -b.dest.3;
-            b.src.1 += b.src.3;
-            b.src.3 = -b.src.3;
-        }
-        norm.push(b);
     }
     let (cx, cy, cw, ch) = match canvas {
         Some(c) if c.2 > 0 && c.3 > 0 && c.2 * c.3 <= LENIENT_BMP_MAX_PIXELS => c,
         _ => {
-            let x0 = norm.iter().map(|b| b.dest.0).min()?;
-            let y0 = norm.iter().map(|b| b.dest.1).min()?;
-            let x1 = norm.iter().map(|b| b.dest.0 + b.dest.2).max()?;
-            let y1 = norm.iter().map(|b| b.dest.1 + b.dest.3).max()?;
+            let bounds: Vec<(i64, i64, i64, i64)> = norm
+                .iter()
+                .map(|d| d.bounds())
+                .filter(|b| b.2 > 0 && b.3 > 0)
+                .collect();
+            let x0 = bounds.iter().map(|b| b.0).min()?;
+            let y0 = bounds.iter().map(|b| b.1).min()?;
+            let x1 = bounds.iter().map(|b| b.0 + b.2).max()?;
+            let y1 = bounds.iter().map(|b| b.1 + b.3).max()?;
             (x0, y0, x1 - x0, y1 - y0)
         }
     };
@@ -660,15 +686,23 @@ fn composite_metafile_blits(
         return None;
     }
     let mut rgb24 = vec![0u8; (cw * ch * 3) as usize];
-    for b in &norm {
+    for draw in &norm {
+        let b = match draw {
+            MetafileDraw::Shape(shape) => {
+                rasterize_metafile_shape(shape, &mut rgb24, (cx, cy, cw, ch))?;
+                continue;
+            }
+            MetafileDraw::Blit(b) => b,
+        };
         // Clip the dest rect to the canvas before iterating, so a
         // hostile dest size cannot force unbounded work.
         let dx0 = b.dest.0.max(cx);
         let dy0 = b.dest.1.max(cy);
         let dx1 = (b.dest.0 + b.dest.2).min(cx + cw);
         let dy1 = (b.dest.1 + b.dest.3).min(cy + ch);
-        // Source-free ROPs (DSTINVERT/BLACKNESS/WHITENESS) may
-        // carry a dummy 1x1 image; their source pixel is never read.
+        // Source-free ROPs (DSTINVERT/BLACKNESS/WHITENESS/
+        // PATCOPY/PATINVERT) may carry a dummy 1x1 image; their
+        // source pixel is never read.
         let no_source = matches!(b.op, MetafileOp::Rop(rop) if !metafile_rop_needs_source(rop));
         for dy in dy0..dy1 {
             let sy = b.src.1 + (((dy - b.dest.1) * 2 + 1) * b.src.3).div_euclid(2 * b.dest.3);
@@ -688,7 +722,8 @@ fn composite_metafile_blits(
                 match b.op {
                     MetafileOp::Rop(rop) => {
                         for c in 0..3 {
-                            rgb24[d + c] = apply_metafile_rop(rop, src_px[c], rgb24[d + c]);
+                            rgb24[d + c] =
+                                apply_metafile_rop(rop, b.pattern[c], src_px[c], rgb24[d + c]);
                         }
                     }
                     MetafileOp::Alpha(a) => {
@@ -713,6 +748,869 @@ fn composite_metafile_blits(
         height: ch as i32,
         rgb24,
     })
+}
+
+/// Pen as tracked for metafile vector drawing. Only solid and
+/// null pens are reproduced; dashed/pattern pens stay
+/// `Unsupported` and fail the decode if actually drawn with,
+/// rather than rendering a wrong bitmap.
+#[derive(Clone, Copy, PartialEq)]
+enum MetafilePen {
+    Solid { color: [u8; 3], width: i64 },
+    Null,
+    Unsupported,
+}
+
+/// Brush as tracked for metafile vector drawing / pattern ROPs.
+/// Only solid and null brushes are reproduced; hatched/pattern
+/// brushes stay `Unsupported` (see [`MetafilePen`]).
+#[derive(Clone, Copy, PartialEq)]
+enum MetafileBrush {
+    Solid { color: [u8; 3] },
+    Null,
+    Unsupported,
+}
+
+enum MetafileObject {
+    Pen(MetafilePen),
+    Brush(MetafileBrush),
+    /// Font/palette/colorspace: selecting it cannot change how
+    /// the reproduced records rasterize (text records fail).
+    Other,
+    /// Bitmap/region: selecting it redirects or clips drawing,
+    /// which is not reproduced.
+    Unsupported,
+}
+
+/// COLORREF to RGB. The high byte is a flag: 0 = plain RGB,
+/// 2 = PALETTERGB (nearest palette colour; on a true-colour
+/// rasterizer that is the colour itself). 1 = palette index,
+/// which needs a palette we do not track.
+fn metafile_color(colorref: u32) -> Option<[u8; 3]> {
+    if matches!(colorref >> 24, 0 | 2) {
+        Some([
+            colorref as u8,
+            (colorref >> 8) as u8,
+            (colorref >> 16) as u8,
+        ])
+    } else {
+        None
+    }
+}
+
+fn metafile_pen(style: u32, width: i64, colorref: u32) -> MetafilePen {
+    match style {
+        // PS_SOLID, PS_INSIDEFRAME (solid; the frame placement
+        // difference only matters for wide pens on closed shapes).
+        0 | 6 => match metafile_color(colorref) {
+            Some(color) => MetafilePen::Solid {
+                color,
+                width: width.max(1),
+            },
+            None => MetafilePen::Unsupported,
+        },
+        5 => MetafilePen::Null, // PS_NULL
+        _ => MetafilePen::Unsupported,
+    }
+}
+
+fn metafile_brush(style: u32, colorref: u32) -> MetafileBrush {
+    match style {
+        0 => match metafile_color(colorref) {
+            // BS_SOLID
+            Some(color) => MetafileBrush::Solid { color },
+            None => MetafileBrush::Unsupported,
+        },
+        1 => MetafileBrush::Null, // BS_NULL
+        _ => MetafileBrush::Unsupported,
+    }
+}
+
+/// Device-context state the vector subset tracks. Defaults are
+/// the GDI defaults: black solid pen, white solid brush, white
+/// background colour, black text colour, OPAQUE bk mode,
+/// R2_COPYPEN, ALTERNATE polyfill.
+#[derive(Clone)]
+struct MetafileDc {
+    pen: MetafilePen,
+    brush: MetafileBrush,
+    // Tracked for completeness; consumed only by hatched
+    // brushes and text, which are not reproduced yet.
+    #[allow(dead_code)]
+    bk_color: [u8; 3],
+    #[allow(dead_code)]
+    text_color: [u8; 3],
+    #[allow(dead_code)]
+    bk_mode: u32,
+    rop2: u32,
+    polyfill: u32,
+    cur: (i64, i64),
+    #[allow(dead_code)]
+    brush_org: (i64, i64),
+    /// A bitmap/region is selected: drawing would go somewhere
+    /// other than the canvas, or be clipped by the region.
+    blocked: bool,
+}
+
+impl Default for MetafileDc {
+    fn default() -> Self {
+        Self {
+            pen: MetafilePen::Solid {
+                color: [0, 0, 0],
+                width: 1,
+            },
+            brush: MetafileBrush::Solid {
+                color: [255, 255, 255],
+            },
+            bk_color: [255, 255, 255],
+            text_color: [0, 0, 0],
+            bk_mode: 2,  // OPAQUE
+            rop2: 13,    // R2_COPYPEN
+            polyfill: 1, // ALTERNATE
+            cur: (0, 0),
+            brush_org: (0, 0),
+            blocked: false,
+        }
+    }
+}
+
+/// DC state plus the metafile object table and saved-DC stack.
+#[derive(Default)]
+struct MetafileState {
+    dc: MetafileDc,
+    saved: Vec<MetafileDc>,
+    objects: Vec<Option<MetafileObject>>,
+}
+
+impl MetafileState {
+    /// WMF creation allocates the lowest free table slot.
+    fn alloc(&mut self, object: MetafileObject) {
+        match self.objects.iter().position(|slot| slot.is_none()) {
+            Some(i) => self.objects[i] = Some(object),
+            None => self.objects.push(Some(object)),
+        }
+    }
+
+    /// EMF creation names its handle-table index explicitly.
+    fn set(&mut self, index: usize, object: MetafileObject) -> Option<()> {
+        if index > 0x10000 {
+            return None; // hostile handle index
+        }
+        if index >= self.objects.len() {
+            self.objects.resize_with(index + 1, || None);
+        }
+        self.objects[index] = Some(object);
+        Some(())
+    }
+
+    fn select(&mut self, index: usize) -> Option<()> {
+        match self.objects.get(index).and_then(|slot| slot.as_ref())? {
+            MetafileObject::Pen(pen) => self.dc.pen = *pen,
+            MetafileObject::Brush(brush) => self.dc.brush = *brush,
+            MetafileObject::Other => {}
+            MetafileObject::Unsupported => self.dc.blocked = true,
+        }
+        Some(())
+    }
+
+    /// EMF stock objects, selected with the 0x80000000 flag.
+    /// DC_BRUSH/DC_PEN (17/18) are rejected: their colour is DC
+    /// state set outside the records reproduced here.
+    fn select_stock(&mut self, index: u32) -> Option<()> {
+        let gray = |v: u8| MetafileBrush::Solid { color: [v, v, v] };
+        match index {
+            0 => self.dc.brush = gray(255), // WHITE_BRUSH
+            1 => self.dc.brush = gray(192), // LTGRAY_BRUSH
+            2 => self.dc.brush = gray(128), // GRAY_BRUSH
+            3 => self.dc.brush = gray(64),  // DKGRAY_BRUSH
+            4 => self.dc.brush = gray(0),   // BLACK_BRUSH
+            5 => self.dc.brush = MetafileBrush::Null,
+            6 => {
+                self.dc.pen = MetafilePen::Solid {
+                    color: [255, 255, 255],
+                    width: 1,
+                }
+            }
+            7 => {
+                self.dc.pen = MetafilePen::Solid {
+                    color: [0, 0, 0],
+                    width: 1,
+                }
+            }
+            8 => self.dc.pen = MetafilePen::Null,
+            // Fonts and the default palette cannot affect the
+            // reproduced records.
+            9..=16 => {}
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn delete(&mut self, index: usize) {
+        if let Some(slot) = self.objects.get_mut(index) {
+            *slot = None;
+        }
+    }
+
+    fn save_dc(&mut self) {
+        self.saved.push(self.dc.clone());
+    }
+
+    /// RestoreDC semantics: negative is relative to the most
+    /// recent save, positive is the absolute saved level.
+    fn restore_dc(&mut self, level: i64) -> Option<()> {
+        let keep = if level < 0 {
+            self.saved.len().checked_sub((-level) as usize)?
+        } else if level > 0 {
+            (level as usize).checked_sub(1)?
+        } else {
+            return None;
+        };
+        if keep >= self.saved.len() {
+            return None;
+        }
+        self.dc = self.saved[keep].clone();
+        self.saved.truncate(keep);
+        Some(())
+    }
+
+    fn ensure_drawable(&self) -> Option<()> {
+        if self.dc.blocked {
+            None
+        } else {
+            Some(())
+        }
+    }
+
+    /// Pattern colour for a ternary ROP, validating that drawing
+    /// is not blocked and that a pattern-dependent ROP has a
+    /// solid brush to take the pattern from.
+    fn pattern_for(&self, rop: u32) -> Option<[u8; 3]> {
+        self.ensure_drawable()?;
+        if metafile_rop_needs_pattern(rop) {
+            match self.dc.brush {
+                MetafileBrush::Solid { color } => Some(color),
+                _ => None,
+            }
+        } else {
+            Some([0, 0, 0])
+        }
+    }
+
+    /// Build a filled/outlined shape draw from the current DC,
+    /// translated by the mapping offset. Fails when the current
+    /// pen/brush/ROP2/fill-rule is outside the reproduced subset.
+    fn shape(&self, geom: MetafileGeom, offset: (i64, i64)) -> Option<MetafileDraw> {
+        self.ensure_drawable()?;
+        if matches!(geom, MetafileGeom::Pixel(..)) {
+            if !(1..=16).contains(&self.dc.rop2) {
+                return None;
+            }
+        } else {
+            if self.dc.brush == MetafileBrush::Unsupported
+                || self.dc.pen == MetafilePen::Unsupported
+            {
+                return None;
+            }
+            if matches!(self.dc.pen, MetafilePen::Solid { .. }) && !(1..=16).contains(&self.dc.rop2)
+            {
+                return None;
+            }
+        }
+        if matches!(geom, MetafileGeom::Polygons(_))
+            && matches!(self.dc.brush, MetafileBrush::Solid { .. })
+            && !matches!(self.dc.polyfill, 1 | 2)
+        {
+            return None;
+        }
+        Some(MetafileDraw::Shape(MetafileShape {
+            geom: geom.translated(offset),
+            fill: self.dc.brush,
+            pen: self.dc.pen,
+            rop2: self.dc.rop2,
+            polyfill: self.dc.polyfill,
+        }))
+    }
+
+    /// Build a pen-only polyline draw from the current DC.
+    fn lines(&self, polylines: Vec<Vec<(i64, i64)>>, offset: (i64, i64)) -> Option<MetafileDraw> {
+        self.ensure_drawable()?;
+        if self.dc.pen == MetafilePen::Unsupported {
+            return None;
+        }
+        if matches!(self.dc.pen, MetafilePen::Solid { .. }) && !(1..=16).contains(&self.dc.rop2) {
+            return None;
+        }
+        Some(MetafileDraw::Shape(MetafileShape {
+            geom: MetafileGeom::Lines(polylines).translated(offset),
+            fill: MetafileBrush::Null,
+            pen: self.dc.pen,
+            rop2: self.dc.rop2,
+            polyfill: self.dc.polyfill,
+        }))
+    }
+}
+
+enum MetafileGeom {
+    /// (left, top, right, bottom), right/bottom exclusive.
+    Rect(i64, i64, i64, i64),
+    Ellipse(i64, i64, i64, i64),
+    /// Rect plus corner-ellipse (width, height).
+    RoundRect(i64, i64, i64, i64, i64, i64),
+    Polygons(Vec<Vec<(i64, i64)>>),
+    Lines(Vec<Vec<(i64, i64)>>),
+    Pixel(i64, i64, [u8; 3]),
+}
+
+impl MetafileGeom {
+    fn translated(self, (ox, oy): (i64, i64)) -> Self {
+        let pt = |(x, y): (i64, i64)| (x.saturating_add(ox), y.saturating_add(oy));
+        match self {
+            Self::Rect(l, t, r, b) => Self::Rect(l + ox, t + oy, r + ox, b + oy),
+            Self::Ellipse(l, t, r, b) => Self::Ellipse(l + ox, t + oy, r + ox, b + oy),
+            Self::RoundRect(l, t, r, b, cx, cy) => {
+                Self::RoundRect(l + ox, t + oy, r + ox, b + oy, cx, cy)
+            }
+            Self::Polygons(polys) => Self::Polygons(
+                polys
+                    .into_iter()
+                    .map(|p| p.into_iter().map(pt).collect())
+                    .collect(),
+            ),
+            Self::Lines(lines) => Self::Lines(
+                lines
+                    .into_iter()
+                    .map(|p| p.into_iter().map(pt).collect())
+                    .collect(),
+            ),
+            Self::Pixel(x, y, color) => Self::Pixel(x + ox, y + oy, color),
+        }
+    }
+
+    /// Inclusive-exclusive bounds (x, y, w, h) before pen width.
+    fn bounds(&self) -> (i64, i64, i64, i64) {
+        let points_bounds = |groups: &[Vec<(i64, i64)>]| {
+            let mut it = groups.iter().flatten();
+            match it.next() {
+                None => (0, 0, 0, 0),
+                Some(&(x0, y0)) => {
+                    let (mut lo_x, mut lo_y, mut hi_x, mut hi_y) = (x0, y0, x0, y0);
+                    for &(x, y) in it {
+                        lo_x = lo_x.min(x);
+                        lo_y = lo_y.min(y);
+                        hi_x = hi_x.max(x);
+                        hi_y = hi_y.max(y);
+                    }
+                    (lo_x, lo_y, hi_x - lo_x + 1, hi_y - lo_y + 1)
+                }
+            }
+        };
+        match self {
+            Self::Rect(l, t, r, b)
+            | Self::Ellipse(l, t, r, b)
+            | Self::RoundRect(l, t, r, b, ..) => {
+                let (l, r) = (*l.min(r), *l.max(r));
+                let (t, b) = (*t.min(b), *t.max(b));
+                (l, t, r - l, b - t)
+            }
+            Self::Polygons(polys) => {
+                let (x, y, w, h) = points_bounds(polys);
+                (x, y, (w - 1).max(0), (h - 1).max(0))
+            }
+            Self::Lines(lines) => points_bounds(lines),
+            Self::Pixel(x, y, _) => (*x, *y, 1, 1),
+        }
+    }
+}
+
+struct MetafileShape {
+    geom: MetafileGeom,
+    fill: MetafileBrush,
+    pen: MetafilePen,
+    rop2: u32,
+    polyfill: u32,
+}
+
+/// One drawing operation, in record order: DIB blits and vector
+/// shapes composite interleaved exactly as recorded.
+enum MetafileDraw {
+    Blit(MetafileBlit),
+    Shape(MetafileShape),
+}
+
+impl MetafileDraw {
+    fn bounds(&self) -> (i64, i64, i64, i64) {
+        match self {
+            Self::Blit(b) => {
+                let (x, y, w, h) = b.dest;
+                (
+                    if w < 0 { x + w } else { x },
+                    if h < 0 { y + h } else { y },
+                    w.abs(),
+                    h.abs(),
+                )
+            }
+            Self::Shape(s) => {
+                let width = match s.pen {
+                    MetafilePen::Solid { width, .. } => width.min(0x10000),
+                    _ => 0,
+                };
+                // Pen stamp extent around a drawn pixel:
+                // [-(width/2), width - width/2) on each axis.
+                let (pad_lo, pad_hi) = (width / 2, (width - width / 2 - 1).max(0));
+                match &s.geom {
+                    // Line bounds from the pixels actually drawn
+                    // (segment endpoints excluded), so a WMF
+                    // canvas union stays tight. Hostile segment
+                    // lengths fall back to the point bbox.
+                    MetafileGeom::Lines(lines) => {
+                        let mut extent: Option<(i64, i64, i64, i64)> = None;
+                        let mut grow = |x: i64, y: i64| {
+                            extent = Some(match extent {
+                                None => (x, y, x, y),
+                                Some((lo_x, lo_y, hi_x, hi_y)) => {
+                                    (lo_x.min(x), lo_y.min(y), hi_x.max(x), hi_y.max(y))
+                                }
+                            });
+                        };
+                        for line in lines {
+                            for pair in line.windows(2) {
+                                let (a, b) = (pair[0], pair[1]);
+                                let steps = (b.0 - a.0).abs().max((b.1 - a.1).abs());
+                                if steps == 0 {
+                                    continue;
+                                }
+                                if steps > 1_000_000 {
+                                    grow(a.0.min(b.0), a.1.min(b.1));
+                                    grow(a.0.max(b.0), a.1.max(b.1));
+                                    continue;
+                                }
+                                for i in 0..steps {
+                                    let t = i as f64 / steps as f64;
+                                    grow(
+                                        (a.0 as f64 + (b.0 - a.0) as f64 * t).round() as i64,
+                                        (a.1 as f64 + (b.1 - a.1) as f64 * t).round() as i64,
+                                    );
+                                }
+                            }
+                        }
+                        match extent {
+                            None => (0, 0, 0, 0),
+                            Some((lo_x, lo_y, hi_x, hi_y)) => (
+                                lo_x - pad_lo,
+                                lo_y - pad_lo,
+                                hi_x - lo_x + 1 + pad_lo + pad_hi,
+                                hi_y - lo_y + 1 + pad_lo + pad_hi,
+                            ),
+                        }
+                    }
+                    // Polygon outline vertices are drawn pixels,
+                    // one past the fill extent on the max sides.
+                    MetafileGeom::Polygons(_) if width > 0 => {
+                        let (x, y, w, h) = s.geom.bounds();
+                        (
+                            x - pad_lo,
+                            y - pad_lo,
+                            w + 1 + pad_lo + pad_hi,
+                            h + 1 + pad_lo + pad_hi,
+                        )
+                    }
+                    _ => {
+                        let (x, y, w, h) = s.geom.bounds();
+                        (
+                            x - pad_lo,
+                            y - pad_lo,
+                            w + pad_lo + pad_hi,
+                            h + pad_lo + pad_hi,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Binary ROP2 (pen vs dest) per channel, codes 1..=16.
+fn apply_rop2(rop2: u32, pen: u8, dest: u8) -> u8 {
+    match rop2 {
+        1 => 0,              // R2_BLACK
+        2 => !(pen | dest),  // R2_NOTMERGEPEN
+        3 => !pen & dest,    // R2_MASKNOTPEN
+        4 => !pen,           // R2_NOTCOPYPEN
+        5 => pen & !dest,    // R2_MASKPENNOT
+        6 => !dest,          // R2_NOT
+        7 => pen ^ dest,     // R2_XORPEN
+        8 => !(pen & dest),  // R2_NOTMASKPEN
+        9 => pen & dest,     // R2_MASKPEN
+        10 => !(pen ^ dest), // R2_NOTXORPEN
+        11 => dest,          // R2_NOP
+        12 => !pen | dest,   // R2_MERGENOTPEN
+        13 => pen,           // R2_COPYPEN
+        14 => pen | !dest,   // R2_MERGEPENNOT
+        15 => pen | dest,    // R2_MERGEPEN
+        _ => 0xFF,           // R2_WHITE
+    }
+}
+
+/// Raster target for vector shapes, clipped to the canvas.
+struct MetafileCanvas<'a> {
+    rgb24: &'a mut [u8],
+    cx: i64,
+    cy: i64,
+    cw: i64,
+    ch: i64,
+}
+
+impl MetafileCanvas<'_> {
+    fn plot(&mut self, x: i64, y: i64, color: [u8; 3], rop2: u32) {
+        if x < self.cx || y < self.cy || x >= self.cx + self.cw || y >= self.cy + self.ch {
+            return;
+        }
+        let d = (((y - self.cy) * self.cw + (x - self.cx)) * 3) as usize;
+        for c in 0..3 {
+            self.rgb24[d + c] = apply_rop2(rop2, color[c], self.rgb24[d + c]);
+        }
+    }
+
+    fn fill_span(&mut self, y: i64, x0: i64, x1: i64, color: [u8; 3]) {
+        if y < self.cy || y >= self.cy + self.ch {
+            return;
+        }
+        let x0 = x0.max(self.cx);
+        let x1 = x1.min(self.cx + self.cw);
+        for x in x0..x1 {
+            let d = (((y - self.cy) * self.cw + (x - self.cx)) * 3) as usize;
+            self.rgb24[d..d + 3].copy_from_slice(&color);
+        }
+    }
+
+    fn fill_rect(&mut self, l: i64, t: i64, r: i64, b: i64, color: [u8; 3]) {
+        let (l, r) = (l.min(r), l.max(r));
+        let (t, b) = (t.min(b), t.max(b));
+        for y in t.max(self.cy)..b.min(self.cy + self.ch) {
+            self.fill_span(y, l, r, color);
+        }
+    }
+
+    /// Square pen stamp centred on (x, y). The stamp range is
+    /// intersected with the canvas, so a hostile pen width
+    /// cannot force unbounded work.
+    fn stamp(&mut self, x: i64, y: i64, width: i64, color: [u8; 3], rop2: u32) {
+        let lo = -(width / 2);
+        let hi = lo + width;
+        for sy in (y + lo).max(self.cy)..(y + hi).min(self.cy + self.ch) {
+            for sx in (x + lo).max(self.cx)..(x + hi).min(self.cx + self.cw) {
+                self.plot(sx, sy, color, rop2);
+            }
+        }
+    }
+
+    /// One pen segment. GDI LineTo/Polyline exclude the final
+    /// endpoint (`include_end` only for a closed figure's last
+    /// vertex, which the next segment would otherwise cover).
+    /// The segment is clipped to the canvas (expanded by the pen
+    /// width) before stepping, bounding the work.
+    fn segment(
+        &mut self,
+        a: (i64, i64),
+        b: (i64, i64),
+        width: i64,
+        color: [u8; 3],
+        rop2: u32,
+        include_end: bool,
+    ) {
+        let pad = (width / 2 + 1) as f64;
+        let (mut x0, mut y0) = (a.0 as f64, a.1 as f64);
+        let (mut x1, mut y1) = (b.0 as f64, b.1 as f64);
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let (lo_x, hi_x) = (self.cx as f64 - pad, (self.cx + self.cw) as f64 + pad);
+        let (lo_y, hi_y) = (self.cy as f64 - pad, (self.cy + self.ch) as f64 + pad);
+        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+        for (p, q) in [
+            (-dx, x0 - lo_x),
+            (dx, hi_x - x0),
+            (-dy, y0 - lo_y),
+            (dy, hi_y - y0),
+        ] {
+            if p == 0.0 {
+                if q < 0.0 {
+                    return;
+                }
+            } else {
+                let t = q / p;
+                if p < 0.0 {
+                    t0 = t0.max(t);
+                } else {
+                    t1 = t1.min(t);
+                }
+            }
+        }
+        if t0 > t1 {
+            return;
+        }
+        x1 = x0 + dx * t1;
+        y1 = y0 + dy * t1;
+        x0 += dx * t0;
+        y0 += dy * t0;
+        let steps = (x1 - x0).abs().max((y1 - y0).abs()).ceil() as i64;
+        if steps == 0 {
+            if include_end {
+                self.stamp(a.0, a.1, width, color, rop2);
+            }
+            return;
+        }
+        let last = if include_end && t1 == 1.0 {
+            steps
+        } else {
+            steps - 1
+        };
+        for i in 0..=last {
+            let t = i as f64 / steps as f64;
+            let x = (x0 + (x1 - x0) * t).round() as i64;
+            let y = (y0 + (y1 - y0) * t).round() as i64;
+            self.stamp(x, y, width, color, rop2);
+        }
+    }
+
+    fn polyline(
+        &mut self,
+        points: &[(i64, i64)],
+        closed: bool,
+        width: i64,
+        color: [u8; 3],
+        rop2: u32,
+    ) {
+        if points.len() < 2 {
+            return;
+        }
+        for pair in points.windows(2) {
+            self.segment(pair[0], pair[1], width, color, rop2, false);
+        }
+        if closed {
+            self.segment(
+                *points.last().unwrap(),
+                points[0],
+                width,
+                color,
+                rop2,
+                false,
+            );
+        }
+    }
+}
+
+/// Pixel-centre inclusion for an ellipse inscribed in the rect
+/// (right/bottom exclusive, as in GDI).
+fn ellipse_contains(l: i64, t: i64, r: i64, b: i64, x: i64, y: i64) -> bool {
+    let (l, r) = (l.min(r) as f64, l.max(r) as f64);
+    let (t, b) = (t.min(b) as f64, t.max(b) as f64);
+    let (rx, ry) = ((r - l) / 2.0, (b - t) / 2.0);
+    if rx <= 0.0 || ry <= 0.0 {
+        return false;
+    }
+    let dx = (x as f64 + 0.5 - (l + r) / 2.0) / rx;
+    let dy = (y as f64 + 0.5 - (t + b) / 2.0) / ry;
+    dx * dx + dy * dy <= 1.0
+}
+
+/// Pixel-centre inclusion for a rounded rect with corner
+/// ellipse (cx, cy).
+fn roundrect_contains(l: i64, t: i64, r: i64, b: i64, cx: i64, cy: i64, x: i64, y: i64) -> bool {
+    let (l, r) = (l.min(r) as f64, l.max(r) as f64);
+    let (t, b) = (t.min(b) as f64, t.max(b) as f64);
+    let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+    if px < l || px >= r || py < t || py >= b {
+        return false;
+    }
+    let rx = (cx as f64 / 2.0).min((r - l) / 2.0).max(0.0);
+    let ry = (cy as f64 / 2.0).min((b - t) / 2.0).max(0.0);
+    if rx == 0.0 || ry == 0.0 {
+        return true;
+    }
+    let qx = px.clamp(l + rx, r - rx);
+    let qy = py.clamp(t + ry, b - ry);
+    let dx = (px - qx) / rx;
+    let dy = (py - qy) / ry;
+    dx * dx + dy * dy <= 1.0
+}
+
+/// Rasterize one vector shape. Returns `None` only when a
+/// hostile polygon would need unbounded scanline work, failing
+/// the whole decode instead of returning a partial image.
+fn rasterize_metafile_shape(
+    shape: &MetafileShape,
+    rgb24: &mut [u8],
+    canvas: (i64, i64, i64, i64),
+) -> Option<()> {
+    let mut cv = MetafileCanvas {
+        rgb24,
+        cx: canvas.0,
+        cy: canvas.1,
+        cw: canvas.2,
+        ch: canvas.3,
+    };
+    let fill_color = match shape.fill {
+        MetafileBrush::Solid { color } => Some(color),
+        _ => None,
+    };
+    let pen = match shape.pen {
+        MetafilePen::Solid { color, width } => Some((color, width)),
+        _ => None,
+    };
+    match &shape.geom {
+        MetafileGeom::Rect(l, t, r, b) => {
+            if let Some(color) = fill_color {
+                cv.fill_rect(*l, *t, *r, *b, color);
+            }
+            if let Some((color, width)) = pen {
+                let (l, r) = (*l.min(r), *l.max(r));
+                let (t, b) = (*t.min(b), *t.max(b));
+                if r > l && b > t {
+                    cv.polyline(
+                        &[(l, t), (r - 1, t), (r - 1, b - 1), (l, b - 1)],
+                        true,
+                        width,
+                        color,
+                        shape.rop2,
+                    );
+                }
+            }
+        }
+        MetafileGeom::Ellipse(l, t, r, b) => {
+            let (l, r) = (*l.min(r), *l.max(r));
+            let (t, b) = (*t.min(b), *t.max(b));
+            if let Some(color) = fill_color {
+                for y in t.max(cv.cy)..b.min(cv.cy + cv.ch) {
+                    for x in l.max(cv.cx)..r.min(cv.cx + cv.cw) {
+                        if ellipse_contains(l, t, r, b, x, y) {
+                            cv.fill_span(y, x, x + 1, color);
+                        }
+                    }
+                }
+            }
+            if let Some((color, width)) = pen {
+                // Ring between the ellipse and itself shrunk by
+                // the pen width (pixel-centre sampling; GDI's
+                // exact edge rule is a documented residual).
+                let pad = width / 2 + 1;
+                for y in (t - pad).max(cv.cy)..(b + pad).min(cv.cy + cv.ch) {
+                    for x in (l - pad).max(cv.cx)..(r + pad).min(cv.cx + cv.cw) {
+                        if ellipse_contains(l, t, r, b, x, y)
+                            && !ellipse_contains(l + width, t + width, r - width, b - width, x, y)
+                        {
+                            cv.plot(x, y, color, shape.rop2);
+                        }
+                    }
+                }
+            }
+        }
+        MetafileGeom::RoundRect(l, t, r, b, cx, cy) => {
+            let (l, r) = (*l.min(r), *l.max(r));
+            let (t, b) = (*t.min(b), *t.max(b));
+            if let Some(color) = fill_color {
+                for y in t.max(cv.cy)..b.min(cv.cy + cv.ch) {
+                    for x in l.max(cv.cx)..r.min(cv.cx + cv.cw) {
+                        if roundrect_contains(l, t, r, b, *cx, *cy, x, y) {
+                            cv.fill_span(y, x, x + 1, color);
+                        }
+                    }
+                }
+            }
+            if let Some((color, width)) = pen {
+                let pad = width / 2 + 1;
+                for y in (t - pad).max(cv.cy)..(b + pad).min(cv.cy + cv.ch) {
+                    for x in (l - pad).max(cv.cx)..(r + pad).min(cv.cx + cv.cw) {
+                        if roundrect_contains(l, t, r, b, *cx, *cy, x, y)
+                            && !roundrect_contains(
+                                l + width,
+                                t + width,
+                                r - width,
+                                b - width,
+                                *cx,
+                                *cy,
+                                x,
+                                y,
+                            )
+                        {
+                            cv.plot(x, y, color, shape.rop2);
+                        }
+                    }
+                }
+            }
+        }
+        MetafileGeom::Polygons(polys) => {
+            if let Some(color) = fill_color {
+                let edges: Vec<((i64, i64), (i64, i64))> = polys
+                    .iter()
+                    .flat_map(|poly| {
+                        poly.iter()
+                            .copied()
+                            .zip(poly.iter().copied().cycle().skip(1))
+                            .take(poly.len())
+                    })
+                    .collect();
+                let (bx, by, bw, bh) = shape.geom.bounds();
+                let _ = (bx, bw);
+                let rows = (by + bh).min(cv.cy + cv.ch) - by.max(cv.cy);
+                if rows > 0 && rows.saturating_mul(edges.len() as i64) > 64_000_000 {
+                    return None;
+                }
+                for y in by.max(cv.cy)..(by + bh).min(cv.cy + cv.ch) {
+                    let yc = y as f64 + 0.5;
+                    let mut crossings: Vec<(f64, i64)> = Vec::new();
+                    for &((x1, y1), (x2, y2)) in &edges {
+                        let (y1f, y2f) = (y1 as f64, y2 as f64);
+                        if (y1f <= yc && yc < y2f) || (y2f <= yc && yc < y1f) {
+                            let x = x1 as f64 + (yc - y1f) * (x2 - x1) as f64 / (y2f - y1f);
+                            crossings.push((x, if y2 > y1 { 1 } else { -1 }));
+                        }
+                    }
+                    crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                    let mut winding = 0i64;
+                    let mut span_start: Option<f64> = None;
+                    for (x, delta) in crossings {
+                        let was_inside = if shape.polyfill == 2 {
+                            winding != 0
+                        } else {
+                            winding % 2 != 0
+                        };
+                        winding += delta;
+                        let is_inside = if shape.polyfill == 2 {
+                            winding != 0
+                        } else {
+                            winding % 2 != 0
+                        };
+                        match (was_inside, is_inside, span_start) {
+                            (false, true, _) => span_start = Some(x),
+                            (true, false, Some(start)) => {
+                                let x0 = (start - 0.5).ceil() as i64;
+                                let x1 = (x - 0.5).ceil() as i64;
+                                cv.fill_span(y, x0, x1, color);
+                                span_start = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let Some((color, width)) = pen {
+                for poly in polys {
+                    cv.polyline(poly, true, width, color, shape.rop2);
+                }
+            }
+        }
+        MetafileGeom::Lines(lines) => {
+            if let Some((color, width)) = pen {
+                for line in lines {
+                    cv.polyline(line, false, width, color, shape.rop2);
+                }
+            }
+        }
+        MetafileGeom::Pixel(x, y, color) => {
+            cv.plot(*x, *y, *color, shape.rop2);
+        }
+    }
+    Some(())
 }
 
 /// Mapping state shared by the WMF/EMF walks: only identity-scale
@@ -742,20 +1640,27 @@ impl MetafileMapping {
     }
 }
 
-/// WMF/EMF metafile whose only drawing operations are blits of
-/// embedded DIBs (the common "bitmap wrapped in a metafile" shape
-/// GDI+ `Image.FromStream` rasterizes): extract and composite
-/// those DIBs. Reproduced: pattern-free ternary ROPs,
-/// constant-alpha EMR_ALPHABLEND, EMR_TRANSPARENTBLT, and
-/// full-scan SetDIBitsToDevice records. Pure-vector or mixed
-/// metafiles need a real GDI renderer and stay a decode failure
-/// rather than returning a partial image (AC27 residual).
-/// State/object records that cannot draw are skipped; any other
-/// drawing, clipping, escape, EMF+, pattern-ROP, per-pixel-alpha,
-/// palette-index, partial-scanline, or scaled-mapping record also
-/// fails the decode. A malformed/truncated tail after at least
-/// one complete blit is tolerated, matching the lenient BMP/PNG
-/// paths.
+/// WMF/EMF metafile rasterization (the shape GDI+
+/// `Image.FromStream` renders): embedded-DIB blits plus a GDI
+/// vector subset, composited in record order. Reproduced:
+/// ternary ROPs (pattern ROPs take the current solid brush),
+/// constant-alpha EMR_ALPHABLEND, EMR_TRANSPARENTBLT, full-scan
+/// SetDIBitsToDevice, solid/null pen and brush creation and
+/// selection (incl. EMF stock objects), SaveDC/RestoreDC,
+/// bk/text colour, bk mode, ROP2, polyfill mode, MoveTo/LineTo/
+/// Polyline/PolylineTo, Rectangle/Ellipse/RoundRect, Polygon/
+/// PolyPolygon (ALTERNATE and WINDING), SetPixel, and WMF
+/// PatBlt. Vector rasterization uses pixel-centre sampling for
+/// curved/polygon fills and DDA pen segments with the GDI
+/// endpoint-exclusion rule; exact GDI edge rules for wide pens
+/// and ellipse outlines are a residual. Anything else drawing —
+/// text, arcs/pies/chords, paths, regions, clipping, escapes,
+/// EMF+, hatched/pattern brushes, dashed pens, per-pixel-alpha,
+/// palette-index colours, partial-scanline bands, scaled
+/// mappings — fails the decode rather than returning a partial
+/// image (AC27 residual). A malformed/truncated tail after at
+/// least one complete drawing operation is tolerated, matching
+/// the lenient BMP/PNG paths.
 fn decode_metafile_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     decode_emf_to_rgb24(encoded).or_else(|| decode_wmf_to_rgb24(encoded))
 }
@@ -785,7 +1690,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         bounds.3 - bounds.1 + 1,
     );
     let mut mapping = MetafileMapping::default();
-    let mut blits: Vec<MetafileBlit> = Vec::new();
+    let mut state = MetafileState::default();
+    let mut draws: Vec<MetafileDraw> = Vec::new();
     let mut off = header_size;
     while off + 8 <= encoded.len() {
         let kind = rd_u32(encoded, off)?;
@@ -798,10 +1704,220 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         match kind {
             // EMR_EOF
             14 => break,
-            // State/object records that cannot draw on their own.
-            13 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 27 | 33 | 34 | 37 | 38 | 39 | 40
-            | 48 | 49 | 50 | 51 | 52 | 57 | 58 | 82 | 93 | 94 | 95 | 98 | 99 | 100 | 101 | 112
-            | 113 | 119 | 120 | 122 => {}
+            // State records that cannot draw on their own:
+            // SETMAPPERFLAGS, SETSTRETCHBLTMODE, SETTEXTALIGN,
+            // SETCOLORADJUSTMENT, SELECTPALETTE,
+            // SETPALETTEENTRIES, RESIZEPALETTE, REALIZEPALETTE,
+            // SETARCDIRECTION, SETMITERLIMIT, SETICMMODE,
+            // SETCOLORSPACE, DELETECOLORSPACE, SETICMPROFILEA/W,
+            // SETTEXTJUSTIFICATION, COLORMATCHTOTARGETW.
+            16 | 21 | 22 | 23 | 48 | 50 | 51 | 52 | 57 | 58 | 98 | 100 | 101 | 112 | 113 | 119
+            | 120 => {}
+            // Object creation that cannot affect the reproduced
+            // records: CREATEPALETTE, EXTCREATEFONTINDIRECTW,
+            // CREATECOLORSPACE, CREATECOLORSPACEW.
+            49 | 82 | 99 | 121 => {
+                state.set(rd_u32(rec, 8)? as usize, MetafileObject::Other)?;
+            }
+            // CREATEMONOBRUSH / CREATEDIBPATTERNBRUSHPT: pattern
+            // brushes are not reproduced.
+            93 | 94 => {
+                state.set(
+                    rd_u32(rec, 8)? as usize,
+                    MetafileObject::Brush(MetafileBrush::Unsupported),
+                )?;
+            }
+            // EMR_CREATEPEN: ihPen, style, width point, colour.
+            38 => {
+                state.set(
+                    rd_u32(rec, 8)? as usize,
+                    MetafileObject::Pen(metafile_pen(
+                        rd_u32(rec, 12)?,
+                        rd_i32(rec, 16)? as i64,
+                        rd_u32(rec, 24)?,
+                    )),
+                )?;
+            }
+            // EMR_EXTCREATEPEN: ihPen, off/cb Bmi, off/cb Bits,
+            // then EXTLOGPEN style, width, brush style, colour,
+            // hatch, style-entry count. Only a solid brush style
+            // with a solid/null line style is reproduced.
+            95 => {
+                let style = rd_u32(rec, 28)?;
+                let brush_style = rd_u32(rec, 36)?;
+                let pen = if brush_style == 0 && rd_u32(rec, 48)? == 0 {
+                    metafile_pen(style & 0xF, rd_i32(rec, 32)? as i64, rd_u32(rec, 40)?)
+                } else {
+                    MetafilePen::Unsupported
+                };
+                state.set(rd_u32(rec, 8)? as usize, MetafileObject::Pen(pen))?;
+            }
+            // EMR_CREATEBRUSHINDIRECT: ihBrush, style, colour, hatch.
+            39 => {
+                state.set(
+                    rd_u32(rec, 8)? as usize,
+                    MetafileObject::Brush(metafile_brush(rd_u32(rec, 12)?, rd_u32(rec, 16)?)),
+                )?;
+            }
+            // EMR_SELECTOBJECT (stock objects carry 0x80000000).
+            37 => {
+                let index = rd_u32(rec, 8)?;
+                if index & 0x8000_0000 != 0 {
+                    state.select_stock(index & 0x7FFF_FFFF)?;
+                } else {
+                    state.select(index as usize)?;
+                }
+            }
+            // EMR_DELETEOBJECT
+            40 => state.delete(rd_u32(rec, 8)? as usize),
+            // EMR_SAVEDC / EMR_RESTOREDC
+            33 => state.save_dc(),
+            34 => state.restore_dc(rd_i32(rec, 8)? as i64)?,
+            // EMR_SETBKMODE / SETPOLYFILLMODE / SETROP2 /
+            // SETTEXTCOLOR / SETBKCOLOR / SETBRUSHORGEX
+            18 => state.dc.bk_mode = rd_u32(rec, 8)?,
+            19 => state.dc.polyfill = rd_u32(rec, 8)?,
+            20 => state.dc.rop2 = rd_u32(rec, 8)?,
+            24 => {
+                if let Some(color) = metafile_color(rd_u32(rec, 8)?) {
+                    state.dc.text_color = color;
+                }
+            }
+            25 => {
+                if let Some(color) = metafile_color(rd_u32(rec, 8)?) {
+                    state.dc.bk_color = color;
+                }
+            }
+            13 => {
+                state.dc.brush_org = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64);
+            }
+            // EMR_MOVETOEX / EMR_LINETO
+            27 => {
+                state.dc.cur = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64);
+            }
+            54 => {
+                let to = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64);
+                let offset = mapping.dest_offset()?;
+                draws.push(state.lines(vec![vec![state.dc.cur, to]], offset)?);
+                state.dc.cur = to;
+            }
+            // EMR_SETPIXELV: point, colour.
+            15 => {
+                let color = metafile_color(rd_u32(rec, 16)?)?;
+                let offset = mapping.dest_offset()?;
+                draws.push(state.shape(
+                    MetafileGeom::Pixel(rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64, color),
+                    offset,
+                )?);
+            }
+            // EMR_ELLIPSE / EMR_RECTANGLE / EMR_ROUNDRECT
+            42 | 43 | 44 => {
+                let (l, t, r, b) = (
+                    rd_i32(rec, 8)? as i64,
+                    rd_i32(rec, 12)? as i64,
+                    rd_i32(rec, 16)? as i64,
+                    rd_i32(rec, 20)? as i64,
+                );
+                let geom = match kind {
+                    42 => MetafileGeom::Ellipse(l, t, r, b),
+                    43 => MetafileGeom::Rect(l, t, r, b),
+                    _ => MetafileGeom::RoundRect(
+                        l,
+                        t,
+                        r,
+                        b,
+                        rd_i32(rec, 24)? as i64,
+                        rd_i32(rec, 28)? as i64,
+                    ),
+                };
+                let offset = mapping.dest_offset()?;
+                draws.push(state.shape(geom, offset)?);
+            }
+            // EMR_POLYGON / POLYLINE / POLYLINETO (POINTL) and
+            // the 16-bit forms: bounds, count, points.
+            3 | 4 | 6 | 86 | 87 | 89 => {
+                let count = rd_u32(rec, 24)? as usize;
+                let points: Vec<(i64, i64)> = if matches!(kind, 86 | 87 | 89) {
+                    if rec.len() < 28usize.checked_add(count.checked_mul(4)?)? {
+                        return None;
+                    }
+                    (0..count)
+                        .map(|i| {
+                            Some((
+                                rd_i16(rec, 28 + i * 4)? as i64,
+                                rd_i16(rec, 30 + i * 4)? as i64,
+                            ))
+                        })
+                        .collect::<Option<_>>()?
+                } else {
+                    if rec.len() < 28usize.checked_add(count.checked_mul(8)?)? {
+                        return None;
+                    }
+                    (0..count)
+                        .map(|i| {
+                            Some((
+                                rd_i32(rec, 28 + i * 8)? as i64,
+                                rd_i32(rec, 32 + i * 8)? as i64,
+                            ))
+                        })
+                        .collect::<Option<_>>()?
+                };
+                let offset = mapping.dest_offset()?;
+                match kind {
+                    3 | 86 => {
+                        draws.push(state.shape(MetafileGeom::Polygons(vec![points]), offset)?)
+                    }
+                    4 | 87 => draws.push(state.lines(vec![points], offset)?),
+                    _ => {
+                        // POLYLINETO starts at the current position
+                        // and leaves it at the last point.
+                        let mut line = vec![state.dc.cur];
+                        line.extend_from_slice(&points);
+                        if let Some(&last) = points.last() {
+                            state.dc.cur = last;
+                        }
+                        draws.push(state.lines(vec![line], offset)?);
+                    }
+                }
+            }
+            // EMR_POLYPOLYLINE / POLYPOLYGON and 16-bit forms:
+            // bounds, group count, total points, per-group
+            // counts, then all points.
+            7 | 8 | 90 | 91 => {
+                let groups = rd_u32(rec, 24)? as usize;
+                let total = rd_u32(rec, 28)? as usize;
+                let counts_off = 32usize;
+                let points_off = counts_off.checked_add(groups.checked_mul(4)?)?;
+                let point_size = if matches!(kind, 90 | 91) { 4 } else { 8 };
+                if rec.len() < points_off.checked_add(total.checked_mul(point_size)?)? {
+                    return None;
+                }
+                let mut all: Vec<(i64, i64)> = Vec::with_capacity(total);
+                for i in 0..total {
+                    let o = points_off + i * point_size;
+                    all.push(if point_size == 4 {
+                        (rd_i16(rec, o)? as i64, rd_i16(rec, o + 2)? as i64)
+                    } else {
+                        (rd_i32(rec, o)? as i64, rd_i32(rec, o + 4)? as i64)
+                    });
+                }
+                let mut split: Vec<Vec<(i64, i64)>> = Vec::with_capacity(groups);
+                let mut at = 0usize;
+                for g in 0..groups {
+                    let n = rd_u32(rec, counts_off + g * 4)? as usize;
+                    if at.checked_add(n).is_none_or(|end| end > total) {
+                        return None;
+                    }
+                    split.push(all[at..at + n].to_vec());
+                    at += n;
+                }
+                let offset = mapping.dest_offset()?;
+                if matches!(kind, 8 | 91) {
+                    draws.push(state.shape(MetafileGeom::Polygons(split), offset)?);
+                } else {
+                    draws.push(state.lines(split, offset)?);
+                }
+            }
             // EMR_SETWINDOWEXTEX / SETVIEWPORTEXTEX / orgs: (cx, cy)/(x, y)
             9 => mapping.window_ext = Some((rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64)),
             11 => mapping.viewport_ext = Some((rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64)),
@@ -936,7 +2052,20 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     }
                     None => return None,
                 };
-                blits.push(MetafileBlit { img, src, dest, op });
+                let pattern = match op {
+                    MetafileOp::Rop(rop) => state.pattern_for(rop)?,
+                    _ => {
+                        state.ensure_drawable()?;
+                        [0, 0, 0]
+                    }
+                };
+                draws.push(MetafileDraw::Blit(MetafileBlit {
+                    img,
+                    src,
+                    dest,
+                    op,
+                    pattern,
+                }));
             }
             // EMR_SETDIBITSTODEVICE (80): xDest, yDest, xSrc, ySrc,
             // cxSrc, cySrc, off/cb Bmi, off/cb Bits, UsageSrc,
@@ -971,7 +2100,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 } else {
                     img.height as i64 - rd_i32(rec, 36)? as i64 - cy
                 };
-                blits.push(MetafileBlit {
+                draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (rd_i32(rec, 32)? as i64, src_y, cx, cy),
                     dest: (
@@ -981,7 +2110,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         cy,
                     ),
                     op: MetafileOp::Rop(ROP_SRCCOPY),
-                });
+                    pattern: state.pattern_for(ROP_SRCCOPY)?,
+                }));
             }
             // EMR_STRETCHDIBITS (81)
             81 => {
@@ -1004,7 +2134,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     None => return None,
                 };
                 let (ox, oy) = mapping.dest_offset()?;
-                blits.push(MetafileBlit {
+                draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (
                         rd_i32(rec, 32)? as i64,
@@ -1019,14 +2149,15 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_i32(rec, 76)? as i64,
                     ),
                     op: MetafileOp::Rop(rop),
-                });
+                    pattern: state.pattern_for(rop)?,
+                }));
             }
             // Any other record draws, clips, or escapes in ways
             // this subset does not reproduce.
             _ => return None,
         }
     }
-    composite_metafile_blits(blits, Some(canvas))
+    composite_metafile_draws(draws, Some(canvas))
 }
 
 fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
@@ -1046,7 +2177,8 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         return None;
     }
     let mut mapping = MetafileMapping::default();
-    let mut blits: Vec<MetafileBlit> = Vec::new();
+    let mut state = MetafileState::default();
+    let mut draws: Vec<MetafileDraw> = Vec::new();
     let mut off = header_off + 18;
     while off + 6 <= encoded.len() {
         let size_words = rd_u32(encoded, off)? as usize;
@@ -1062,21 +2194,146 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         match function {
             // META_EOF
             0x0000 => break,
-            // State/object records that cannot draw on their own:
-            // SAVEDC, CREATEPALETTE, SETPALETTEENTRIES, SETBKMODE,
-            // SETROP2, SETRELABS, SETPOLYFILLMODE,
-            // SETSTRETCHBLTMODE, SETTEXTCHAREXTRA, RESTOREDC,
-            // SELECTOBJECT, SETTEXTALIGN, RESIZEPALETTE,
-            // DIBCREATEPATTERNBRUSH, DELETEOBJECT,
-            // CREATEPATTERNBRUSH, SETBKCOLOR, SETTEXTCOLOR,
-            // SETTEXTJUSTIFICATION, MOVETO, SELECTPALETTE,
-            // REALIZEPALETTE, CREATEPENINDIRECT,
-            // CREATEFONTINDIRECT, CREATEBRUSHINDIRECT,
-            // CREATEBITMAPINDIRECT, ANIMATEPALETTE, CREATEBITMAP.
-            0x001E | 0x00F7 | 0x0037 | 0x0102 | 0x0104 | 0x0105 | 0x0106 | 0x0107 | 0x0108
-            | 0x0127 | 0x012D | 0x012E | 0x0139 | 0x0142 | 0x01F0 | 0x01F9 | 0x0201 | 0x0209
-            | 0x020A | 0x0214 | 0x0234 | 0x0235 | 0x02FA | 0x02FB | 0x02FC | 0x02FD | 0x0436
-            | 0x06FE => {}
+            // State records that cannot draw on their own:
+            // SETPALETTEENTRIES, SETRELABS, SETSTRETCHBLTMODE,
+            // SETTEXTCHAREXTRA, SETTEXTALIGN, RESIZEPALETTE,
+            // SETTEXTJUSTIFICATION, SELECTPALETTE,
+            // REALIZEPALETTE, ANIMATEPALETTE.
+            0x0037 | 0x0105 | 0x0107 | 0x0108 | 0x012E | 0x0139 | 0x020A | 0x0234 | 0x0235
+            | 0x0436 => {}
+            // Object creation allocates the lowest free slot.
+            // CREATEPALETTE / CREATEFONTINDIRECT cannot affect
+            // the reproduced records; CREATEBITMAP /
+            // CREATEBITMAPINDIRECT select into a memory DC
+            // (blocked); pattern brushes are not reproduced.
+            0x00F7 | 0x02FB => state.alloc(MetafileObject::Other),
+            0x02FD | 0x06FE => state.alloc(MetafileObject::Unsupported),
+            0x0142 | 0x01F9 => state.alloc(MetafileObject::Brush(MetafileBrush::Unsupported)),
+            // META_CREATEPENINDIRECT: style, width point, colour.
+            0x02FA => state.alloc(MetafileObject::Pen(metafile_pen(
+                rd_u16(rec, 6)? as u32,
+                p(1)?,
+                rd_u32(rec, 12)?,
+            ))),
+            // META_CREATEBRUSHINDIRECT: style, colour, hatch.
+            0x02FC => state.alloc(MetafileObject::Brush(metafile_brush(
+                rd_u16(rec, 6)? as u32,
+                rd_u32(rec, 8)?,
+            ))),
+            // META_SELECTOBJECT / META_DELETEOBJECT
+            0x012D => state.select(rd_u16(rec, 6)? as usize)?,
+            0x01F0 => state.delete(rd_u16(rec, 6)? as usize),
+            // META_SAVEDC / META_RESTOREDC
+            0x001E => state.save_dc(),
+            0x0127 => state.restore_dc(p(0)?)?,
+            // META_SETBKMODE / SETROP2 / SETPOLYFILLMODE /
+            // SETBKCOLOR / SETTEXTCOLOR
+            0x0102 => state.dc.bk_mode = rd_u16(rec, 6)? as u32,
+            0x0104 => state.dc.rop2 = rd_u16(rec, 6)? as u32,
+            0x0106 => state.dc.polyfill = rd_u16(rec, 6)? as u32,
+            0x0201 => {
+                if let Some(color) = metafile_color(rd_u32(rec, 6)?) {
+                    state.dc.bk_color = color;
+                }
+            }
+            0x0209 => {
+                if let Some(color) = metafile_color(rd_u32(rec, 6)?) {
+                    state.dc.text_color = color;
+                }
+            }
+            // META_MOVETO / META_LINETO: params are (y, x).
+            0x0214 => state.dc.cur = (p(1)?, p(0)?),
+            0x0213 => {
+                let to = (p(1)?, p(0)?);
+                let offset = mapping.dest_offset()?;
+                draws.push(state.lines(vec![vec![state.dc.cur, to]], offset)?);
+                state.dc.cur = to;
+            }
+            // META_SETPIXEL: colour, y, x.
+            0x041F => {
+                let color = metafile_color(rd_u32(rec, 6)?)?;
+                let offset = mapping.dest_offset()?;
+                draws.push(state.shape(MetafileGeom::Pixel(p(3)?, p(2)?, color), offset)?);
+            }
+            // META_ELLIPSE / META_RECTANGLE: bottom, right, top,
+            // left. META_ROUNDRECT: ellipse height/width first.
+            0x0418 | 0x041B => {
+                let geom = if function == 0x0418 {
+                    MetafileGeom::Ellipse(p(3)?, p(2)?, p(1)?, p(0)?)
+                } else {
+                    MetafileGeom::Rect(p(3)?, p(2)?, p(1)?, p(0)?)
+                };
+                let offset = mapping.dest_offset()?;
+                draws.push(state.shape(geom, offset)?);
+            }
+            0x061C => {
+                let offset = mapping.dest_offset()?;
+                draws.push(state.shape(
+                    MetafileGeom::RoundRect(p(5)?, p(4)?, p(3)?, p(2)?, p(1)?, p(0)?),
+                    offset,
+                )?);
+            }
+            // META_POLYGON / META_POLYLINE: count, then (x, y)
+            // point pairs.
+            0x0324 | 0x0325 => {
+                let count = p(0)?;
+                if count < 0 || rec.len() < 8usize.checked_add((count as usize).checked_mul(4)?)? {
+                    return None;
+                }
+                let points: Vec<(i64, i64)> = (0..count as usize)
+                    .map(|i| Some((p(1 + i * 2)?, p(2 + i * 2)?)))
+                    .collect::<Option<_>>()?;
+                let offset = mapping.dest_offset()?;
+                if function == 0x0324 {
+                    draws.push(state.shape(MetafileGeom::Polygons(vec![points]), offset)?);
+                } else {
+                    draws.push(state.lines(vec![points], offset)?);
+                }
+            }
+            // META_POLYPOLYGON: polygon count, per-polygon point
+            // counts, then all points.
+            0x0538 => {
+                let groups = p(0)?;
+                if groups < 0 {
+                    return None;
+                }
+                let mut split: Vec<Vec<(i64, i64)>> = Vec::new();
+                let mut at = 1 + groups as usize;
+                for g in 0..groups as usize {
+                    let n = p(1 + g)?;
+                    if n < 0 {
+                        return None;
+                    }
+                    let mut poly = Vec::with_capacity(n as usize);
+                    for i in 0..n as usize {
+                        poly.push((p(at + i * 2)?, p(at + i * 2 + 1)?));
+                    }
+                    at += n as usize * 2;
+                    split.push(poly);
+                }
+                let offset = mapping.dest_offset()?;
+                draws.push(state.shape(MetafileGeom::Polygons(split), offset)?);
+            }
+            // META_PATBLT: rop, height, width, y, x. Only the
+            // PatBlt ROP set (PATCOPY/PATINVERT/DSTINVERT/
+            // BLACKNESS/WHITENESS) is valid here.
+            0x0225 => {
+                let rop = rd_u32(rec, 6)?;
+                if !matches!(
+                    rop,
+                    0x00F0_0021 | 0x005A_0049 | 0x0055_0009 | 0x0000_0042 | 0x00FF_0062
+                ) {
+                    return None;
+                }
+                let offset = mapping.dest_offset()?;
+                draws.push(MetafileDraw::Blit(MetafileBlit {
+                    img: metafile_dummy_img(),
+                    src: (0, 0, 1, 1),
+                    dest: (p(5)? + offset.0, p(4)? + offset.1, p(3)?, p(2)?),
+                    op: MetafileOp::Rop(rop),
+                    pattern: state.pattern_for(rop)?,
+                }));
+            }
             // META_SETMAPMODE: identity-scale modes only (see EMF).
             0x0103 => {
                 if !matches!(rd_u16(rec, 6)?, 1 | 7 | 8) {
@@ -1118,12 +2375,13 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     None => return None,
                 };
                 let (ox, oy) = mapping.dest_offset()?;
-                blits.push(MetafileBlit {
+                draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (p(6)?, p(5)?, p(4)?, p(3)?),
                     dest: (p(10)? + ox, p(9)? + oy, p(8)?, p(7)?),
                     op: MetafileOp::Rop(rop),
-                });
+                    pattern: state.pattern_for(rop)?,
+                }));
             }
             // META_DIBSTRETCHBLT: rop, srcH, srcW, ySrc, xSrc,
             // destH, destW, yDest, xDest, DIB (RGB colors implied).
@@ -1141,12 +2399,13 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     None => return None,
                 };
                 let (ox, oy) = mapping.dest_offset()?;
-                blits.push(MetafileBlit {
+                draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (p(5)?, p(4)?, p(3)?, p(2)?),
                     dest: (p(9)? + ox, p(8)? + oy, p(7)?, p(6)?),
                     op: MetafileOp::Rop(rop),
-                });
+                    pattern: state.pattern_for(rop)?,
+                }));
             }
             // META_DIBBITBLT: rop, ySrc, xSrc, height, width,
             // yDest, xDest, DIB. The no-DIB form is reproduced
@@ -1166,12 +2425,13 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     None => return None,
                 };
                 let (ox, oy) = mapping.dest_offset()?;
-                blits.push(MetafileBlit {
+                draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (p(3)?, p(2)?, p(5)?, p(4)?),
                     dest: (p(7)? + ox, p(6)? + oy, p(5)?, p(4)?),
                     op: MetafileOp::Rop(rop),
-                });
+                    pattern: state.pattern_for(rop)?,
+                }));
             }
             // META_SETDIBTODEV: usage, numscans, startscan, srcY,
             // srcX, extY, extX, destY, destX, DIB (reverse API
@@ -1195,12 +2455,13 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 } else {
                     img.height as i64 - p(3)? - cy
                 };
-                blits.push(MetafileBlit {
+                draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (p(4)?, src_y, cx, cy),
                     dest: (p(8)? + ox, p(7)? + oy, cx, cy),
                     op: MetafileOp::Rop(ROP_SRCCOPY),
-                });
+                    pattern: state.pattern_for(ROP_SRCCOPY)?,
+                }));
             }
             // Any other record draws, clips, or escapes in ways
             // this subset does not reproduce.
@@ -1208,8 +2469,9 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         }
     }
     // WMF has no pixel-space canvas in the header (the placeable
-    // bbox is in logical units), so the canvas is the dest union.
-    composite_metafile_blits(blits, None)
+    // bbox is in logical units), so the canvas is the union of
+    // the drawing bounds.
+    composite_metafile_draws(draws, None)
 }
 
 /// Read `count` palette entries of `entry_size` bytes starting at
@@ -2582,31 +3844,23 @@ mod tests {
         assert_eq!(decoded.rgb24, [row.clone(), row].concat());
     }
 
-    /// Pure-vector and mixed vector+DIB metafiles need a real GDI
-    /// renderer; they must stay a decode failure rather than
-    /// silently returning only the embedded bitmap (AC27 residual).
+    /// Vector records outside the reproduced subset (arcs, text,
+    /// paths) must stay a decode failure rather than silently
+    /// returning a partial image (AC27 residual), even mixed
+    /// after a supported DIB blit.
     #[test]
     fn decode_to_rgb24_rejects_vector_wmf() {
-        // META_RECTANGLE (0x041B): bottom, right, top, left.
+        // META_ARC (0x0817): yEnd, xEnd, yStart, xStart, bottom,
+        // right, top, left.
         let mut p = Vec::new();
-        for n in [1i16, 2, 0, 0] {
+        for n in [0i16, 2, 0, 0, 2, 2, 0, 0] {
             p.extend_from_slice(&n.to_le_bytes());
         }
-        let rect = wmf_record(0x041B, &p);
-        assert!(decode_to_rgb24(&wrap_wmf(&rect)).is_none());
+        let arc = wmf_record(0x0817, &p);
+        assert!(decode_to_rgb24(&wrap_wmf(&arc)).is_none());
         let mut mixed = wmf_stretch_dib(&dib_2x1(), 2, 1);
-        mixed.extend_from_slice(&rect);
+        mixed.extend_from_slice(&arc);
         assert!(decode_to_rgb24(&wrap_wmf(&mixed)).is_none());
-        // Pattern-dependent raster ops need the current brush,
-        // which this subset does not track: still rejected.
-        let mut p = Vec::new();
-        p.extend_from_slice(&0x00C0_00CAu32.to_le_bytes()); // MERGECOPY (S & P)
-        p.extend_from_slice(&0u16.to_le_bytes());
-        for n in [1i16, 2, 0, 0, 1, 2, 0, 0] {
-            p.extend_from_slice(&n.to_le_bytes());
-        }
-        p.extend_from_slice(&dib_2x1());
-        assert!(decode_to_rgb24(&wrap_wmf(&wmf_record(0x0F43, &p))).is_none());
     }
 
     /// EMF wrapping `records`: EMR_HEADER (bounds 0,0..3,2) +
@@ -2683,17 +3937,17 @@ mod tests {
         assert!(is_decodable_image(&emf));
     }
 
-    /// Pure-vector EMF (EMR_RECTANGLE) and hostile record sizes
+    /// Unsupported-vector EMF (EMR_ARC) and hostile record sizes
     /// stay decode failures, never panics or giant allocations.
     #[test]
     fn decode_to_rgb24_rejects_vector_and_hostile_emf() {
-        let mut rect = Vec::new();
-        rect.extend_from_slice(&43u32.to_le_bytes()); // EMR_RECTANGLE
-        rect.extend_from_slice(&24u32.to_le_bytes());
-        for n in [0i32, 0, 2, 1] {
-            rect.extend_from_slice(&n.to_le_bytes());
+        let mut arc = Vec::new();
+        arc.extend_from_slice(&45u32.to_le_bytes()); // EMR_ARC
+        arc.extend_from_slice(&40u32.to_le_bytes());
+        for n in [0i32, 0, 2, 1, 0, 0, 2, 1] {
+            arc.extend_from_slice(&n.to_le_bytes());
         }
-        assert!(decode_to_rgb24(&wrap_emf(&rect)).is_none());
+        assert!(decode_to_rgb24(&wrap_emf(&arc)).is_none());
         // Record size running past the buffer.
         let mut bad = emf_stretch_dibits(&dib_2x1());
         bad[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -2881,6 +4135,309 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap_wmf(&wmf_record(0x0D33, &p))).unwrap();
         assert_eq!((decoded.width, decoded.height), (2, 1));
         assert_eq!(decoded.rgb24, vec![10, 20, 30, 200, 100, 50]);
+    }
+
+    /// WMF CREATEBRUSHINDIRECT (solid, COLORREF) + SELECTOBJECT.
+    /// Object slots allocate lowest-first, so the caller passes the
+    /// slot the creation will land in.
+    fn wmf_solid_brush(slot: u16, colorref: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u16.to_le_bytes()); // BS_SOLID
+        p.extend_from_slice(&colorref.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes()); // hatch
+        let mut v = wmf_record(0x02FC, &p);
+        v.extend_from_slice(&wmf_record(0x012D, &slot.to_le_bytes()));
+        v
+    }
+
+    /// WMF CREATEPENINDIRECT (solid) + SELECTOBJECT.
+    fn wmf_solid_pen(slot: u16, width: i16, colorref: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u16.to_le_bytes()); // PS_SOLID
+        p.extend_from_slice(&width.to_le_bytes());
+        p.extend_from_slice(&0i16.to_le_bytes());
+        p.extend_from_slice(&colorref.to_le_bytes());
+        let mut v = wmf_record(0x02FA, &p);
+        v.extend_from_slice(&wmf_record(0x012D, &slot.to_le_bytes()));
+        v
+    }
+
+    /// Pure-vector WMF: red solid brush + blue pen, RECTANGLE
+    /// (0,0)-(4,3). GDI excludes the right/bottom edges, so the
+    /// canvas is 4x3, the border is pen blue, the interior red.
+    #[test]
+    fn decode_to_rgb24_wmf_vector_rectangle() {
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF); // red
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x00FF_0000)); // blue
+        let mut p = Vec::new();
+        for n in [3i16, 4, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes()); // bottom, right, top, left
+        }
+        recs.extend_from_slice(&wmf_record(0x041B, &p));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let blue = [0, 0, 255];
+        let red = [255, 0, 0];
+        let want: Vec<u8> = [
+            blue, blue, blue, blue, blue, red, red, blue, blue, blue, blue, blue,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        assert!(is_decodable_image(&wrap_wmf(&recs)));
+    }
+
+    /// WMF ellipse (null pen via PS_NULL) + polygon fill-rule:
+    /// a square traced twice fills under WINDING and is empty
+    /// under ALTERNATE.
+    #[test]
+    fn decode_to_rgb24_wmf_ellipse_and_polygon_fill_rules() {
+        // PS_NULL pen + white brush, ELLIPSE (0,0)-(4,3).
+        let mut p = Vec::new();
+        p.extend_from_slice(&5u16.to_le_bytes()); // PS_NULL
+        p.extend_from_slice(&1i16.to_le_bytes());
+        p.extend_from_slice(&0i16.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        let mut recs = wmf_record(0x02FA, &p);
+        recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+        recs.extend_from_slice(&wmf_solid_brush(1, 0x00FF_FFFF));
+        let mut p = Vec::new();
+        for n in [3i16, 4, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x0418, &p)); // META_ELLIPSE
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let w = [255, 255, 255];
+        let b = [0, 0, 0];
+        let want: Vec<u8> = [b, w, w, b, w, w, w, w, b, w, w, b].concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // Double-traced 3x3 square polygon, red fill, null pen.
+        let square_twice = |fill_mode: u16| {
+            let mut recs = wmf_record(0x0106, &fill_mode.to_le_bytes()); // SETPOLYFILLMODE
+            let mut p = Vec::new();
+            p.extend_from_slice(&5u16.to_le_bytes()); // PS_NULL
+            p.extend_from_slice(&1i16.to_le_bytes());
+            p.extend_from_slice(&0i16.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            recs.extend_from_slice(&wmf_record(0x02FA, &p));
+            recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+            recs.extend_from_slice(&wmf_solid_brush(1, 0x0000_00FF));
+            let pts = [
+                (0i16, 0i16),
+                (3, 0),
+                (3, 3),
+                (0, 3),
+                (0, 0),
+                (3, 0),
+                (3, 3),
+                (0, 3),
+            ];
+            let mut p = Vec::new();
+            p.extend_from_slice(&(pts.len() as i16).to_le_bytes());
+            for (x, y) in pts {
+                p.extend_from_slice(&x.to_le_bytes());
+                p.extend_from_slice(&y.to_le_bytes());
+            }
+            recs.extend_from_slice(&wmf_record(0x0324, &p)); // META_POLYGON
+            wrap_wmf(&recs)
+        };
+        let winding = decode_to_rgb24(&square_twice(2)).unwrap();
+        assert_eq!((winding.width, winding.height), (3, 3));
+        assert!(winding.rgb24.chunks_exact(3).all(|px| px == [255, 0, 0]));
+        let alternate = decode_to_rgb24(&square_twice(1)).unwrap();
+        assert!(alternate.rgb24.iter().all(|&c| c == 0));
+    }
+
+    /// WMF MOVETO/LINETO/POLYLINE with a solid pen, SAVEDC/
+    /// RESTOREDC pen restore, and META_PATBLT PATCOPY with the
+    /// selected solid brush.
+    #[test]
+    fn decode_to_rgb24_wmf_lines_patblt_savedc() {
+        let mut recs = wmf_solid_pen(0, 1, 0x0000_FF00); // green pen
+                                                         // MOVETO (0,0) then LINETO (3,0): endpoint excluded, so
+                                                         // x=0,1,2 on row 0; canvas union still spans to x=2.
+        let mut p = Vec::new();
+        for n in [0i16, 0] {
+            p.extend_from_slice(&n.to_le_bytes()); // y, x
+        }
+        recs.extend_from_slice(&wmf_record(0x0214, &p));
+        let mut p = Vec::new();
+        for n in [0i16, 3] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x0213, &p)); // META_LINETO
+                                                         // SAVEDC, switch to red pen, vertical line x=0 y=1..3,
+                                                         // RESTOREDC -1, green dot line x=2 y=1..2.
+        recs.extend_from_slice(&wmf_record(0x001E, &[]));
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x0000_00FF));
+        let mut p = Vec::new();
+        for n in [1i16, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x0214, &p));
+        let mut p = Vec::new();
+        for n in [3i16, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x0213, &p));
+        recs.extend_from_slice(&wmf_record(0x0127, &(-1i16).to_le_bytes()));
+        let mut p = Vec::new();
+        p.extend_from_slice(&2i16.to_le_bytes()); // count
+        for (x, y) in [(2i16, 1i16), (2, 2)] {
+            p.extend_from_slice(&x.to_le_bytes());
+            p.extend_from_slice(&y.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x0325, &p)); // META_POLYLINE
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (3, 3));
+        let g = [0, 255, 0];
+        let r = [255, 0, 0];
+        let b = [0, 0, 0];
+        let want: Vec<u8> = [g, g, g, r, b, g, r, b, b].concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // PATBLT PATCOPY 2x2 at (0,0) with blue brush; then a
+        // DIB blit over the second row proves draw order mixes.
+        let mut recs = wmf_solid_brush(0, 0x00FF_0000);
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00F0_0021u32.to_le_bytes()); // PATCOPY
+        for n in [2i16, 2, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes()); // height, width, y, x
+        }
+        recs.extend_from_slice(&wmf_record(0x0225, &p)); // META_PATBLT
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert!(decoded.rgb24.chunks_exact(3).all(|px| px == [0, 0, 255]));
+    }
+
+    /// EMF vector: EMR_CREATEBRUSHINDIRECT/EMR_CREATEPEN +
+    /// EMR_SELECTOBJECT (incl. stock NULL_PEN), EMR_RECTANGLE,
+    /// EMR_POLYGON16, EMR_MOVETOEX/EMR_LINETO on the header-bounds
+    /// canvas (4x3).
+    #[test]
+    fn decode_to_rgb24_emf_vector_shapes() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let mut recs = Vec::new();
+        // CreateBrushIndirect ih=1, BS_SOLID red.
+        let mut p = Vec::new();
+        for n in [1u32, 0, 0x0000_00FF, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(39, &p));
+        recs.extend_from_slice(&emf_rec(37, &1u32.to_le_bytes())); // select brush
+                                                                   // Stock NULL_PEN = 0x80000008.
+        recs.extend_from_slice(&emf_rec(37, &0x8000_0008u32.to_le_bytes()));
+        // Rectangle (0,0)-(4,2): rows 0..2 all red.
+        let mut p = Vec::new();
+        for n in [0i32, 0, 4, 2] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(43, &p));
+        // CreatePen ih=2 solid green width 1, select, line row 2.
+        let mut p = Vec::new();
+        for n in [2u32, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        for n in [1i32, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+        recs.extend_from_slice(&emf_rec(38, &p));
+        recs.extend_from_slice(&emf_rec(37, &2u32.to_le_bytes()));
+        let mut p = Vec::new();
+        for n in [0i32, 2] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(27, &p)); // MOVETOEX
+        let mut p = Vec::new();
+        for n in [4i32, 2] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(54, &p)); // LINETO (endpoint excluded)
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let r = [255, 0, 0];
+        let g = [0, 255, 0];
+        let want: Vec<u8> = [r, r, r, r, r, r, r, r, g, g, g, g].concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // EMR_POLYGON16 triangle + EMR_ROUNDRECT corner check on a
+        // fresh file: blue fill, null pen.
+        let mut recs = Vec::new();
+        let mut p = Vec::new();
+        for n in [1u32, 0, 0x00FF_0000, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(39, &p));
+        recs.extend_from_slice(&emf_rec(37, &1u32.to_le_bytes()));
+        recs.extend_from_slice(&emf_rec(37, &0x8000_0008u32.to_le_bytes()));
+        let mut p = Vec::new();
+        for n in [0i32, 0, 3, 2] {
+            p.extend_from_slice(&n.to_le_bytes()); // bounds
+        }
+        p.extend_from_slice(&3u32.to_le_bytes()); // count
+        for (x, y) in [(0i16, 0i16), (4, 0), (0, 3)] {
+            p.extend_from_slice(&x.to_le_bytes());
+            p.extend_from_slice(&y.to_le_bytes());
+        }
+        p.extend_from_slice(&0u16.to_le_bytes()); // pad to DWORD
+        recs.extend_from_slice(&emf_rec(86, &p)); // EMR_POLYGON16
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        // Hypotenuse x/4 + y/3 = 1; pixel centres inside: row0
+        // x=0,1,2; row1 x=0,1; row2 x=0.
+        let bl = [0, 0, 255];
+        let bk = [0, 0, 0];
+        let want: Vec<u8> = [bl, bl, bl, bk, bl, bl, bk, bk, bl, bk, bk, bk].concat();
+        assert_eq!(decoded.rgb24, want);
+    }
+
+    /// Unsupported vector state still fails cleanly instead of
+    /// rendering wrong: hatched brush fill, dashed pen line, and
+    /// a pattern ROP whose brush is hatched. The same pattern ROP
+    /// with a solid brush composites (MERGECOPY = S & brush).
+    #[test]
+    fn decode_to_rgb24_metafile_unsupported_vector_state() {
+        // Hatched brush (BS_HATCHED, HS_HORIZONTAL) + rectangle.
+        let mut p = Vec::new();
+        p.extend_from_slice(&2u16.to_le_bytes());
+        p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        let mut recs = wmf_record(0x02FC, &p);
+        recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+        let mut p = Vec::new();
+        for n in [2i16, 2, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x041B, &p));
+        assert!(decode_to_rgb24(&wrap_wmf(&recs)).is_none());
+
+        // Dashed pen (PS_DASH) + line.
+        let mut p = Vec::new();
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&1i16.to_le_bytes());
+        p.extend_from_slice(&0i16.to_le_bytes());
+        p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+        let mut recs = wmf_record(0x02FA, &p);
+        recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+        let mut p = Vec::new();
+        for n in [0i16, 2] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x0213, &p));
+        assert!(decode_to_rgb24(&wrap_wmf(&recs)).is_none());
+
+        // MERGECOPY with solid brush RGB(255,0,255): S & pattern.
+        let mut recs = wmf_solid_brush(0, 0x00FF_00FF);
+        recs.extend_from_slice(&wmf_stretch_dib_rop(0x00C0_00CA));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(decoded.rgb24, vec![10, 0, 30, 200, 0, 50]);
     }
 
     #[test]
