@@ -21,8 +21,10 @@
 //! balancing group, a lookaround condition whose assertion captures
 //! or backreferences (the `fancy-regex` conditional rewrite would
 //! duplicate that assertion and renumber its captures),
-//! character-class subtraction, or an explicitly numbered group
-//! definition (neither regex engine evaluates the last two); every
+//! character-class subtraction, an explicitly numbered group
+//! definition (neither regex engine evaluates those two), or a
+//! multi-digit digit escape (`fancy-regex` reads every digit as a
+//! backreference number, not .NET's octal-ambiguity rules); every
 //! other pattern keeps the existing `regex`/`fancy-regex` routing
 //! bit-for-bit. The evaluator covers the
 //! constructs that plausibly surround a balancing group — literals,

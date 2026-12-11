@@ -58,6 +58,13 @@
 //!    subtraction (`[a-z-[b]]`, nested included) and explicitly
 //!    numbered group definitions (`(?<2>…)`) route there whole too:
 //!    neither regex engine evaluates them, and the evaluator does.
+//!    Multi-digit digit escapes (`\16`, `\80`, `\040`) route there
+//!    whole too: `fancy-regex` reads every digit as a backreference
+//!    number, while .NET reads `\10` and greater as a backreference
+//!    only when that group is defined, otherwise as an octal
+//!    character escape (up to three octal digits), and a multi-digit
+//!    escape starting with `8`/`9` that names no group as a literal
+//!    digit — exactly what the evaluator implements.
 //! 4. **Detect** the constructs no engine here can evaluate —
 //!    unparseable conditional forms and the evaluator's own bounded
 //!    subset limits — and report them as
@@ -98,8 +105,9 @@ pub enum TranslatedPattern {
     Fancy(String),
     /// The original pattern, untranslated: it contains a balancing
     /// group, a lookaround condition whose assertion captures,
-    /// character-class subtraction, or an explicitly numbered group
-    /// definition, so the whole pattern is evaluated by
+    /// character-class subtraction, an explicitly numbered group
+    /// definition, or a multi-digit digit escape, so the whole
+    /// pattern is evaluated by
     /// [`crate::balancing_regex`] instead of either regex engine.
     Balancing(String),
     /// The pattern uses .NET-only syntax neither engine can evaluate.
@@ -150,8 +158,10 @@ pub enum UserRegex {
 ///   [`TranslatedPattern::UnsupportedDotNet`].
 /// * Balancing groups (either spelling), lookaround conditions
 ///   whose assertion captures or backreferences, character-class
-///   subtraction (`[a-z-[b]]`) and explicitly numbered group
-///   definitions (`(?<2>…)`, `(?'2'…)`) route the whole pattern,
+///   subtraction (`[a-z-[b]]`), explicitly numbered group
+///   definitions (`(?<2>…)`, `(?'2'…)`), and multi-digit digit
+///   escapes (`\16`, `\80`, `\040` — .NET's octal-ambiguity rules,
+///   which `fancy-regex` does not implement) route the whole pattern,
 ///   untranslated, to [`TranslatedPattern::Balancing`] — the
 ///   caller must not compile it with either regex engine. `\G` translates to
 ///   `\A`: exact for every call site here (all single-shot `is_match`
@@ -172,6 +182,7 @@ pub fn translate_dotnet_pattern(pattern: &str) -> TranslatedPattern {
     if contains_balancing_group(pattern)
         || contains_capturing_lookaround_conditional(pattern)
         || contains_class_subtraction_or_numbered_group(pattern)
+        || contains_multi_digit_digit_escape(pattern)
     {
         return TranslatedPattern::Balancing(pattern.to_string());
     }
@@ -1061,6 +1072,51 @@ fn contains_class_subtraction_or_numbered_group(pattern: &str) -> bool {
     false
 }
 
+/// True when the pattern contains a multi-digit digit escape
+/// (`\16`, `\80`, `\040`) outside a character class, ignoring
+/// escapes and `(?#…)` comments. `fancy-regex` parses every digit
+/// of such an escape as a backreference number, so `\16` with no
+/// group 16 was an invalid-pattern error there; .NET instead reads
+/// `\10` and greater as a backreference only when that group is
+/// defined (unnamed groups first, then named — so a defined
+/// multi-digit reference can also name a group `fancy-regex` numbers
+/// differently), otherwise as an octal character escape of up to
+/// three octal digits, and a multi-digit escape starting with
+/// `8`/`9` that names no group as a literal digit (Microsoft Learn,
+/// "Backreference Constructs"). The balancing evaluator implements
+/// exactly that, so these patterns route there whole. Single-digit
+/// escapes (`\1`–`\9`, always backreferences; `\0`, the null
+/// character) keep their existing routing, as do digit escapes
+/// inside a character class, `\k<16>` named references and
+/// conditional group references (`(?(16)…)`), none of which is a
+/// digit escape.
+fn contains_multi_digit_digit_escape(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                if i + 2 < chars.len()
+                    && chars[i + 1].is_ascii_digit()
+                    && chars[i + 2].is_ascii_digit()
+                {
+                    return true;
+                }
+                i += 2;
+            }
+            '[' => i = skip_class(&chars, i),
+            '(' if i + 3 < chars.len() && chars[i + 1] == '?' && chars[i + 2] == '#' => {
+                match chars[i + 3..].iter().position(|&c| c == ')') {
+                    Some(rel) => i += 3 + rel + 1,
+                    None => return false,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 enum ClassScan {
     /// The class contains .NET subtraction (`-[` after a non-empty
     /// base group).
@@ -1508,6 +1564,85 @@ mod tests {
         assert!(eval_matches("^(?<2>a)?(?(2)b|c)$", "c"));
         assert!(!eval_matches("^(?<2>a)?(?(2)b|c)$", "a"));
         assert!(!eval_matches("^(?<2>a)?(?(2)b|c)$", "b"));
+    }
+
+    #[test]
+    fn multi_digit_digit_escapes_route_to_the_balancing_evaluator() {
+        // .NET's octal-ambiguity rules (Microsoft Learn,
+        // "Backreference Constructs") are not fancy-regex semantics:
+        // it reads every digit as a backreference number, so these
+        // route whole to the balancing evaluator, which implements
+        // the .NET resolution.
+        for pat in [r"^a\16$", r"^\80$", r"^\91$", r"^\040$", r"^(a)\10$"] {
+            assert!(
+                matches!(
+                    translate_dotnet_pattern(pat),
+                    TranslatedPattern::Balancing(_)
+                ),
+                "{pat:?} should route to the balancing evaluator"
+            );
+            assert_eq!(unsupported_dotnet_syntax(pat), None);
+        }
+        // Lookalikes keep their existing routing bit-for-bit: a
+        // digit escape inside a class, an escaped backslash before
+        // the digits, comment text, single-digit backreferences,
+        // named references and conditional group references.
+        assert_eq!(ready(r"^[\16]$"), r"^[\16]$");
+        assert_eq!(ready(r"^\\16$"), r"^\\16$");
+        assert_eq!(ready(r"(?#\16)x"), "x");
+        assert_eq!(fancy(r"^(\w)\1$"), r"^(\w)\1$");
+        assert_eq!(fancy(r"^(?<w>a)\k<w>$"), r"^(?P<w>a)\k<w>$");
+        assert_eq!(fancy("(a)?(?(1)b|c)"), "(a)?(?(1)b|c)");
+    }
+
+    #[test]
+    fn compile_user_regex_multi_digit_digit_escapes_match_like_dotnet() {
+        fn eval_matches(pattern: &str, text: &str) -> bool {
+            match compile_user_regex(pattern, true) {
+                UserRegex::Balancing(re) => re.is_match(text),
+                other => panic!("{pattern:?} unexpectedly compiled as {}", describe(&other)),
+            }
+        }
+        // No group 16: \16 is the octal character U+000E, not a
+        // backreference and not \1 plus a literal 6.
+        assert!(eval_matches(r"^a\16$", "a\u{e}"));
+        assert!(!eval_matches(r"^a\16$", "a6"));
+        // Only up to three octal digits are consumed; a following
+        // digit is a literal.
+        assert!(eval_matches(r"^\1011$", "A1"));
+        assert!(eval_matches(r"^\169$", "\u{e}9"));
+        // \040 is an octal space.
+        assert!(eval_matches(r"^a\040b$", "a b"));
+        // A multi-digit escape starting with 8/9 that names no
+        // group is a literal digit; the rest are literals too.
+        assert!(eval_matches(r"^\80$", "80"));
+        assert!(eval_matches(r"^\91$", "91"));
+        // A defined group 10 makes \10 a backreference.
+        assert!(eval_matches(
+            r"^(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\10$",
+            "abcdefghijj"
+        ));
+        assert!(!eval_matches(
+            r"^(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\10$",
+            "abcdefghija"
+        ));
+        // .NET numbers unnamed groups first, then named ones: here
+        // the named group is group 10 even though it opens first,
+        // so \10 repeats "a", not the tenth group fancy-regex
+        // would count.
+        assert!(eval_matches(
+            r"^(?<n>a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\10$",
+            "abcdefghija"
+        ));
+        assert!(!eval_matches(
+            r"^(?<n>a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\10$",
+            "abcdefghijj"
+        ));
+        // Mixed with lookahead / a non-capturing conditional, the
+        // rest of the pattern still evaluates.
+        assert!(eval_matches(r"^\80(?=x)", "80x"));
+        assert!(eval_matches(r"^(?(?=8)\80|9)$", "80"));
+        assert!(eval_matches(r"^(?(?=8)\80|9)$", "9"));
     }
 
     #[test]
