@@ -56,8 +56,8 @@
 //!    the evaluator runs the assertion once and lets its captures
 //!    persist into the yes-branch, as .NET does. Character-class
 //!    subtraction (`[a-z-[b]]`, nested included) and explicitly
-//!    numbered group definitions (`(?<2>…)`) also evaluate inside
-//!    patterns routed to that evaluator.
+//!    numbered group definitions (`(?<2>…)`) route there whole too:
+//!    neither regex engine evaluates them, and the evaluator does.
 //! 4. **Detect** the constructs no engine here can evaluate —
 //!    unparseable conditional forms and the evaluator's own bounded
 //!    subset limits — and report them as
@@ -97,9 +97,10 @@ pub enum TranslatedPattern {
     /// backtracking engine evaluates.
     Fancy(String),
     /// The original pattern, untranslated: it contains a balancing
-    /// group or a lookaround condition whose assertion captures, so
-    /// the whole pattern is evaluated by [`crate::balancing_regex`]
-    /// instead of either regex engine.
+    /// group, a lookaround condition whose assertion captures,
+    /// character-class subtraction, or an explicitly numbered group
+    /// definition, so the whole pattern is evaluated by
+    /// [`crate::balancing_regex`] instead of either regex engine.
     Balancing(String),
     /// The pattern uses .NET-only syntax neither engine can evaluate.
     /// The `&'static str` names the construct for the log line.
@@ -147,9 +148,11 @@ pub enum UserRegex {
 ///   whole pattern to the balancing evaluator instead (below); a
 ///   conditional whose form neither engine parses returns
 ///   [`TranslatedPattern::UnsupportedDotNet`].
-/// * Balancing groups (either spelling) and lookaround conditions
-///   whose assertion captures or backreferences route the whole
-///   pattern, untranslated, to [`TranslatedPattern::Balancing`] — the
+/// * Balancing groups (either spelling), lookaround conditions
+///   whose assertion captures or backreferences, character-class
+///   subtraction (`[a-z-[b]]`) and explicitly numbered group
+///   definitions (`(?<2>…)`, `(?'2'…)`) route the whole pattern,
+///   untranslated, to [`TranslatedPattern::Balancing`] — the
 ///   caller must not compile it with either regex engine. `\G` translates to
 ///   `\A`: exact for every call site here (all single-shot `is_match`
 ///   from position 0 — see the module docs); inside a character class
@@ -158,14 +161,18 @@ pub enum UserRegex {
 ///   inline flags and character classes. Escaped parentheses and anything
 ///   inside `[...]` is never mistaken for group syntax.
 ///
-/// A numeric group name (`(?<1>…)`) in a pattern that routes to the
-/// balancing evaluator is an explicitly numbered group there and
-/// evaluates; in any other pattern it is left untouched, the `regex`
-/// crate rejects it, and the pattern takes the invalid-pattern path
-/// like any other uncompilable pattern (a remaining DOC-4 gap, as is
-/// character-class subtraction outside evaluator-routed patterns).
+/// A numeric group name (`(?<1>…)`) is an explicitly numbered group
+/// definition: it routes the pattern to the balancing evaluator and
+/// evaluates there (a number past the evaluator's sanity bound
+/// reports unsupported — logged deterministic false — and `(?<0>…)`
+/// is invalid, as in .NET). Character-class subtraction routes the
+/// same way. Patterns with none of the routed constructs keep their
+/// existing `regex` / `fancy-regex` routing bit-for-bit.
 pub fn translate_dotnet_pattern(pattern: &str) -> TranslatedPattern {
-    if contains_balancing_group(pattern) || contains_capturing_lookaround_conditional(pattern) {
+    if contains_balancing_group(pattern)
+        || contains_capturing_lookaround_conditional(pattern)
+        || contains_class_subtraction_or_numbered_group(pattern)
+    {
         return TranslatedPattern::Balancing(pattern.to_string());
     }
     let chars: Vec<char> = pattern.chars().collect();
@@ -710,9 +717,10 @@ fn lookaround_condition_has_captures(inner: &[char]) -> bool {
 fn translate_fragment(text: &str) -> Result<String, &'static str> {
     match translate_dotnet_pattern(text) {
         TranslatedPattern::Ready(t) | TranslatedPattern::Fancy(t) => Ok(t),
-        // Unreachable in practice: a balancing group anywhere routes
-        // the whole pattern to the balancing evaluator before any
-        // conditional translation happens.
+        // Unreachable in practice: a balancing group, class
+        // subtraction or numbered group anywhere routes the whole
+        // pattern to the balancing evaluator before any conditional
+        // translation happens.
         TranslatedPattern::Balancing(_) => Err("balancing group"),
         TranslatedPattern::UnsupportedDotNet(what) => Err(what),
     }
@@ -859,9 +867,10 @@ fn translate_conditional(chars: &[char], start: usize) -> Conditional {
 /// evaluator's subset limits, …); `None` otherwise (the pattern may
 /// still be invalid in both engines — that is [`UserRegex::Invalid`]'s
 /// job, not this one's). Lookaround, backrefs, atomic groups,
-/// evaluatable conditionals (capturing-lookaround ones included) and
-/// balancing groups are NOT reported here: `fancy-regex` / the
-/// balancing evaluator evaluate them.
+/// evaluatable conditionals (capturing-lookaround ones included),
+/// balancing groups, class subtraction and numbered groups are NOT
+/// reported here: `fancy-regex` / the balancing evaluator evaluate
+/// them.
 pub fn unsupported_dotnet_syntax(pattern: &str) -> Option<&'static str> {
     match translate_dotnet_pattern(pattern) {
         TranslatedPattern::UnsupportedDotNet(what) => Some(what),
@@ -984,6 +993,164 @@ fn contains_capturing_lookaround_conditional(pattern: &str) -> bool {
     false
 }
 
+/// True when the pattern contains character-class subtraction
+/// (`[a-z-[b]]`) or an explicitly numbered group definition
+/// (`(?<2>…)`, `(?'2'…)`), ignoring escapes and `(?#…)` comments.
+/// Neither the `regex` crate nor `fancy-regex` evaluates those, so
+/// such patterns route whole to the balancing evaluator, which does
+/// (DOC-4 final routing gap: previously they reached the `regex`
+/// crate, rejected, and took the invalid-pattern path though valid
+/// .NET). A numbered spec past the evaluator's sanity bound still
+/// routes: the evaluator reports it unsupported (logged false), as
+/// before for evaluator-routed patterns. Named groups, lookbehind
+/// (`(?<=` / `(?<!`), conditional group references (`(?('2')…)`,
+/// `(?(<2>)…)`, `(?(2)…)`) and backreferences (`\k<2>`) are not
+/// definitions and do not route; subtraction-looking text inside a
+/// class that is not subtraction (a literal `-`, `[a-]`, `[-a]`,
+/// `[a\-[]`, a class that already closed) does not route either —
+/// see [`scan_class_for_subtraction`].
+fn contains_class_subtraction_or_numbered_group(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '[' => match scan_class_for_subtraction(&chars, i) {
+                ClassScan::Subtraction => return true,
+                ClassScan::End(end) => i = end,
+            },
+            '(' if i + 2 < chars.len() && chars[i + 1] == '?' => {
+                match chars[i + 2] {
+                    '#' => match chars[i + 3..].iter().position(|&c| c == ')') {
+                        Some(rel) => i += 3 + rel + 1,
+                        None => return false,
+                    },
+                    '<' | '\'' => {
+                        let end = if chars[i + 2] == '<' { '>' } else { '\'' };
+                        // Lookbehind `(?<=` / `(?<!` is not a group
+                        // definition; keep scanning inside it, a
+                        // numbered group may still hide there.
+                        if end == '>'
+                            && i + 3 < chars.len()
+                            && (chars[i + 3] == '=' || chars[i + 3] == '!')
+                        {
+                            i += 3;
+                            continue;
+                        }
+                        let mut j = i + 3;
+                        while j < chars.len() && chars[j] != end {
+                            j += 1;
+                        }
+                        // A spec that is all digits (and terminated)
+                        // is an explicitly numbered definition. A
+                        // hyphenated spec is a balancing group, which
+                        // routes via `contains_balancing_group`.
+                        if j < chars.len()
+                            && j > i + 3
+                            && chars[i + 3..j].iter().all(|c| c.is_ascii_digit())
+                        {
+                            return true;
+                        }
+                        i += 3;
+                    }
+                    _ => i += 2,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+enum ClassScan {
+    /// The class contains .NET subtraction (`-[` after a non-empty
+    /// base group).
+    Subtraction,
+    /// No subtraction; index just past the class close (or
+    /// `chars.len()` when it never closes).
+    End(usize),
+}
+
+/// Scan the character class at `open` (`chars[open] == '['`) for
+/// .NET class subtraction, mirroring the evaluator's
+/// `parse_class_node`: `-[` is subtraction only after a non-empty
+/// base group, a leading `-` is a literal, `-` before `]` is a
+/// literal, ranges consume their `-`, escapes are single elements,
+/// and a `]` right after `[` / `[^` is a literal. Anything the
+/// evaluator would then reject (subtraction not the last element, a
+/// missing outer close) still reports subtraction: routing it there
+/// yields the same invalid-pattern outcome the `regex` crate's
+/// rejection produced, never a guessed match.
+fn scan_class_for_subtraction(chars: &[char], open: usize) -> ClassScan {
+    let mut i = open + 1;
+    if i < chars.len() && chars[i] == '^' {
+        i += 1;
+    }
+    let mut items = false;
+    let mut first = true;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == ']' && !first {
+            return ClassScan::End(i + 1);
+        }
+        first = false;
+        // `-[` after a non-empty base group is subtraction, not a
+        // literal '-' and a nested class.
+        if c == '-' && items && i + 1 < chars.len() && chars[i + 1] == '[' {
+            return ClassScan::Subtraction;
+        }
+        // One class element: a predicate escape, or a single char
+        // (escaped or not) that may start a range.
+        if c == '\\' {
+            if i + 1 >= chars.len() {
+                return ClassScan::End(chars.len());
+            }
+            let e = chars[i + 1];
+            if matches!(e, 'd' | 'D' | 'w' | 'W' | 's' | 'S') {
+                items = true;
+                i += 2;
+                continue;
+            }
+            if e == 'p' || e == 'P' {
+                // `\p{Name}` / `\pL` predicate: skip the whole
+                // escape so a `-[` after it is seen as subtraction
+                // (`[\w-[\d]]`, `[\p{Lu}-[A]]`).
+                items = true;
+                i += 2;
+                if i < chars.len() && chars[i] == '{' {
+                    while i < chars.len() && chars[i] != '}' {
+                        i += 1;
+                    }
+                    i += 1; // past '}' (or past the end: loop exits)
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+        items = true;
+        // Range? `-` followed by something other than the closing
+        // `]`. `-[` here is subtraction (`[ab-[c]]`: the char just
+        // read ends the base group).
+        if i < chars.len() && chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] != ']' {
+            if chars[i + 1] == '[' {
+                return ClassScan::Subtraction;
+            }
+            i += 1; // '-'
+                    // The range's high end: one char, escaped or not.
+            i += if i < chars.len() && chars[i] == '\\' {
+                2
+            } else {
+                1
+            };
+        }
+    }
+    ClassScan::End(chars.len())
+}
+
 /// Evaluate a `fancy-regex` pattern: `Ok` is the real .NET answer. `Err`
 /// is the backtracking engine giving up (default 1,000,000-step limit —
 /// .NET has none, so this is a bounded divergence): log it and report
@@ -1078,10 +1245,11 @@ mod tests {
         assert_eq!(ready("(?<a>x)(?<b>y)"), "(?P<a>x)(?P<b>y)");
         // Already-Rust spelling passes through unchanged.
         assert_eq!(ready("(?P<word>foo)"), "(?P<word>foo)");
-        // Underscore/digit names are valid; numeric-only names are left
-        // for Regex::new to reject (numbered groups in .NET).
+        // Underscore/digit names are valid. A numeric-only spec is
+        // an explicitly numbered group definition and routes to the
+        // balancing evaluator (see
+        // `subtraction_and_numbered_groups_route_to_the_balancing_evaluator`).
         assert_eq!(ready("(?<_w1>x)"), "(?P<_w1>x)");
-        assert_eq!(ready("(?<1>x)"), "(?<1>x)");
         assert_eq!(ready("(?<>x)"), "(?<>x)");
     }
 
@@ -1232,6 +1400,121 @@ mod tests {
             r"^(?(?=(?<w>a))a[a-z-[b]]\k<w>|(?<2>c)\2)$",
             "cc"
         ));
+    }
+
+    #[test]
+    fn subtraction_and_numbered_groups_route_to_the_balancing_evaluator() {
+        // Class subtraction in its forms, alone and mixed with
+        // constructs that otherwise route elsewhere (lookahead,
+        // a non-capturing lookaround conditional).
+        for pat in [
+            "[a-z-[b]]",
+            "[^0-9-[a]]",
+            "[a-z-[^b]]",
+            "[a-z-[d-w-[m-o]]]",
+            "[ab-[b]]",
+            r"[\w-[\d]]",
+            r"[\p{Lu}-[A]]",
+            "[]-[a]]",
+            "[a-[b]]x(?=y)",
+            "(?(?=x)[a-[b]]|c)",
+            // Explicitly numbered definitions, both spellings,
+            // including inside a lookbehind.
+            r"(?<2>a)\2",
+            "(?'2'a)",
+            r"(?<=(?<2>a))\2",
+            "(?<10001>a)",
+            "(?<0>a)",
+        ] {
+            assert!(
+                matches!(
+                    translate_dotnet_pattern(pat),
+                    TranslatedPattern::Balancing(_)
+                ),
+                "{pat:?} should route to the balancing evaluator"
+            );
+        }
+        assert_eq!(unsupported_dotnet_syntax("[a-z-[b]]"), None);
+        assert_eq!(unsupported_dotnet_syntax(r"(?<2>a)\2"), None);
+        // Past the evaluator's sanity bound: routed, then reported
+        // unsupported (logged deterministic false), never a panic.
+        assert_eq!(
+            unsupported_dotnet_syntax("(?<10001>a)"),
+            Some("explicitly numbered group past evaluator bound")
+        );
+        assert!(matches!(
+            compile_user_regex("(?<10001>a)", true),
+            UserRegex::UnsupportedDotNet(_)
+        ));
+        // Invalid in .NET too, so the invalid path is kept:
+        // `(?<0>…)`, subtraction that is not the last class element,
+        // and a missing outer class close.
+        for pat in ["(?<0>a)", "[a-[b]c]", "[a-[b]"] {
+            assert!(
+                matches!(compile_user_regex(pat, true), UserRegex::Invalid(_)),
+                "{pat:?} should stay invalid"
+            );
+        }
+        // False positives must not route — existing routing is
+        // bit-for-bit for patterns without the constructs: literal
+        // `-` in a class, ranges, an escaped `-` before `[`, a
+        // class that already closed, named groups, lookbehind, and
+        // subtraction/numbered lookalikes in a class, escape or
+        // comment.
+        assert_eq!(ready("[a-]"), "[a-]");
+        assert_eq!(ready("[-a]"), "[-a]");
+        assert_eq!(ready("[a-b-c]"), "[a-b-c]");
+        assert_eq!(ready("[--0]"), "[--0]");
+        assert_eq!(ready(r"[a\-[]"), r"[a\-[]");
+        assert_eq!(ready("[[a]-[b]]"), "[[a]-[b]]");
+        assert_eq!(ready("[(?<2>a)]"), "[(?<2>a)]");
+        assert_eq!(ready(r"\(?<2>a)"), r"\(?<2>a)");
+        assert_eq!(ready("(?#[a-[b]])z"), "z");
+        assert_eq!(ready("(?<w2>a)"), "(?P<w2>a)");
+        // Not a valid .NET group name (digit-led, not all digits):
+        // left for the engine to reject, as before.
+        assert_eq!(ready("(?<2w>a)"), "(?<2w>a)");
+        assert_eq!(fancy("(?<=a)b"), "(?<=a)b");
+        // Conditional group references and backreferences to a
+        // numbered group are not definitions.
+        assert_eq!(fancy("(a)?(?(<1>)b|c)"), "(a)?(?(<1>)b|c)");
+        assert_eq!(fancy("(a)?(?('1')b|c)"), "(a)?(?('1')b|c)");
+        assert_eq!(fancy(r"(a)\k<1>"), r"(a)\k<1>");
+        // Ordinary patterns keep their existing routing.
+        assert_eq!(ready("notepad"), "notepad");
+        assert_eq!(fancy("a(?=b)"), "a(?=b)");
+        assert_eq!(fancy("(?(?=x)a|b)"), "(?:(?=x)(?:a)|(?!x)(?:b))");
+    }
+
+    #[test]
+    fn compile_user_regex_subtraction_and_numbered_groups_match() {
+        fn eval_matches(pattern: &str, text: &str) -> bool {
+            match compile_user_regex(pattern, true) {
+                UserRegex::Balancing(re) => re.is_match(text),
+                other => panic!("{pattern:?} unexpectedly compiled as {}", describe(&other)),
+            }
+        }
+        // Subtraction alone (case-insensitivity reaches the
+        // excluded set too).
+        assert!(eval_matches("^[a-z-[b]]+$", "acd"));
+        assert!(!eval_matches("^[a-z-[b]]+$", "abc"));
+        assert!(!eval_matches("^[a-z-[b]]+$", "B"));
+        // Numbered definition + backreference, sparse numbering.
+        assert!(eval_matches(r"^(?<2>a)\2$", "aa"));
+        assert!(!eval_matches(r"^(?<2>a)\2$", "ab"));
+        assert!(eval_matches(r"^(a)(?<3>b)\3\1$", "abba"));
+        assert!(!eval_matches(r"^(a)(?<3>b)\3\1$", "abab"));
+        // Mixed with lookahead / a non-capturing conditional /
+        // a conditional on the numbered group.
+        assert!(eval_matches("^[a-z-[b]]+(?=c)", "ac"));
+        assert!(!eval_matches("^[a-z-[b]]+(?=c)", "bc"));
+        assert!(eval_matches("^(?(?=a)[a-[b]]|c)$", "a"));
+        assert!(eval_matches("^(?(?=a)[a-[b]]|c)$", "c"));
+        assert!(!eval_matches("^(?(?=a)[a-[b]]|c)$", "b"));
+        assert!(eval_matches("^(?<2>a)?(?(2)b|c)$", "ab"));
+        assert!(eval_matches("^(?<2>a)?(?(2)b|c)$", "c"));
+        assert!(!eval_matches("^(?<2>a)?(?(2)b|c)$", "a"));
+        assert!(!eval_matches("^(?<2>a)?(?(2)b|c)$", "b"));
     }
 
     #[test]

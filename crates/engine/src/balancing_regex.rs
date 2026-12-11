@@ -18,10 +18,12 @@
 //!
 //! This module is a small backtracking evaluator for exactly those
 //! patterns. It is only ever reached when the pattern contains a
-//! balancing group or a lookaround condition whose assertion captures
+//! balancing group, a lookaround condition whose assertion captures
 //! or backreferences (the `fancy-regex` conditional rewrite would
-//! duplicate that assertion and renumber its captures); every other
-//! pattern keeps the existing `regex`/`fancy-regex` routing
+//! duplicate that assertion and renumber its captures),
+//! character-class subtraction, or an explicitly numbered group
+//! definition (neither regex engine evaluates the last two); every
+//! other pattern keeps the existing `regex`/`fancy-regex` routing
 //! bit-for-bit. The evaluator covers the
 //! constructs that plausibly surround a balancing group — literals,
 //! character classes (incl. `\p{Is…}` block names and .NET class
