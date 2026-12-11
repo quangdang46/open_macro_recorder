@@ -15,9 +15,11 @@
 //! warning per process, never a silent pretend-success.
 //!
 //! Input recording / global hotkeys / `watch_any_input` are real
-//! X11 implementations (XInput2 raw events + `XGrabKey`, below).
-//! Still unsupported on Linux (trait-default no-op, documented in
-//! BJ1): `block_input`.
+//! X11 implementations (XInput2 raw events + `XGrabKey`, below), and
+//! `block_input` is a real XInput2 per-device grab of the physical
+//! slave devices (below) — the XTEST slaves our own injection uses
+//! stay ungrabbed, mirroring Win32 `BlockInput` letting `SendInput`
+//! through while physical input is blocked.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
@@ -59,6 +61,11 @@ pub struct LinuxHost {
     /// Lazily-spawned XGrabKey hotkey thread, cached like `enigo`
     /// (outer `None` = not tried, `Some(None)` = unavailable).
     hotkeys: Mutex<Option<Option<HotkeyClient>>>,
+    /// Live `block_input(true)` grab thread, if input is currently
+    /// blocked by this host. `None` = not blocked (the common case;
+    /// `block_input(false)` is then a no-op success, like the
+    /// unconditional C# `BlockInput(false)` at finish/pause/stop).
+    block: Mutex<Option<BlockClient>>,
     last_injected_ms: AtomicI64,
 }
 
@@ -71,6 +78,7 @@ impl LinuxHost {
             x11: Mutex::new(None),
             wheel_residual: Mutex::new((0, 0)),
             hotkeys: Mutex::new(None),
+            block: Mutex::new(None),
             last_injected_ms: AtomicI64::new(0),
         }
     }
@@ -1831,6 +1839,287 @@ fn ungrab_hotkey(conn: &RustConnection, root: u32, entry: &HotkeyEntry) {
     let _ = conn.flush();
 }
 
+// ---- block_input (Win32 BlockInput equivalent) ----
+//
+// A core `XGrabKeyboard`+`XGrabPointer` would also swallow the
+// macro's own XTEST injection (enigo), because core grabs redirect
+// the MASTER devices and XTEST slaves feed the masters — the macro
+// would block itself, unlike Win32 `BlockInput`, which blocks
+// physical input while `SendInput` still lands. XInput2 grabs are
+// per-device, so grabbing only the PHYSICAL slave devices (every
+// enabled slave/floating slave except the "Virtual core XTEST *"
+// pair) blocks the user's keyboard/mouse/touch while our injected
+// events flow to the focused window untouched.
+//
+// The grabs live on a dedicated thread's connection: release is an
+// explicit ungrab + thread exit, and ANY failure path (thread
+// panic, host drop, process death, X connection loss) releases the
+// grabs server-side when the connection closes — input can never be
+// left stuck blocked by a dead client. The thread drains (and
+// discards) the grabbed devices' events so a user mashing keys
+// during a long macro cannot fill the server's per-client buffer,
+// and re-grabs on XI hierarchy changes so a device plugged in
+// mid-playback is blocked too.
+//
+// Honest limits (internal notes B1/BJ1): XWayland clients only on a
+// Wayland session (native Wayland input is not ours to block);
+// physical hotkey chords are swallowed with everything else, as
+// under Win32 BlockInput; the pointer sprite may still move with
+// the physical mouse (events are discarded, the master pointer is
+// not frozen), so PauseOnMouse can still observe motion.
+
+/// XI device types that carry physical input: slave pointer (3),
+/// slave keyboard (4), floating slave (5). Masters (1/2) are never
+/// grabbed — they aggregate the XTEST slaves our injection uses.
+fn blockable_device(device_type: u16, enabled: bool, name: &[u8]) -> bool {
+    if !enabled || !matches!(device_type, 3..=5) {
+        return false;
+    }
+    // The XTEST slaves are the synthetic-input path (enigo); every
+    // X server names them "Virtual core XTEST pointer/keyboard".
+    !name.windows(5).any(|w| w.eq_ignore_ascii_case(b"xtest"))
+}
+
+/// XI event mask for the device grabs: every input event class a
+/// grabbed device can produce is reported to (and discarded by)
+/// the grab thread instead of reaching applications.
+fn block_grab_mask() -> u32 {
+    use x11rb::protocol::xinput::XIEventMask;
+    u32::from(
+        XIEventMask::KEY_PRESS
+            | XIEventMask::KEY_RELEASE
+            | XIEventMask::BUTTON_PRESS
+            | XIEventMask::BUTTON_RELEASE
+            | XIEventMask::MOTION
+            | XIEventMask::TOUCH_BEGIN
+            | XIEventMask::TOUCH_UPDATE
+            | XIEventMask::TOUCH_END,
+    )
+}
+
+fn warn_block_once(msg: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| eprintln!("{msg}"));
+}
+
+/// Grab every currently-present blockable device not already in
+/// `grabbed`. On the initial grab (`initial`) any failure rolls
+/// back everything and returns `false` — partial blocking reported
+/// as success would be a silent pretend-block. On a hotplug
+/// re-grab, failures only warn (the devices already blocked stay
+/// blocked). Zero blockable devices is a failure either way at
+/// start: there is nothing physical we can block (e.g. a nested
+/// server whose input arrives through the masters only).
+fn grab_blockable_devices(
+    conn: &RustConnection,
+    root: u32,
+    grabbed: &mut Vec<u16>,
+    initial: bool,
+) -> bool {
+    use x11rb::protocol::xinput::{ConnectionExt as _, GrabOwner};
+    use x11rb::protocol::xproto::{GrabMode, GrabStatus};
+
+    let devices = match conn
+        .xinput_xi_query_device(0u16) // XIAllDevices
+        .ok()
+        .and_then(|c| c.reply().ok())
+    {
+        Some(r) => r.infos,
+        None => return false,
+    };
+    let targets: Vec<u16> = devices
+        .iter()
+        .filter(|d| {
+            blockable_device(u16::from(d.type_), d.enabled, &d.name)
+                && !grabbed.contains(&d.deviceid)
+        })
+        .map(|d| d.deviceid)
+        .collect();
+    if initial && targets.is_empty() {
+        warn_block_once(
+            "openrecorder: warning: Linux block_input found no physical X11 \
+             input devices to block — BlockInputOnPlayback will be a no-op",
+        );
+        return false;
+    }
+    let mask = [block_grab_mask()];
+    let mut newly: Vec<u16> = Vec::new();
+    for id in targets {
+        let status = conn
+            .xinput_xi_grab_device(
+                root,
+                x11rb::CURRENT_TIME,
+                0u32, // no cursor change
+                id,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC, // paired master stays live (XTEST)
+                GrabOwner::from(false),
+                &mask,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.status);
+        if status == Some(GrabStatus::SUCCESS) {
+            newly.push(id);
+        } else if initial {
+            for done in newly {
+                let _ = conn.xinput_xi_ungrab_device(x11rb::CURRENT_TIME, done);
+            }
+            let _ = conn.flush();
+            warn_block_once(
+                "openrecorder: warning: Linux block_input could not grab every \
+                 physical X11 input device (another client may hold a grab) — \
+                 BlockInputOnPlayback will be a no-op",
+            );
+            return false;
+        } else {
+            warn_block_once(
+                "openrecorder: warning: Linux block_input could not grab a \
+                 newly attached X11 input device — it stays unblocked",
+            );
+        }
+    }
+    grabbed.extend(newly);
+    true
+}
+
+struct BlockClient {
+    tx: std::sync::mpsc::Sender<std::sync::mpsc::Sender<bool>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BlockClient {
+    /// Connect + grab synchronously (bounded wait); `None` when
+    /// input could not be blocked, with nothing left grabbed.
+    fn spawn() -> Option<Self> {
+        if display_unavailable("input blocking (BlockInputOnPlayback)") {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
+        let join = std::thread::Builder::new()
+            .name("LinuxBlockInput".into())
+            .spawn(move || block_loop(rx, ready_tx))
+            .ok()?;
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(true) => Some(Self {
+                tx,
+                join: Some(join),
+            }),
+            _ => {
+                drop(tx);
+                let _ = join.join();
+                None
+            }
+        }
+    }
+
+    /// Ungrab everything and stop the thread. `true` once input is
+    /// unblocked — including when the thread/connection already
+    /// died, since the server releases grabs with the connection.
+    fn release(mut self) -> bool {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<bool>();
+        let released = if self.tx.send(reply_tx).is_ok() {
+            reply_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or(false)
+        } else {
+            true // thread gone => connection closed => grabs released
+        };
+        if released {
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+        // On timeout the join handle drops detached; the thread
+        // still owns the connection and exits on its own error path
+        // or process end, which releases the grabs server-side.
+        released
+    }
+}
+
+fn block_loop(
+    rx: std::sync::mpsc::Receiver<std::sync::mpsc::Sender<bool>>,
+    ready_tx: std::sync::mpsc::Sender<bool>,
+) {
+    use x11rb::protocol::xinput::{ConnectionExt as _, EventMask as XiMask, XIEventMask};
+    use x11rb::protocol::Event;
+
+    let setup = (|| -> Option<(RustConnection, u32, Vec<u16>)> {
+        let (conn, screen_num) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots[screen_num].root;
+        let ver = conn.xinput_xi_query_version(2, 0).ok()?.reply().ok()?;
+        if ver.major_version < 2 {
+            return None;
+        }
+        // Hotplug notifications (best-effort: without them devices
+        // present at block time are still blocked).
+        let _ = conn
+            .xinput_xi_select_events(
+                root,
+                &[XiMask {
+                    deviceid: 0, // XIAllDevices
+                    mask: vec![XIEventMask::HIERARCHY],
+                }],
+            )
+            .map(|c| c.check());
+        let mut grabbed = Vec::new();
+        if !grab_blockable_devices(&conn, root, &mut grabbed, true) {
+            return None;
+        }
+        Some((conn, root, grabbed))
+    })();
+    let Some((conn, root, mut grabbed)) = setup else {
+        let _ = ready_tx.send(false);
+        return;
+    };
+    let _ = ready_tx.send(true);
+
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+            Ok(reply) => {
+                for id in grabbed.drain(..) {
+                    let _ = conn.xinput_xi_ungrab_device(x11rb::CURRENT_TIME, id);
+                }
+                let ok = conn.flush().is_ok();
+                let _ = reply.send(ok);
+                return;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // Host vanished without releasing: dropping the
+                // connection releases the grabs server-side.
+                return;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        // Drain + discard grabbed-device events; re-grab on hotplug.
+        loop {
+            match conn.poll_for_event() {
+                Ok(Some(Event::XinputHierarchy(_))) => {
+                    grab_blockable_devices(&conn, root, &mut grabbed, false);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => return, // connection died; grabs released
+            }
+        }
+    }
+}
+
+impl Drop for LinuxHost {
+    fn drop(&mut self) {
+        // Never leave physical input blocked past the host's life.
+        let client = self
+            .block
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(client) = client {
+            client.release();
+        }
+    }
+}
+
 /// RAII guard for `watch_any_input` on Linux; dropping stops the
 /// capture thread.
 struct LinuxInputWatch {
@@ -1961,6 +2250,36 @@ impl PlatformHost for LinuxHost {
             Some(Box::new(LinuxInputWatch { recorder }))
         } else {
             None
+        }
+    }
+    /// Win32 `BlockInput` equivalent via XInput2 per-device grabs
+    /// of the physical slaves (see the block-input section above):
+    /// physical keyboard/mouse/touch is discarded while our own
+    /// XTEST injection still lands, exactly the C# playback
+    /// contract. Idempotent both ways — `true` while already
+    /// blocked and `false` while not blocked are no-op successes,
+    /// matching the unconditional C# call sites (start/resume pass
+    /// the setting, pause/stop/finish pass `false`). `false` is
+    /// returned honestly when blocking is impossible (no DISPLAY,
+    /// no XInput2, no physical devices, a grab already held).
+    fn block_input(&self, block: bool) -> bool {
+        let mut slot = self.block.lock().unwrap_or_else(|e| e.into_inner());
+        if block {
+            if slot.is_some() {
+                return true;
+            }
+            match BlockClient::spawn() {
+                Some(client) => {
+                    *slot = Some(client);
+                    true
+                }
+                None => false,
+            }
+        } else {
+            match slot.take() {
+                Some(client) => client.release(),
+                None => true,
+            }
         }
     }
 
@@ -2404,6 +2723,38 @@ mod tests {
     }
 
     #[test]
+    fn blockable_device_selection() {
+        // Physical slaves + floating slaves block; masters never
+        // (they aggregate the XTEST injection path).
+        assert!(blockable_device(3, true, b"Logitech USB Mouse"));
+        assert!(blockable_device(4, true, b"AT Translated Set 2 keyboard"));
+        assert!(blockable_device(5, true, b"Wacom Pen"));
+        assert!(!blockable_device(1, true, b"Virtual core pointer"));
+        assert!(!blockable_device(2, true, b"Virtual core keyboard"));
+        // Our own synthetic path stays live, like SendInput under
+        // Win32 BlockInput.
+        assert!(!blockable_device(3, true, b"Virtual core XTEST pointer"));
+        assert!(!blockable_device(4, true, b"Virtual core XTEST keyboard"));
+        assert!(!blockable_device(4, true, b"xtest clone"));
+        // Disabled devices generate nothing; grabbing one could
+        // only fail the whole block.
+        assert!(!blockable_device(3, false, b"Logitech USB Mouse"));
+        assert!(!blockable_device(0, true, b"mystery"));
+        assert!(!blockable_device(6, true, b"future type"));
+    }
+
+    #[test]
+    fn block_grab_mask_covers_input_classes() {
+        let mask = block_grab_mask();
+        for bit in [2, 3, 4, 5, 6, 18, 19, 20] {
+            assert!(mask & (1 << bit) != 0, "XI event bit {bit} selected");
+        }
+        // Raw/hierarchy bits are not grab-report classes.
+        assert_eq!(mask & (1 << 11), 0);
+        assert_eq!(mask & (1 << 13), 0);
+    }
+
+    #[test]
     fn linux_button_event_mapping() {
         use LinuxRecordedEvent as E;
         use MouseEventCodes as C;
@@ -2680,6 +3031,9 @@ mod tests {
             host.unregister_hotkey(0x78, crate::primitives::HotkeyModifiers(1 | 2));
             host.unregister_hotkeys();
             assert!(host.watch_any_input(Box::new(|| {})).is_none());
+            // BlockInput fails honestly; unblock is a no-op success.
+            assert!(!host.block_input(true));
+            assert!(host.block_input(false));
             let mut recorder = LinuxInputRecorder::new();
             assert!(!recorder.start());
             recorder.stop();
@@ -3005,5 +3359,166 @@ mod tests {
             conn.destroy_window(win).unwrap();
         }
         sync(&conn);
+    }
+
+    /// Real X11 block_input round-trip: physical slave devices are
+    /// grabbed (a second client cannot grab them), the XTEST
+    /// slaves stay free and the macro's own injection still reaches
+    /// a focused window while blocked, and release restores
+    /// grabbability: `xvfb-run -a cargo test -p openrecorder-engine
+    /// --lib -- --ignored linux_x11_block_input`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run)"]
+    fn linux_x11_block_input_round_trip() {
+        use std::time::{Duration, Instant};
+        use x11rb::protocol::xinput::{ConnectionExt as _, GrabOwner};
+        use x11rb::protocol::xproto::{
+            CreateWindowAux, EventMask, GrabMode, GrabStatus, WindowClass,
+        };
+        use x11rb::protocol::Event;
+
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let host = LinuxHost::new();
+        // Unconditional C# BlockInput(false) with nothing blocked.
+        assert!(host.block_input(false));
+
+        let (conn, screen_num) = x11rb::connect(None).unwrap();
+        let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
+        let devices = conn
+            .xinput_xi_query_device(0u16)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .infos;
+        let physical: Vec<u16> = devices
+            .iter()
+            .filter(|d| blockable_device(u16::from(d.type_), d.enabled, &d.name))
+            .map(|d| d.deviceid)
+            .collect();
+        let xtest: Vec<u16> = devices
+            .iter()
+            .filter(|d| {
+                matches!(u16::from(d.type_), 3..=5)
+                    && String::from_utf8_lossy(&d.name).contains("XTEST")
+            })
+            .map(|d| d.deviceid)
+            .collect();
+        assert!(!physical.is_empty(), "Xvfb exposes physical-like slaves");
+        assert!(!xtest.is_empty(), "Xvfb exposes XTEST slaves");
+
+        let try_grab = |id: u16| -> GrabStatus {
+            conn.xinput_xi_grab_device(
+                root,
+                x11rb::CURRENT_TIME,
+                0u32,
+                id,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                GrabOwner::from(false),
+                &[block_grab_mask()],
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .status
+        };
+
+        assert!(host.block_input(true), "block must succeed under Xvfb");
+        assert!(host.block_input(true), "re-block is idempotent");
+        // Physical devices are now grabbed by the host: this second
+        // client is refused, so their events cannot reach apps.
+        for id in &physical {
+            assert_eq!(
+                try_grab(*id),
+                GrabStatus::ALREADY_GRABBED,
+                "physical device {id} must be grabbed while blocked"
+            );
+        }
+        // The synthetic path is NOT grabbed (SendInput compatibility).
+        for id in &xtest {
+            assert_eq!(
+                try_grab(*id),
+                GrabStatus::SUCCESS,
+                "XTEST device {id} must stay free while blocked"
+            );
+            conn.xinput_xi_ungrab_device(x11rb::CURRENT_TIME, *id)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+
+        // Injection still lands while blocked: focused window must
+        // receive the key press and the click.
+        let win = conn.generate_id().unwrap();
+        conn.create_window(
+            0,
+            win,
+            root,
+            100,
+            100,
+            200,
+            200,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &CreateWindowAux::new()
+                .event_mask(EventMask::KEY_PRESS | EventMask::BUTTON_PRESS)
+                .override_redirect(1),
+        )
+        .unwrap();
+        conn.map_window(win).unwrap();
+        conn.set_input_focus(InputFocus::PARENT, win, x11rb::CURRENT_TIME)
+            .unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
+        host.set_cursor_pos(150, 150);
+        std::thread::sleep(Duration::from_millis(50));
+        host.send_key(0x41, KeyboardEventType::KeyPress);
+        host.send_mouse_button(MouseEventCodes::Click, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut saw_key, mut saw_button) = (false, false);
+        while Instant::now() < deadline && !(saw_key && saw_button) {
+            match conn.poll_for_event().unwrap() {
+                Some(Event::KeyPress(_)) => saw_key = true,
+                Some(Event::ButtonPress(_)) => saw_button = true,
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        assert!(saw_key, "injected key must land while input is blocked");
+        assert!(saw_button, "injected click must land while blocked");
+        conn.destroy_window(win).unwrap();
+
+        // Release restores the physical devices.
+        assert!(host.block_input(false));
+        assert!(host.block_input(false), "re-release is idempotent");
+        for id in &physical {
+            assert_eq!(
+                try_grab(*id),
+                GrabStatus::SUCCESS,
+                "physical device {id} must be free after release"
+            );
+            conn.xinput_xi_ungrab_device(x11rb::CURRENT_TIME, *id)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+
+        // Dropping a blocking host releases too (no stuck grab).
+        {
+            let host2 = LinuxHost::new();
+            assert!(host2.block_input(true));
+        }
+        for id in &physical {
+            assert_eq!(
+                try_grab(*id),
+                GrabStatus::SUCCESS,
+                "physical device {id} must be free after host drop"
+            );
+            conn.xinput_xi_ungrab_device(x11rb::CURRENT_TIME, *id)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
     }
 }
