@@ -8160,9 +8160,15 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// (every CombineMode), Save/Restore, graphics containers
 /// (BeginContainer/BeginContainerNoParams/EndContainer:
 /// a nested world transform and clip inside the outer
-/// ones, sharing the Save stack), and the inert
-/// property records. Anything
-/// else — text, a malformed image-attributes object,
+/// ones, sharing the Save stack), zero-character
+/// DrawString/DrawDriverString records naming a
+/// well-formed font (and, for DrawString, string-format)
+/// object — no glyphs, so nothing paints, as with the
+/// GDI zero-character text records — and the inert
+/// property records (including text-rendering hint and
+/// text contrast). Anything
+/// else — text with characters, a malformed
+/// image-attributes object,
 /// path-gradient brushes outside that subset (tiling
 /// WrapMode, differing surrounding colours, centre
 /// outside the boundary), anchor/custom pen caps, an
@@ -8232,6 +8238,14 @@ enum EmfPlusObject {
     /// WrapMode > 4, ObjectClamp > 1), which fails
     /// cleanly when named and is inert otherwise.
     ImageAttributes(Option<(u32, ([u8; 3], u8))>),
+    /// EmfPlusFont (MS-EMFPLUS 2.2.1.3) validated as
+    /// well-formed; glyphs are not reproduced, so it is
+    /// only ever named by a zero-character text record.
+    Font,
+    /// EmfPlusStringFormat (MS-EMFPLUS 2.2.1.9) validated
+    /// as well-formed; likewise only named by a
+    /// zero-character DrawString.
+    StringFormat,
     Unsupported,
 }
 
@@ -10660,6 +10674,69 @@ impl EmfPlusState {
                 },
                 None => EmfPlusObject::Unsupported,
             },
+            // EmfPlusFont (2.2.1.3): Version, EmSize,
+            // SizeUnit, FontStyleFlags, Reserved, Length,
+            // then Length UTF-16 family-name characters
+            // (plus alignment padding). A malformed font
+            // stays unsupported and fails cleanly if a text
+            // record names it, inert otherwise.
+            6 => {
+                let well_formed = data.len() >= 24
+                    && emf_plus_f32(data, 4).is_some()
+                    && rd_u32(data, 8).is_some_and(|unit| unit <= 6)
+                    && rd_u32(data, 12).is_some_and(|style| style & !0xF == 0)
+                    && rd_u32(data, 20).is_some_and(|length| {
+                        let name = 24usize.saturating_add(2 * length as usize);
+                        name <= data.len() && data.len() - name < 4
+                    });
+                if well_formed {
+                    EmfPlusObject::Font
+                } else {
+                    EmfPlusObject::Unsupported
+                }
+            }
+            // EmfPlusStringFormat (2.2.1.9): fifteen fixed
+            // dwords (Version, StringFormatFlags, Language,
+            // StringAlignment, LineAlign, DigitSubstitution,
+            // DigitLanguage, FirstTabOffset, HotkeyPrefix,
+            // LeadingMargin, TrailingMargin, Tracking,
+            // Trimming, TabStopCount, RangeCount), then
+            // StringFormatData: TabStopCount float tab stops
+            // and RangeCount character ranges (two dwords
+            // each), plus alignment padding. Enum fields
+            // must be in range (StringAlignment 0..=2,
+            // StringDigitSubstitution 0..=3, HotkeyPrefix
+            // 0..=2, StringTrimming 0..=5) and the format
+            // flags composed of the defined bits.
+            7 => {
+                let dword = |off: usize| rd_u32(data, off);
+                let well_formed = data.len() >= 60
+                    && dword(4).is_some_and(|flags| flags & !0x7C27 == 0)
+                    && dword(12).is_some_and(|align| align <= 2)
+                    && dword(16).is_some_and(|align| align <= 2)
+                    && dword(20).is_some_and(|digit| digit <= 3)
+                    && dword(32).is_some_and(|hotkey| hotkey <= 2)
+                    && dword(48).is_some_and(|trimming| trimming <= 5)
+                    && [28, 36, 40, 44]
+                        .iter()
+                        .all(|&off| emf_plus_f32(data, off).is_some())
+                    && match (dword(52), dword(56)) {
+                        (Some(tabs), Some(ranges))
+                            if tabs <= i32::MAX as u32 && ranges <= i32::MAX as u32 =>
+                        {
+                            let end = 60usize
+                                .saturating_add(4 * tabs as usize)
+                                .saturating_add(8 * ranges as usize);
+                            end <= data.len() && data.len() - end < 4
+                        }
+                        _ => false,
+                    };
+                if well_formed {
+                    EmfPlusObject::StringFormat
+                } else {
+                    EmfPlusObject::Unsupported
+                }
+            }
             // EmfPlusImageAttributes: Version, Reserved1,
             // WrapMode, ClampColor, ObjectClamp, Reserved2
             // (24 bytes exactly; the reserved fields are
@@ -10679,6 +10756,28 @@ impl EmfPlusState {
             ),
             _ => EmfPlusObject::Unsupported,
         })
+    }
+
+    /// The brush and font a zero-character text record
+    /// names must exist with those types: the S flag makes
+    /// BrushId an inline ARGB, otherwise it indexes a brush
+    /// object; the low flag byte indexes the font object
+    /// (MS-EMFPLUS 2.3.4.6 / 2.3.4.14, ObjectID 0..=63).
+    /// Nothing paints, so the brush itself is not resolved.
+    fn empty_text_refs(&self, flags: u16, brush_id: u32) -> Option<()> {
+        if flags & 0x8000 == 0
+            && !matches!(
+                self.objects.get(brush_id as usize),
+                Some(Some(EmfPlusObject::Brush(_)))
+            )
+        {
+            return None;
+        }
+        let font_id = (flags & 0xFF) as usize;
+        if font_id > 63 || !matches!(self.objects.get(font_id), Some(Some(EmfPlusObject::Font))) {
+            return None;
+        }
+        Some(())
     }
 
     /// Play one EMR_GDICOMMENT EMF+ payload (the bytes after
@@ -11097,6 +11196,32 @@ impl EmfPlusState {
                 0x401A | 0x401B => {
                     draws.push(self.draw_image(kind, flags, body)?);
                 }
+                // EmfPlusDrawString (2.3.4.14): BrushId,
+                // FormatID, Length, LayoutRect, StringData.
+                // Glyphs are not reproduced, so a record with
+                // characters fails; a zero Length paints
+                // nothing (BrushId paints only the glyphs
+                // themselves) once the named brush, font and
+                // string-format objects check out and the
+                // layout rect is finite. DataSize is
+                // 28 + 2*Length plus alignment padding.
+                0x401C => {
+                    self.empty_text_refs(flags, rd_u32(body, 0)?)?;
+                    let format_id = rd_u32(body, 4)? as usize;
+                    if format_id > 63
+                        || !matches!(
+                            self.objects.get(format_id),
+                            Some(Some(EmfPlusObject::StringFormat))
+                        )
+                        || rd_u32(body, 8)? != 0
+                        || !(28..32).contains(&body.len())
+                    {
+                        return None;
+                    }
+                    for off in [12, 16, 20, 24] {
+                        emf_plus_f32(body, off)?;
+                    }
+                }
                 // EmfPlusSetRenderingOrigin: X, Y (signed)
                 // anchor hatch patterns in device space.
                 0x401D => {
@@ -11390,6 +11515,33 @@ impl EmfPlusState {
                     }
                     if let Some(clip) = &mut self.graphics_mut().clip {
                         offset(clip, ox, oy);
+                    }
+                }
+                // EmfPlusDrawDriverString (2.3.4.6): BrushId,
+                // DriverStringOptionsFlags, MatrixPresent,
+                // GlyphCount, Glyphs, GlyphPos, optional
+                // TransformMatrix. As with DrawString, only
+                // a zero GlyphCount is reproduced (nothing
+                // paints); the option flags must be composed
+                // of the defined bits (CmapLookup, Vertical,
+                // RealizedAdvance, LimitSubpixel) and a
+                // present matrix must be finite. The body is
+                // then exactly the fixed fields plus the
+                // optional 24-byte matrix.
+                0x4036 => {
+                    self.empty_text_refs(flags, rd_u32(body, 0)?)?;
+                    let matrix = rd_u32(body, 8)?;
+                    if rd_u32(body, 4)? & !0xF != 0
+                        || matrix > 1
+                        || rd_u32(body, 12)? != 0
+                        || body.len() != 16 + 24 * matrix as usize
+                    {
+                        return None;
+                    }
+                    if matrix == 1 {
+                        for i in 0..6 {
+                            emf_plus_f32(body, 16 + 4 * i)?;
+                        }
                     }
                 }
                 // Everything else draws or states in ways this
@@ -21703,6 +21855,174 @@ mod tests {
         stream.extend_from_slice(&begin_no_params(9));
         assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         assert!(decode_to_rgb24(&wrap_emf(&comment(&discarded_save))).is_none());
+    }
+
+    /// EMF+ zero-character text (ENG-4): a DrawString with
+    /// Length 0 and a DrawDriverString with GlyphCount 0
+    /// paint no glyphs, so they decode as no-ops once the
+    /// named brush/font/string-format objects are
+    /// well-formed (MS-EMFPLUS 2.2.1.3 font, 2.2.1.9 string
+    /// format, 2.3.4.14 / 2.3.4.6 records), matching the GDI
+    /// zero-character text records. Any characters, a
+    /// malformed or wrong-type referenced object, or a
+    /// malformed record still fails the decode.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_empty_text() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // FillRects, inline red, compressed rect (0,0,1,1):
+        // the one painted pixel the text must not disturb.
+        let mut fill_data = dwords(&[0xFFC8_0000, 1]);
+        for n in [0i16, 0, 1, 1] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill = plus(0x400A, 0xC000, &fill_data);
+        // Brush object 0 (solid), font object 1 ("Arial",
+        // 12pt, bold), string-format object 2 (defaults with
+        // one tab stop and one character range).
+        let brush = plus(0x4008, 0x0100, &dwords(&[0xDBC0_1002, 0, 0xFF00_00C8]));
+        let mut font_data = dwords(&[0xDBC0_1002]);
+        font_data.extend_from_slice(&floats(&[12.0]));
+        font_data.extend_from_slice(&dwords(&[3, 1, 0, 5]));
+        for c in "Arial".encode_utf16() {
+            font_data.extend_from_slice(&c.to_le_bytes());
+        }
+        font_data.extend_from_slice(&[0, 0]); // alignment padding
+        let font = plus(0x4008, 0x0601, &font_data);
+        let mut format_data = dwords(&[0xDBC0_1002, 0, 0, 0, 0, 0, 0]);
+        format_data.extend_from_slice(&floats(&[0.0]));
+        format_data.extend_from_slice(&dwords(&[0]));
+        format_data.extend_from_slice(&floats(&[0.0, 0.0, 1.03]));
+        format_data.extend_from_slice(&dwords(&[0, 1, 1]));
+        format_data.extend_from_slice(&floats(&[4.0])); // tab stop
+        format_data.extend_from_slice(&dwords(&[0, 0])); // range
+        let format = plus(0x4008, 0x0702, &format_data);
+        // DrawString: brush 0, format 2, Length 0, layout
+        // rect covering the canvas; font 1 in the flags.
+        let mut draw_string_data = dwords(&[0, 2, 0]);
+        draw_string_data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+        let draw_string = plus(0x401C, 0x0001, &draw_string_data);
+        // The same with an inline ARGB brush (S flag).
+        let mut inline_data = dwords(&[0xFF00_C800, 2, 0]);
+        inline_data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+        let draw_string_inline = plus(0x401C, 0x8001, &inline_data);
+        // DrawDriverString: brush 0, CmapLookup, no matrix,
+        // GlyphCount 0; and a matrix-present variant.
+        let driver = plus(0x4036, 0x0001, &dwords(&[0, 1, 0, 0]));
+        let mut driver_matrix_data = dwords(&[0, 0, 1, 0]);
+        driver_matrix_data.extend_from_slice(&floats(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        let driver_matrix = plus(0x4036, 0x0001, &driver_matrix_data);
+        let base = |extra: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&brush);
+            stream.extend_from_slice(&font);
+            stream.extend_from_slice(&format);
+            stream.extend_from_slice(extra);
+            stream.extend_from_slice(&fill);
+            stream
+        };
+        let mut stream = base(&draw_string);
+        stream.extend_from_slice(&draw_string_inline);
+        stream.extend_from_slice(&driver);
+        stream.extend_from_slice(&driver_matrix);
+        // Rebuild in order: the extra records above landed
+        // after the fill, which is fine — they paint
+        // nothing either way.
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        assert_eq!(&decoded.rgb24[0..3], &[200, 0, 0]);
+        assert!(decoded.rgb24[3..].iter().all(|&b| b == 255));
+        // Characters still fail, in both records.
+        let mut chars_data = dwords(&[0, 2, 1]);
+        chars_data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+        chars_data.extend_from_slice(&0x0041u16.to_le_bytes());
+        chars_data.extend_from_slice(&[0, 0]);
+        let mut glyphs_data = dwords(&[0, 1, 0, 1]);
+        glyphs_data.extend_from_slice(&0x0041u16.to_le_bytes());
+        glyphs_data.extend_from_slice(&[0, 0]);
+        glyphs_data.extend_from_slice(&floats(&[0.0, 0.0]));
+        for bad in [
+            plus(0x401C, 0x0001, &chars_data),
+            plus(0x4036, 0x0001, &glyphs_data),
+            // Wrong-type references: format naming the font,
+            // font naming the brush, brush naming the font.
+            plus(0x401C, 0x0001, &{
+                let mut d = dwords(&[0, 1, 0]);
+                d.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+                d
+            }),
+            plus(0x401C, 0x0000, &draw_string_data),
+            plus(0x4036, 0x0001, &dwords(&[1, 0, 0, 0])),
+            // Undefined driver-string option bit, and a
+            // matrix-present record missing its matrix.
+            plus(0x4036, 0x0001, &dwords(&[0, 0x10, 0, 0])),
+            plus(0x4036, 0x0001, &dwords(&[0, 0, 1, 0])),
+        ] {
+            let stream = base(&bad);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+        // A malformed font (family name longer than the
+        // object) or string format (tab stops overrunning
+        // the object) fails when named, and is inert when
+        // never named.
+        let mut bad_font_data = dwords(&[0xDBC0_1002]);
+        bad_font_data.extend_from_slice(&floats(&[12.0]));
+        bad_font_data.extend_from_slice(&dwords(&[3, 0, 0, 9]));
+        let bad_font = plus(0x4008, 0x0601, &bad_font_data);
+        let mut bad_format_data = format_data.clone();
+        bad_format_data[52..56].copy_from_slice(&7u32.to_le_bytes());
+        let bad_format = plus(0x4008, 0x0702, &bad_format_data);
+        for (font_obj, format_obj, named) in [
+            (&bad_font, &format, true),
+            (&font, &bad_format, true),
+            (&bad_font, &bad_format, false),
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&brush);
+            stream.extend_from_slice(font_obj);
+            stream.extend_from_slice(format_obj);
+            if named {
+                stream.extend_from_slice(&draw_string);
+            }
+            stream.extend_from_slice(&fill);
+            let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream)));
+            assert_eq!(decoded.is_some(), !named);
+        }
     }
 
     /// Vector records outside the reproduced subset (text)
