@@ -1861,6 +1861,69 @@ fn dash_on(dash: &[i64], distance: f64) -> bool {
     true
 }
 
+/// Cumulative arc length of an ellipse outline by parametric
+/// angle, for measuring a dashed pen's phase along a curved
+/// outline the way GDI does (dash runs are device units along
+/// the curve, continuing around it). Built only for a dashed
+/// curved outline; the table is Simpson-integrated and capped,
+/// so a hostile huge ellipse cannot force unbounded work —
+/// past the cap the phase resolution coarsens instead.
+struct EllipseArcLength {
+    /// `cum[i]` is the arc length from angle 0 to
+    /// `i * TAU / steps`, `cum[steps]` the full perimeter.
+    cum: Vec<f64>,
+}
+
+impl EllipseArcLength {
+    fn new(rx: f64, ry: f64) -> Self {
+        let steps = ((std::f64::consts::TAU * rx.max(ry) * 2.0).ceil() as usize).clamp(64, 8192);
+        let speed = |t: f64| (rx * t.sin()).hypot(ry * t.cos());
+        let h = std::f64::consts::TAU / steps as f64;
+        let mut cum = Vec::with_capacity(steps + 1);
+        cum.push(0.0);
+        for i in 0..steps {
+            let t = i as f64 * h;
+            let seg = h / 6.0 * (speed(t) + 4.0 * speed(t + h / 2.0) + speed(t + h));
+            cum.push(cum[i] + seg);
+        }
+        Self { cum }
+    }
+
+    fn perimeter(&self) -> f64 {
+        *self.cum.last().unwrap()
+    }
+
+    /// Arc length from angle 0 to `theta` in `[0, TAU]`.
+    fn at(&self, theta: f64) -> f64 {
+        let steps = self.cum.len() - 1;
+        let pos = theta / std::f64::consts::TAU * steps as f64;
+        let i = (pos.floor() as usize).min(steps - 1);
+        let frac = pos - i as f64;
+        self.cum[i] + (self.cum[i + 1] - self.cum[i]) * frac
+    }
+
+    /// Arc length traversed from `start` by the signed angle
+    /// `delta` (positive = clockwise in y-down coordinates,
+    /// matching `MetafileArc::sweep`); always non-negative.
+    fn traversed(&self, start: f64, delta: f64) -> f64 {
+        let tau = std::f64::consts::TAU;
+        let full = (delta.abs() / tau).floor();
+        let rest = delta.abs() - full * tau;
+        let from = if delta >= 0.0 {
+            start.rem_euclid(tau)
+        } else {
+            (-start).rem_euclid(tau)
+        };
+        let end = from + rest;
+        let partial = if end <= tau {
+            self.at(end) - self.at(from)
+        } else {
+            self.perimeter() - self.at(from) + self.at(end - tau)
+        };
+        full * self.perimeter() + partial
+    }
+}
+
 enum MetafileObject {
     Pen(MetafilePen),
     Brush(MetafileBrush),
@@ -2828,10 +2891,10 @@ impl MetafileState {
     }
 
     /// Validate the current pen for a draw: supported, ROP2 in
-    /// range, bk mode valid when dash gaps consult it, and no
-    /// dashed pen on a curved outline (dash phase along a ring
-    /// is not reproduced).
-    fn validate_pen(&self, curved: bool) -> Option<()> {
+    /// range, and bk mode valid when dash gaps consult it.
+    /// Dashed pens stroke curved outlines too, the dash phase
+    /// measured along the curve's arc length.
+    fn validate_pen(&self) -> Option<()> {
         if self.dc.pen == MetafilePen::Unsupported {
             return None;
         }
@@ -2839,7 +2902,7 @@ impl MetafileState {
             if !(1..=16).contains(&self.dc.rop2) {
                 return None;
             }
-            if !dash.is_empty() && (curved || !matches!(self.dc.bk_mode, 1 | 2)) {
+            if !dash.is_empty() && !matches!(self.dc.bk_mode, 1 | 2) {
                 return None;
             }
         }
@@ -2952,11 +3015,7 @@ impl MetafileState {
                 ..
             })
         );
-        let curved = matches!(
-            geom,
-            MetafileGeom::Ellipse(..) | MetafileGeom::RoundRect(..) | MetafileGeom::Arc(_)
-        );
-        self.validate_pen(curved)?;
+        self.validate_pen()?;
         if !pen_only_arc {
             // Arc/ArcTo/AngleArc draw with the pen only; the
             // brush (even an unsupported one) cannot affect them.
@@ -2990,7 +3049,7 @@ impl MetafileState {
     /// Build a pen-only polyline draw from the current DC.
     fn lines(&self, polylines: Vec<Vec<(i64, i64)>>, xform: MetafileXform) -> Option<MetafileDraw> {
         self.ensure_drawable()?;
-        self.validate_pen(false)?;
+        self.validate_pen()?;
         let mut draw = self.shape_snapshot(
             MetafileGeom::Lines(polylines).transformed(xform)?,
             self.pen_device(Some(xform))?,
@@ -3075,7 +3134,7 @@ impl MetafileState {
             }
         }
         if stroke {
-            self.validate_pen(false)?;
+            self.validate_pen()?;
         }
         let fill_brush = if fill {
             self.dc.brush.clone()
@@ -3796,6 +3855,107 @@ impl MetafileCanvas<'_> {
             self.segment(*points.last().unwrap(), points[0], paint, false, &mut phase);
         }
     }
+
+    /// One curved-outline ring pixel at dash distance
+    /// `distance` along the outline: pen colour in an on run,
+    /// bk colour in a gap under OPAQUE bk mode, untouched in a
+    /// gap under TRANSPARENT — the same rule `segment` applies
+    /// along a straight line. A pixel's distance comes from
+    /// its centre's parametric angle, so a wide pen's dash ends
+    /// are cut across the ring (perpendicular to the curve),
+    /// not square-stamp shaped.
+    fn dash_plot(&mut self, x: i64, y: i64, paint: MetafilePenPaint<'_>, distance: f64) {
+        if dash_on(paint.dash, distance) {
+            self.plot(x, y, paint.color, paint.rop2);
+        } else if paint.bk_mode == 2 {
+            self.plot(x, y, paint.bk_color, paint.rop2);
+        }
+    }
+}
+
+/// Dash distance of a roundrect outline pixel: arc length
+/// along the perimeter from the left-middle point `(l, t+ry)`
+/// clockwise (the same start/direction `flatten_roundrect`
+/// records for a path figure), straight edges measured along
+/// the edge and corners along their quarter ellipse. A
+/// degenerate corner ellipse (`cx` or `cy` zero) is a plain
+/// rectangle, measured from the top-left corner clockwise.
+fn roundrect_dash_distance(
+    corner: &EllipseArcLength,
+    l: i64,
+    t: i64,
+    r: i64,
+    b: i64,
+    cx: i64,
+    cy: i64,
+    x: i64,
+    y: i64,
+) -> f64 {
+    let (l, r) = (l.min(r) as f64, l.max(r) as f64);
+    let (t, b) = (t.min(b) as f64, t.max(b) as f64);
+    let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+    let rx = (cx as f64 / 2.0).min((r - l) / 2.0).max(0.0);
+    let ry = (cy as f64 / 2.0).min((b - t) / 2.0).max(0.0);
+    if rx == 0.0 || ry == 0.0 {
+        // Rectangle perimeter from (l, t) clockwise; classify
+        // by the nearest edge so wide-pen ring pixels inside
+        // the rect still measure along their own edge.
+        let (w, h) = (r - l, b - t);
+        let nearest = [
+            (py - t, px - l),
+            (r - px, w + (py - t)),
+            (b - py, w + h + (r - px)),
+            (px - l, 2.0 * w + h + (b - py)),
+        ];
+        return nearest
+            .into_iter()
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap()
+            .1;
+    }
+    let quarter = corner.traversed(0.0, std::f64::consts::FRAC_PI_2);
+    let top = (r - l) - 2.0 * rx;
+    let side = (b - t) - 2.0 * ry;
+    // Corner-centre-relative parametric angle, in [0, TAU).
+    let angle = |ccx: f64, ccy: f64| {
+        ((py - ccy) / ry)
+            .atan2((px - ccx) / rx)
+            .rem_euclid(std::f64::consts::TAU)
+    };
+    if px < l + rx && py < t + ry {
+        // TL corner, from angle PI (the start point) clockwise.
+        corner.traversed(
+            std::f64::consts::PI,
+            angle(l + rx, t + ry) - std::f64::consts::PI,
+        )
+    } else if px > r - rx && py < t + ry {
+        quarter
+            + top
+            + corner.traversed(
+                1.5 * std::f64::consts::PI,
+                angle(r - rx, t + ry) - 1.5 * std::f64::consts::PI,
+            )
+    } else if px > r - rx && py > b - ry {
+        2.0 * quarter + top + side + corner.traversed(0.0, angle(r - rx, b - ry))
+    } else if px < l + rx && py > b - ry {
+        3.0 * quarter
+            + top
+            + side
+            + top
+            + corner.traversed(
+                std::f64::consts::FRAC_PI_2,
+                angle(l + rx, b - ry) - std::f64::consts::FRAC_PI_2,
+            )
+    } else if py < t + ry {
+        quarter + (px - (l + rx))
+    } else if py > b - ry {
+        3.0 * quarter + top + side + ((r - rx) - px)
+    } else if px > r - rx {
+        2.0 * quarter + top + (py - (t + ry))
+    } else {
+        // Left edge, running up toward the start point.
+        4.0 * quarter + 2.0 * top + 2.0 * side - (py - (t + ry))
+    }
 }
 
 /// Pixel-centre inclusion for an ellipse inscribed in the rect
@@ -4347,17 +4507,32 @@ fn rasterize_metafile_shape(
                 }
             }
             if let Some(paint) = pen {
-                let (color, width) = (paint.color, paint.width);
+                let width = paint.width;
                 // Ring between the ellipse and itself shrunk by
                 // the pen width (pixel-centre sampling; GDI's
-                // exact edge rule is a documented residual).
+                // exact edge rule is a documented residual). A
+                // dashed pen's phase is the arc length from
+                // angle 0 (the rightmost point) clockwise, as
+                // `flatten_ellipse` records the figure.
+                let arc_len = (!paint.dash.is_empty())
+                    .then(|| EllipseArcLength::new((r - l) as f64 / 2.0, (b - t) as f64 / 2.0));
                 let pad = width / 2 + 1;
                 for y in (t - pad).max(cv.cy)..(b + pad).min(cv.cy + cv.ch) {
                     for x in (l - pad).max(cv.cx)..(r + pad).min(cv.cx + cv.cw) {
                         if ellipse_contains(l, t, r, b, x, y)
                             && !ellipse_contains(l + width, t + width, r - width, b - width, x, y)
                         {
-                            cv.plot(x, y, color, shape.rop2);
+                            match &arc_len {
+                                None => cv.plot(x, y, paint.color, shape.rop2),
+                                Some(arc_len) => {
+                                    let (cx, cy) = ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0);
+                                    let theta = ((y as f64 + 0.5 - cy) / ((b - t) as f64 / 2.0))
+                                        .atan2((x as f64 + 0.5 - cx) / ((r - l) as f64 / 2.0));
+                                    let distance = arc_len
+                                        .traversed(0.0, theta.rem_euclid(std::f64::consts::TAU));
+                                    cv.dash_plot(x, y, paint, distance);
+                                }
+                            }
                         }
                     }
                 }
@@ -4378,7 +4553,15 @@ fn rasterize_metafile_shape(
                 }
             }
             if let Some(paint) = pen {
-                let (color, width) = (paint.color, paint.width);
+                let width = paint.width;
+                // Dashed phase: perimeter arc length from the
+                // left-middle point clockwise (see
+                // `roundrect_dash_distance`).
+                let corner = (!paint.dash.is_empty()).then(|| {
+                    let rx = (*cx as f64 / 2.0).min((r - l) as f64 / 2.0).max(0.0);
+                    let ry = (*cy as f64 / 2.0).min((b - t) as f64 / 2.0).max(0.0);
+                    EllipseArcLength::new(rx, ry)
+                });
                 let pad = width / 2 + 1;
                 for y in (t - pad).max(cv.cy)..(b + pad).min(cv.cy + cv.ch) {
                     for x in (l - pad).max(cv.cx)..(r + pad).min(cv.cx + cv.cw) {
@@ -4394,7 +4577,14 @@ fn rasterize_metafile_shape(
                                 y,
                             )
                         {
-                            cv.plot(x, y, color, shape.rop2);
+                            match &corner {
+                                None => cv.plot(x, y, paint.color, shape.rop2),
+                                Some(corner) => {
+                                    let distance =
+                                        roundrect_dash_distance(corner, l, t, r, b, *cx, *cy, x, y);
+                                    cv.dash_plot(x, y, paint, distance);
+                                }
+                            }
                         }
                     }
                 }
@@ -4496,7 +4686,20 @@ fn rasterize_metafile_shape(
                 }
             }
             if let Some(paint) = pen {
-                let (color, width) = (paint.color, paint.width);
+                let width = paint.width;
+                let start_px = arc.endpoint_px(arc.start);
+                let end_px = arc.endpoint_px(arc.start + arc.sweep);
+                // One dash phase for the whole figure: an
+                // ArcTo/AngleArc connecting line runs into the
+                // arc, and a pie/chord closing outline continues
+                // after it. The arc's own phase is its arc
+                // length from the start radial along the sweep.
+                let mut phase = 0.0;
+                if let Some(from) = arc.connect {
+                    cv.segment(from, start_px, paint, false, &mut phase);
+                }
+                let arc_len = (!paint.dash.is_empty())
+                    .then(|| EllipseArcLength::new((r - l) as f64 / 2.0, (b - t) as f64 / 2.0));
                 // Arc outline: the ellipse ring (as for Ellipse)
                 // restricted to the sweep.
                 let pad = width / 2 + 1;
@@ -4506,30 +4709,40 @@ fn rasterize_metafile_shape(
                             && !ellipse_contains(l + width, t + width, r - width, b - width, x, y)
                             && arc.angle_in_sweep(arc.pixel_angle(x, y))
                         {
-                            cv.plot(x, y, color, shape.rop2);
+                            match &arc_len {
+                                None => cv.plot(x, y, paint.color, shape.rop2),
+                                Some(arc_len) => {
+                                    let theta = arc.pixel_angle(x, y);
+                                    let delta = if arc.sweep >= 0.0 {
+                                        (theta - arc.start).rem_euclid(std::f64::consts::TAU)
+                                    } else {
+                                        -((arc.start - theta).rem_euclid(std::f64::consts::TAU))
+                                    };
+                                    let distance = phase + arc_len.traversed(arc.start, delta);
+                                    cv.dash_plot(x, y, paint, distance);
+                                }
+                            }
                         }
                     }
                 }
-                let start_px = arc.endpoint_px(arc.start);
-                let end_px = arc.endpoint_px(arc.start + arc.sweep);
-                if let Some(from) = arc.connect {
-                    cv.segment(from, start_px, paint, false, &mut 0.0);
+                if let Some(arc_len) = &arc_len {
+                    phase += arc_len.traversed(arc.start, arc.sweep);
                 }
                 // Closing outline, drawn as one path so joints
                 // are not double-plotted under XOR ROP2: pie goes
-                // centre -> start (arc covers start), then end ->
-                // centre (centre already drawn); chord goes
-                // end -> start. A complete ellipse needs neither.
+                // end -> centre (centre excluded), then centre ->
+                // start (arc covers start); chord goes end ->
+                // start. A complete ellipse needs neither.
                 if arc.sweep.abs() < std::f64::consts::TAU {
                     match arc.kind {
                         MetafileArcKind::Pie => {
                             let (cx, cy, _, _) = arc.centre_radii();
                             let centre_px = (cx.floor() as i64, cy.floor() as i64);
-                            cv.segment(centre_px, start_px, paint, false, &mut 0.0);
-                            cv.segment(end_px, centre_px, paint, false, &mut 0.0);
+                            cv.segment(end_px, centre_px, paint, false, &mut phase);
+                            cv.segment(centre_px, start_px, paint, false, &mut phase);
                         }
                         MetafileArcKind::Chord => {
-                            cv.segment(end_px, start_px, paint, false, &mut 0.0);
+                            cv.segment(end_px, start_px, paint, false, &mut phase);
                         }
                         MetafileArcKind::Arc => {}
                     }
@@ -4840,7 +5053,6 @@ impl MetafileMapping {
 /// residual. Anything else drawing — text (including text
 /// recorded into a path), drawing escapes and embedded
 /// EMF/WMF/multiformats comments, EMF+,
-/// dashed pens on curved outlines,
 /// fixed metric map modes,
 /// isotropic extents GDI would adjust, rotated/sheared world
 /// transforms, anisotropic (elliptical) pen widths — fails
@@ -9546,8 +9758,7 @@ mod tests {
     /// rendering wrong: a BS_PATTERN indirect brush (no bitmap
     /// in the record), a WMF PS_USERSTYLE pen (no style array
     /// in that record form), an
-    /// out-of-range hatch style, a dashed pen on a curved outline
-    /// (dash phase along a ring is not reproduced), and a pattern
+    /// out-of-range hatch style, and a pattern
     /// ROP whose hatched brush has a TRANSPARENT bk mode. The
     /// same pattern ROP with a solid brush composites
     /// (MERGECOPY = S & brush).
@@ -9580,8 +9791,8 @@ mod tests {
         recs.extend_from_slice(&rect(0x041B));
         assert!(decode_to_rgb24(&wrap_wmf(&recs)).is_none());
 
-        // PS_USERSTYLE pen + line, and PS_DASH pen + ellipse.
-        for (style, draw) in [(7u16, rect(0x0213)), (1, rect(0x0418))] {
+        // PS_USERSTYLE pen + line (WMF carries no style array).
+        for (style, draw) in [(7u16, rect(0x0213))] {
             let mut p = Vec::new();
             p.extend_from_slice(&style.to_le_bytes());
             p.extend_from_slice(&1i16.to_le_bytes());
@@ -9945,6 +10156,159 @@ mod tests {
         assert_eq!(px(6, 2), red);
         assert_eq!(px(6, 3), green);
         assert_eq!(px(6, 5), green);
+    }
+
+    /// Dashed pens on curved outlines: the dash phase is the
+    /// arc length along the outline (ellipse from angle 0
+    /// clockwise, arc from its start radial along the sweep,
+    /// roundrect from the left-middle clockwise), gaps paint
+    /// the bk colour under OPAQUE, and a pie/chord closing
+    /// outline continues the phase after the arc. PS_DASH runs
+    /// are [9, 3]; the circle r=10 has quarter circumference
+    /// 15.71, so e.g. the ellipse top pixel (10,0) sits at arc
+    /// length 47.65 (47.65 mod 12 = 11.65, in the gap) while
+    /// (19,10) at 0.53 is on.
+    #[test]
+    fn decode_to_rgb24_metafile_dashed_curved_pen() {
+        let red = [255, 0, 0];
+        let green = [0, 255, 0];
+        // Bk green OPAQUE, null brush (slot 0), red PS_DASH
+        // width-1 pen (slot 1).
+        let setup = || {
+            let mut recs = wmf_record(0x0102, &2u16.to_le_bytes()); // SETBKMODE OPAQUE
+            recs.extend_from_slice(&wmf_record(0x0201, &0x0000_FF00u32.to_le_bytes()));
+            let mut p = Vec::new();
+            p.extend_from_slice(&1u16.to_le_bytes()); // BS_NULL
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes());
+            recs.extend_from_slice(&wmf_record(0x02FC, &p));
+            recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+            let mut p = Vec::new();
+            p.extend_from_slice(&1u16.to_le_bytes()); // PS_DASH
+            p.extend_from_slice(&1i16.to_le_bytes());
+            p.extend_from_slice(&0i16.to_le_bytes());
+            p.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // red
+            recs.extend_from_slice(&wmf_record(0x02FA, &p));
+            recs.extend_from_slice(&wmf_record(0x012D, &1u16.to_le_bytes()));
+            recs
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let at = (y * img.width as usize + x) * 3;
+            [img.rgb24[at], img.rgb24[at + 1], img.rgb24[at + 2]]
+        };
+        let i16s = |ns: &[i16]| {
+            let mut p = Vec::new();
+            for n in ns {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p
+        };
+
+        // META_ELLIPSE (0,0)-(20,20): bottom, right, top, left.
+        let mut recs = setup();
+        recs.extend_from_slice(&wmf_record(0x0418, &i16s(&[20, 20, 0, 0])));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 20, 20), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 19, 10), red);
+        assert_eq!(px(&img, 19, 9), red);
+        assert_eq!(px(&img, 18, 5), green); // arc length 57.96, gap
+        assert_eq!(px(&img, 10, 0), green); // 47.65, gap
+        assert_eq!(px(&img, 0, 9), red); // 31.94, on
+        assert_eq!(px(&img, 9, 19), red); // 16.23, on
+
+        // META_ARC / META_CHORD / META_PIE, start east (20,10),
+        // end north (10,0), counterclockwise NE quadrant:
+        // yEnd, xEnd, yStart, xStart, bottom, right, top, left.
+        for function in [0x0817u16, 0x0830, 0x081A] {
+            let mut recs = setup();
+            recs.extend_from_slice(&wmf_record(function, &i16s(&[0, 10, 10, 20, 20, 20, 0, 0])));
+            let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 20, 20), 96, &recs)).unwrap();
+            assert_eq!(px(&img, 19, 9), red, "{function:#x}"); // 0.53 on
+            assert_eq!(px(&img, 18, 5), red, "{function:#x}"); // 4.87 on
+            assert_eq!(px(&img, 14, 1), green, "{function:#x}"); // 10.84 gap
+            assert_eq!(px(&img, 10, 0), red, "{function:#x}"); // 15.18 on
+            if function == 0x0830 {
+                // Chord (10,0)->(20,10) continues at phase 15.71:
+                // (13,3) is 19.95 on, (14,4) 21.36 gap, (16,6)
+                // 24.19 on again.
+                assert_eq!(px(&img, 13, 3), red);
+                assert_eq!(px(&img, 14, 4), green);
+                assert_eq!(px(&img, 15, 5), green);
+                assert_eq!(px(&img, 16, 6), red);
+            }
+            if function == 0x081A {
+                // Pie radials continue after the arc: end->centre
+                // (10,0)->(10,10) at phase 15.71, so (10,6) is
+                // 21.71 gap and (10,9) 24.71 on; centre->start
+                // (10,10)->(20,10) follows at 25.71, so (17,10)
+                // is 32.71 on and (18,10) 33.71 gap.
+                assert_eq!(px(&img, 10, 6), green);
+                assert_eq!(px(&img, 10, 9), red);
+                assert_eq!(px(&img, 17, 10), red);
+                assert_eq!(px(&img, 18, 10), green);
+            }
+        }
+
+        // META_ROUNDRECT (0,0)-(30,20), corner ellipse 10x10:
+        // ellipse height/width, bottom, right, top, left. Phase
+        // starts at the left-middle (0,5) clockwise: the TL
+        // quarter corner is 7.85 long, so top-edge (10,0) is at
+        // 13.35 on and (18,0) at 21.35 gap; the right edge
+        // starts at 35.71, so (29,10) is 41.21 on, (29,14)
+        // 45.21 gap.
+        let mut recs = setup();
+        recs.extend_from_slice(&wmf_record(0x061C, &i16s(&[10, 10, 20, 30, 0, 0])));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 30, 20), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 5, 0), red);
+        assert_eq!(px(&img, 10, 0), red);
+        assert_eq!(px(&img, 18, 0), green);
+        assert_eq!(px(&img, 29, 10), red);
+        assert_eq!(px(&img, 29, 14), green);
+        assert_eq!(px(&img, 0, 10), red);
+
+        // EMF: wide geometric PS_DASH (width 3) and cosmetic
+        // PS_USERSTYLE [2, 1] on the same r=10 ellipse. The
+        // wide ring's top column is all bk green (the dash end
+        // cuts across the ring width); the userstyle runs make
+        // (18,5) on (57.96 mod 3 = 0.96) where PS_DASH gaps.
+        let emf_ellipse = |style: u32, width: u32, entries: &[u32]| {
+            let emf_rec = |kind: u32, params: &[u8]| {
+                let mut v = Vec::new();
+                v.extend_from_slice(&kind.to_le_bytes());
+                v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+                v.extend_from_slice(params);
+                v
+            };
+            let mut recs = emf_rec(25, &0x0000_FF00u32.to_le_bytes()); // SETBKCOLOR
+            let mut p = Vec::new();
+            for n in [1u32, 0, 0, 0, 0, style, width, 0, 0x0000_00FF, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for n in entries {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            recs.extend_from_slice(&emf_rec(95, &p)); // EXTCREATEPEN
+            recs.extend_from_slice(&emf_rec(37, &1u32.to_le_bytes())); // SELECTOBJECT
+            let mut p = Vec::new();
+            for n in [0i32, 0, 20, 20] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            recs.extend_from_slice(&emf_rec(42, &p)); // EMR_ELLIPSE
+            let mut img = wrap_emf(&recs);
+            img[16..20].copy_from_slice(&19i32.to_le_bytes()); // rclBounds right
+            img[20..24].copy_from_slice(&19i32.to_le_bytes()); // rclBounds bottom
+            decode_to_rgb24(&img).unwrap()
+        };
+        let img = emf_ellipse(0x1_0000 | 1, 3, &[]);
+        assert_eq!((img.width, img.height), (20, 20));
+        assert_eq!(px(&img, 19, 10), red);
+        assert_eq!(px(&img, 17, 10), red);
+        assert_eq!(px(&img, 10, 0), green);
+        assert_eq!(px(&img, 10, 1), green);
+        assert_eq!(px(&img, 10, 2), green);
+        let img = emf_ellipse(7, 1, &[2, 1]);
+        assert_eq!(px(&img, 19, 10), red);
+        assert_eq!(px(&img, 18, 5), red);
     }
 
     /// PS_USERSTYLE style arrays (cosmetic entries in device
