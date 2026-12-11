@@ -558,12 +558,21 @@ pub fn play_payload_source(payload: &str, source: PayloadSource) -> i32 {
 /// PlaybackForm strip is allowed to engage (`extp.etl` `Program.cs` runs
 /// `Application.Run(PlaybackForm)` — the strip shows unless
 /// `hideplaybox=1`, with an `OPENRECORDER_RUN_NO_UI`/headless fallback).
+///
+/// Like `--play` (APP-10), the runner also takes the playback-only lock
+/// (`SingleInstanceGuard::try_acquire_playback`): a second compiled exe
+/// — or a `--play` run — while one is playing exits `1` instead of
+/// injecting input concurrently. The lock is taken inside
+/// `play_payload_impl` after the parse/empty checks, so a refused run
+/// never masks a bad macro (and vice versa).
 fn play_payload_auto(
     payload: &str,
     source: PayloadSource,
     platform_host: Box<dyn eng::PlatformHost>,
 ) -> i32 {
-    play_payload_impl(payload, source, platform_host, true)
+    play_payload_impl(payload, source, platform_host, true, || {
+        eng::SingleInstanceGuard::try_acquire_playback().map(Some)
+    })
 }
 
 /// Parse-only preflight mirroring `play_payload_with`'s source-dependent
@@ -605,7 +614,23 @@ fn play_payload_with(
     source: PayloadSource,
     platform_host: Box<dyn eng::PlatformHost>,
 ) -> i32 {
-    play_payload_impl(payload, source, platform_host, false)
+    play_payload_with_lock(payload, source, platform_host, || Ok(None))
+}
+
+/// Test-only variant of [`play_payload_with`] with an injectable
+/// playback-lock acquire (mirrors `play_text_headless_platform` in
+/// `cli.rs`): tests run WITHOUT the lock by default (`Ok(None)` —
+/// unit tests share one process and would otherwise exclude each
+/// other); the production lock behaviour is covered by tests calling
+/// this directly with a stub or real acquire.
+#[cfg(test)]
+fn play_payload_with_lock(
+    payload: &str,
+    source: PayloadSource,
+    platform_host: Box<dyn eng::PlatformHost>,
+    acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
+) -> i32 {
+    play_payload_impl(payload, source, platform_host, false, acquire_playback_lock)
 }
 
 fn play_payload_impl(
@@ -613,6 +638,7 @@ fn play_payload_impl(
     source: PayloadSource,
     platform_host: Box<dyn eng::PlatformHost>,
     ui: bool,
+    acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
 ) -> i32 {
     // On OSes without a real backend `create_host()` returns
     // `HeadlessHost` (engine `backends/mod.rs`): input injection,
@@ -739,6 +765,37 @@ fn play_payload_impl(
         }
         return 0;
     }
+
+    // Compiled-runner playback takes the same playback-only lock as
+    // `--play` (APP-10 follow-up): without it two concurrent compiled
+    // exes — or a compiled exe racing a `--play` run — would inject
+    // input simultaneously. The guard is held until this function
+    // returns, i.e. for the whole playback. Parse/empty failures above
+    // already returned, so a refused run never masks a bad macro — and
+    // a bad macro never masks a refusal.
+    //
+    // Ordering note: `openrecorder-run` requests the one-shot macOS
+    // permission prompts BEFORE calling into here, so a refused run on
+    // macOS may already have fired them (async, harmless — no input is
+    // injected and no engine ever starts). The lock itself is taken
+    // here, before any hotkey registration or injection.
+    let _playback_guard = match acquire_playback_lock() {
+        Ok(guard) => guard,
+        Err(eng::AcquireError::AlreadyRunning) => {
+            eprintln!(
+                "openrecorder-run: another playback (--play or compiled runner) \
+                 is already running; refusing to play concurrently"
+            );
+            return 1;
+        }
+        Err(eng::AcquireError::Io(e)) => {
+            // Same degraded-run policy as the `--play` path (and the UI
+            // path's Io fallback): a broken config dir must not wedge
+            // scheduled playback — warn and continue unguarded.
+            eprintln!("openrecorder-run: playback lock unavailable ({e}); continuing unguarded");
+            None
+        }
+    };
 
     // `Screen.PrimaryScreen` extent fallback for the strip's ctor
     // placement — read before the host moves into the engine.
@@ -1209,6 +1266,73 @@ mod tests {
             0
         );
         assert!(payload_parses(with_unknown, PayloadSource::CompiledExe).is_ok());
+    }
+
+    // ---------- compiled-runner playback lock (APP-10 follow-up) ----------
+
+    #[test]
+    fn play_payload_refused_while_playback_lock_held() {
+        // A second compiled exe (or a `--play` run) while one playback
+        // holds the lock exits 1 and starts no engine.
+        let payload = "DELAY : 5\n\
+                       abortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
+        let code = play_payload_with_lock(
+            payload,
+            PayloadSource::CompiledExe,
+            Box::new(eng::HeadlessHost::new()),
+            || Err(eng::AcquireError::AlreadyRunning),
+        );
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn play_payload_proceeds_when_lock_io_fails() {
+        // Degraded-run policy (same as the `--play` path): warn and play
+        // unguarded rather than wedging scheduled playback.
+        let payload = "DELAY : 5\n\
+                       abortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
+        let code = play_payload_with_lock(
+            payload,
+            PayloadSource::CompiledExe,
+            Box::new(eng::HeadlessHost::new()),
+            || {
+                Err(eng::AcquireError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "test lock failure",
+                )))
+            },
+        );
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn play_payload_excluded_by_real_playback_lock() {
+        let dir = std::env::temp_dir()
+            .join(format!("or_lib_test_playlock_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Hold the lock for this dir like a concurrent playback would.
+        let _held = eng::SingleInstanceGuard::try_acquire_playback_in(&dir).unwrap();
+        let payload = "DELAY : 5\n\
+                       abortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
+        let dir2 = dir.clone();
+        let code = play_payload_with_lock(
+            payload,
+            PayloadSource::CompiledExe,
+            Box::new(eng::HeadlessHost::new()),
+            move || eng::SingleInstanceGuard::try_acquire_playback_in(&dir2).map(Some),
+        );
+        assert_eq!(code, 1);
+        drop(_held);
+        // Released: the same acquire now succeeds and the macro plays.
+        let dir3 = dir.clone();
+        let code = play_payload_with_lock(
+            payload,
+            PayloadSource::CompiledExe,
+            Box::new(eng::HeadlessHost::new()),
+            move || eng::SingleInstanceGuard::try_acquire_playback_in(&dir3).map(Some),
+        );
+        assert_eq!(code, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
