@@ -867,14 +867,16 @@ impl PlatformHost for MacosHost {
 /// `Trim()` on either side (unlike the Windows `WindowExists` path).
 fn window_title_matches(title: &str, candidate: &str, treat_as_regex: bool) -> bool {
     if treat_as_regex {
-        regex::RegexBuilder::new(title)
-            .case_insensitive(true)
-            .build()
-            .map(|re| re.is_match(candidate))
-            .unwrap_or(false)
-    } else {
-        fold_case_simple(candidate) == fold_case_simple(title) || like(candidate, title)
+        // .NET-only syntax (AC20) is valid C# but unevaluatable here:
+        // no match (the C# `catch {}` equivalent), never a panic. Named
+        // groups translate and match exactly; invalid-in-both patterns
+        // also yield no match on this backend, like the C# catch.
+        return match crate::dotnet_regex::compile_user_regex(title, true) {
+            crate::dotnet_regex::UserRegex::Ready(re) => re.is_match(candidate),
+            _ => false,
+        };
     }
+    fold_case_simple(candidate) == fold_case_simple(title) || like(candidate, title)
 }
 
 /// Port of `MacOSBackend.FindWindow` — first window (any layer, like

@@ -4,7 +4,7 @@
 //! be unit-tested on any host; the `windows` crate calls live in
 //! `backends/windows/` behind `#[cfg(windows)]`.
 
-use regex::{Regex, RegexBuilder};
+use regex::Regex;
 
 use crate::command::{fold_case_simple, like};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes};
@@ -396,6 +396,13 @@ pub struct TitleMatcher {
     /// pattern surfaces as a command error, not a wildcard fallback.
     /// Read by the enum callback in `backends/windows/window.rs`.
     pub invalid_regex: bool,
+    /// The pattern uses .NET-only regex syntax (lookaround, backrefs, …)
+    /// that is valid C# but the `regex` crate cannot compile (AC20). NOT
+    /// an error: it matches nothing and never panics — unlike
+    /// `invalid_regex`, which is reserved for patterns invalid in .NET
+    /// too. `find_window_by_title` therefore returns `None` (the command
+    /// no-ops) instead of erroring on a pattern the original evaluates.
+    pub unsupported_dotnet: bool,
 }
 
 impl TitleMatcher {
@@ -408,6 +415,9 @@ impl TitleMatcher {
     /// equivalent (w9-low-triage text-commands F4: comment-only fix;
     /// earlier "OrdinalIgnoreCase" wording misdescribed the C# leg).
     pub fn is_match(&self, title: &str) -> bool {
+        if self.unsupported_dotnet {
+            return false;
+        }
         if let Some(re) = &self.regex {
             return re.is_match(title);
         }
@@ -417,25 +427,31 @@ impl TitleMatcher {
 }
 
 pub fn build_matcher(title: &str, treat_as_regex: bool) -> TitleMatcher {
+    let unsupported =
+        treat_as_regex && crate::dotnet_regex::unsupported_dotnet_syntax(title).is_some();
     let regex = if treat_as_regex {
         build_case_insensitive_regex(title)
     } else {
         None
     };
     TitleMatcher {
-        invalid_regex: treat_as_regex && regex.is_none(),
+        invalid_regex: treat_as_regex && regex.is_none() && !unsupported,
+        unsupported_dotnet: unsupported,
         pattern: title.to_string(),
         regex,
     }
 }
 
 /// `new Regex(title, RegexOptions.IgnoreCase)`; invalid pattern -> None
-/// (the C# `catch { match = false }`).
+/// (the C# `catch { match = false }`). .NET-only syntax (AC20) also yields
+/// `None` — callers that need the distinction use [`build_matcher`], whose
+/// `unsupported_dotnet` flag separates "valid C#, unevaluatable here" from
+/// "invalid in .NET too".
 pub fn build_case_insensitive_regex(pattern: &str) -> Option<Regex> {
-    RegexBuilder::new(pattern)
-        .case_insensitive(true)
-        .build()
-        .ok()
+    match crate::dotnet_regex::compile_user_regex(pattern, true) {
+        crate::dotnet_regex::UserRegex::Ready(re) => Some(re),
+        _ => None,
+    }
 }
 
 // ---- WH_KEYBOARD_LL / WH_MOUSE_LL hook-message decoding ----
@@ -721,6 +737,34 @@ mod tests {
         let ok = build_matcher("a+b", true);
         assert!(!ok.invalid_regex);
         assert!(ok.is_match("xxabbb"));
+    }
+
+    #[test]
+    fn title_matcher_dotnet_only_syntax_matches_nothing_without_flagging() {
+        // DOC-4/AC20: a lookahead is valid .NET but the `regex` crate
+        // cannot compile it. The matcher must report no match WITHOUT
+        // setting `invalid_regex` — that flag is reserved for patterns
+        // invalid in .NET too (the enum proc panics on it), and a
+        // .NET-valid pattern must never take that path.
+        let m = build_matcher("(?=x)notepad", true);
+        assert!(m.unsupported_dotnet);
+        assert!(!m.invalid_regex);
+        assert!(m.regex.is_none());
+        assert!(!m.is_match("notepad"));
+        assert!(!m.is_match("xnotepad"));
+    }
+
+    #[test]
+    fn title_matcher_dotnet_named_group_matches() {
+        // DOC-4/AC20: .NET's `(?<name>…)` spelling translates to Rust's
+        // `(?P<name>…)` and matches exactly.
+        let m = build_matcher("(?<w>not)epad", true);
+        assert!(!m.unsupported_dotnet);
+        assert!(!m.invalid_regex);
+        assert!(m.is_match("Notepad"));
+        assert!(!m.is_match("wordpad"));
+        let m2 = build_matcher("(?'w'not)epad", true);
+        assert!(m2.is_match("Untitled - Notepad"));
     }
 
     // ---- keyboard hook decoding ----

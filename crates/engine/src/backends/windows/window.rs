@@ -327,8 +327,18 @@ pub fn find_window_by_title(title: &str, treat_as_regex: bool) -> Option<HWND> {
     // C# `Regex.IsMatch` throws `ArgumentException` on the first
     // non-empty titled window — surface it here (outside the FFI
     // callback) so it reaches the playback engine's `catch_unwind`.
+    // A pattern using .NET-only syntax (AC20) is valid C# and takes the
+    // no-match path instead: `invalid_regex` stays false for it, the
+    // matcher never hits, and this returns `None` (the Close/Switch/
+    // Move command no-ops) — logged once here so the previously visible
+    // error does not become a silent no-op.
     if ctx.invalid_regex_hit {
         panic!("parsing \"{title}\": Invalid pattern");
+    }
+    if ctx.matcher.as_ref().map_or(false, |m| m.unsupported_dotnet) {
+        eprintln!(
+            "openrecorder: window title pattern uses .NET-only regex syntax; treating as no match (internal notes AC20)"
+        );
     }
     if ctx.found.is_invalid() {
         None

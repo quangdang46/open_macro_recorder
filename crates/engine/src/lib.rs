@@ -6,6 +6,7 @@ pub mod command_parsers;
 pub mod commands;
 pub mod commands_if;
 pub mod commands_wait;
+pub mod dotnet_regex;
 pub mod host;
 pub mod license;
 pub mod mcr;

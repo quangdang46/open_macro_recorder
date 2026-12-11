@@ -11,10 +11,9 @@
 
 use std::path::Path;
 
-use regex::Regex;
-
 use crate::command::{escape_text, like, CommandContext, CommandKind, MacroCommand};
 use crate::commands::flow::skip_to_else_or_endif;
+use crate::dotnet_regex::{compile_user_regex, UserRegex};
 use crate::primitives::{ClipboardCompareType, Rect};
 use crate::screen_match::{
     capture_with_cursor_park_located, decode_needle_cached, find_pixel, get_bitmap_as_base64,
@@ -285,6 +284,16 @@ pub struct IfWindowExistsCommand {
 
 impl MacroCommand for IfWindowExistsCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // .NET-only syntax (AC20) is valid C# but unevaluatable here;
+        // every backend already returns no-match for it, so this only
+        // adds the log line — the silent `false` stops being silent.
+        if self.treat_as_regex {
+            if let Some(what) = crate::dotnet_regex::unsupported_dotnet_syntax(&self.window_name) {
+                eprintln!(
+                    "openrecorder: IF WINDOW EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
+                );
+            }
+        }
         let ok = ctx
             .host
             .window_exists(&self.window_name, self.treat_as_regex);
@@ -347,13 +356,25 @@ impl IfWindowInFocusCommand {
         }
         if self.treat_as_regex {
             // C# `new Regex(name, IgnoreCase).IsMatch(title)` — unanchored,
-            // case-insensitive search. Only reached from the edit dialog's
-            // btnTest (`eval_condition` returns bool and can't express the
-            // C# throw), so an invalid pattern approximates as `false`;
-            // playback's `process` panics into catch_unwind instead.
-            return Regex::new(&format!("(?i){}", self.window_name))
-                .map(|re| re.is_match(&title))
-                .unwrap_or(false);
+            // case-insensitive search. A pattern using .NET-only syntax
+            // (lookaround, backrefs, …) is valid C# but the `regex` crate
+            // cannot evaluate it: treat it as no-match (AC20) instead of
+            // the old silent `false` on one path and panic-into-TRUE-branch
+            // on the playback path — a condition that cannot be evaluated
+            // must never execute its gated body. Only reached from the
+            // edit dialog's btnTest (`eval_condition` returns bool and
+            // can't express the C# throw); playback's `process` keeps the
+            // panic for patterns invalid in .NET too.
+            return match compile_user_regex(&self.window_name, true) {
+                UserRegex::Ready(re) => re.is_match(&title),
+                UserRegex::UnsupportedDotNet(what) => {
+                    eprintln!(
+                        "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
+                    );
+                    false
+                }
+                UserRegex::Invalid(_) => false,
+            };
         }
         if title == self.window_name {
             return true;
@@ -367,7 +388,9 @@ impl IfWindowInFocusCommand {
     /// `EvaluateCondition` uses: the title check precedes the regex
     /// construction). `BaseEditIfForm.btnTest_Click` catches that throw
     /// and shows "Error. Could not test the IF command." — the dialog
-    /// maps `None` to exactly that message.
+    /// maps `None` to exactly that message. A pattern using .NET-only
+    /// syntax is NOT `None`: it is valid C#, so playback evaluates it as
+    /// no-match (AC20) and the Test button mirrors that as `Some(false)`.
     pub fn eval_condition_checked(&self, host: &dyn crate::host::PlatformHost) -> Option<bool> {
         let Some(title) = host.foreground_window_title() else {
             return Some(false);
@@ -376,8 +399,16 @@ impl IfWindowInFocusCommand {
             return Some(false);
         }
         if self.treat_as_regex {
-            let re = Regex::new(&format!("(?i){}", self.window_name)).ok()?;
-            return Some(re.is_match(&title));
+            return match compile_user_regex(&self.window_name, true) {
+                UserRegex::Ready(re) => Some(re.is_match(&title)),
+                UserRegex::UnsupportedDotNet(what) => {
+                    eprintln!(
+                        "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
+                    );
+                    Some(false)
+                }
+                UserRegex::Invalid(_) => None,
+            };
         }
         if title == self.window_name {
             return Some(true);
@@ -396,11 +427,25 @@ impl MacroCommand for IfWindowInFocusCommand {
             // the established convention (see `dotnet_format_exception`).
             // The regex is only built when a non-empty title exists, like
             // `EvaluateCondition`'s early `IsNullOrEmpty` return.
+            // EXCEPTION (AC20): a pattern using .NET-only syntax
+            // (lookaround, backrefs, …) is VALID C# — the original
+            // evaluates it — so panicking would take the TRUE branch for a
+            // condition that was never evaluated. Those patterns take the
+            // false branch instead (jump to ELSE/ENDIF), with a log line.
             if let Some(title) = ctx.host.foreground_window_title() {
                 if !title.is_empty() {
-                    let re = Regex::new(&format!("(?i){}", self.window_name))
-                        .unwrap_or_else(|e| panic!("parsing \"{}\": {e}", self.window_name));
-                    return if_process(re.is_match(&title), ctx);
+                    match compile_user_regex(&self.window_name, true) {
+                        UserRegex::Ready(re) => return if_process(re.is_match(&title), ctx),
+                        UserRegex::UnsupportedDotNet(what) => {
+                            eprintln!(
+                                "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
+                            );
+                            return Some(skip_to_else_or_endif(ctx));
+                        }
+                        UserRegex::Invalid(e) => {
+                            panic!("parsing \"{}\": {e}", self.window_name)
+                        }
+                    }
                 }
             }
             return Some(skip_to_else_or_endif(ctx));
@@ -996,9 +1041,7 @@ impl IfImageCommand {
         // first and returns `NOTFound` — an intentional robustness fix;
         // we match the original/reference ordering instead). This mirrors
         // the private `evaluate` above.
-        let region = self
-            .search_region
-            .unwrap_or_else(|| host.screen_bounds());
+        let region = self.search_region.unwrap_or_else(|| host.screen_bounds());
         // Same capture-before-decode ordering as `evaluate` above (the
         // C# `EvaluateCondition` still calls `CaptureWithCursorPark` even
         // when the stored image cannot be decoded). Origin-aware capture
@@ -1058,6 +1101,13 @@ impl IfWindowExistsCommand {
     /// `btnTest` condition for IF WINDOW EXISTS —
     /// `Host.WindowExists(name, regex)`.
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
+        if self.treat_as_regex {
+            if let Some(what) = crate::dotnet_regex::unsupported_dotnet_syntax(&self.window_name) {
+                eprintln!(
+                    "openrecorder: IF WINDOW EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
+                );
+            }
+        }
         host.window_exists(&self.window_name, self.treat_as_regex)
     }
 
@@ -1071,8 +1121,7 @@ impl IfWindowExistsCommand {
     /// `IfFileExistsCommand::eval_condition_checked`. (An invalid regex
     /// already returns `false` from `window_exists` itself, not a panic.)
     pub fn eval_condition_checked(&self, host: &dyn crate::host::PlatformHost) -> Option<bool> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_condition(host)))
-            .ok()
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_condition(host))).ok()
     }
 }
 
@@ -1925,6 +1974,94 @@ mod tests {
         // None, not escape to the UI thread. (The deliberate panic prints
         // its message via the default hook; it is caught, not fatal.)
         assert_eq!(cmd.eval_condition_checked(&PanickingHost), None);
+    }
+
+    #[test]
+    fn if_window_in_focus_dotnet_only_pattern_takes_false_branch() {
+        // DOC-4/AC20: a lookahead is valid .NET but the `regex` crate
+        // cannot compile it. Playback must take the FALSE branch (jump to
+        // the ELSE at index 1) — never panic into the engine's
+        // catch_unwind, which would continue inside the IF body (the TRUE
+        // branch) for a condition that was never evaluated.
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let host = MockHost {
+            fg_title: Some("Notepad".into()),
+            ..Default::default()
+        };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
+        let settings = Settings::default();
+        let mut c = IfWindowInFocusCommand {
+            window_name: "(?=x)notepad".into(),
+            treat_as_regex: true,
+        };
+        // The Test-button path agrees: Some(false), not None (the
+        // pattern is valid C#, so there is no ctor throw to report).
+        assert_eq!(c.eval_condition_checked(&host), Some(false));
+        assert!(!c.eval_condition(&host));
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+    }
+
+    #[test]
+    fn if_window_in_focus_dotnet_named_group_matches() {
+        // DOC-4/AC20: .NET's `(?<name>…)` spelling translates to Rust's
+        // `(?P<name>…)` and matches exactly — the pattern never reaches
+        // the invalid-pattern path.
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let host = MockHost {
+            fg_title: Some("Notepad".into()),
+            ..Default::default()
+        };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
+        let settings = Settings::default();
+        let mut c = IfWindowInFocusCommand {
+            window_name: "(?<w>not)epad".into(),
+            treat_as_regex: true,
+        };
+        assert_eq!(c.eval_condition_checked(&host), Some(true));
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        // True branch: continue to the next command (None).
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+    }
+
+    #[test]
+    fn if_window_in_focus_invalid_pattern_still_reports_none() {
+        // Patterns invalid in .NET too keep the established behaviour:
+        // playback panics (C# throws) and the checked Test-button variant
+        // reports None ("Error. Could not test the IF command.").
+        let cmd = IfWindowInFocusCommand {
+            window_name: "[".into(),
+            treat_as_regex: true,
+        };
+        let host = MockHost {
+            fg_title: Some("Notepad".into()),
+            ..Default::default()
+        };
+        assert_eq!(cmd.eval_condition_checked(&host), None);
     }
 
     #[test]

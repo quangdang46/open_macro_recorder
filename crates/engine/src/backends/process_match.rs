@@ -8,9 +8,8 @@
 
 use std::borrow::Cow;
 
-use regex::Regex;
-
 use crate::command::{fold_case_simple, like};
+use crate::dotnet_regex::{compile_user_regex, UserRegex};
 use crate::primitives::{culture_ends_with, utf16_units_prefix_len};
 
 /// `FindProcessByName`'s `ToLower().EndsWith(".exe")` + `Substring` — ONE
@@ -68,9 +67,23 @@ pub(crate) fn process_name_matches(
         // -> the engine's catch_unwind shows "Error executing command
         // ..." and continues (see `dotnet_format_exception`, the
         // IF ITERATION `% 0` panic).
-        let re =
-            Regex::new(stripped.as_ref()).unwrap_or_else(|e| panic!("parsing \"{stripped}\": {e}"));
-        names.iter().any(|n| re.is_match(n))
+        // EXCEPTION (AC20): a pattern using .NET-only syntax (lookaround,
+        // backrefs, …) is VALID C# — the original evaluates it — so
+        // panicking would take the TRUE branch for a condition that was
+        // never evaluated. Those patterns report no match instead, with a
+        // log line; only patterns invalid in .NET too keep the panic.
+        match compile_user_regex(stripped.as_ref(), false) {
+            UserRegex::Ready(re) => names.iter().any(|n| re.is_match(n)),
+            UserRegex::UnsupportedDotNet(what) => {
+                eprintln!(
+                    "openrecorder: IF PROCESS EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
+                );
+                false
+            }
+            UserRegex::Invalid(e) => {
+                panic!("parsing \"{stripped}\": {e}")
+            }
+        }
     } else {
         names.iter().any(|n| like(n, stripped.as_ref()))
     }
@@ -95,11 +108,22 @@ pub(crate) fn process_name_matches_checked(
         return Some(true);
     }
     if treat_as_regex {
-        let re = Regex::new(stripped.as_ref()).ok()?;
-        Some(names.iter().any(|n| re.is_match(n)))
-    } else {
-        Some(names.iter().any(|n| like(n, stripped.as_ref())))
+        // .NET-only syntax (AC20) mirrors `process_name_matches`: valid
+        // C#, unevaluatable here — `Some(false)`, never a panic, so the
+        // dialog's Test button agrees with playback's false branch.
+        // Invalid-in-both patterns stay `None` (the C# ctor throw).
+        return match compile_user_regex(stripped.as_ref(), false) {
+            UserRegex::Ready(re) => Some(names.iter().any(|n| re.is_match(n))),
+            UserRegex::UnsupportedDotNet(what) => {
+                eprintln!(
+                    "openrecorder: IF PROCESS EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
+                );
+                Some(false)
+            }
+            UserRegex::Invalid(_) => None,
+        };
     }
+    Some(names.iter().any(|n| like(n, stripped.as_ref())))
 }
 
 #[cfg(test)]
@@ -156,6 +180,38 @@ mod tests {
             process_name_matches(&names(), "([", true);
         })
         .is_err());
+    }
+
+    #[test]
+    fn dotnet_only_pattern_reports_no_match_instead_of_panicking() {
+        // DOC-4/AC20: a lookahead is valid .NET but the `regex` crate
+        // cannot compile it. It must report no match — never panic into
+        // the engine's catch_unwind, which would continue inside the IF
+        // body (the TRUE branch) for a condition that was never
+        // evaluated. The checked variant agrees with Some(false).
+        assert!(!process_name_matches(&names(), "(?=x)chrome", true));
+        assert!(!process_name_matches(&names(), "(\\w)\\1", true));
+        assert_eq!(
+            process_name_matches_checked(&names(), "(?=x)chrome", true),
+            Some(false)
+        );
+        assert_eq!(
+            process_name_matches_checked(&names(), "(\\w)\\1", true),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn dotnet_named_group_pattern_matches() {
+        // DOC-4/AC20: .NET's `(?<name>…)` spelling translates to Rust's
+        // `(?P<name>…)` and matches exactly — never the invalid path.
+        assert!(process_name_matches(&names(), "(?<n>chr)ome", true));
+        assert!(process_name_matches(&names(), "(?'n'chr)ome", true));
+        assert_eq!(
+            process_name_matches_checked(&names(), "(?<n>chr)ome", true),
+            Some(true)
+        );
+        assert!(!process_name_matches(&names(), "(?<n>chr)omeX", true));
     }
 
     #[test]
