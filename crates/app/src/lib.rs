@@ -1590,6 +1590,81 @@ mod tests {
     }
 
     #[test]
+    fn extract_survives_macho_codesign_and_elf_resigning() {
+        // APP-5: a compiled exe re-signed AFTER compile keeps its
+        // payload as long as the signer only ADDS bytes — the
+        // overlay-tolerant second pass recovers the payload whenever
+        // it survives anywhere before EOF, exactly like the original's
+        // in-PE resource. The audit's "returns None" claim only holds
+        // for a signer that TRUNCATES the trailer away (see the
+        // residual note in internal notes Z20) — no extraction logic can
+        // recover bytes that are gone.
+        let payload = b"DELAY : 5\nabortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
+        // Fake Apple code-signature superblob: CSMAGIC_EMBEDDED_SIGNATURE
+        // (0xfade0cc0, big-endian) + length + count + blob bytes.
+        let mut superblob = Vec::new();
+        superblob.extend_from_slice(&0xfade0cc0u32.to_be_bytes());
+        superblob.extend_from_slice(&64u32.to_be_bytes());
+        superblob.extend_from_slice(&1u32.to_be_bytes());
+        superblob.extend_from_slice(&[0xABu8; 52]);
+        // Fake ELF signature trailer (e.g. an appended `.note` / sbsign
+        // blob) — arbitrary bytes after the payload.
+        let elf_sig = b"\x7fELF-signature-section: PKCS#7 blob follows, not a payload";
+
+        // (a) macOS: Mach-O 64-bit runner, codesign blob appended
+        // AFTER the payload (signature at EOF).
+        let mut macho = vec![0xcf, 0xfa, 0xed, 0xfe];
+        macho.resize(64, 0);
+        let mut signed = append_payload(&macho, payload);
+        signed.extend_from_slice(&superblob);
+        assert_eq!(
+            extract_payload_pass(&signed, false),
+            None,
+            "strict pass must not accept a payload that no longer ends at EOF"
+        );
+        assert_eq!(
+            extract_embedded_payload(&signed),
+            Some(&payload[..]),
+            "codesign blob after the payload must not lose it"
+        );
+        assert_eq!(
+            payload_from_bytes(&signed).unwrap().1,
+            PayloadSource::CompiledExe,
+            "re-signed Mach-O must still classify as a compiled exe"
+        );
+
+        // (b) Linux: ELF runner, signature trailer appended after it.
+        let mut elf = b"\x7fELF".to_vec();
+        elf.resize(64, 0);
+        let mut signed_elf = append_payload(&elf, payload);
+        signed_elf.extend_from_slice(elf_sig);
+        assert_eq!(extract_payload_pass(&signed_elf, false), None);
+        assert_eq!(
+            extract_embedded_payload(&signed_elf),
+            Some(&payload[..]),
+            "ELF signature trailer after the payload must not lose it"
+        );
+        assert_eq!(
+            payload_from_bytes(&signed_elf).unwrap().1,
+            PayloadSource::CompiledExe
+        );
+
+        // (c) Signature INSERTED between the image end and the trailer
+        // (codesign extending __LINKEDIT before the appended payload):
+        // the magic scan finds the payload wherever it sits.
+        let mut inserted = macho.clone();
+        inserted.extend_from_slice(&superblob);
+        inserted.extend_from_slice(PAYLOAD_MAGIC);
+        inserted.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        inserted.extend_from_slice(payload);
+        assert_eq!(extract_embedded_payload(&inserted), Some(&payload[..]));
+        assert_eq!(
+            payload_from_bytes(&inserted).unwrap().1,
+            PayloadSource::CompiledExe
+        );
+    }
+
+    #[test]
     fn extract_overlay_pass_does_not_weaken_exact_framing() {
         // Magic + a length that lands PAST eof must still be rejected —
         // the overlay pass only ignores TRAILING bytes, it does not
