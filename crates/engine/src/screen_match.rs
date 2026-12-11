@@ -1086,11 +1086,15 @@ fn dash_on(dash: &[i64], distance: f64) -> bool {
 enum MetafileObject {
     Pen(MetafilePen),
     Brush(MetafileBrush),
+    /// WMF region object: rect list in logical coordinates,
+    /// converted with the mapping at use time (selecting it, or
+    /// META_SELECTCLIPREGION, makes it the clip region).
+    Region(MetafileClip),
     /// Font/palette/colorspace: selecting it cannot change how
     /// the reproduced records rasterize (text records fail).
     Other,
-    /// Bitmap/region: selecting it redirects or clips drawing,
-    /// which is not reproduced.
+    /// Bitmap, or a malformed region object: selecting it
+    /// redirects drawing, which is not reproduced.
     Unsupported,
 }
 
@@ -1171,13 +1175,30 @@ fn metafile_brush(style: u32, colorref: u32, hatch: u32) -> MetafileBrush {
     }
 }
 
+/// EMF stock brush by index (WHITE_BRUSH..NULL_BRUSH).
+/// DC_BRUSH (18) is rejected: its colour is DC state set
+/// outside the records reproduced here.
+fn stock_brush(index: u32) -> Option<MetafileBrush> {
+    let gray = |v: u8| MetafileBrush::Solid { color: [v, v, v] };
+    Some(match index {
+        0 => gray(255), // WHITE_BRUSH
+        1 => gray(192), // LTGRAY_BRUSH
+        2 => gray(128), // GRAY_BRUSH
+        3 => gray(64),  // DKGRAY_BRUSH
+        4 => gray(0),   // BLACK_BRUSH
+        5 => MetafileBrush::Null,
+        _ => return None,
+    })
+}
+
 /// Clip region as a union of rects `(left, top, right, bottom)`
 /// (right/bottom exclusive) in device coordinates. `None` in
 /// the DC means no clip region (drawing unbounded); an empty
 /// vec is an empty clip (nothing draws). Rect-list algebra
-/// covers IntersectClipRect / ExcludeClipRect / OffsetClipRgn
-/// and EMR_EXTSELECTCLIPRGN combine modes; path clipping and
-/// region objects are not reproduced and fail the decode.
+/// covers IntersectClipRect / ExcludeClipRect / OffsetClipRgn,
+/// EMR_EXTSELECTCLIPRGN combine modes, and region objects
+/// (WMF scan bands, EMF RGNDATA rect lists); path clipping is
+/// not reproduced and fails the decode.
 type MetafileClip = Vec<(i64, i64, i64, i64)>;
 
 /// Stand-in for the unbounded region an exclude/combine starts
@@ -1275,8 +1296,8 @@ struct MetafileDc {
     /// Brush origin the hatch pattern tiles from (EMF
     /// EMR_SETBRUSHORGEX; WMF has no such record).
     brush_org: (i64, i64),
-    /// A bitmap/region is selected: drawing would go somewhere
-    /// other than the canvas, or be clipped by the region.
+    /// A bitmap is selected: drawing would go somewhere other
+    /// than the canvas.
     blocked: bool,
     /// Current clip region in device coordinates (see
     /// [`MetafileClip`]); saved/restored with the DC.
@@ -1341,28 +1362,54 @@ impl MetafileState {
         Some(())
     }
 
-    fn select(&mut self, index: usize) -> Option<()> {
+    /// Select an object into the DC. Selecting a region makes
+    /// it the clip region (GDI SelectObject semantics), so the
+    /// caller passes the current mapping offset to convert its
+    /// logical rects to device coordinates; `None` (a scaled
+    /// mapping) fails only when a region is actually selected.
+    fn select(&mut self, index: usize, region_offset: Option<(i64, i64)>) -> Option<()> {
         match self.objects.get(index).and_then(|slot| slot.as_ref())? {
             MetafileObject::Pen(pen) => self.dc.pen = *pen,
             MetafileObject::Brush(brush) => self.dc.brush = brush.clone(),
+            MetafileObject::Region(rects) => {
+                let (ox, oy) = region_offset?;
+                self.dc.clip = Some(
+                    rects
+                        .iter()
+                        .map(|&(l, t, r, b)| (l + ox, t + oy, r + ox, b + oy))
+                        .collect(),
+                );
+            }
             MetafileObject::Other => {}
             MetafileObject::Unsupported => self.dc.blocked = true,
         }
         Some(())
     }
 
+    /// The brush object at `index` (FillRgn/FrameRgn name their
+    /// brush instead of using the DC brush); anything else in
+    /// the slot fails.
+    fn brush_object(&self, index: usize) -> Option<MetafileBrush> {
+        match self.objects.get(index).and_then(|slot| slot.as_ref())? {
+            MetafileObject::Brush(brush) => Some(brush.clone()),
+            _ => None,
+        }
+    }
+
+    /// The region object at `index`, in logical coordinates.
+    fn region_object(&self, index: usize) -> Option<MetafileClip> {
+        match self.objects.get(index).and_then(|slot| slot.as_ref())? {
+            MetafileObject::Region(rects) => Some(rects.clone()),
+            _ => None,
+        }
+    }
+
     /// EMF stock objects, selected with the 0x80000000 flag.
     /// DC_BRUSH/DC_PEN (17/18) are rejected: their colour is DC
     /// state set outside the records reproduced here.
     fn select_stock(&mut self, index: u32) -> Option<()> {
-        let gray = |v: u8| MetafileBrush::Solid { color: [v, v, v] };
         match index {
-            0 => self.dc.brush = gray(255), // WHITE_BRUSH
-            1 => self.dc.brush = gray(192), // LTGRAY_BRUSH
-            2 => self.dc.brush = gray(128), // GRAY_BRUSH
-            3 => self.dc.brush = gray(64),  // DKGRAY_BRUSH
-            4 => self.dc.brush = gray(0),   // BLACK_BRUSH
-            5 => self.dc.brush = MetafileBrush::Null,
+            0..=5 => self.dc.brush = stock_brush(index)?,
             6 => {
                 self.dc.pen = MetafilePen::Solid {
                     color: [255, 255, 255],
@@ -1634,6 +1681,46 @@ impl MetafileState {
         }
         Some(draw)
     }
+
+    /// Build a region draw (FillRgn/FrameRgn/PaintRgn/InvertRgn)
+    /// from rects already in device coordinates. `brush` is the
+    /// brush the record names, or `None` for the DC brush
+    /// (PaintRgn); InvertRgn ignores the brush. The mapping
+    /// `offset` only shifts the brush origin, keeping hatch /
+    /// pattern phase aligned with shapes drawn under it.
+    fn region_draw(
+        &self,
+        rects: MetafileClip,
+        op: MetafileRegionOp,
+        brush: Option<MetafileBrush>,
+        offset: (i64, i64),
+    ) -> Option<MetafileDraw> {
+        self.ensure_drawable()?;
+        let fill = brush.unwrap_or_else(|| self.dc.brush.clone());
+        if op != MetafileRegionOp::Invert {
+            if matches!(fill, MetafileBrush::Unsupported) {
+                return None;
+            }
+            if matches!(fill, MetafileBrush::Hatched { .. }) && !matches!(self.dc.bk_mode, 1 | 2) {
+                return None;
+            }
+        }
+        Some(MetafileDraw::Shape(MetafileShape {
+            geom: MetafileGeom::Region(rects, op),
+            fill,
+            pen: MetafilePen::Null,
+            rop2: 13, // region ops ignore ROP2 (invert always XORs)
+            polyfill: self.dc.polyfill,
+            bk_color: self.dc.bk_color,
+            text_color: self.dc.text_color,
+            bk_mode: self.dc.bk_mode,
+            brush_org: (
+                self.dc.brush_org.0 + offset.0,
+                self.dc.brush_org.1 + offset.1,
+            ),
+            clip: self.dc.clip.clone(),
+        }))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1789,9 +1876,23 @@ fn metafile_angle_arc_geom(
     Some((MetafileGeom::Arc(arc), end_px))
 }
 
+/// What a region record does with its rect list.
+#[derive(Clone, Copy, PartialEq)]
+enum MetafileRegionOp {
+    /// FillRgn / PaintRgn: fill with the shape's brush.
+    Fill,
+    /// InvertRgn: XOR every pixel in the region.
+    Invert,
+    /// FrameRgn: border of (width, height) inside the region,
+    /// filled with the shape's brush.
+    Frame(i64, i64),
+}
+
 enum MetafileGeom {
     /// (left, top, right, bottom), right/bottom exclusive.
     Rect(i64, i64, i64, i64),
+    /// Region rect list (device coords) and its operation.
+    Region(MetafileClip, MetafileRegionOp),
     Ellipse(i64, i64, i64, i64),
     /// Rect plus corner-ellipse (width, height).
     RoundRect(i64, i64, i64, i64, i64, i64),
@@ -1806,6 +1907,13 @@ impl MetafileGeom {
         let pt = |(x, y): (i64, i64)| (x.saturating_add(ox), y.saturating_add(oy));
         match self {
             Self::Rect(l, t, r, b) => Self::Rect(l + ox, t + oy, r + ox, b + oy),
+            Self::Region(rects, op) => Self::Region(
+                rects
+                    .into_iter()
+                    .map(|(l, t, r, b)| (l + ox, t + oy, r + ox, b + oy))
+                    .collect(),
+                op,
+            ),
             Self::Ellipse(l, t, r, b) => Self::Ellipse(l + ox, t + oy, r + ox, b + oy),
             Self::RoundRect(l, t, r, b, cx, cy) => {
                 Self::RoundRect(l + ox, t + oy, r + ox, b + oy, cx, cy)
@@ -1851,6 +1959,22 @@ impl MetafileGeom {
             }
         };
         match self {
+            Self::Region(rects, _) => {
+                let mut it = rects.iter().filter(|r| r.2 > r.0 && r.3 > r.1);
+                match it.next() {
+                    None => (0, 0, 0, 0),
+                    Some(&(l, t, r, b)) => {
+                        let (mut lo_x, mut lo_y, mut hi_x, mut hi_y) = (l, t, r, b);
+                        for &(l, t, r, b) in it {
+                            lo_x = lo_x.min(l);
+                            lo_y = lo_y.min(t);
+                            hi_x = hi_x.max(r);
+                            hi_y = hi_y.max(b);
+                        }
+                        (lo_x, lo_y, hi_x - lo_x, hi_y - lo_y)
+                    }
+                }
+            }
             Self::Rect(l, t, r, b)
             | Self::Ellipse(l, t, r, b)
             | Self::RoundRect(l, t, r, b, ..) => {
@@ -2554,6 +2678,60 @@ fn rasterize_metafile_shape(
                 }
             }
         }
+        MetafileGeom::Region(rects, op) => {
+            let (bx, by, bw, bh) = shape.geom.bounds();
+            let x0 = bx.max(cv.cx);
+            let x1 = (bx + bw).min(cv.cx + cv.cw);
+            let y0 = by.max(cv.cy);
+            let y1 = (by + bh).min(cv.cy + cv.ch);
+            // Per-pixel region tests are O(rects); cap the total
+            // work like the polygon scanline cap.
+            let work = (x1 - x0).max(0).saturating_mul((y1 - y0).max(0));
+            if work.saturating_mul(rects.len() as i64) > 64_000_000 {
+                return None;
+            }
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if !clip_contains(rects, x, y) {
+                        continue;
+                    }
+                    match *op {
+                        MetafileRegionOp::Fill => {
+                            if let Some(color) = fill_at(x, y) {
+                                cv.fill_span(y, x, x + 1, color);
+                            }
+                        }
+                        // R2_NOT inverts regardless of the colour.
+                        MetafileRegionOp::Invert => cv.plot(x, y, [0, 0, 0], 6),
+                        MetafileRegionOp::Frame(fw, fh) => {
+                            // Interior pixels have their whole
+                            // (2fw+1)x(2fh+1) neighbourhood inside
+                            // the region; the rest is border. The
+                            // subset test (not per-rect erosion)
+                            // keeps seams between abutting rects
+                            // from drawing.
+                            let test = vec![(x - fw, y - fh, x + fw + 1, y + fh + 1)];
+                            let mut rest = Some(test);
+                            for &hole in rects {
+                                rest = rest.and_then(|r| clip_subtract(r, hole));
+                                if rest.as_ref().is_none_or(|r| r.is_empty()) {
+                                    break;
+                                }
+                            }
+                            match rest {
+                                None => return None, // rect cap hit
+                                Some(r) if r.is_empty() => {}
+                                Some(_) => {
+                                    if let Some(color) = fill_at(x, y) {
+                                        cv.fill_span(y, x, x + 1, color);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         MetafileGeom::Pixel(x, y, color) => {
             cv.plot(*x, *y, *color, shape.rop2);
         }
@@ -2606,12 +2784,12 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, WMF PatBlt, and rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines, hatch phase, and dash run lengths are a
-/// residual. Anything else drawing — text, paths, region
-/// objects, path clipping (EMR_SELECTCLIPPATH), escapes, EMF+,
+/// residual. Anything else drawing — text, paths,
+/// path clipping (EMR_SELECTCLIPPATH / EMR_SETMETARGN), escapes, EMF+,
 /// DIB_PAL_COLORS pattern brushes, user-style or wide
 /// geometric dashed pens, dashed pens on curved outlines,
 /// per-pixel-alpha,
@@ -2622,6 +2800,40 @@ impl MetafileMapping {
 /// the lenient BMP/PNG paths.
 fn decode_metafile_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     decode_emf_to_rgb24(encoded).or_else(|| decode_wmf_to_rgb24(encoded))
+}
+
+/// RGNDATA rect list (32-byte header + RECTs) converted to
+/// device coordinates with the mapping offset. Only
+/// RDH_RECTANGLES data is reproduced.
+fn emf_rgn_data(data: &[u8], (ox, oy): (i64, i64)) -> Option<MetafileClip> {
+    if data.len() < 32 || rd_u32(data, 0)? < 32 || rd_u32(data, 4)? != 1 {
+        return None; // not RDH_RECTANGLES region data
+    }
+    let count = rd_u32(data, 8)? as usize;
+    if count > MAX_CLIP_RECTS || data.len() < 32usize.checked_add(count.checked_mul(16)?)? {
+        return None;
+    }
+    (0..count)
+        .map(|i| {
+            let o = 32 + i * 16;
+            Some((
+                rd_i32(data, o)? as i64 + ox,
+                rd_i32(data, o + 4)? as i64 + oy,
+                rd_i32(data, o + 8)? as i64 + ox,
+                rd_i32(data, o + 12)? as i64 + oy,
+            ))
+        })
+        .collect()
+}
+
+/// Brush named by an EMF record: handle-table index, or a stock
+/// brush with the 0x80000000 flag.
+fn emf_brush(state: &MetafileState, index: u32) -> Option<MetafileBrush> {
+    if index & 0x8000_0000 != 0 {
+        stock_brush(index & 0x7FFF_FFFF)
+    } else {
+        state.brush_object(index as usize)
+    }
 }
 
 fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
@@ -2738,7 +2950,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if index & 0x8000_0000 != 0 {
                     state.select_stock(index & 0x7FFF_FFFF)?;
                 } else {
-                    state.select(index as usize)?;
+                    // EMF has no region objects to convert.
+                    state.select(index as usize, Some((0, 0)))?;
                 }
             }
             // EMR_DELETEOBJECT
@@ -2805,29 +3018,46 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     state.dc.clip = None;
                 } else {
                     let data = rec.get(16..16usize.checked_add(cb)?)?;
-                    if data.len() < 32 || rd_u32(data, 0)? < 32 || rd_u32(data, 4)? != 1 {
-                        return None; // not RDH_RECTANGLES region data
-                    }
-                    let count = rd_u32(data, 8)? as usize;
-                    if count > MAX_CLIP_RECTS
-                        || data.len() < 32usize.checked_add(count.checked_mul(16)?)?
-                    {
-                        return None;
-                    }
-                    let (ox, oy) = mapping.dest_offset()?;
-                    let region: MetafileClip = (0..count)
-                        .map(|i| {
-                            let o = 32 + i * 16;
-                            Some((
-                                rd_i32(data, o)? as i64 + ox,
-                                rd_i32(data, o + 4)? as i64 + oy,
-                                rd_i32(data, o + 8)? as i64 + ox,
-                                rd_i32(data, o + 12)? as i64 + oy,
-                            ))
-                        })
-                        .collect::<Option<_>>()?;
+                    let offset = mapping.dest_offset()?;
+                    let region = emf_rgn_data(data, offset)?;
                     state.clip_combine(mode, region)?;
                 }
+            }
+            // EMR_FILLRGN (71) / EMR_FRAMERGN (72) /
+            // EMR_INVERTRGN (73) / EMR_PAINTRGN (74): rclBounds,
+            // cbRgnData, then ihBrush (fill/frame only), szlStroke
+            // (frame only), and the RGNDATA rect list. Fill/frame
+            // use the named brush (handle-table or stock), paint
+            // the DC brush, invert XORs.
+            71 | 72 | 73 | 74 => {
+                let cb = rd_u32(rec, 24)? as usize;
+                let (brush, data_off, op): (_, usize, _) = match kind {
+                    71 => (
+                        Some(emf_brush(&state, rd_u32(rec, 28)?)?),
+                        32,
+                        MetafileRegionOp::Fill,
+                    ),
+                    72 => {
+                        let (fw, fh) = (rd_i32(rec, 32)? as i64, rd_i32(rec, 36)? as i64);
+                        if fw < 0 || fh < 0 {
+                            return None;
+                        }
+                        (
+                            Some(emf_brush(&state, rd_u32(rec, 28)?)?),
+                            40,
+                            MetafileRegionOp::Frame(fw, fh),
+                        )
+                    }
+                    73 => (None, 28, MetafileRegionOp::Invert),
+                    _ => (None, 28, MetafileRegionOp::Fill),
+                };
+                let offset = mapping.dest_offset()?;
+                let rects = if cb == 0 {
+                    Vec::new()
+                } else {
+                    emf_rgn_data(rec.get(data_off..data_off.checked_add(cb)?)?, offset)?
+                };
+                draws.push(state.region_draw(rects, op, brush, offset)?);
             }
             // EMR_MOVETOEX / EMR_LINETO
             27 => {
@@ -3245,6 +3475,58 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     composite_metafile_draws(draws, Some(canvas))
 }
 
+/// META_CREATEREGION params: a Region Object — 22-byte header
+/// (nextInChain, ObjectType 6, ObjectCount, RegionSize,
+/// ScanCount, maxScan, bounding rect) then scan bands, each
+/// Count, Top, Bottom, Count x-coordinates as (left, right)
+/// pairs, Count2. Rects stay in logical coordinates. A
+/// malformed object allocates as unsupported, like a malformed
+/// pattern brush.
+fn wmf_region_object(rec: &[u8]) -> MetafileObject {
+    let parse = || -> Option<MetafileClip> {
+        let params = rec.get(6..)?;
+        if params.len() < 22 || rd_u16(params, 2)? != 6 {
+            return None;
+        }
+        let mut rects = Vec::new();
+        let mut off = 22usize;
+        // A trailing padding WORD may follow the last band.
+        while params.len() - off >= 8 {
+            let count = rd_u16(params, off)? as usize;
+            if count % 2 != 0 {
+                return None;
+            }
+            let top = rd_i16(params, off + 2)? as i64;
+            let bottom = rd_i16(params, off + 4)? as i64;
+            let pairs_off = off + 6;
+            let count2_off = pairs_off.checked_add(count.checked_mul(2)?)?;
+            if rd_u16(params, count2_off)? as usize != count {
+                return None;
+            }
+            for i in 0..count / 2 {
+                rects.push((
+                    rd_i16(params, pairs_off + i * 4)? as i64,
+                    top,
+                    rd_i16(params, pairs_off + i * 4 + 2)? as i64,
+                    bottom,
+                ));
+                if rects.len() > MAX_CLIP_RECTS {
+                    return None;
+                }
+            }
+            off = count2_off + 2;
+        }
+        if params.len() - off > 2 {
+            return None; // trailing junk, not just padding
+        }
+        Some(rects)
+    };
+    match parse() {
+        Some(rects) => MetafileObject::Region(rects),
+        None => MetafileObject::Unsupported,
+    }
+}
+
 fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     // Optional 22-byte placeable header (key 0x9AC6CDD7), then the
     // 18-byte standard header: type, header size (9 WORDs), version.
@@ -3322,9 +3604,53 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 rd_u32(rec, 8)?,
                 rd_u16(rec, 12)? as u32,
             ))),
-            // META_SELECTOBJECT / META_DELETEOBJECT
-            0x012D => state.select(rd_u16(rec, 6)? as usize)?,
+            // META_CREATEREGION: scan-band Region Object.
+            0x06FF => state.alloc(wmf_region_object(rec)),
+            // META_SELECTOBJECT / META_DELETEOBJECT. Selecting a
+            // region clips to it, converted with the mapping.
+            0x012D => state.select(rd_u16(rec, 6)? as usize, mapping.dest_offset())?,
             0x01F0 => state.delete(rd_u16(rec, 6)? as usize),
+            // META_SELECTCLIPREGION: region becomes the clip.
+            0x012C => {
+                let rects = state.region_object(rd_u16(rec, 6)? as usize)?;
+                let (ox, oy) = mapping.dest_offset()?;
+                state.dc.clip = Some(
+                    rects
+                        .iter()
+                        .map(|&(l, t, r, b)| (l + ox, t + oy, r + ox, b + oy))
+                        .collect(),
+                );
+            }
+            // META_FILLREGION (region, brush) / META_FRAMEREGION
+            // (region, brush, height, width) / META_INVERTREGION
+            // / META_PAINTREGION (region; DC brush).
+            0x0228 | 0x0429 | 0x012A | 0x012B => {
+                let rects = state.region_object(rd_u16(rec, 6)? as usize)?;
+                let (brush, op) = match function {
+                    0x0228 => (
+                        Some(state.brush_object(rd_u16(rec, 8)? as usize)?),
+                        MetafileRegionOp::Fill,
+                    ),
+                    0x0429 => {
+                        let (fh, fw) = (p(2)?, p(3)?);
+                        if fw < 0 || fh < 0 {
+                            return None;
+                        }
+                        (
+                            Some(state.brush_object(rd_u16(rec, 8)? as usize)?),
+                            MetafileRegionOp::Frame(fw, fh),
+                        )
+                    }
+                    0x012A => (None, MetafileRegionOp::Invert),
+                    _ => (None, MetafileRegionOp::Fill),
+                };
+                let offset = mapping.dest_offset()?;
+                let rects = rects
+                    .iter()
+                    .map(|&(l, t, r, b)| (l + offset.0, t + offset.1, r + offset.0, b + offset.1))
+                    .collect();
+                draws.push(state.region_draw(rects, op, brush, offset)?);
+            }
             // META_SAVEDC / META_RESTOREDC
             0x001E => state.save_dc(),
             0x0127 => state.restore_dc(p(0)?)?,
@@ -6325,6 +6651,265 @@ mod tests {
         p.extend_from_slice(&99u32.to_le_bytes());
         let mut recs = emf_rec(75, &p);
         recs.extend_from_slice(&rect(0, 0, 4, 3));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+    }
+
+    /// Region objects (ENG-4): WMF META_CREATEREGION scan-band
+    /// regions fill/paint/invert/frame and META_SELECTCLIPREGION
+    /// (or selecting the region) clips later drawing; a malformed
+    /// region object or a non-brush fill brush fails cleanly.
+    #[test]
+    fn decode_to_rgb24_wmf_region_objects() {
+        let rect = |l: i16, t: i16, r: i16, b: i16| {
+            let mut p = Vec::new();
+            for n in [b, r, t, l] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            wmf_record(0x041B, &p) // META_RECTANGLE
+        };
+        // META_CREATEREGION from scan bands (top, bottom, x pairs).
+        let region = |bands: &[(i16, i16, &[(i16, i16)])]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0u16.to_le_bytes()); // nextInChain
+            p.extend_from_slice(&6u16.to_le_bytes()); // ObjectType
+            p.extend_from_slice(&0u32.to_le_bytes()); // ObjectCount
+            p.extend_from_slice(&0i16.to_le_bytes()); // RegionSize
+            p.extend_from_slice(&(bands.len() as i16).to_le_bytes()); // ScanCount
+            p.extend_from_slice(&0i16.to_le_bytes()); // maxScan
+            for n in [0i16, 0, 4, 3] {
+                p.extend_from_slice(&n.to_le_bytes()); // bounding rect
+            }
+            for &(top, bottom, pairs) in bands {
+                let count = (pairs.len() * 2) as u16;
+                p.extend_from_slice(&count.to_le_bytes());
+                p.extend_from_slice(&top.to_le_bytes());
+                p.extend_from_slice(&bottom.to_le_bytes());
+                for &(l, r) in pairs {
+                    p.extend_from_slice(&l.to_le_bytes());
+                    p.extend_from_slice(&r.to_le_bytes());
+                }
+                p.extend_from_slice(&count.to_le_bytes()); // Count2
+            }
+            wmf_record(0x06FF, &p)
+        };
+        // CREATEBRUSHINDIRECT without selecting it.
+        let brush = |colorref: u32| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0u16.to_le_bytes()); // BS_SOLID
+            p.extend_from_slice(&colorref.to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes()); // hatch
+            wmf_record(0x02FC, &p)
+        };
+        let blue = [0, 0, 255];
+        let red = [255, 0, 0];
+        let green = [0, 255, 0];
+        let cyan = [0, 255, 255];
+
+        // Blue background; L-shaped region (slot 2) filled red
+        // with an unselected brush (slot 3), then inverted to
+        // cyan; a 1x1 region (slot 4) painted with the selected
+        // green brush (slot 5).
+        let mut recs = wmf_solid_brush(0, 0x00FF_0000); // blue
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x00FF_0000));
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        recs.extend_from_slice(&region(&[(0, 2, &[(0, 2)]), (2, 3, &[(2, 4)])]));
+        recs.extend_from_slice(&brush(0x0000_00FF)); // red, slot 3
+        let mut p = Vec::new();
+        for n in [2u16, 3] {
+            p.extend_from_slice(&n.to_le_bytes()); // region, brush
+        }
+        recs.extend_from_slice(&wmf_record(0x0228, &p)); // FILLREGION
+        recs.extend_from_slice(&wmf_record(0x012A, &2u16.to_le_bytes())); // INVERTREGION
+        recs.extend_from_slice(&region(&[(0, 1, &[(3, 4)])])); // slot 4
+        recs.extend_from_slice(&wmf_solid_brush(5, 0x0000_FF00)); // green
+        recs.extend_from_slice(&wmf_record(0x012B, &4u16.to_le_bytes())); // PAINTREGION
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let want: Vec<u8> = [
+            cyan, cyan, blue, green, //
+            cyan, cyan, blue, blue, //
+            blue, blue, cyan, cyan,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // SELECTCLIPREGION clips a green rect to x >= 1, then
+        // FRAMEREGION draws the region's 1px border in red.
+        let mut recs = wmf_solid_brush(0, 0x00FF_0000); // blue
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x00FF_0000));
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        recs.extend_from_slice(&region(&[(0, 3, &[(1, 4)])])); // slot 2
+        recs.extend_from_slice(&brush(0x0000_00FF)); // red, slot 3
+        recs.extend_from_slice(&wmf_record(0x012C, &2u16.to_le_bytes())); // SELECTCLIPREGION
+        recs.extend_from_slice(&wmf_solid_brush(4, 0x0000_FF00)); // green
+        recs.extend_from_slice(&wmf_solid_pen(5, 1, 0x0000_FF00));
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        let mut p = Vec::new();
+        for n in [2u16, 3] {
+            p.extend_from_slice(&n.to_le_bytes()); // region, brush
+        }
+        for n in [1i16, 1] {
+            p.extend_from_slice(&n.to_le_bytes()); // height, width
+        }
+        recs.extend_from_slice(&wmf_record(0x0429, &p)); // FRAMEREGION
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            blue, red, red, red, //
+            blue, red, green, red, //
+            blue, red, red, red,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // Selecting a region object clips the same way.
+        let mut recs = wmf_solid_brush(0, 0x00FF_0000); // blue
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x00FF_0000));
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        recs.extend_from_slice(&region(&[(0, 3, &[(2, 4)])])); // slot 2
+        recs.extend_from_slice(&wmf_record(0x012D, &2u16.to_le_bytes())); // SELECTOBJECT
+        recs.extend_from_slice(&wmf_solid_brush(3, 0x0000_00FF)); // red
+        recs.extend_from_slice(&wmf_solid_pen(4, 1, 0x0000_00FF));
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        let want: Vec<u8> = [blue, blue, red, red].repeat(3).concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // A region object with a wrong ObjectType, and FILLREGION
+        // naming a pen as its brush, fail the decode cleanly.
+        let mut bad = region(&[(0, 1, &[(0, 1)])]);
+        bad[8] = 7; // ObjectType low byte (after size+function+nextInChain)
+        let mut recs = wmf_solid_brush(0, 0x00FF_0000);
+        recs.extend_from_slice(&bad); // slot 1
+        let mut p = Vec::new();
+        for n in [1u16, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x0228, &p)); // FILLREGION
+        assert!(decode_to_rgb24(&wrap_wmf(&recs)).is_none());
+        let mut recs = wmf_solid_pen(0, 1, 0x0000_00FF); // pen, slot 0
+        recs.extend_from_slice(&region(&[(0, 1, &[(0, 1)])])); // slot 1
+        let mut p = Vec::new();
+        for n in [1u16, 0] {
+            p.extend_from_slice(&n.to_le_bytes()); // region, pen-as-brush
+        }
+        recs.extend_from_slice(&wmf_record(0x0228, &p)); // FILLREGION
+        assert!(decode_to_rgb24(&wrap_wmf(&recs)).is_none());
+    }
+
+    /// Region records (ENG-4): EMF EMR_FILLRGN / EMR_FRAMERGN /
+    /// EMR_INVERTRGN / EMR_PAINTRGN rasterize their RGNDATA rect
+    /// lists (fill/frame with the named brush, paint with the DC
+    /// brush, invert XORs); an unknown brush handle or malformed
+    /// region data fails cleanly.
+    #[test]
+    fn decode_to_rgb24_emf_region_records() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let i32s = |ns: &[i32]| {
+            let mut p = Vec::new();
+            for n in ns {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p
+        };
+        // RGNDATA for `rects`: 32-byte header + rect list.
+        let rgn_data = |rects: &[(i32, i32, i32, i32)]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&32u32.to_le_bytes()); // dwSize
+            p.extend_from_slice(&1u32.to_le_bytes()); // RDH_RECTANGLES
+            p.extend_from_slice(&(rects.len() as u32).to_le_bytes());
+            p.extend_from_slice(&((rects.len() * 16) as u32).to_le_bytes());
+            p.extend_from_slice(&i32s(&[0, 0, 4, 3])); // rcBound
+            for &(l, t, r, b) in rects {
+                p.extend_from_slice(&i32s(&[l, t, r, b]));
+            }
+            p
+        };
+        // CREATEBRUSHINDIRECT at `handle`, optionally selected.
+        let brush = |handle: u32, colorref: u32, select: bool| {
+            let mut p = i32s(&[handle as i32, 0]);
+            p.extend_from_slice(&colorref.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes()); // hatch
+            let mut v = emf_rec(39, &p);
+            if select {
+                v.extend_from_slice(&emf_rec(37, &i32s(&[handle as i32])));
+            }
+            v
+        };
+        let pen = |handle: u32, colorref: u32| {
+            let mut p = i32s(&[handle as i32, 0, 1, 0]);
+            p.extend_from_slice(&colorref.to_le_bytes());
+            let mut v = emf_rec(38, &p); // CREATEPEN
+            v.extend_from_slice(&emf_rec(37, &i32s(&[handle as i32])));
+            v
+        };
+        let blue = [0, 0, 255];
+        let red = [255, 0, 0];
+        let green = [0, 255, 0];
+        let cyan = [0, 255, 255];
+
+        let mut recs = Vec::new();
+        recs.extend_from_slice(&brush(1, 0x00FF_0000, true)); // blue
+        recs.extend_from_slice(&pen(2, 0x00FF_0000));
+        recs.extend_from_slice(&emf_rec(43, &i32s(&[0, 0, 4, 3]))); // RECTANGLE
+                                                                    // FILLRGN: L-shaped region in red (brush handle 3, not
+                                                                    // selected), then INVERTRGN over it (red -> cyan).
+        recs.extend_from_slice(&brush(3, 0x0000_00FF, false)); // red
+        let data = rgn_data(&[(0, 0, 2, 2), (2, 2, 4, 3)]);
+        let mut p = i32s(&[0, 0, 4, 3]); // rclBounds
+        p.extend_from_slice(&(data.len() as u32).to_le_bytes()); // cbRgnData
+        p.extend_from_slice(&3u32.to_le_bytes()); // ihBrush
+        p.extend_from_slice(&data);
+        recs.extend_from_slice(&emf_rec(71, &p)); // EMR_FILLRGN
+        let mut p = i32s(&[0, 0, 4, 3]);
+        p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        p.extend_from_slice(&data);
+        recs.extend_from_slice(&emf_rec(73, &p)); // EMR_INVERTRGN
+                                                  // PAINTRGN with the selected green brush.
+        recs.extend_from_slice(&brush(4, 0x0000_FF00, true)); // green
+        let data = rgn_data(&[(0, 2, 2, 3)]);
+        let mut p = i32s(&[0, 2, 2, 3]);
+        p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        p.extend_from_slice(&data);
+        recs.extend_from_slice(&emf_rec(74, &p)); // EMR_PAINTRGN
+                                                  // FRAMERGN: 1px red border around (1,0)-(4,3).
+        let data = rgn_data(&[(1, 0, 4, 3)]);
+        let mut p = i32s(&[1, 0, 4, 3]);
+        p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        p.extend_from_slice(&3u32.to_le_bytes()); // ihBrush (red)
+        p.extend_from_slice(&i32s(&[1, 1])); // szlStroke
+        p.extend_from_slice(&data);
+        recs.extend_from_slice(&emf_rec(72, &p)); // EMR_FRAMERGN
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let want: Vec<u8> = [
+            cyan, red, red, red, //
+            cyan, red, blue, red, //
+            green, red, red, red,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // FILLRGN naming an unknown brush handle fails.
+        let data = rgn_data(&[(0, 0, 1, 1)]);
+        let mut p = i32s(&[0, 0, 1, 1]);
+        p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        p.extend_from_slice(&99u32.to_le_bytes());
+        p.extend_from_slice(&data);
+        let recs = emf_rec(71, &p);
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        // Region data that is not RDH_RECTANGLES fails.
+        let mut data = rgn_data(&[(0, 0, 1, 1)]);
+        data[4] = 2; // iType
+        let mut p = i32s(&[0, 0, 1, 1]);
+        p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        p.extend_from_slice(&data);
+        let recs = emf_rec(73, &p); // EMR_INVERTRGN
         assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
     }
 
