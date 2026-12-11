@@ -551,6 +551,26 @@ impl Inner {
             || self.pending_playback_finish.load(Ordering::SeqCst)
     }
 
+    /// Record-start vetoed by live playback (UI-8): surface it instead
+    /// of failing silently. C# cannot reach this state (`Replay`
+    /// unregisters all main hotkeys), so there is no reference text — but
+    /// the port CAN reach it (queued `UiRequest`s, a stale overwrite
+    /// confirmation, menu clicks while the stopped strip is open), and
+    /// a silent no-op there reads as a broken RECORD button. Same
+    /// status + titled-dialog pairing as the tap-failure path in
+    /// `begin_recording_core` (`status` alone has no production
+    /// consumer).
+    fn record_vetoed_by_playback(&self) -> RecordStartOutcome {
+        let text = "Cannot start recording while playback is in progress.".to_string();
+        self.set_status(text.clone());
+        lock(&self.ui_requests).push(UiRequest::ShowMessageTitled {
+            text,
+            title: "Macro Recorder".to_string(),
+        });
+        self.notify();
+        RecordStartOutcome::Failed
+    }
+
     /// Run `f` inside a `record_starting` scope; the depth is dropped
     /// on every exit and a panic is resumed after the drop so it can't
     /// wedge playback starts forever. Scopes nest safely (counter).
@@ -1200,7 +1220,7 @@ impl Inner {
             // live engine and the finished-but-strip-open state that keeps
             // the playback chords armed for restart.
             if self.playback_blocks_recording() {
-                return RecordStartOutcome::Failed;
+                return self.record_vetoed_by_playback();
             }
             // `InsertAtCursor` without a cursor index collapses to Replace in
             // `merge_recorded` — normalize up front so `RecordMergeInfo.mode`
@@ -1268,7 +1288,7 @@ impl Inner {
             // and `confirm_record_start` reaches this directly. Same
             // predicate as the `record_start_pub` gate.
             if self.playback_blocks_recording() {
-                return RecordStartOutcome::Failed;
+                return self.record_vetoed_by_playback();
             }
             self.begin_recording_core(mode, at_index)
         })
@@ -3653,8 +3673,18 @@ mod tests {
         // Playback starts while the overwrite confirm is still pending.
         app.play_all();
         assert!(app.is_playing());
+        let _ = app.take_ui_requests();
         assert_eq!(app.confirm_record_start(), RecordStartOutcome::Failed);
         assert!(!app.is_recording());
+        // UI-8: the veto is surfaced, not silent — exactly one titled
+        // message is queued for the shell to show.
+        let reqs = app.take_ui_requests();
+        assert_eq!(reqs.len(), 1, "exactly one veto request queued");
+        assert!(
+            matches!(&reqs[0], UiRequest::ShowMessageTitled { text, .. }
+                if text.contains("Cannot start recording while playback")),
+            "veto request is the titled playback message"
+        );
         // The pending confirm was consumed — a second confirm is a no-op.
         assert_eq!(
             app.confirm_record_start(),

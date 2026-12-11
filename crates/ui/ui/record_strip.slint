@@ -25,11 +25,14 @@
 // the PlaybackForm basis). `record_strip_origin()` in strips.rs handles it.
 //
 // internal notes (Slint cannot express these):
-//  * No borderless/topmost/no-taskbar/WS_EX_NOACTIVATE window flags.
-//  * The visible ToolStrip grip is drawn as the measured dot glyph but is
-//    not draggable (Slint has no window-drag affordance here).
-//  * tbtnStop fires on MouseUp in C#; Slint TouchArea only has `clicked`
-//    (down+up) — functionally identical for a button.
+//  * No borderless/topmost/no-taskbar/WS_EX_NOACTIVATE window flags
+//    (native chrome is applied from Rust — `install_strip_chrome`).
+//  * The visible ToolStrip grip is drawn as the measured dot glyph and
+//    drags the strip window (`WindowMoveArea`, UI-8); the C# grip drags
+//    the ToolStrip within its form — same user-visible outcome for a
+//    strip-sized borderless form. The shell tick stops pinning the
+//    strip origin once the realised window confirms it, so a grip drag
+//    is not snapped back.
 //  * "Stop recording" trims trailing clicks then stops AND saves via the
 //    owner — that orchestration lives in the Rust glue, not the strip.
 
@@ -80,9 +83,13 @@ export component RecordStrip inherits Window {
     // the strip shows the WinForms grip glyph. reference_recordform.png
     // measures it as a single column of five 2x2 black dots at x3-4,
     // y4+4i — the classic ToolStrip grip dot grid rendered sparse.
-    grip := Rectangle {
+    // Draggable like the C# ToolStrip grip (UI-8): WindowMoveArea is the
+    // same drag path the dialog caption uses. Width stops at the pause
+    // button's left edge (x 9px) so it can never steal a pause press —
+    // the button is declared after (on top) regardless.
+    grip := WindowMoveArea {
         x: 0px;
-        width: 14px;
+        width: 9px;
         height: parent.height;
 
         for i in 5 : Rectangle {
@@ -190,7 +197,21 @@ export component RecordStrip inherits Window {
         stop-touch := TouchArea {
             width: 100%;
             height: 100%;
-            clicked => { root.stop(); }
+            // C# `tbtnStop.MouseUp` (RecordForm.cs:301-306,456), NOT
+            // Click: fires on left-button release over the button even
+            // when the press started elsewhere (no mouse capture in
+            // the original). `clicked` would require press+release
+            // inside. The bounds check keeps a press-inside /
+            // release-outside drag from stopping (the grabbed
+            // TouchArea still receives that up event).
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.up
+                    && ev.button == PointerEventButton.left
+                    && self.mouse-x >= 0px && self.mouse-x < self.width
+                    && self.mouse-y >= 0px && self.mouse-y < self.height) {
+                    root.stop();
+                }
+            }
         }
     }
 }

@@ -1543,8 +1543,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // Strip origins persist while the strip is shown: `set_position`
         // on a not-yet-realised winit window is dropped (the OS centres
         // it instead), so re-apply every tick until the window exists.
-        // The strips are non-movable (no WindowMoveArea), so this cannot
-        // fight a user drag — it only pins the C# ctor position.
+        // The playback strip is non-movable (GripStyle=Hidden), so its
+        // pin never fights a drag. The record strip's grip IS draggable
+        // (UI-8, `WindowMoveArea` in record_strip.slint), so its pin is
+        // released as soon as the realised window confirms the C# ctor
+        // position — see the re-apply block below.
         let mut record_strip_pos: Option<(i32, i32)> = None;
         let mut playback_strip_pos: Option<(i32, i32)> = None;
         // `preferred-width/height` alone opens at min-width under winit —
@@ -1989,9 +1992,25 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 ) {
                     let (px, py) =
                         ui::strips::strip_position_pixels(x, y, strip.window().scale_factor());
-                    strip
-                        .window()
-                        .set_position(slint::PhysicalPosition::new(px, py));
+                    // UI-8: the record grip drags the strip, so pin only
+                    // until the realised window sits at the ctor origin,
+                    // then release — re-applying forever would snap a
+                    // grip drag back every 50 ms tick. The raw-handle
+                    // check guards the (0,0)-origin case: an unrealised
+                    // window can report position (0,0) before the OS
+                    // centres it, which must not count as confirmation.
+                    // If the OS clamps/rounds the position so it never
+                    // matches exactly, the pin simply stays (the old
+                    // behaviour) rather than misplacing the strip.
+                    let realised = strip.window().window_handle().window_handle().is_ok();
+                    if realised && strip.window().position() == slint::PhysicalPosition::new(px, py)
+                    {
+                        record_strip_pos = None;
+                    } else {
+                        strip
+                            .window()
+                            .set_position(slint::PhysicalPosition::new(px, py));
+                    }
                 }
                 if let (Some((x, y)), Some(strip)) = (
                     playback_strip_pos,
