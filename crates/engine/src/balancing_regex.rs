@@ -43,12 +43,23 @@
 //! (`(?<2-1>…)`): unnamed groups are numbered first, named groups
 //! take the first numbers after the unnamed and explicitly numbered
 //! ones, and a reference to a number no group defines is invalid.
+//! The explicit number itself is unbounded in .NET (a numeric group
+//! name — `(?<10001>…)` is valid and `\k<10001>` / `\10001`
+//! reference it), so capture stacks live in dense slots keyed by
+//! group number instead of a vector sized by the largest number: a
+//! sparse `(?<2147483647>…)` costs one slot, not two billion.
+//! Multi-digit backreferences follow .NET's octal-ambiguity rules:
+//! `\1`–`\9` are always backreferences, `\10` and greater are
+//! backreferences when a group with that number is defined and
+//! octal character escapes (up to three octal digits) otherwise,
+//! and a multi-digit escape starting with `8`/`9` whose number no
+//! group defines is a literal digit (Microsoft Learn,
+//! "Backreference Constructs").
 //!
 //! Constructs outside that subset report
 //! [`BalancingError::Unsupported`] so the caller keeps the logged
 //! deterministic-false behaviour — never a panic and never a guessed
-//! match (currently only an explicitly numbered group past the
-//! evaluator's sanity bound). Patterns invalid in .NET too
+//! match (no construct currently reports it). Patterns invalid in .NET too
 //! (unbalanced parentheses, a balancing pop / backreference /
 //! conditional naming a group the pattern never defines, a nested
 //! quantifier, an unknown escape or property, …) report
@@ -64,7 +75,7 @@
 //! here for the same reason documented in [`crate::dotnet_regex`].
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::unicode_blocks::{block_ranges, normalise_block_name};
 
@@ -233,7 +244,12 @@ pub struct BalancingRegex {
     root: Node,
     /// Named group -> .NET group number (unnamed groups come first).
     named_ids: HashMap<String, usize>,
-    group_count: usize,
+    /// .NET group number -> dense capture-stack slot (1-based; slot 0
+    /// is unused). Explicit numbers may be sparse and huge, so the
+    /// state vector is sized by the number of defined groups, never
+    /// by the largest group number.
+    slots: HashMap<usize, usize>,
+    slot_count: usize,
 }
 
 impl BalancingRegex {
@@ -241,54 +257,16 @@ impl BalancingRegex {
         pattern: &str,
         case_insensitive: bool,
     ) -> Result<BalancingRegex, BalancingError> {
-        let mut parser = Parser {
-            chars: pattern.chars().collect(),
-            pos: 0,
-            unnamed_count: 0,
-            named_defs: Vec::new(),
-            explicit_numbers: Vec::new(),
-            refs: Vec::new(),
-        };
-        let mut flags = Flags {
-            i: case_insensitive,
-            m: false,
-            s: false,
-            x: false,
-            n: false,
-        };
-        let root = parser.parse_alt(&mut flags)?;
-        if parser.pos != parser.chars.len() {
-            return Err(BalancingError::Invalid(format!(
-                "unbalanced parenthesis at offset {}",
-                parser.pos
-            )));
-        }
-        // .NET group numbering: unnamed groups first (by appearance),
-        // then named groups in definition order, taking the first
-        // numbers after the unnamed and explicitly numbered groups.
-        let explicit_max = parser.explicit_numbers.iter().copied().max().unwrap_or(0);
-        let mut named_ids = HashMap::new();
-        for name in &parser.named_defs {
-            let id = parser.unnamed_count.max(explicit_max) + named_ids.len() + 1;
-            named_ids.insert(name.clone(), id);
-        }
-        let group_count = parser
-            .unnamed_count
-            .max(explicit_max)
-            .max(named_ids.values().copied().max().unwrap_or(0));
-        // Numbers a group actually defines: the unnamed range, the
-        // explicitly numbered definitions (which may be sparse —
-        // `(?<3>a)` defines no group 1), and the named groups' ids.
-        let mut defined = vec![false; group_count + 1];
-        for n in 1..=parser.unnamed_count {
-            defined[n] = true;
-        }
-        for &n in &parser.explicit_numbers {
-            defined[n] = true;
-        }
-        for &id in named_ids.values() {
-            defined[id] = true;
-        }
+        // Two passes: whether a multi-digit digit escape (`\10001`)
+        // is a backreference or an octal/literal escape depends on
+        // the groups the whole pattern defines (Microsoft Learn,
+        // "Backreference Constructs"), including definitions after
+        // the escape, so the first pass only collects definitions
+        // and the second resolves digit escapes against them.
+        let definitions = Parser::new(pattern, None, case_insensitive).parse()?;
+        let (named_ids, slots) = definitions.numbering();
+        let defined: HashSet<usize> = slots.keys().copied().collect();
+        let parser = Parser::new(pattern, Some(defined), case_insensitive).parse()?;
         // A pop / backreference / conditional naming a group the
         // pattern never defines is a parse error in .NET
         // ("Reference to undefined group name"), not a failed match.
@@ -299,7 +277,7 @@ impl BalancingRegex {
                         "reference to undefined group name '{name}'"
                     )));
                 }
-                GroupRef::Number(n) if *n == 0 || *n > group_count || !defined[*n] => {
+                GroupRef::Number(n) if !slots.contains_key(n) => {
                     return Err(BalancingError::Invalid(format!(
                         "reference to undefined group number {n}"
                     )));
@@ -308,9 +286,10 @@ impl BalancingRegex {
             }
         }
         Ok(BalancingRegex {
-            root,
+            root: parser.root,
             named_ids,
-            group_count,
+            slot_count: slots.len() + 1,
+            slots,
         })
     }
 
@@ -318,13 +297,14 @@ impl BalancingRegex {
     pub fn is_match(&self, text: &str) -> bool {
         let matcher = Matcher {
             named_ids: &self.named_ids,
+            slots: &self.slots,
             text: text.chars().collect(),
             steps: Cell::new(0),
             depth: Cell::new(0),
             aborted: Cell::new(false),
         };
         for start in 0..=matcher.text.len() {
-            let state = vec![Vec::new(); self.group_count + 1];
+            let state = vec![Vec::new(); self.slot_count];
             if matcher.run(&self.root, start, state, &|_, _, _| true) {
                 return true;
             }
@@ -349,6 +329,7 @@ const DEPTH_LIMIT: usize = 8_000;
 
 struct Matcher<'a> {
     named_ids: &'a HashMap<String, usize>,
+    slots: &'a HashMap<usize, usize>,
     text: Vec<char>,
     steps: Cell<usize>,
     depth: Cell<usize>,
@@ -358,15 +339,15 @@ struct Matcher<'a> {
 impl Matcher<'_> {
     fn cap_id(&self, cap: &Cap) -> usize {
         match cap {
-            Cap::Unnamed(n) | Cap::Numbered(n) => *n,
-            Cap::Named(name) => self.named_ids[name],
+            Cap::Unnamed(n) | Cap::Numbered(n) => self.slots[n],
+            Cap::Named(name) => self.slots[&self.named_ids[name]],
         }
     }
 
     fn ref_id(&self, group: &GroupRef) -> usize {
         match group {
-            GroupRef::Number(n) => *n,
-            GroupRef::Named(name) => self.named_ids[name],
+            GroupRef::Number(n) => self.slots[n],
+            GroupRef::Named(name) => self.slots[&self.named_ids[name]],
         }
     }
 
@@ -671,6 +652,53 @@ struct Parser {
     named_defs: Vec<String>,
     explicit_numbers: Vec<usize>,
     refs: Vec<GroupRef>,
+    /// Group numbers the whole pattern defines, when known (second
+    /// pass): resolves multi-digit digit escapes. `None` on the
+    /// definition-collecting first pass.
+    defined_numbers: Option<HashSet<usize>>,
+    case_insensitive: bool,
+}
+
+/// A parsed pattern plus the group definitions it collected.
+struct Parsed {
+    root: Node,
+    unnamed_count: usize,
+    named_defs: Vec<String>,
+    explicit_numbers: Vec<usize>,
+    refs: Vec<GroupRef>,
+}
+
+impl Parsed {
+    /// .NET group numbering (unnamed groups first, then named groups
+    /// in definition order, taking the first numbers after the
+    /// unnamed and explicitly numbered groups) plus the dense
+    /// capture-stack slot for every defined group number. Numbers a
+    /// group actually defines: the unnamed range, the explicitly
+    /// numbered definitions (which may be sparse — `(?<3>a)` defines
+    /// no group 1), and the named groups' numbers.
+    fn numbering(&self) -> (HashMap<String, usize>, HashMap<usize, usize>) {
+        let explicit_max = self.explicit_numbers.iter().copied().max().unwrap_or(0);
+        let mut named_ids = HashMap::new();
+        for name in &self.named_defs {
+            let id = self.unnamed_count.max(explicit_max) + named_ids.len() + 1;
+            named_ids.insert(name.clone(), id);
+        }
+        let mut slots: HashMap<usize, usize> = HashMap::new();
+        let add = |n: usize, slots: &mut HashMap<usize, usize>| {
+            let next = slots.len() + 1;
+            slots.entry(n).or_insert(next);
+        };
+        for n in 1..=self.unnamed_count {
+            add(n, &mut slots);
+        }
+        for &n in &self.explicit_numbers {
+            add(n, &mut slots);
+        }
+        for &id in named_ids.values() {
+            add(id, &mut slots);
+        }
+        (named_ids, slots)
+    }
 }
 
 fn invalid(message: impl Into<String>) -> BalancingError {
@@ -689,6 +717,47 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Parser {
+    fn new(
+        pattern: &str,
+        defined_numbers: Option<HashSet<usize>>,
+        case_insensitive: bool,
+    ) -> Parser {
+        Parser {
+            chars: pattern.chars().collect(),
+            pos: 0,
+            unnamed_count: 0,
+            named_defs: Vec::new(),
+            explicit_numbers: Vec::new(),
+            refs: Vec::new(),
+            defined_numbers,
+            case_insensitive,
+        }
+    }
+
+    fn parse(mut self) -> Result<Parsed, BalancingError> {
+        let mut flags = Flags {
+            i: self.case_insensitive,
+            m: false,
+            s: false,
+            x: false,
+            n: false,
+        };
+        let root = self.parse_alt(&mut flags)?;
+        if self.pos != self.chars.len() {
+            return Err(BalancingError::Invalid(format!(
+                "unbalanced parenthesis at offset {}",
+                self.pos
+            )));
+        }
+        Ok(Parsed {
+            root,
+            unnamed_count: self.unnamed_count,
+            named_defs: self.named_defs,
+            explicit_numbers: self.explicit_numbers,
+            refs: self.refs,
+        })
+    }
+
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
     }
@@ -720,17 +789,18 @@ impl Parser {
     }
 
     /// Register an explicitly numbered definition `(?<n>…)`. Group 0
-    /// is the whole match and cannot be redefined (.NET throws); a
-    /// number past the sanity bound stays unsupported rather than
-    /// sizing the capture-state vector by it.
+    /// is the whole match and cannot be redefined (.NET throws).
+    /// Any other number evaluates, however sparse: capture stacks
+    /// are dense slots keyed by number, so a huge `n` allocates
+    /// nothing. The only bound is .NET's own — group numbers are
+    /// `Int32`, so a numeric name past `i32::MAX` is not a group
+    /// number .NET can assign and stays invalid.
     fn define_numbered(&mut self, n: usize) -> Result<(), BalancingError> {
         if n == 0 {
             return Err(invalid("capture number cannot be zero"));
         }
-        if n > 10_000 {
-            return Err(BalancingError::Unsupported(
-                "explicitly numbered group past evaluator bound",
-            ));
+        if n > i32::MAX as usize {
+            return Err(invalid("capture number too large"));
         }
         if !self.explicit_numbers.contains(&n) {
             self.explicit_numbers.push(n);
@@ -1270,14 +1340,7 @@ impl Parser {
             .bump()
             .ok_or_else(|| invalid("illegal \\ at end of pattern"))?;
         match c {
-            '1'..='9' => {
-                let n = c as usize - '0' as usize;
-                self.refs.push(GroupRef::Number(n));
-                Ok(Node::Backref {
-                    group: GroupRef::Number(n),
-                    case_i: flags.i,
-                })
-            }
+            '1'..='9' => self.parse_digit_escape(c, flags),
             'k' => {
                 let name = match self.bump() {
                     Some('<') => self.read_until('>')?,
@@ -1327,6 +1390,76 @@ impl Parser {
             }
             _ => Ok(Node::Char(self.escape_char(c)?, flags.i)),
         }
+    }
+
+    /// A digit escape `\` + digits (cursor just past the first
+    /// digit), resolved with .NET's octal-ambiguity rules
+    /// (Microsoft Learn, "Backreference Constructs"): `\1`–`\9`
+    /// are always backreferences; a multi-digit escape is a
+    /// backreference when a group with that number is defined
+    /// anywhere in the pattern (`(?<10001>a)\10001`), otherwise an
+    /// octal character escape of up to three octal digits
+    /// (`\16` with no group 16), and a multi-digit escape starting
+    /// with `8`/`9` that names no group is a literal digit (`\80`
+    /// matches `80`). Digits the escape does not consume are left
+    /// for the caller to parse as literals, so a quantifier after
+    /// the escape binds to the last of them, as in .NET. On the
+    /// definition-collecting first pass the defined set is unknown,
+    /// so every digit is consumed and a placeholder returned; the
+    /// second pass re-parses with the real resolution.
+    fn parse_digit_escape(&mut self, first: char, flags: &Flags) -> Result<Node, BalancingError> {
+        let mut digits = String::new();
+        digits.push(first);
+        while let Some(d) = self.peek() {
+            if d.is_ascii_digit() {
+                digits.push(d);
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let Some(defined) = &self.defined_numbers else {
+            return Ok(Node::Empty);
+        };
+        // Single digit, or the whole number names a defined group:
+        // a backreference (validated against the defined set by the
+        // caller, so `\9` with no group 9 stays invalid).
+        if digits.len() == 1 {
+            let n = first as usize - '0' as usize;
+            self.refs.push(GroupRef::Number(n));
+            return Ok(Node::Backref {
+                group: GroupRef::Number(n),
+                case_i: flags.i,
+            });
+        }
+        if let Ok(n) = digits.parse::<usize>() {
+            if defined.contains(&n) {
+                self.refs.push(GroupRef::Number(n));
+                return Ok(Node::Backref {
+                    group: GroupRef::Number(n),
+                    case_i: flags.i,
+                });
+            }
+        }
+        if first == '8' || first == '9' {
+            // Not octal, no such group: a literal digit; the rest
+            // of the digits parse as ordinary literals.
+            self.pos -= digits.len() - 1;
+            return Ok(Node::Char(first, flags.i));
+        }
+        // Octal character escape: up to three octal digits.
+        let mut value = 0u32;
+        let mut consumed = 0usize;
+        for d in digits.chars() {
+            if consumed == 3 || !('0'..='7').contains(&d) {
+                break;
+            }
+            value = value * 8 + (d as u32 - '0' as u32);
+            consumed += 1;
+        }
+        self.pos -= digits.len() - consumed;
+        let ch = char::from_u32(value).ok_or_else(|| invalid("invalid octal escape"))?;
+        Ok(Node::Char(ch, flags.i))
     }
 
     /// The literal character an escape denotes (`\n`, `\x41`, `\.`, …).
@@ -1689,13 +1822,10 @@ mod tests {
                 "{pat:?} should be invalid"
             );
         }
-        // An explicitly numbered group past the evaluator's sanity
-        // bound is valid .NET but stays unsupported (logged false),
-        // never invalid.
-        assert!(matches!(
-            BalancingRegex::compile(r"(?<d>x)(?<-d>)(?<10001>y)", true),
-            Err(BalancingError::Unsupported(_))
-        ));
+        // An explicitly numbered group past the old 10,000 sanity
+        // bound is valid .NET and now evaluates (sparse slots), so
+        // it is neither invalid nor unsupported.
+        assert!(matches(r"^(?<d>x)(?<-d>)(?<10001>y)$", "xy"));
     }
 
     #[test]
@@ -1772,7 +1902,13 @@ mod tests {
         assert!(!matches(r"^(?<1>o)(?<-1>c)$", "o"));
         // Sparse explicit numbers define no other groups, and
         // group 0 cannot be redefined: both invalid, as in .NET.
-        for pat in [r"(?<3>a)\1", r"(?<0>a)", r"(?<d>x)(?<-d>)(?<2>y)\1"] {
+        for pat in [
+            r"(?<3>a)\1",
+            r"(?<0>a)",
+            r"(?<d>x)(?<-d>)(?<2>y)\1",
+            // Past .NET's Int32 group numbers: not assignable.
+            r"(?<2147483648>a)",
+        ] {
             assert!(
                 matches!(
                     BalancingRegex::compile(pat, true),
@@ -1781,6 +1917,65 @@ mod tests {
                 "{pat:?} should be invalid"
             );
         }
+    }
+
+    #[test]
+    fn explicitly_numbered_groups_past_10000_evaluate() {
+        // .NET places no 10,000 bound on a numeric group name
+        // (Microsoft Learn, "Named numeric backreferences": the
+        // group is explicitly named "10001"); every reference form
+        // reaches it. Capture stacks are dense slots, so even the
+        // largest Int32 group number costs one slot.
+        assert!(matches(r"^(?<10001>a)\k<10001>$", "aa"));
+        assert!(!matches(r"^(?<10001>a)\k<10001>$", "ab"));
+        assert!(matches(r"^(?'10001'a)\k'10001'$", "aa"));
+        // Bare multi-digit backreference: \10001 names the defined
+        // group, it is not \1 followed by literal digits (group 1
+        // is not even defined here).
+        assert!(matches(r"^(?<10001>a)\10001$", "aa"));
+        assert!(!matches(r"^(?<10001>a)\10001$", "a10001"));
+        assert!(matches(r"^(?<2147483647>a)\k<2147483647>$", "aa"));
+        // Conditional and balancing push/pop on a huge number.
+        assert!(matches(r"^(?<10001>a)?(?(10001)b|c)$", "ab"));
+        assert!(matches(r"^(?<10001>a)?(?(10001)b|c)$", "c"));
+        assert!(matches(r"^(?<d>o)+(?<10001-d>c)+\k<10001>$", "ooocccoocc"));
+        assert!(matches(r"^(?<10001>o)(?<-10001>c)$", "oc"));
+        // A named group alongside a huge explicit number still
+        // resolves by name.
+        assert!(matches(r"^(?<10001>a)(?<x>b)\k<x>\k<10001>$", "abba"));
+        // Sparse stays sparse at any magnitude.
+        assert!(matches!(
+            BalancingRegex::compile(r"(?<10001>a)\1", true),
+            Err(BalancingError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn digit_escapes_follow_dotnet_octal_ambiguity() {
+        // \10+ with no such group is an octal character escape
+        // (Microsoft Learn, "Backreference Constructs"), not \1
+        // plus a literal digit: \16 is U+000E here.
+        assert!(matches("^a\\16$", "a\u{e}"));
+        assert!(!matches("^a\\16$", "a6"));
+        // Only up to three octal digits are consumed; a following
+        // digit is a literal (and takes any quantifier).
+        assert!(matches("^\\1011$", "A1"));
+        assert!(matches("^\\169$", "\u{e}9"));
+        // A multi-digit escape starting with 8/9 that names no
+        // group is a literal digit; the rest are literals too.
+        assert!(matches(r"^\80$", "80"));
+        assert!(matches(r"^\91$", "91"));
+        // …but when the number is a defined group it is a
+        // backreference, 8/9 start included.
+        assert!(matches(r"^(?<80>a)\80$", "aa"));
+        assert!(!matches(r"^(?<80>a)\80$", "a80"));
+        assert!(matches(r"^(?<16>a)\16$", "aa"));
+        // \1-\9 are always backreferences: undefined stays
+        // invalid, never an octal escape.
+        assert!(matches!(
+            BalancingRegex::compile(r"\9", true),
+            Err(BalancingError::Invalid(_))
+        ));
     }
 
     #[test]

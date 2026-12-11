@@ -804,19 +804,26 @@ mod tests {
 
     #[test]
     fn title_matcher_still_unsupported_syntax_matches_nothing_without_flagging() {
-        // An explicitly numbered group past the balancing
-        // evaluator's sanity bound is valid .NET but unevaluatable
-        // here. The matcher must report no match WITHOUT setting
-        // `invalid_regex` — that flag is reserved for patterns
-        // invalid in .NET too (the enum proc panics on it), and a
-        // .NET-valid pattern must never take that path.
-        let m = build_matcher("(?<d>x)(?<-d>)(?<10001>y)notepad", true);
+        // A general-expression condition is not a .NET construct
+        // (only group references and lookarounds are), and no
+        // engine here evaluates it. The matcher must report no
+        // match WITHOUT setting `invalid_regex` — that flag is
+        // reserved for patterns invalid in .NET too (the enum proc
+        // panics on it).
+        let m = build_matcher("(?(a|b)c|d)notepad", true);
         assert!(m.unsupported_dotnet);
         assert!(!m.invalid_regex);
         assert!(m.regex.is_none());
         assert!(m.fancy.is_none());
         assert!(!m.is_match("notepad"));
-        assert!(!m.is_match("xynotepad"));
+        assert!(!m.is_match("cnotepad"));
+        // An explicitly numbered group past the old 10,000 sanity
+        // bound evaluates now (sparse capture slots).
+        let m_big = build_matcher("(?<d>x)(?<-d>)(?<10001>y)notepad", true);
+        assert!(!m_big.unsupported_dotnet);
+        assert!(!m_big.invalid_regex);
+        assert!(m_big.is_match("xynotepad"));
+        assert!(!m_big.is_match("notepad"));
         // Class subtraction inside a balancing pattern evaluates
         // now: b is excluded from the class.
         let m2 = build_matcher("(?<d>x)(?<-d>)[a-z-[b]]notepad", true);

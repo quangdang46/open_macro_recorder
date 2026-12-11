@@ -163,9 +163,9 @@ pub enum UserRegex {
 ///
 /// A numeric group name (`(?<1>…)`) is an explicitly numbered group
 /// definition: it routes the pattern to the balancing evaluator and
-/// evaluates there (a number past the evaluator's sanity bound
-/// reports unsupported — logged deterministic false — and `(?<0>…)`
-/// is invalid, as in .NET). Character-class subtraction routes the
+/// evaluates there at any magnitude .NET allows (`(?<10001>…)`
+/// included; `(?<0>…)` is invalid, as in .NET). Character-class
+/// subtraction routes the
 /// same way. Patterns with none of the routed constructs keep their
 /// existing `regex` / `fancy-regex` routing bit-for-bit.
 pub fn translate_dotnet_pattern(pattern: &str) -> TranslatedPattern {
@@ -1000,9 +1000,8 @@ fn contains_capturing_lookaround_conditional(pattern: &str) -> bool {
 /// such patterns route whole to the balancing evaluator, which does
 /// (DOC-4 final routing gap: previously they reached the `regex`
 /// crate, rejected, and took the invalid-pattern path though valid
-/// .NET). A numbered spec past the evaluator's sanity bound still
-/// routes: the evaluator reports it unsupported (logged false), as
-/// before for evaluator-routed patterns. Named groups, lookbehind
+/// .NET). A numbered spec of any magnitude routes the same way and
+/// evaluates there (sparse capture slots). Named groups, lookbehind
 /// (`(?<=` / `(?<!`), conditional group references (`(?('2')…)`,
 /// `(?(<2>)…)`, `(?(2)…)`) and backreferences (`\k<2>`) are not
 /// definitions and do not route; subtraction-looking text inside a
@@ -1313,11 +1312,8 @@ mod tests {
         // evaluator-routed pattern evaluate now.
         assert_eq!(unsupported_dotnet_syntax("(?<d>x)(?<-d>)[a-z-[b]]"), None);
         assert_eq!(unsupported_dotnet_syntax("(?<d>x)(?<-d>)(?<2>y)"), None);
-        // A construct the evaluator cannot cover stays unsupported.
-        assert_eq!(
-            unsupported_dotnet_syntax("(?<d>x)(?<-d>)(?<10001>y)"),
-            Some("explicitly numbered group past evaluator bound")
-        );
+        // A huge explicit number evaluates too (sparse slots).
+        assert_eq!(unsupported_dotnet_syntax("(?<d>x)(?<-d>)(?<10001>y)"), None);
         // A general-expression condition is not a .NET construct.
         assert_eq!(unsupported("(?(a|b)c|d)"), "conditional");
     }
@@ -1436,15 +1432,12 @@ mod tests {
         }
         assert_eq!(unsupported_dotnet_syntax("[a-z-[b]]"), None);
         assert_eq!(unsupported_dotnet_syntax(r"(?<2>a)\2"), None);
-        // Past the evaluator's sanity bound: routed, then reported
-        // unsupported (logged deterministic false), never a panic.
-        assert_eq!(
-            unsupported_dotnet_syntax("(?<10001>a)"),
-            Some("explicitly numbered group past evaluator bound")
-        );
+        // Past the old 10,000 sanity bound: routed and evaluated,
+        // never unsupported and never a panic.
+        assert_eq!(unsupported_dotnet_syntax("(?<10001>a)"), None);
         assert!(matches!(
-            compile_user_regex("(?<10001>a)", true),
-            UserRegex::UnsupportedDotNet(_)
+            compile_user_regex(r"^(?<10001>a)\k<10001>$", true),
+            UserRegex::Balancing(_)
         ));
         // Invalid in .NET too, so the invalid path is kept:
         // `(?<0>…)`, subtraction that is not the last class element,

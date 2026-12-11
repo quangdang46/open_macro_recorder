@@ -189,22 +189,24 @@ mod tests {
 
     #[test]
     fn dotnet_only_pattern_reports_no_match_instead_of_panicking() {
-        // DOC-4/AC20: a pattern no engine here can evaluate (an
-        // explicitly numbered group past the evaluator's bound
-        // here) is valid .NET but must report no match — never panic
-        // into the engine's catch_unwind, which would continue inside
-        // the IF body (the TRUE branch) for a condition that was
-        // never evaluated. The checked variant agrees with
-        // Some(false).
-        assert!(!process_name_matches(
-            &names(),
-            "(?<d>x)(?<-d>)(?<10001>y)chrome",
-            true
-        ));
+        // DOC-4/AC20: a pattern no engine here can evaluate (a
+        // general-expression condition, not a .NET construct) must
+        // report no match — never panic into the engine's
+        // catch_unwind, which would continue inside the IF body
+        // (the TRUE branch) for a condition that was never
+        // evaluated. The checked variant agrees with Some(false).
+        assert!(!process_name_matches(&names(), "(?(a|b)c|d)chrome", true));
         assert_eq!(
-            process_name_matches_checked(&names(), "(?<d>x)(?<-d>)(?<10001>y)chrome", true),
+            process_name_matches_checked(&names(), "(?(a|b)c|d)chrome", true),
             Some(false)
         );
+        // An explicitly numbered group past the old 10,000 sanity
+        // bound evaluates now (sparse capture slots).
+        assert!(process_name_matches(
+            &names(),
+            "(?<d>c)(?<-d>)(?<10001>h)rome",
+            true
+        ));
         // Balancing groups themselves evaluate now, and so does
         // class subtraction inside one.
         assert!(process_name_matches(
