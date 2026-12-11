@@ -1771,8 +1771,124 @@ enum MetafileBrush {
         start: [u8; 3],
         end: [u8; 3],
     },
+    /// EMF+ hatch brush (BrushType 1): an 8x8 GDI+ pattern
+    /// (HatchStyle 0..=52) in device space, fore colour on
+    /// the pattern bits and back colour elsewhere, anchored
+    /// at the rendering origin (the shape's brush origin).
+    /// The diagonal styles anti-alias (see
+    /// [`hatch_plus_pixel`]). Colours are opaque; alpha
+    /// hatch brushes stay unsupported.
+    HatchPlus {
+        style: u32,
+        fore: [u8; 3],
+        back: [u8; 3],
+    },
     Null,
     Unsupported,
+}
+
+/// The 8x8 GDI+ hatch patterns by HatchStyle (0..=52,
+/// MS-EMFPLUS HatchStyle), as the pattern surfaces Wine's
+/// gdiplus `HatchBrushes` table lists them (bottom row
+/// first, bit 7 the rightmost pixel of a row in device
+/// space; [`hatch_plus_pixel`] applies that orientation).
+/// Styles 2, 3 and 5 (ForwardDiagonal, BackwardDiagonal,
+/// DiagonalCross) additionally anti-alias.
+const HATCH_PLUS_PATTERNS: [[u8; 8]; 53] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff], // Horizontal
+    [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80], // Vertical
+    [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80], // ForwardDiagonal
+    [0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01], // BackwardDiagonal
+    [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0xff], // LargeGrid
+    [0x81, 0x42, 0x24, 0x18, 0x18, 0x24, 0x42, 0x81], // DiagonalCross
+    [0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x80], // 05Percent
+    [0x00, 0x08, 0x00, 0x80, 0x00, 0x08, 0x00, 0x80], // 10Percent
+    [0x00, 0x22, 0x00, 0x88, 0x00, 0x22, 0x00, 0x88], // 20Percent
+    [0x22, 0x88, 0x22, 0x88, 0x22, 0x88, 0x22, 0x88], // 25Percent
+    [0x11, 0xaa, 0x44, 0xaa, 0x11, 0xaa, 0x44, 0xaa], // 30Percent
+    [0x15, 0xaa, 0x55, 0xaa, 0x51, 0xaa, 0x55, 0xaa], // 40Percent
+    [0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa], // 50Percent
+    [0x55, 0xbb, 0x55, 0xee, 0x55, 0xbb, 0x55, 0xee], // 60Percent
+    [0xdd, 0x77, 0xdd, 0x77, 0xdd, 0x77, 0xdd, 0x77], // 70Percent
+    [0xff, 0xdd, 0xff, 0x77, 0xff, 0xdd, 0xff, 0x77], // 75Percent
+    [0xff, 0xfe, 0xff, 0xef, 0xff, 0xfe, 0xff, 0xef], // 80Percent
+    [0x7f, 0xff, 0xff, 0xff, 0xf7, 0xff, 0xff, 0xff], // 90Percent
+    [0x11, 0x22, 0x44, 0x88, 0x11, 0x22, 0x44, 0x88], // LightDownwardDiagonal
+    [0x88, 0x44, 0x22, 0x11, 0x88, 0x44, 0x22, 0x11], // LightUpwardDiagonal
+    [0x99, 0x33, 0x66, 0xcc, 0x99, 0x33, 0x66, 0xcc], // DarkDownwardDiagonal
+    [0x99, 0xcc, 0x66, 0x33, 0x99, 0xcc, 0x66, 0x33], // DarkUpwardDiagonal
+    [0x83, 0x07, 0x0e, 0x1c, 0x38, 0x70, 0xe0, 0xc1], // WideDownwardDiagonal
+    [0xc1, 0xe0, 0x70, 0x38, 0x1c, 0x0e, 0x07, 0x83], // WideUpwardDiagonal
+    [0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88], // LightVertical
+    [0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff], // LightHorizontal
+    [0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55], // NarrowVertical
+    [0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff], // NarrowHorizontal
+    [0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc], // DarkVertical
+    [0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff], // DarkHorizontal
+    [0x00, 0x00, 0x11, 0x22, 0x44, 0x88, 0x00, 0x00], // DashedDownwardDiagonal
+    [0x00, 0x00, 0x88, 0x44, 0x22, 0x11, 0x00, 0x00], // DashedUpwardDiagonal
+    [0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0xf0], // DashedHorizontal
+    [0x08, 0x08, 0x08, 0x08, 0x80, 0x80, 0x80, 0x80], // DashedVertical
+    [0x04, 0x20, 0x01, 0x10, 0x02, 0x40, 0x08, 0x80], // SmallConfetti
+    [0x8d, 0x0c, 0xc0, 0xd8, 0x1b, 0x03, 0x30, 0xb1], // LargeConfetti
+    [0x18, 0x24, 0x42, 0x81, 0x18, 0x24, 0x42, 0x81], // ZigZag
+    [0xc0, 0x25, 0x18, 0x00, 0xc0, 0x25, 0x18, 0x00], // Wave
+    [0x81, 0x42, 0x24, 0x18, 0x08, 0x04, 0x02, 0x01], // DiagonalBrick
+    [0x08, 0x08, 0x08, 0xff, 0x80, 0x80, 0x80, 0xff], // HorizontalBrick
+    [0x51, 0x22, 0x14, 0x88, 0x45, 0x22, 0x54, 0x88], // Weave
+    [0xf0, 0xf0, 0xf0, 0xf0, 0x55, 0xaa, 0x55, 0xaa], // Plaid
+    [0x80, 0x01, 0x80, 0x00, 0x10, 0x08, 0x10, 0x00], // Divot
+    [0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0xaa], // DottedGrid
+    [0x00, 0x22, 0x00, 0x08, 0x00, 0x22, 0x00, 0x80], // DottedDiamond
+    [0x01, 0x01, 0x02, 0x0c, 0x30, 0x48, 0x84, 0x03], // Shingle
+    [0x99, 0xff, 0x66, 0xff, 0x99, 0xff, 0x66, 0xff], // Trellis
+    [0xf8, 0xf8, 0x98, 0x77, 0x8f, 0x8f, 0x89, 0x77], // Sphere
+    [0x88, 0x88, 0x88, 0xff, 0x88, 0x88, 0x88, 0xff], // SmallGrid
+    [0x99, 0x66, 0x66, 0x99, 0x99, 0x66, 0x66, 0x99], // SmallCheckerBoard
+    [0x0f, 0x0f, 0x0f, 0x0f, 0xf0, 0xf0, 0xf0, 0xf0], // LargeCheckerBoard
+    [0x01, 0x82, 0x44, 0x28, 0x10, 0x28, 0x44, 0x82], // OutlinedDiamond
+    [0x00, 0x10, 0x38, 0x7c, 0xfe, 0x7c, 0x38, 0x10], // SolidDiamond
+];
+
+/// Colour an EMF+ hatch brush paints at device pixel
+/// (x, y) for rendering origin `org`, following Wine's
+/// gdiplus hatch fill: the pattern row is
+/// `~(y - org.1) & 7` (the table is bottom-up), the row
+/// byte repeats across x shifted by `org.0`, and the
+/// diagonal styles anti-alias — a pixel on the line blends
+/// sqrt(2)-1/2 toward the fore colour (a 1-wide 45-degree
+/// line covers that much of its pixel), a pixel beside the
+/// line blends 1/4, the rest is the back colour. Blends
+/// quantise the fore weight to 1/256 steps, truncating,
+/// as Wine's palette does (white/black give 191 and 21).
+fn hatch_plus_pixel(
+    style: u32,
+    fore: [u8; 3],
+    back: [u8; 3],
+    org: (i64, i64),
+    x: i64,
+    y: i64,
+) -> [u8; 3] {
+    let data = &HATCH_PLUS_PATTERNS[style as usize];
+    let hy = ((7 - (y - org.1)).rem_euclid(8)) as usize;
+    let row = (0x10101u32 * data[hy] as u32) >> (org.0.rem_euclid(8) as u32);
+    let srow = row >> ((7 - x).rem_euclid(8) as u32);
+    let weight = if matches!(style, 2 | 3 | 5) {
+        if srow & 1 != 0 {
+            234 // round((sqrt(2)-1/2) * 256)
+        } else if srow & 0x82 != 0 {
+            64 // 1/4 * 256
+        } else {
+            0
+        }
+    } else if srow & 1 != 0 {
+        256
+    } else {
+        0
+    };
+    std::array::from_fn(|i| {
+        ((back[i] as u32 * (256 - weight) + fore[i] as u32 * weight) / 256) as u8
+    })
 }
 
 /// Whether the 8x8 GDI hatch pattern is foreground at device
@@ -1884,6 +2000,9 @@ fn brush_pixel(
                     .round()
                     .clamp(0.0, 255.0) as u8
             }))
+        }
+        MetafileBrush::HatchPlus { style, fore, back } => {
+            Some(hatch_plus_pixel(*style, *fore, *back, org, x, y))
         }
         MetafileBrush::Null | MetafileBrush::Unsupported => None,
     }
@@ -5148,6 +5267,7 @@ fn rasterize_metafile_shape(
             | MetafileBrush::Hatched { .. }
             | MetafileBrush::Pattern { .. }
             | MetafileBrush::LinearGradient { .. }
+            | MetafileBrush::HatchPlus { .. }
     );
     let fill_at = |x: i64, y: i64| {
         brush_pixel(
@@ -6177,7 +6297,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 }
 
 /// EMF+ subset (MS-EMFPLUS) rasterized inside an EMF: the
-/// header, solid and linear-gradient brush/pen, path and region
+/// header, solid, hatch and linear-gradient brush / solid
+/// pen, path and region
 /// objects (64-slot object
 /// table, continued objects reassembled), Clear, FillRects /
 /// DrawRects / FillEllipse / DrawEllipse / DrawLines /
@@ -6193,7 +6314,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// a nested world transform and clip inside the outer
 /// ones, sharing the Save stack), and the inert
 /// property records. Anything
-/// else — text, images, hatch/texture/path-gradient
+/// else — text, images, texture/path-gradient
 /// brushes, gradient optional data (transform, preset
 /// colours, blend factors, gamma), dashed or
 /// otherwise optional pen data, alpha below 255,
@@ -6224,6 +6345,11 @@ enum EmfPlusObject {
 #[derive(Clone)]
 enum EmfPlusBrush {
     Solid([u8; 3]),
+    Hatch {
+        style: u32,
+        fore: [u8; 3],
+        back: [u8; 3],
+    },
     LinearGradient {
         wrap: u32,
         rect: (f64, f64, f64, f64),
@@ -6261,6 +6387,10 @@ struct EmfPlusGraphics {
     page_unit: u32,
     page_scale: f64,
     clip: Option<MetafileClip>,
+    /// Rendering origin (EmfPlusSetRenderingOrigin): the
+    /// device-space anchor of hatch patterns, (0, 0) by
+    /// default, saved/restored with the graphics state.
+    origin: (i64, i64),
 }
 
 impl Default for EmfPlusGraphics {
@@ -6270,6 +6400,7 @@ impl Default for EmfPlusGraphics {
             page_unit: 2, // UnitTypePixel
             page_scale: 1.0,
             clip: None,
+            origin: (0, 0),
         }
     }
 }
@@ -6446,7 +6577,7 @@ impl EmfPlusState {
             bk_color: [255, 255, 255],
             text_color: [0, 0, 0],
             bk_mode: 2,
-            brush_org: (0, 0),
+            brush_org: self.graphics().origin,
             clip: self.effective_clip(),
         })
     }
@@ -6468,6 +6599,17 @@ impl EmfPlusState {
         match self.objects.get(brush_id as usize)? {
             Some(EmfPlusObject::Brush(EmfPlusBrush::Solid(color))) => {
                 Some(MetafileBrush::Solid { color: *color })
+            }
+            // A hatch pattern is device-space: it resolves
+            // against the rendering origin at fill time
+            // (carried as the shape's brush origin), not
+            // the world transform.
+            Some(EmfPlusObject::Brush(EmfPlusBrush::Hatch { style, fore, back })) => {
+                Some(MetafileBrush::HatchPlus {
+                    style: *style,
+                    fore: *fore,
+                    back: *back,
+                })
             }
             Some(EmfPlusObject::Brush(EmfPlusBrush::LinearGradient {
                 wrap,
@@ -7236,16 +7378,38 @@ impl EmfPlusState {
         })
     }
 
+    /// EmfPlusHatchBrushData after the version and
+    /// BrushType dwords: HatchStyle, ForeColor, BackColor.
+    /// Unlike the gradient/texture forms it has no
+    /// BrushDataFlags or optional data. An unknown
+    /// HatchStyle (past SolidDiamond, 52), an alpha colour,
+    /// or a truncated object returns `None`, stored
+    /// unsupported and failing cleanly if the brush is used.
+    fn hatch_brush(data: &[u8]) -> Option<EmfPlusBrush> {
+        let style = rd_u32(data, 8)?;
+        if style > 52 {
+            return None;
+        }
+        Some(EmfPlusBrush::Hatch {
+            style,
+            fore: emf_plus_argb(rd_u32(data, 12)?)?,
+            back: emf_plus_argb(rd_u32(data, 16)?)?,
+        })
+    }
+
     fn object(&mut self, object_type: u32, data: &[u8]) -> Option<EmfPlusObject> {
         // Every graphics object starts with a version dword.
         rd_u32(data, 0)?;
         Some(match object_type {
             // EmfPlusBrush: version, BrushType, BrushData.
-            // Solid (0) and linear gradient (4) are
-            // reproduced; hatch/texture/path-gradient and
+            // Solid (0), hatch (1) and linear gradient (4)
+            // are reproduced; texture/path-gradient and
             // gradient optional data stay unsupported.
             1 => match rd_u32(data, 4)? {
                 0 => EmfPlusObject::Brush(EmfPlusBrush::Solid(emf_plus_argb(rd_u32(data, 8)?)?)),
+                1 => Self::hatch_brush(data)
+                    .map(EmfPlusObject::Brush)
+                    .unwrap_or(EmfPlusObject::Unsupported),
                 4 => Self::linear_gradient_brush(data)
                     .map(EmfPlusObject::Brush)
                     .unwrap_or(EmfPlusObject::Unsupported),
@@ -7655,13 +7819,24 @@ impl EmfPlusState {
                     let line = Self::bezier_line(&segments)?;
                     draws.push(self.shape(MetafileGeom::Lines(vec![line]), None, Some(pen)));
                 }
-                // Property records: rendering origin, anti-alias,
-                // text hint/contrast, interpolation, pixel
-                // offset, compositing quality are accepted (see
-                // the subset note); compositing mode must be
+                // EmfPlusSetRenderingOrigin: X, Y (signed)
+                // anchor hatch patterns in device space.
+                0x401D => {
+                    if body.len() != 8 {
+                        return None;
+                    }
+                    self.graphics_mut().origin = (
+                        rd_u32(body, 0)? as i32 as i64,
+                        rd_u32(body, 4)? as i32 as i64,
+                    );
+                }
+                // Property records: anti-alias, text
+                // hint/contrast, interpolation, pixel offset,
+                // compositing quality are accepted (see the
+                // subset note); compositing mode must be
                 // SourceOver (0) or SourceCopy (1), which agree
                 // for opaque colours.
-                0x401D..=0x4024 => {
+                0x401E..=0x4024 => {
                     if kind == 0x4023 && flags & 0xFF > 1 {
                         return None;
                     }
@@ -7725,6 +7900,7 @@ impl EmfPlusState {
                         page_unit: unit,
                         page_scale: 1.0,
                         clip: None,
+                        origin: (0, 0),
                     };
                     self.begin_container(rd_u32(body, 32)?, level)?;
                 }
@@ -11842,6 +12018,164 @@ mod tests {
             gradient(0, 5, [0.5, 0.0, 3.0, 0.0], 0xFF00_0000, 0xFFFF_FFFF),
             gradient(0, 4, [0.5, 0.0, 0.0, 0.0], 0xFF00_0000, 0xFFFF_FFFF),
             plus(0x4008, 0x0100, &dwords(&[0xDBC0_1002, 3, 0, 4, 0, 0, 0, 0])),
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&bad);
+            stream.extend_from_slice(&fill([0.0, 0.0, 4.0, 1.0]));
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ hatch brush (ENG-4): BrushType 1
+    /// (EmfPlusHatchBrushData — HatchStyle, ForeColor,
+    /// BackColor; no BrushDataFlags) rasterizes the 8x8
+    /// GDI+ pattern in device space, anchored at the
+    /// rendering origin (EmfPlusSetRenderingOrigin, default
+    /// (0, 0)), not at the shape bounds or world transform.
+    /// The diagonal styles (Forward/BackwardDiagonal,
+    /// DiagonalCross) anti-alias: on-line pixels blend
+    /// sqrt(2)-1/2 toward the fore colour, neighbours 1/4.
+    /// An unknown HatchStyle, an alpha fore/back colour, or
+    /// a truncated brush stays unsupported and fails
+    /// cleanly if used (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_hatch_brush() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Hatch brush object 0: version, BrushType 1,
+        // HatchStyle, ForeColor, BackColor.
+        let hatch = |style: u32, fore: u32, back: u32| {
+            plus(
+                0x4008,
+                0x0100,
+                &dwords(&[0xDBC0_1002, 1, style, fore, back]),
+            )
+        };
+        let fill = |rect: [f32; 4]| {
+            let mut data = dwords(&[0, 1]);
+            data.extend_from_slice(&floats(&rect));
+            plus(0x400A, 0, &data)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let gray = |v: u8| [v, v, v];
+        // Horizontal (0) black on white over the whole 4x3
+        // canvas: the fore line is device row 0 (period 8).
+        // DiagonalCross (5) anti-aliased, then Percent50
+        // (12) checkerboard, each repainting the canvas.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&hatch(0, 0xFF00_0000, 0xFFFF_FFFF));
+        stream.extend_from_slice(&fill([0.0, 0.0, 4.0, 3.0]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&img, 0, 0), gray(0));
+        assert_eq!(px(&img, 3, 0), gray(0));
+        assert_eq!(px(&img, 0, 1), gray(255));
+        assert_eq!(px(&img, 3, 2), gray(255));
+        let mut stream = header.clone();
+        stream.extend_from_slice(&hatch(5, 0xFF00_0000, 0xFFFF_FFFF));
+        stream.extend_from_slice(&fill([0.0, 0.0, 4.0, 3.0]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        // On-line (x == y) blends sqrt(2)-1/2 to fore,
+        // adjacent pixels 1/4, the rest back colour.
+        assert_eq!(
+            [px(&img, 0, 0), px(&img, 1, 0), px(&img, 2, 0)],
+            [gray(21), gray(191), gray(255)]
+        );
+        assert_eq!(
+            [px(&img, 0, 1), px(&img, 1, 1), px(&img, 3, 2)],
+            [gray(191), gray(21), gray(191)]
+        );
+        let mut stream = header.clone();
+        stream.extend_from_slice(&hatch(12, 0xFF00_0000, 0xFFFF_FFFF));
+        stream.extend_from_slice(&fill([0.0, 0.0, 4.0, 3.0]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 1, 0),
+                px(&img, 0, 1),
+                px(&img, 1, 1)
+            ],
+            [gray(0), gray(255), gray(255), gray(0)]
+        );
+        // Rendering origin (1, 1) shifts the pattern with
+        // it: LargeGrid (4, = Cross) lines move to device
+        // column 1 and row 1, even though the fill rect
+        // starts at (0, 0) under a world translate.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&hatch(4, 0xFF00_0000, 0xFFFF_FFFF));
+        stream.extend_from_slice(&plus(0x401D, 0, &dwords(&[1, 1])));
+        stream.extend_from_slice(&plus(0x402A, 0, &floats(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0])));
+        stream.extend_from_slice(&fill([0.0, 0.0, 4.0, 3.0]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 1, 0),
+                px(&img, 0, 1),
+                px(&img, 3, 2)
+            ],
+            [gray(255), gray(0), gray(0), gray(255)]
+        );
+        // The same brush fills a polygon (every fill record
+        // resolves it the same way): SolidDiamond (52)
+        // fore pixels form the diamond's right half here.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&hatch(52, 0xFF00_0000, 0xFFFF_FFFF));
+        let mut poly = dwords(&[0, 4]);
+        poly.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 4.0, 3.0, 0.0, 3.0]));
+        stream.extend_from_slice(&plus(0x400C, 0, &poly));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(
+            [
+                px(&img, 2, 0),
+                px(&img, 3, 0),
+                px(&img, 1, 2),
+                px(&img, 0, 2)
+            ],
+            [gray(255), gray(0), gray(0), gray(255)]
+        );
+        // Unsupported hatch forms fail cleanly when used:
+        // unknown style, alpha fore, alpha back, truncated.
+        for bad in [
+            hatch(53, 0xFF00_0000, 0xFFFF_FFFF),
+            hatch(0, 0x8000_0000, 0xFFFF_FFFF),
+            hatch(0, 0xFF00_0000, 0x80FF_FFFF),
+            plus(0x4008, 0x0100, &dwords(&[0xDBC0_1002, 1, 0, 0xFF00_0000])),
         ] {
             let mut stream = header.clone();
             stream.extend_from_slice(&bad);
