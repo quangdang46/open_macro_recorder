@@ -2245,9 +2245,10 @@ fn open_register_dialog(ctx: &ShellCtx) {
         form.on_evaluate(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 // C# `btnEvaluate.DialogResult = OK` closes the form.
-                // Disabled under the stub (`evaluate-enabled: false`);
-                // kept wired so a future license backend gets the close
-                // semantics for free.
+                // Disabled on the Register path (`register_view`
+                // force-disables it, C# `DisableEvaluateBtn()`); the
+                // startup gate uses the live view, where Evaluate is
+                // enabled while trial days remain.
                 if let Some(f) = weak.upgrade() {
                     modal_dialog_close(&ctx3);
                     let _ = f.hide();
@@ -2282,6 +2283,160 @@ fn open_register_dialog(ctx: &ShellCtx) {
         // `ActiveControl` = btnEvaluate. `modal_dialog_open` runs LAST.
         form.invoke_focus_primary();
         modal_dialog_open(ctx);
+    }
+}
+
+/// Startup `TrialForm` gate (DOC-2/L1) — the reference original's
+/// `Program.Main` gate, dropped by the xplat reference (H22) and restored
+/// here. Same form as Help > Register (`open_register_dialog`) — the
+/// purchase/register handlers mirror it verbatim — but with the live
+/// ctor view (`LicenseState::trial_view()`: Evaluate enabled while
+/// trial days remain, expired captions otherwise) and gate close
+/// semantics: Evaluate resolves the gate (`DialogResult.OK`), closing
+/// the form exits the app (`DialogResult != OK`), and a successful
+/// Register exits via the thank-you path. Showing the form also starts
+/// the trial clock — the ctor's `GetTrialDaysLeft(40)` creates the
+/// marker on first launch.
+fn open_startup_trial_gate(ctx: &ShellCtx) {
+    let form = match TrialForm::new() {
+        Ok(f) => f,
+        Err(e) => {
+            // Fail open like the other dialog constructors: a form that
+            // cannot be created must not brick the launch (the old
+            // no-gate behaviour).
+            eprintln!("openrecorder: cannot create startup trial dialog: {e}");
+            resolve_startup_gate(ctx);
+            return;
+        }
+    };
+    form.set_chrome_dark(crate::strips::chrome_dark());
+    let view = crate::licensing::LicenseState::load().trial_view();
+    dialogs_misc::load_trial_form(&form, &view);
+
+    {
+        let weak = form.as_weak();
+        let host = ctx.recorder.host().clone();
+        form.on_purchase(move || {
+            crate::dialog_shell::guard_dialog_action(|| {
+                // C# `btnPurchase_Click` only opens the URL — the dialog
+                // stays open.
+                host.open_url(dialogs_misc::TRIAL_PURCHASE_URL);
+                let _ = weak.upgrade();
+            })
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let ctx2 = ctx.clone();
+        form.on_register(move || {
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let draft = dialogs_misc::trial_draft_from_form(&f);
+                // A panic inside `register` leaves the sheet OPEN — the
+                // modal count correctly stays held (the form is still
+                // up and its Evaluate/X/close paths still decrement),
+                // so there is nothing to release here. Catch + report
+                // explicitly and bail: re-raising would only make
+                // `guard_dialog_action` show the same ExceptionForm.
+                let result = match std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| {
+                        crate::licensing::LicenseState::load()
+                            .register(&draft.username, &draft.serial)
+                    }),
+                ) {
+                    Ok(Ok(r)) => r,
+                    // C# `regKey.SetValue`/`File.WriteAllText` throw —
+                    // the unhandled exception surfaces as the
+                    // ExceptionForm, same as a handler panic.
+                    Ok(Err(e)) => {
+                        show_exception_dialog_in_loop(&format!(
+                            "LicenseChecker.Register failed to persist credentials: {e}"
+                        ));
+                        return;
+                    }
+                    Err(e) => {
+                        report_dialog_panic(&*e);
+                        return;
+                    }
+                };
+                // `Ok` exits the app via `close_app` — release the modal
+                // count first or `pending_dialog_blocks` would refuse
+                // the quit. `Invalid`/`Expired` keep the form open.
+                if result == dialogs_misc::LicenseVerify::Ok {
+                    modal_dialog_close(&ctx2);
+                }
+                apply_register_result(&ctx2, result, true);
+            })
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let ctx3 = ctx.clone();
+        form.on_evaluate(move || {
+            crate::dialog_shell::guard_dialog_action(|| {
+                // C# `btnEvaluate.DialogResult = OK` closes the form and
+                // `Program.Main` proceeds to `MainForm` — the gate
+                // resolves. Evaluate is only enabled while trial days
+                // remain (`trial_view`).
+                if let Some(f) = weak.upgrade() {
+                    modal_dialog_close(&ctx3);
+                    let _ = f.hide();
+                    resolve_startup_gate(&ctx3);
+                }
+            })
+        });
+    }
+    {
+        // Drawn caption X + native close — C# TrialForm's X just closes
+        // the form (`DialogResult.Cancel`); `Program.Main` exits unless
+        // the dialog returned OK, so the gate close exits the app.
+        // `modal_dialog_close` runs first or `close_app` refuses
+        // (`pending_dialog_blocks`); the document is clean at startup
+        // so no dirty prompt appears.
+        let weak = form.as_weak();
+        let ctx4 = ctx.clone();
+        form.on_closed(move || {
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    modal_dialog_close(&ctx4);
+                    let _ = f.hide();
+                    exit_from_startup_gate(&ctx4);
+                }
+            })
+        });
+        let ctx5 = ctx.clone();
+        form.window().on_close_requested(move || {
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                modal_dialog_close(&ctx5);
+                exit_from_startup_gate(&ctx5);
+                slint::CloseRequestResponse::HideWindow
+            })
+        });
+    }
+    if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
+        eprintln!("openrecorder: cannot show startup trial dialog: {e}");
+        resolve_startup_gate(ctx);
+    } else {
+        // `ActiveControl` = btnEvaluate. `modal_dialog_open` runs LAST.
+        form.invoke_focus_primary();
+        modal_dialog_open(ctx);
+    }
+}
+
+/// Gate close (`DialogResult != OK`): exit without releasing the main
+/// window. Mirrors the Register-`Ok` exit in `apply_register_result`.
+fn exit_from_startup_gate(ctx: &ShellCtx) {
+    match ctx.window.upgrade() {
+        Some(w) => {
+            let _ = close_app(ctx, w.window(), ctx.autoclose);
+        }
+        None => {
+            if confirm_app_close(ctx) {
+                let _ = slint::quit_event_loop();
+            }
+        }
     }
 }
 
@@ -2553,14 +2708,31 @@ fn release_main_window(ctx: &ShellCtx) {
     }
 }
 
-/// Startup gate. The xplat reference's `Program.Main` goes straight to
-/// `Application.Run(new MainForm())` — it dropped BOTH the original's
-/// startup `TrialForm.ShowDialog()` gate AND the `UpdateApplicationAsync`
-/// probe (the reference original had both; `TrialForm` survives only
-/// via Help -> Register with Evaluate disabled). Match the reference: no
-/// startup dialog, no startup update check — Welcome/autoplay still
-/// run from `MainForm_Shown` semantics.
+/// Startup gate — C# `Program.Main` shows `TrialForm` whenever
+/// `VerifySerialNumber() != OK` and exits unless the dialog returns
+/// `DialogResult.OK` (runtime-licensing L1, internal notes H22). The xplat
+/// reference dropped the gate; the reference ORIGINAL kept it, and the
+/// original product is the fidelity target, so the gate is restored
+/// here. Licensed launches skip it entirely; unlicensed launches show
+/// the trial form first and only release the main window when the user
+/// Evaluates (trial days remain) — closing the form exits the app, and
+/// a successful Register exits via the thank-you path
+/// (`apply_register_result`), exactly like the original. The startup
+/// update probe stays dropped (internal notes A2 — dead HTTP channel).
 pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
+    if crate::licensing::LicenseState::load().is_licensed() {
+        resolve_startup_gate(ctx);
+        return;
+    }
+    open_startup_trial_gate(ctx);
+}
+
+/// The post-gate release shared by the licensed fast path and the
+/// TrialForm Evaluate path: show MainForm, fire pending autoplay, then
+/// Welcome. The three steps must stay together and in this order:
+/// `MainForm_Shown` autoplay/Welcome semantics assume the main window
+/// is visible.
+fn resolve_startup_gate(ctx: &ShellCtx) {
     release_main_window(ctx);
     launch_pending_autoplay(ctx);
     maybe_show_welcome(ctx);

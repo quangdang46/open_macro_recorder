@@ -837,11 +837,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let _ = &window;
     }
 
-    // Startup gate — per the xplat reference `Program.Main` goes straight to
-    // `Application.Run(new MainForm())`: NO TrialForm and NO startup
-    // update probe (both exist only in the reference ORIGINAL's
-    // `Program.cs`; see internal notes H22). `maybe_show_startup_gate`
-    // performs the release/pending-autoplay/Welcome resolution only.
+    // Startup gate — the reference ORIGINAL's `Program.Main` shows the
+    // TrialForm gate (restored in `maybe_show_startup_gate`; see
+    // internal notes H22). The startup update probe stays dropped (dead
+    // HTTP channel, A2).
     dialog_shell::maybe_show_startup_gate(&ctx);
 
     // `menu-action` — the shell's single dispatch point; every
