@@ -17,7 +17,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use core_foundation::base::TCFType;
-use core_foundation::runloop::{CFRunLoop, CFRunLoopWakeUp};
+use core_foundation::mach_port::CFMachPortRef;
+use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop, CFRunLoopWakeUp};
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -522,17 +523,10 @@ where
     // serialised behind a mutex (the tap delivers events on one thread).
     let on_event = std::sync::Mutex::new(on_event);
     let callback = move |_: CGEventTapProxy, etype: CGEventType, event: &CGEvent| {
-        // `TapDisabledByTimeout`/`ByUserInput` pseudo-events are
-        // delivered regardless of the event mask and can carry an
-        // invalid `CGEventRef` — never hand them to user callbacks
-        // (field getters on them are an FFI hazard). Passing them
-        // through matches the C#, which also ignores them.
-        if matches!(
-            etype,
-            CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
-        ) {
-            return CallbackResult::Keep;
-        }
+        // `TapDisabledByTimeout`/`ByUserInput` pseudo-events never
+        // reach here — `run_event_tap` intercepts them (re-enabling
+        // the tap) before the user callback, since they can carry an
+        // invalid `CGEventRef` (field getters are an FFI hazard).
         let keep_going = on_event
             .lock()
             .map(|mut f| {
@@ -554,30 +548,18 @@ where
     };
     // Setup-timeout cancellation: if `finish_tap_setup` gives up waiting
     // for the runloop handoff, the thread must not enter
-    // `CFRunLoop::run_current` unsupervised — exiting the `with_fn`
-    // closure lets `with_enabled` tear the tap down instead of leaving
-    // an orphaned live CGEventTap for the process lifetime.
+    // `CFRunLoop::run_current` unsupervised — `run_event_tap` tears the
+    // tap down instead of leaving an orphaned live CGEventTap for the
+    // process lifetime.
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_thread = Arc::clone(&cancel);
     let handle = std::thread::spawn(move || {
-        // with_enabled installs the tap, adds its source to the current
-        // runloop's common modes, then runs `with_fn` — which blocks in
-        // CFRunLoop::run_current until stopped.
-        let _ = CGEventTap::with_enabled(
-            CGEventTapLocation::HID,
-            CGEventTapPlacement::HeadInsertEventTap,
+        run_event_tap(
             CGEventTapOptions::ListenOnly,
             events_of_interest,
             callback,
-            || {
-                let rl = CFRunLoop::get_current();
-                // Hand the runloop to the guard so Drop can stop it even
-                // when no input event ever arrives.
-                let _ = tx.send(rl);
-                if !cancel_thread.load(Ordering::Relaxed) {
-                    CFRunLoop::run_current();
-                }
-            },
+            tx,
+            cancel_thread,
         );
     });
 
@@ -623,23 +605,109 @@ where
     let handle = std::thread::spawn(move || {
         // Active tap (Default, not ListenOnly) so matched hotkeys can be
         // swallowed like the C# `return IntPtr.Zero`.
-        let _ = CGEventTap::with_enabled(
-            CGEventTapLocation::HID,
-            CGEventTapPlacement::HeadInsertEventTap,
+        run_event_tap(
             CGEventTapOptions::Default,
             vec![CGEventType::KeyDown],
             callback,
-            || {
-                let rl = CFRunLoop::get_current();
-                let _ = tx.send(rl);
-                if !cancel_thread.load(Ordering::Relaxed) {
-                    CFRunLoop::run_current();
-                }
-            },
+            tx,
+            cancel_thread,
         );
     });
 
     finish_tap_setup(rx, handle, cancel)
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+}
+
+/// Tap-thread body shared by `spawn_event_tap`/`spawn_hotkey_tap`:
+/// create the tap, add its source to this thread's runloop (common
+/// modes, like `CGEventTap::with_enabled` did), enable it, publish the
+/// runloop to the guard, and run until stopped. Owning the tap here —
+/// instead of `with_enabled`, which hides it — lets the callback
+/// re-enable the tap when macOS disables it.
+///
+/// macOS disables a tap whose callback runs too long
+/// (`kCGEventTapDisabledByTimeout`), on certain user-input conditions
+/// (`kCGEventTapDisabledByUserInput`), and across system sleep/wake;
+/// each disable is reported to the callback as a pseudo-event
+/// regardless of the event mask. Without a `CGEventTapEnable(tap,
+/// true)` the tap stays dead for the process lifetime — recording /
+/// hotkeys silently stop while the UI still shows them armed (the C#
+/// reference has the same hole; ENG-10 / internal notes L59+AC28). The
+/// pseudo-events can also carry an invalid `CGEventRef`, so they are
+/// intercepted here and never reach the user callback (AE15).
+fn run_event_tap<F>(
+    options: CGEventTapOptions,
+    events_of_interest: Vec<CGEventType>,
+    callback: F,
+    tx: mpsc::Sender<CFRunLoop>,
+    cancel: Arc<AtomicBool>,
+) where
+    F: Fn(CGEventTapProxy, CGEventType, &CGEvent) -> CallbackResult + Send + 'static,
+{
+    // The tap's mach port, published once the tap exists so the
+    // callback can re-enable it. Stored as `usize` (the raw
+    // `CFMachPortRef` is not `Send`); only the tap thread reads it —
+    // callbacks are delivered on this thread's runloop — and it is
+    // cleared below before the tap is dropped, so it never dangles.
+    let tap_port = Arc::new(std::sync::Mutex::new(0usize));
+    let tap_port_cb = Arc::clone(&tap_port);
+    let callback = move |proxy: CGEventTapProxy, etype: CGEventType, event: &CGEvent| {
+        if matches!(
+            etype,
+            CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+        ) {
+            if let Ok(port) = tap_port_cb.lock() {
+                if *port != 0 {
+                    // SAFETY: `port` is this tap's live CFMachPortRef
+                    // (set before the tap was enabled, cleared before
+                    // it is dropped); CGEventTapEnable is the
+                    // documented recovery for both disable reasons.
+                    unsafe { CGEventTapEnable(*port as CFMachPortRef, true) };
+                }
+            }
+            return CallbackResult::Keep;
+        }
+        callback(proxy, etype, event)
+    };
+    let Ok(tap) = CGEventTap::new(
+        CGEventTapLocation::HID,
+        CGEventTapPlacement::HeadInsertEventTap,
+        options,
+        events_of_interest,
+        callback,
+    ) else {
+        // Tap creation failed (not trusted) — `tx` drops here and
+        // `finish_tap_setup` reports the setup failure.
+        return;
+    };
+    if let Ok(mut port) = tap_port.lock() {
+        *port = tap.mach_port().as_concrete_TypeRef() as usize;
+    }
+    // Same construction `CGEventTap::with_enabled` used internally.
+    let loop_source = tap
+        .mach_port()
+        .create_runloop_source(0)
+        .expect("Runloop source creation failed");
+    CFRunLoop::get_current().add_source(&loop_source, unsafe { kCFRunLoopCommonModes });
+    tap.enable();
+    // Hand the runloop to the guard so Drop can stop it even when no
+    // input event ever arrives.
+    let _ = tx.send(CFRunLoop::get_current());
+    if !cancel.load(Ordering::Relaxed) {
+        CFRunLoop::run_current();
+    }
+    // Runloop stopped (or setup cancelled): clear the port before the
+    // tap drops (Drop invalidates the mach port), so a late callback
+    // can never re-enable a dead tap.
+    if let Ok(mut port) = tap_port.lock() {
+        *port = 0;
+    }
+    drop(loop_source);
+    drop(tap);
 }
 
 /// Shared tail of `spawn_event_tap`/`spawn_hotkey_tap`. On setup
@@ -648,9 +716,9 @@ where
 /// blindly into `CFRunLoop::run_current` forever (a permanent UI
 /// freeze when called from `try_register_hotkey`/`start_input_tap`).
 /// `cancel` is set on every failure path so a thread that has not yet
-/// reached `run_current` exits the `with_enabled` closure instead —
-/// `with_enabled` then tears the tap down, so no orphaned live
-/// CGEventTap survives. If the runloop never arrives the thread is
+/// reached `run_current` exits `run_event_tap` instead, tearing the
+/// tap down so no orphaned live CGEventTap survives. If the runloop
+/// never arrives the thread is
 /// stuck before `run_current`; it is detached rather than hang the
 /// caller, and the flag still bounds the damage to whatever it was
 /// doing inside tap creation.
