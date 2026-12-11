@@ -6110,17 +6110,20 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 }
 
 /// EMF+ subset (MS-EMFPLUS) rasterized inside an EMF: the
-/// header, solid brush/pen and path objects (64-slot object
+/// header, solid brush/pen, path and rect-node region
+/// objects (64-slot object
 /// table, continued objects reassembled), Clear, FillRects /
 /// DrawRects / FillEllipse / DrawEllipse / DrawLines /
-/// FillPolygon / FillPie / DrawPie / DrawArc / FillPath /
+/// FillPolygon / FillPie / DrawPie / DrawArc / FillRegion /
+/// FillPath /
 /// DrawPath / FillClosedCurve /
 /// DrawClosedCurve / DrawCurve / DrawBeziers (cardinal
 /// splines flattened through their Bezier form) with solid
-/// opaque colours, world/page transforms, rect and path clipping
+/// opaque colours, world/page transforms, rect, path and
+/// region clipping
 /// (every CombineMode), Save/Restore, and the inert
 /// property records. Anything
-/// else — text, images, regions, gradient/hatch/texture
+/// else — text, images, path-node regions, gradient/hatch/texture
 /// brushes, dashed or
 /// otherwise optional pen data, alpha below 255, containers,
 /// multi-format sections — fails the decode cleanly rather
@@ -6140,6 +6143,21 @@ enum EmfPlusObject {
         types: Vec<u8>,
         winding: bool,
     },
+    Region(EmfPlusRegionNode),
+    Unsupported,
+}
+
+/// One EmfPlusRegionNode: a combine op (RegionNodeDataType
+/// 1..5 = And/Or/Xor/Exclude/Complement) over left/right
+/// children, or a terminal rect / empty / infinite node.
+/// A path node (0x10000001) is stored as `Unsupported` and
+/// fails cleanly if the region is used.
+#[derive(Clone)]
+enum EmfPlusRegionNode {
+    Combine(u32, Box<EmfPlusRegionNode>, Box<EmfPlusRegionNode>),
+    Rect(f64, f64, f64, f64),
+    Empty,
+    Infinite,
     Unsupported,
 }
 
@@ -6760,6 +6778,109 @@ impl EmfPlusState {
         Some(())
     }
 
+    /// Device-space clip predicate of the region object
+    /// named by a FillRegion/SetClipRegion record's low flag
+    /// byte, under transform `m`. Rect nodes convert like
+    /// SetClipRect (rotated/sheared ones become polygons);
+    /// combine nodes fold through the same And/Or/Not
+    /// algebra as `combine_clip` (Exclude is left minus
+    /// right, Complement right minus left). A path node, a
+    /// missing/non-region object, or a predicate past the
+    /// clip-node cap fails cleanly.
+    fn region_clip(&self, flags: u16, m: [f64; 6]) -> Option<MetafileClip> {
+        let id = (flags & 0xFF) as usize;
+        if id > 63 {
+            return None;
+        }
+        let node = match self.objects.get(id)? {
+            Some(EmfPlusObject::Region(node)) => node,
+            _ => return None,
+        };
+        fn convert(node: &EmfPlusRegionNode, m: [f64; 6]) -> Option<MetafileClip> {
+            let and =
+                |a: MetafileClip, b: MetafileClip| MetafileClip::And(Box::new(a), Box::new(b));
+            let or = |a: MetafileClip, b: MetafileClip| MetafileClip::Or(Box::new(a), Box::new(b));
+            let not = |a: MetafileClip| MetafileClip::Not(Box::new(a));
+            Some(match node {
+                EmfPlusRegionNode::Rect(x, y, w, h) => {
+                    match EmfPlusState::rect_geom(m, (*x, *y, *w, *h), false)? {
+                        MetafileGeom::Rect(l, t, r, b) => MetafileClip::Rects(vec![(l, t, r, b)]),
+                        MetafileGeom::Polygons(polys) => MetafileClip::Polys(polys),
+                        _ => return None,
+                    }
+                }
+                EmfPlusRegionNode::Empty => MetafileClip::Rects(Vec::new()),
+                EmfPlusRegionNode::Infinite => not(MetafileClip::Rects(Vec::new())),
+                EmfPlusRegionNode::Combine(op, left, right) => {
+                    let (left, right) = (convert(left, m)?, convert(right, m)?);
+                    match op {
+                        1 => and(left, right),
+                        2 => or(left, right),
+                        3 => or(and(left.clone(), not(right.clone())), and(not(left), right)),
+                        4 => and(left, not(right)),
+                        5 => and(right, not(left)),
+                        _ => return None,
+                    }
+                }
+                EmfPlusRegionNode::Unsupported => return None,
+            })
+        }
+        let clip = convert(node, m)?;
+        (clip.nodes() <= MAX_CLIP_NODES).then_some(clip)
+    }
+
+    /// Parse one EmfPlusRegionNode at `*off` in `data`
+    /// (preorder: a combine node's left child, then its
+    /// right), counting nodes into `*nodes`. Depth and node
+    /// count are capped like the other hostile-record
+    /// limits; a path node's PathLength + path data is
+    /// skipped and stored unsupported, an unknown node type
+    /// (whose length cannot be known) fails cleanly.
+    fn region_node(
+        data: &[u8],
+        off: &mut usize,
+        depth: usize,
+        nodes: &mut usize,
+    ) -> Option<EmfPlusRegionNode> {
+        if depth > 64 {
+            return None;
+        }
+        *nodes += 1;
+        if *nodes > MAX_CLIP_NODES {
+            return None;
+        }
+        let kind = rd_u32(data, *off)?;
+        *off += 4;
+        Some(match kind {
+            1..=5 => {
+                let left = Self::region_node(data, off, depth + 1, nodes)?;
+                let right = Self::region_node(data, off, depth + 1, nodes)?;
+                EmfPlusRegionNode::Combine(kind, Box::new(left), Box::new(right))
+            }
+            0x1000_0000 => {
+                let rect = (
+                    emf_plus_f32(data, *off)?,
+                    emf_plus_f32(data, *off + 4)?,
+                    emf_plus_f32(data, *off + 8)?,
+                    emf_plus_f32(data, *off + 12)?,
+                );
+                *off += 16;
+                EmfPlusRegionNode::Rect(rect.0, rect.1, rect.2, rect.3)
+            }
+            0x1000_0001 => {
+                let len = rd_u32(data, *off)? as usize;
+                *off = off.checked_add(4)?.checked_add(len)?;
+                if *off > data.len() {
+                    return None;
+                }
+                EmfPlusRegionNode::Unsupported
+            }
+            0x1000_0002 => EmfPlusRegionNode::Empty,
+            0x1000_0003 => EmfPlusRegionNode::Infinite,
+            _ => return None,
+        })
+    }
+
     fn object(&mut self, object_type: u32, data: &[u8]) -> Option<EmfPlusObject> {
         // Every graphics object starts with a version dword.
         rd_u32(data, 0)?;
@@ -6842,6 +6963,19 @@ impl EmfPlusState {
                     types: data[types_at..types_at + count].to_vec(),
                     winding: flags & 0x2000 != 0,
                 }
+            }
+            // EmfPlusRegion: version, RegionNodeCount, then
+            // RegionNodeCount + 1 preorder region nodes
+            // filling the rest of the object data exactly.
+            4 => {
+                let count = rd_u32(data, 4)? as usize;
+                let mut off = 8usize;
+                let mut nodes = 0usize;
+                let node = Self::region_node(data, &mut off, 0, &mut nodes)?;
+                if nodes != count.checked_add(1)? || off != data.len() {
+                    return None;
+                }
+                EmfPlusObject::Region(node)
             }
             _ => EmfPlusObject::Unsupported,
         })
@@ -7046,6 +7180,32 @@ impl EmfPlusState {
                         )?;
                         draws.push(self.shape(geom, None, Some(pen)));
                     }
+                }
+                // EmfPlusFillRegion: region id in the low flag
+                // byte, S flag + BrushId as FillRects. The
+                // region predicate clips a canvas-sized fill,
+                // intersected with the current clip, so empty
+                // and infinite regions need no special casing.
+                0x4013 => {
+                    if flags & !0x80FF != 0 || body.len() != 4 {
+                        return None;
+                    }
+                    let color = self.brush(flags, rd_u32(body, 0)?)?;
+                    let m = self.xform()?;
+                    let region = self.region_clip(flags, m)?;
+                    let (cx, cy, cw, ch) = self.canvas;
+                    let mut draw = self.shape(
+                        MetafileGeom::Rect(cx, cy, cx + cw, cy + ch),
+                        Some(color),
+                        None,
+                    );
+                    if let MetafileDraw::Shape(shape) = &mut draw {
+                        shape.clip = Some(match shape.clip.take() {
+                            Some(current) => MetafileClip::And(Box::new(current), Box::new(region)),
+                            None => region,
+                        });
+                    }
+                    draws.push(draw);
                 }
                 // EmfPlusFillPath: path id in the low flag
                 // byte, S flag + BrushId as FillRects. Figures
@@ -7298,9 +7458,7 @@ impl EmfPlusState {
                 // body. The clip is the path's filled area
                 // (figures implicitly closed, the path's
                 // alternate/winding rule) under the current
-                // transform. EmfPlusSetClipRegion (0x4034)
-                // stays unsupported: region objects are
-                // outside the subset.
+                // transform.
                 0x4033 => {
                     let mode = (flags >> 8) & 0xF;
                     let m = self.xform()?;
@@ -7314,6 +7472,20 @@ impl EmfPlusState {
                         return None;
                     }
                     self.combine_clip(mode, MetafileClip::Path { polys, winding })?;
+                }
+                // EmfPlusSetClipRegion: combine mode in flag
+                // bits 8..11, region object id in the low byte,
+                // no body. The region predicate under the
+                // current transform combines with the current
+                // clip like SetClipPath's filled area.
+                0x4034 => {
+                    if !body.is_empty() {
+                        return None;
+                    }
+                    let mode = (flags >> 8) & 0xF;
+                    let m = self.xform()?;
+                    let region = self.region_clip(flags, m)?;
+                    self.combine_clip(mode, region)?;
                 }
                 // EmfPlusOffsetClip: dx, dy in world units.
                 0x4035 => {
@@ -11289,8 +11461,8 @@ mod tests {
     /// vs winding fill rule (a nested figure is a hole only
     /// under alternate) and OffsetClip; SetClipRect takes
     /// the same combine modes. An unknown mode, a missing
-    /// path object, and EmfPlusSetClipRegion (region objects
-    /// are outside the subset) fail cleanly.
+    /// path object, and EmfPlusSetClipRegion naming no
+    /// region object fail cleanly.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_clip_path() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -11438,7 +11610,8 @@ mod tests {
         assert_eq!(px(&decoded, 0, 0), white);
         assert_eq!(px(&decoded, 3, 0), red);
         // Outside the subset: unknown combine mode, a path id
-        // naming no path object, and SetClipRegion.
+        // naming no path object, and a SetClipRegion id naming
+        // no region object.
         for bad in [
             {
                 let mut s = rect_path.clone();
@@ -11771,6 +11944,245 @@ mod tests {
         ] {
             let mut stream = base();
             stream.extend_from_slice(&bad);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ region (ENG-4): EmfPlusRegion objects (object
+    /// type 4: version, RegionNodeCount, then RegionNodeCount+1
+    /// preorder nodes — combine ops 1..5 with left/right
+    /// children, rect 0x10000000 + EmfPlusRectF, empty
+    /// 0x10000002, infinite 0x10000003) fill via
+    /// EmfPlusFillRegion (0x4013, S flag + BrushId, region id
+    /// in the low flag byte) and clip via EmfPlusSetClipRegion
+    /// (0x4034, combine mode in flag bits 8..11, region id in
+    /// the low byte, no body). Path nodes, unknown node types,
+    /// a node-count mismatch, missing region objects, unknown
+    /// combine modes/flag bits and alpha brushes fail cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_region() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        // Region object `id` from a preorder node stream;
+        // `count` is RegionNodeCount (nodes - 1).
+        let region = |id: u16, count: u32, nodes: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, count]);
+            data.extend_from_slice(nodes);
+            plus(0x4008, 0x0400 | id, &data)
+        };
+        let rect_node = |x: f32, y: f32, w: f32, h: f32| {
+            let mut v = dwords(&[0x1000_0000]);
+            v.extend_from_slice(&floats(&[x, y, w, h]));
+            v
+        };
+        let combine_node = |op: u32, left: &[u8], right: &[u8]| {
+            let mut v = dwords(&[op]);
+            v.extend_from_slice(left);
+            v.extend_from_slice(right);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // Brush object 0: solid blue.
+        let brush = plus(0x4008, 0x0100, &dwords(&[0xDBC0_1002, 0, 0xFF00_00C8]));
+        // Fill the whole 4x3 canvas inline (200,0,0).
+        let mut fill_data = dwords(&[0xFFC8_0000, 1]);
+        for n in [0i16, 0, 4, 3] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill_all = plus(0x400A, 0xC000, &fill_data);
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let red = [200, 0, 0];
+        let blue = [0, 0, 200];
+        let white = [255, 255, 255];
+        let base = || {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&brush);
+            stream
+        };
+        // FillRegion inline blue, region 2 = OR of the left
+        // half and the top-right pixel (3 nodes, count 2).
+        let mut stream = base();
+        stream.extend_from_slice(&region(
+            2,
+            2,
+            &combine_node(
+                2,
+                &rect_node(0.0, 0.0, 2.0, 3.0),
+                &rect_node(3.0, 0.0, 1.0, 1.0),
+            ),
+        ));
+        stream.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 0, 2), blue);
+        assert_eq!(px(&decoded, 1, 0), blue);
+        assert_eq!(px(&decoded, 3, 0), blue);
+        assert_eq!(px(&decoded, 2, 0), white);
+        assert_eq!(px(&decoded, 3, 1), white);
+        // Combine ops between rects covering columns 0..3 and
+        // 2..4, filled with the object brush (S clear):
+        // AND {2}, OR {0,1,2,3}, XOR {0,1,3}, EXCLUDE
+        // (left - right) {0,1}, COMPLEMENT (right - left) {3}.
+        for (op, painted) in [
+            (1u32, [false, false, true, false]),
+            (2, [true, true, true, true]),
+            (3, [true, true, false, true]),
+            (4, [true, true, false, false]),
+            (5, [false, false, false, true]),
+        ] {
+            let mut stream = base();
+            stream.extend_from_slice(&region(
+                2,
+                2,
+                &combine_node(
+                    op,
+                    &rect_node(0.0, 0.0, 3.0, 3.0),
+                    &rect_node(2.0, 0.0, 2.0, 3.0),
+                ),
+            ));
+            stream.extend_from_slice(&plus(0x4013, 2, &dwords(&[0])));
+            let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+            for (x, &want) in painted.iter().enumerate() {
+                assert_eq!(
+                    px(&decoded, x, 0),
+                    if want { blue } else { white },
+                    "op {op} x {x}"
+                );
+            }
+        }
+        // Empty region fills nothing; infinite fills the
+        // canvas; both are single terminal nodes (count 0).
+        for (node, want) in [(0x1000_0002u32, white), (0x1000_0003, blue)] {
+            let mut stream = base();
+            stream.extend_from_slice(&region(2, 0, &dwords(&[node])));
+            stream.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])));
+            let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+            assert_eq!(px(&decoded, 0, 0), want, "node {node:#x}");
+            assert_eq!(px(&decoded, 3, 2), want, "node {node:#x}");
+        }
+        // SetClipRegion replace with the left half, then the
+        // red fill only lands there; OffsetClip shifts it.
+        let left = region(2, 0, &rect_node(0.0, 0.0, 2.0, 3.0));
+        let mut stream = base();
+        stream.extend_from_slice(&left);
+        stream.extend_from_slice(&plus(0x4034, 2, &[]));
+        stream.extend_from_slice(&fill_all);
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 1, 0), red);
+        assert_eq!(px(&decoded, 2, 0), white);
+        let mut stream = base();
+        stream.extend_from_slice(&left);
+        stream.extend_from_slice(&plus(0x4034, 2, &[]));
+        stream.extend_from_slice(&plus(0x4035, 0, &floats(&[2.0, 0.0])));
+        stream.extend_from_slice(&fill_all);
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 0, 0), white);
+        assert_eq!(px(&decoded, 3, 0), red);
+        // SetClipRegion combine modes against a current clip
+        // rect covering columns 0..3, region covering 2..4.
+        let right = region(2, 0, &rect_node(2.0, 0.0, 2.0, 3.0));
+        for (mode, painted) in [
+            (1u16, [false, false, true, false]),
+            (2, [true, true, true, true]),
+            (3, [true, true, false, true]),
+            (4, [true, true, false, false]),
+            (5, [false, false, false, true]),
+        ] {
+            let mut stream = base();
+            stream.extend_from_slice(&right);
+            stream.extend_from_slice(&plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 3.0])));
+            stream.extend_from_slice(&plus(0x4034, (mode << 8) | 2, &[]));
+            stream.extend_from_slice(&fill_all);
+            let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+            for (x, &want) in painted.iter().enumerate() {
+                assert_eq!(
+                    px(&decoded, x, 0),
+                    if want { red } else { white },
+                    "mode {mode} x {x}"
+                );
+            }
+        }
+        // World transform honoured at use time: scale 0.5,
+        // region rect (0,0,4,6) fills the left half.
+        let mut stream = base();
+        stream.extend_from_slice(&region(2, 0, &rect_node(0.0, 0.0, 4.0, 6.0)));
+        stream.extend_from_slice(&plus(0x402E, 0, &floats(&[0.5, 0.5])));
+        stream.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 1, 2), blue);
+        assert_eq!(px(&decoded, 2, 0), white);
+        // Outside the subset / malformed: a path node
+        // (0x10000001 + PathLength + path data), an unknown
+        // node type, a node-count mismatch, a missing region
+        // object, an unknown combine mode, an unknown
+        // FillRegion flag bit and an alpha brush all fail
+        // cleanly.
+        let path_node = dwords(&[0x1000_0001, 12, 0xDBC0_1002, 0, 0]);
+        let bad_region = |nodes: &[u8], count: u32| {
+            let mut s = region(2, count, nodes);
+            s.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])));
+            s
+        };
+        for bad in [
+            bad_region(&path_node, 0),
+            bad_region(&dwords(&[0x1000_0009]), 0),
+            bad_region(&rect_node(0.0, 0.0, 2.0, 3.0), 2),
+            plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])),
+            plus(0x4034, 2, &[]),
+            {
+                let mut s = left.clone();
+                s.extend_from_slice(&plus(0x4034, (6 << 8) | 2, &[]));
+                s
+            },
+            {
+                let mut s = left.clone();
+                s.extend_from_slice(&plus(0x4013, 0xC002, &dwords(&[0xFF00_00C8])));
+                s
+            },
+            {
+                let mut s = left.clone();
+                s.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0x8000_00C8])));
+                s
+            },
+        ] {
+            let mut stream = base();
+            stream.extend_from_slice(&bad);
+            stream.extend_from_slice(&fill_all);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
     }
