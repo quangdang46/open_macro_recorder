@@ -2811,31 +2811,30 @@ impl MetafileState {
     /// stroking it with the selected pen would paint. GDI
     /// succeeds only for a geometric pen or a CreatePen pen
     /// wider than 1 device unit; with a cosmetic width-1 pen
-    /// the call fails and the path is left unchanged, which
-    /// playback reproduces as a no-op. A dashed geometric pen
-    /// (its widened area is separate dash figures), a null
-    /// pen, and an unsupported pen fail the decode rather
-    /// than guessing. No completed path is malformed, as with
+    /// (dashed or not) the call fails and the path is left
+    /// unchanged, which playback reproduces as a no-op. A
+    /// dashed geometric pen widens only its dash-on portions,
+    /// each dash becoming its own figure with the pen's caps
+    /// at the dash ends and joins at the vertices inside it;
+    /// the dash phase starts at each figure's start and runs
+    /// along its arc length, as when stroking. A null pen and
+    /// an unsupported pen fail the decode rather than
+    /// guessing. No completed path is malformed, as with
     /// EMR_FLATTENPATH.
     fn widen_path(&mut self, xform: Option<MetafileXform>) -> Option<()> {
         let path = self.path.as_ref().filter(|path| !path.open)?;
-        let (width, cap, join) = match &self.dc.pen {
+        // The path is in device coordinates, so the pen width
+        // (and a geometric pen's dash runs) convert with the
+        // current mapping; a device-width-1 cosmetic pen stays
+        // the GDI WidenPath failure (no-op).
+        let (width, dash, cap, join) = match self.pen_device(xform)? {
             MetafilePen::Solid {
                 width, dash, widen, ..
             } => {
-                let (width, widen) = (*width, *widen);
-                // The path is in device coordinates, so the
-                // pen width converts with the current mapping;
-                // a device-width-1 cosmetic pen stays the GDI
-                // WidenPath failure (no-op).
-                let device = pen_device_width(width, widen, xform)?;
-                if !widen.geometric && device <= 1 {
+                if !widen.geometric && width <= 1 {
                     return Some(());
                 }
-                if !dash.is_empty() {
-                    return None;
-                }
-                (device, widen.cap, widen.join)
+                (width, dash, widen.cap, widen.join)
             }
             MetafilePen::Null | MetafilePen::Unsupported => return None,
         };
@@ -2843,12 +2842,29 @@ impl MetafileState {
         let mut figures = Vec::new();
         let mut total_points = 0usize;
         for figure in &path.figures {
-            for widened in widen_figure(figure, h, cap, join, self.dc.miter_limit) {
-                total_points = total_points.checked_add(widened.points.len())?;
-                if total_points > MAX_PATH_POINTS {
-                    return None;
+            // Solid: the figure itself. Dashed: its dash-on
+            // runs (a closed figure the dash covers whole
+            // widens as the solid ring).
+            let runs: Vec<(Vec<(f64, f64)>, bool)> = if dash.is_empty() {
+                let mut points: Vec<(f64, f64)> = Vec::new();
+                for &(x, y) in &figure.points {
+                    let point = (x as f64, y as f64);
+                    if points.last() != Some(&point) {
+                        points.push(point);
+                    }
                 }
-                figures.push(widened);
+                vec![(points, figure.closed)]
+            } else {
+                dash_on_runs(figure, &dash)?
+            };
+            for (points, closed) in runs {
+                for widened in widen_polyline(points, closed, h, cap, join, self.dc.miter_limit) {
+                    total_points = total_points.checked_add(widened.points.len())?;
+                    if total_points > MAX_PATH_POINTS {
+                        return None;
+                    }
+                    figures.push(widened);
+                }
             }
         }
         let path = self.path.as_mut().unwrap();
@@ -4192,28 +4208,136 @@ fn widen_side(
     out
 }
 
-/// Widen one path figure by a pen of half-width `h`: an open
+/// The dash-on runs of one path figure under a dashed pen,
+/// as open polylines in device coordinates: the phase starts
+/// at the figure's start, runs along arc length across
+/// vertices (and around a closed figure, a dash wrapping the
+/// start corner staying one run through it), and each run
+/// keeps the vertices inside it so widening applies the join
+/// style there. A closed figure the dash covers whole comes
+/// back as itself with `closed` set, widening to the solid
+/// ring. `None` past the hostile-work cap: a tiny dash period
+/// over a huge figure would mint unbounded dash figures.
+fn dash_on_runs(figure: &MetafilePathFigure, dash: &[i64]) -> Option<Vec<(Vec<(f64, f64)>, bool)>> {
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    for &(x, y) in &figure.points {
+        let point = (x as f64, y as f64);
+        if points.last() != Some(&point) {
+            points.push(point);
+        }
+    }
+    if figure.closed && points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    if points.len() < 2 {
+        // A lone point paints its cap only in an on run.
+        return Some(if dash_on(dash, 0.0) {
+            vec![(points, figure.closed)]
+        } else {
+            Vec::new()
+        });
+    }
+    let segments = if figure.closed {
+        points.len()
+    } else {
+        points.len() - 1
+    };
+    let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut current: Vec<(f64, f64)> = Vec::new();
+    // Position in the dash pattern: run index (even = on) and
+    // the length left in it. Zero-length runs are skipped; the
+    // pattern's total is positive (checked at pen creation,
+    // and scaling keeps a positive run at least 1).
+    let mut run = 0usize;
+    let mut left = dash[0] as f64;
+    while left <= 0.0 {
+        run = (run + 1) % dash.len();
+        left = dash[run] as f64;
+    }
+    let mut splits = 0usize;
+    for i in 0..segments {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
+        let mut travelled = 0.0;
+        while travelled < seg_len {
+            let step = left.min(seg_len - travelled);
+            let from = (
+                a.0 + (b.0 - a.0) * travelled / seg_len,
+                a.1 + (b.1 - a.1) * travelled / seg_len,
+            );
+            travelled += step;
+            left -= step;
+            if run % 2 == 0 {
+                if current.last() != Some(&from) {
+                    current.push(from);
+                }
+                let to = (
+                    a.0 + (b.0 - a.0) * travelled / seg_len,
+                    a.1 + (b.1 - a.1) * travelled / seg_len,
+                );
+                if current.last() != Some(&to) {
+                    current.push(to);
+                }
+            }
+            if left <= 0.0 {
+                if run % 2 == 0 && !current.is_empty() {
+                    runs.push(std::mem::take(&mut current));
+                }
+                loop {
+                    run = (run + 1) % dash.len();
+                    left = dash[run] as f64;
+                    if left > 0.0 {
+                        break;
+                    }
+                }
+                splits += 1;
+                if splits > MAX_PATH_POINTS {
+                    return None;
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        runs.push(current);
+    }
+    if figure.closed {
+        if runs.len() == 1 && runs[0].first() == points.first() && runs[0].last() == points.first()
+        {
+            // The dash never turns off: the solid ring.
+            return Some(vec![(points, true)]);
+        }
+        // A dash wrapping the start corner is one run through
+        // it, not two capped ends meeting there.
+        if runs.len() > 1
+            && runs.first().unwrap().first() == points.first()
+            && runs.last().unwrap().last() == points.first()
+        {
+            let mut wrapped = runs.pop().unwrap();
+            wrapped.extend(runs.remove(0).into_iter().skip(1));
+            runs.push(wrapped);
+        }
+    }
+    Some(runs.into_iter().map(|run| (run, false)).collect())
+}
+
+/// Widen one polyline by a pen of half-width `h`: an open
 /// figure becomes one closed outline (offset sides plus end
 /// caps), a closed figure becomes a ring — the two offset
 /// outlines in opposite directions, so the hole stays empty
-/// under both ALTERNATE and WINDING fill. Points are rounded
-/// to device pixels, the same approximation class as the
-/// rest of the vector rasterizer (AC27).
-fn widen_figure(
-    figure: &MetafilePathFigure,
+/// under both ALTERNATE and WINDING fill. Outline points are
+/// rounded to device pixels, the same approximation class as
+/// the rest of the vector rasterizer (AC27).
+fn widen_polyline(
+    mut points: Vec<(f64, f64)>,
+    closed: bool,
     h: f64,
     cap: u32,
     join: u32,
     miter_limit: f64,
 ) -> Vec<MetafilePathFigure> {
-    let mut points: Vec<(f64, f64)> = Vec::new();
-    for &(x, y) in &figure.points {
-        let p = (x as f64, y as f64);
-        if points.last() != Some(&p) {
-            points.push(p);
-        }
-    }
-    if figure.closed && points.len() > 1 && points.first() == points.last() {
+    points.dedup();
+    if closed && points.len() > 1 && points.first() == points.last() {
         points.pop();
     }
     let finish = |outline: Vec<(f64, f64)>| {
@@ -4237,7 +4361,7 @@ fn widen_figure(
     }
     if points.len() == 1 {
         // A lone point paints only its cap (open figure).
-        if figure.closed || cap == 2 {
+        if closed || cap == 2 {
             return Vec::new(); // closed, or PS_ENDCAP_FLAT
         }
         let p = points[0];
@@ -4254,17 +4378,20 @@ fn widen_figure(
         };
         return vec![finish(outline)];
     }
-    if figure.closed && points.len() == 2 {
+    if closed && points.len() == 2 {
         // A two-point closed figure strokes forth and back;
         // its end joins act as caps (round stays round,
         // bevel/miter flatten).
-        let open = MetafilePathFigure {
-            points: figure.points.clone(),
-            closed: false,
-        };
-        return widen_figure(&open, h, u32::from(join != 0) * 2, join, miter_limit);
+        return widen_polyline(
+            points,
+            false,
+            h,
+            u32::from(join != 0) * 2,
+            join,
+            miter_limit,
+        );
     }
-    let segments = if figure.closed {
+    let segments = if closed {
         points.len()
     } else {
         points.len() - 1
@@ -4277,9 +4404,9 @@ fn widen_figure(
             ((b.0 - a.0) / len, (b.1 - a.1) / len)
         })
         .collect();
-    let left = widen_side(&points, &dirs, figure.closed, 1.0, h, join, miter_limit);
-    let right = widen_side(&points, &dirs, figure.closed, -1.0, h, join, miter_limit);
-    if figure.closed {
+    let left = widen_side(&points, &dirs, closed, 1.0, h, join, miter_limit);
+    let right = widen_side(&points, &dirs, closed, -1.0, h, join, miter_limit);
+    if closed {
         let mut inner = right;
         inner.reverse();
         return vec![finish(left), finish(inner)];
@@ -5046,7 +5173,7 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT extents ignored, MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with already-equal axis scales, diagonal EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes, mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT extents ignored, MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with already-equal axis scales, diagonal EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes, mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines, hatch phase, and dash run lengths are a
@@ -11294,7 +11421,8 @@ mod tests {
     /// WidenPath fail in GDI, leaving the path unchanged.
     /// Caps/joins come from the geometric pen style, a closed
     /// figure widens to a ring (hole under both fill rules),
-    /// and SELECTCLIPPATH clips by the widened area.
+    /// a dashed geometric pen widens only its dash-on
+    /// portions, and SELECTCLIPPATH clips by the widened area.
     #[test]
     fn decode_to_rgb24_emf_widen_path() {
         fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
@@ -11540,23 +11668,94 @@ mod tests {
         assert_eq!(px(&decoded, 3, 4), blue);
         assert_eq!(px(&decoded, 7, 2), blue);
 
-        // No completed path, and dashed geometric pens (whose
-        // widened area is separate dash figures), fail cleanly.
+        // No completed path fails cleanly.
         let mut recs = bg();
         recs.extend_from_slice(&ext_pen(3, flat_bevel, 2));
         recs.extend_from_slice(&emf_rec(66, &[])); // WIDENPATH, no path
         assert!(decode_to_rgb24(&wrap(&recs)).is_none());
-        for width in [1, 3] {
-            let mut recs = bg();
-            recs.extend_from_slice(&line_path(1, 3, 6, 3));
-            recs.extend_from_slice(&ext_pen(3, 0x1_0000 | 1, width)); // PS_DASH
-            recs.extend_from_slice(&emf_rec(66, &[]));
-            recs.extend_from_slice(&emf_rec(62, &[]));
-            assert!(
-                decode_to_rgb24(&wrap(&recs)).is_none(),
-                "dash width {width}"
-            );
+
+        // Dashed geometric pen: only the dash-on portions widen,
+        // as separate figures. PS_DOT runs are 3 on / 3 off, so
+        // the segment (0,4)-(8,4) at width 2 with flat caps
+        // fills cols 0..3 and 6..8 on rows 3..5, gap between.
+        let mut recs = bg();
+        recs.extend_from_slice(&line_path(0, 4, 8, 4));
+        recs.extend_from_slice(&ext_pen(3, flat_bevel | 2, 2)); // PS_DOT
+        recs.extend_from_slice(&emf_rec(66, &[]));
+        recs.extend_from_slice(&emf_rec(62, &[])); // FILLPATH
+        let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+        for y in 0..9 {
+            for x in 0..9 {
+                let want = if (3..5).contains(&y) && (x < 3 || (6..8).contains(&x)) {
+                    red
+                } else {
+                    blue
+                };
+                assert_eq!(px(&decoded, x, y), want, "dashed widen at ({x},{y})");
+            }
         }
+
+        // PS_USERSTYLE [2, 2] geometric width 2: on 0..2 and
+        // 4..6 along the same segment, gaps 2..4 and 6..8.
+        let mut recs = bg();
+        recs.extend_from_slice(&line_path(0, 4, 8, 4));
+        // ihPen, off/cb Bmi, off/cb Bits, then EXTLOGPEN:
+        // style, width, brush style, colour, hatch, entry
+        // count, entries.
+        let q = i32s(&[3, 0, 0, 0, 0, (flat_bevel | 7) as i32, 2, 0, 0, 0, 2, 2, 2]);
+        recs.extend_from_slice(&emf_rec(95, &q)); // EXTCREATEPEN
+        recs.extend_from_slice(&emf_rec(37, &i32s(&[3])));
+        recs.extend_from_slice(&emf_rec(66, &[]));
+        recs.extend_from_slice(&emf_rec(62, &[]));
+        let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+        for x in 0..9 {
+            let want = if x < 2 || (4..6).contains(&x) {
+                red
+            } else {
+                blue
+            };
+            assert_eq!(px(&decoded, x, 3), want, "userstyle widen col {x}");
+            assert_eq!(px(&decoded, x, 4), want, "userstyle widen col {x}");
+            assert_eq!(px(&decoded, x, 2), blue, "userstyle widen above {x}");
+        }
+
+        // Closed figure: rectangle (2,2)-(6,5) under PS_DOT
+        // width 2. Perimeter 14, on-runs at arc distances
+        // 0..3, 6..9, 12..14 (the last wraps through the start
+        // corner into the first), so the ring has gaps on the
+        // top-right, right-upper, and bottom-left stretches
+        // and the hole stays blue.
+        let mut recs = bg();
+        recs.extend_from_slice(&emf_rec(59, &[]));
+        recs.extend_from_slice(&emf_rec(43, &i32s(&[2, 2, 6, 5])));
+        recs.extend_from_slice(&emf_rec(60, &[]));
+        recs.extend_from_slice(&ext_pen(3, flat_bevel | 2, 2)); // PS_DOT
+        recs.extend_from_slice(&emf_rec(66, &[]));
+        recs.extend_from_slice(&emf_rec(62, &[]));
+        let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+        assert_eq!(px(&decoded, 2, 1), red, "top dash");
+        assert_eq!(px(&decoded, 5, 1), blue, "top gap");
+        assert_eq!(px(&decoded, 6, 2), blue, "right gap");
+        assert_eq!(px(&decoded, 6, 4), red, "right dash");
+        assert_eq!(px(&decoded, 4, 5), red, "bottom dash");
+        assert_eq!(px(&decoded, 2, 5), blue, "bottom gap");
+        assert_eq!(px(&decoded, 1, 2), red, "left dash wraps start");
+        assert_eq!(px(&decoded, 1, 4), blue, "left gap");
+        assert_eq!(px(&decoded, 4, 3), blue, "hole");
+
+        // A cosmetic dashed width-1 pen still makes WidenPath
+        // fail: the path is unchanged, FILLPATH fills the
+        // rectangle figure itself.
+        let mut recs = bg();
+        recs.extend_from_slice(&emf_rec(59, &[]));
+        recs.extend_from_slice(&emf_rec(43, &i32s(&[2, 2, 6, 5])));
+        recs.extend_from_slice(&emf_rec(60, &[]));
+        recs.extend_from_slice(&create_pen(3, 2, 1)); // PS_DOT width 1
+        recs.extend_from_slice(&emf_rec(66, &[]));
+        recs.extend_from_slice(&emf_rec(62, &[]));
+        let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+        assert_eq!(px(&decoded, 3, 3), red);
+        assert_eq!(px(&decoded, 1, 3), blue);
     }
 
     /// Scaled mappings: MM_ANISOTROPIC window/viewport extents
