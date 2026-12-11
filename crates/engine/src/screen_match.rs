@@ -6797,11 +6797,17 @@ fn rasterize_metafile_shape(
                 // body keeps its radial clip, so where the
                 // tangent plane and the radial plane
                 // differ the exact GDI+ edge is a residual
-                // (DOC-20). Caps on a pie/chord (a closed
-                // outline), on a full sweep, with a
-                // connecting line, or under a pen at least
-                // the smaller diameter wide (the centreline
-                // ellipse degenerates) stay unsupported.
+                // (DOC-20). A pie/chord outline is a closed
+                // figure (Microsoft Learn GraphicsPath: a
+                // geometric shape primitive is a closed
+                // figure), so its caps paint nothing, as on
+                // DrawEllipse; a full-sweep arc is still an
+                // open figure with coincident endpoints, so
+                // both caps paint. Caps with a connecting
+                // line or under a pen at
+                // least the smaller diameter wide (the
+                // centreline ellipse degenerates) stay
+                // unsupported.
                 // A compound line is reproduced on an arc
                 // narrower than the smaller diameter, as
                 // on the ellipse ring: fraction 0 at the
@@ -6819,10 +6825,8 @@ fn rasterize_metafile_shape(
                     || paint.style.join != 0
                     || (dash_cap_on && (paint.width >= (r - l).min(b - t) || arc.sweep == 0.0))
                     || (caps
-                        && (arc.kind != MetafileArcKind::Arc
-                            || arc.connect.is_some()
+                        && (arc.connect.is_some()
                             || arc.sweep == 0.0
-                            || arc.sweep.abs() >= std::f64::consts::TAU
                             || paint.width >= (r - l).min(b - t)))
                 {
                     return None;
@@ -6941,7 +6945,10 @@ fn rasterize_metafile_shape(
                     }
                 }
                 // Line-cap extensions of an open arc (see
-                // the subset check above): each cap is
+                // the subset check above; a pie/chord is a
+                // closed figure, so its caps paint nothing,
+                // and a full-sweep arc is still open with
+                // coincident endpoints): each cap is
                 // centred on the centreline endpoint (the
                 // ring's mid-ellipse point, the same
                 // endpoint the straight-figure caps use)
@@ -6950,7 +6957,7 @@ fn rasterize_metafile_shape(
                 // at the end. A cap whose dash run is off
                 // at that end paints nothing, as on a
                 // straight figure.
-                if caps {
+                if caps && arc.kind == MetafileArcKind::Arc {
                     let (cx, cy, rx, ry) = arc.centre_radii();
                     let (mid_rx, mid_ry) = (rx - width as f64 / 2.0, ry - width as f64 / 2.0);
                     let lo = -(width / 2);
@@ -7980,8 +7987,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// straight-figure subset, compound lines on a
 /// curved outline at least the smaller diameter wide or
 /// with a non-centre alignment, caps on a
-/// pie/chord/full-sweep arc outline or dashed-line caps
-/// on a roundrect, the reserved
+/// connecting-line arc outline or under a pen at least
+/// the smaller diameter wide, or
+/// dashed-line caps on a roundrect, the reserved
 /// MultiFormat records (0x4005..0x4007) —
 /// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
@@ -15803,9 +15811,11 @@ mod tests {
     /// DrawArc under a square/round/triangle StartCap /
     /// EndCap paints the LineCapType shape past each
     /// centreline endpoint along the tangent, a cap
-    /// whose dash run is off at that end paints nothing,
-    /// and caps outside the subset — a pie outline, a
-    /// full sweep — fail cleanly (AC27; the
+    /// whose dash run is off at that end paints nothing
+    /// (caps on a pie outline / full sweep are covered
+    /// by
+    /// `decode_to_rgb24_metafile_emf_plus_pen_caps_pie_full_arc`;
+    /// AC27; the
     /// non-circular arc is covered by
     /// `decode_to_rgb24_metafile_emf_plus_pen_arc_caps_elliptical`).
     /// Before this, every capped arc decoded to `None`.
@@ -15933,15 +15943,17 @@ mod tests {
         optional.extend_from_slice(&floats(&[2.0, 2.0]));
         let img = draw(0x126, 2.0, &optional, &arc).unwrap();
         assert_eq!((px(&img, 10, 5), px(&img, 2, 5)), (red, green));
-        // Outside the subset, capped outlines fail
-        // cleanly: a DrawPie and a full-sweep arc. A
-        // non-circular arc is inside the subset.
+        // A non-circular arc is inside the subset; a
+        // capped DrawPie (closed figure, caps paint
+        // nothing) and a capped full-sweep arc (open
+        // figure, both caps paint) are covered by
+        // `decode_to_rgb24_metafile_emf_plus_pen_caps_pie_full_arc`.
         let ellipse_arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
         assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &ellipse_arc).is_some());
         let pie = plus(0x4011, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 8.0]));
-        assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &pie).is_none());
+        assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &pie).is_some());
         let full = plus(0x4012, 0, &floats(&[0.0, 360.0, 2.0, 2.0, 8.0, 8.0]));
-        assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &full).is_none());
+        assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &full).is_some());
     }
 
     /// EMF+ pen caps on a non-circular arc (ENG-4): a
@@ -15955,8 +15967,10 @@ mod tests {
     /// ellipse the rect defines (Microsoft Learn
     /// Graphics.DrawArc). A cap whose dash run is off
     /// at that end paints nothing; caps on a pie
-    /// outline, a full sweep, or a pen at least the
-    /// smaller diameter wide still fail cleanly (AC27).
+    /// outline / full sweep are covered by
+    /// `decode_to_rgb24_metafile_emf_plus_pen_caps_pie_full_arc`,
+    /// and a pen at least the smaller diameter wide
+    /// still fails cleanly (AC27).
     /// Before this, every capped non-circular arc
     /// decoded to `None`.
     #[test]
@@ -16104,15 +16118,136 @@ mod tests {
         assert_eq!((px(&img, 11, 6), px(&img, 11, 5)), (red, green));
         let img = draw(0x06, 4.0, &dwords(&[3, 3]), &diag).unwrap();
         assert_eq!((px(&img, 10, 6), px(&img, 11, 6)), (red, green));
-        // Outside the subset, capped outlines fail
-        // cleanly: a non-circular DrawPie, a full sweep,
-        // and a pen as wide as the smaller diameter.
+        // A capped non-circular DrawPie / full sweep
+        // decode (see the pie/full-arc cap test); a pen
+        // as wide as the smaller diameter still fails
+        // cleanly.
         let pie = plus(0x4011, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 6.0]));
-        assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &pie).is_none());
+        assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &pie).is_some());
         let full = plus(0x4012, 0, &floats(&[0.0, 360.0, 2.0, 2.0, 10.0, 6.0]));
-        assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &full).is_none());
+        assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &full).is_some());
         assert!(draw(0x06, 6.0, &dwords(&[1, 1]), &arc).is_none());
         assert!(draw(0x06, 4.0, &dwords(&[1, 1]), &arc).is_some());
+    }
+
+    /// EMF+ pen caps on a pie / full-sweep arc (ENG-4):
+    /// a pie outline is a closed figure (Microsoft Learn
+    /// GraphicsPath: a geometric shape primitive is a
+    /// closed figure, and AddPie adds a closed pie), so
+    /// StartCap/EndCap — the shape at the ends of a line
+    /// — do not paint on it; the joins at the arc/radius
+    /// junctions govern instead, exactly as on
+    /// DrawEllipse/DrawRects. A full-sweep DrawArc is
+    /// still an open figure whose endpoints coincide
+    /// (an open figure unless closed explicitly), so
+    /// both caps paint past the shared centreline
+    /// endpoint along the tangent, in opposite
+    /// directions. Before this, both decoded to `None`.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_caps_pie_full_arc() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        // Red pen object 0 on a 16x12 canvas, as in the
+        // arc cap tests.
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+        let draw = |flags: u32, width: f32, optional: &[u8], record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[width]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        // DrawPie (2,2,8,8) start 0 sweep 180: square,
+        // round and triangle caps paint nothing past the
+        // arc endpoints — the image is pixel-identical
+        // to the flat-cap pie (no cap bump at (10,5),
+        // where an open arc's start cap would paint).
+        let pie = plus(0x4011, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 8.0]));
+        for (cap, width) in [(1, 2.0), (2, 4.0), (3, 4.0)] {
+            let flat = draw(0x06, width, &dwords(&[0, 0]), &pie).unwrap();
+            let capped = draw(0x06, width, &dwords(&[cap, cap]), &pie).unwrap();
+            assert_eq!(capped.rgb24, flat.rgb24, "pie cap {cap}");
+            if width == 2.0 {
+                assert_eq!(px(&capped, 10, 5), green);
+            }
+        }
+        // Full-sweep DrawArc (2,2,8,8) start 0 sweep 360,
+        // width 2: both endpoints are the centreline
+        // point (9,6); the start cap extends north and
+        // the end cap south, each half the width, over
+        // the ring's columns only.
+        let full = plus(0x4012, 0, &floats(&[0.0, 360.0, 2.0, 2.0, 8.0, 8.0]));
+        let img = draw(0x06, 2.0, &dwords(&[0, 0]), &full).unwrap();
+        assert_eq!((px(&img, 10, 5), px(&img, 10, 7)), (green, green));
+        let img = draw(0x06, 2.0, &dwords(&[1, 1]), &full).unwrap();
+        assert_eq!(
+            (
+                px(&img, 10, 5),
+                px(&img, 10, 7),
+                px(&img, 11, 5),
+                px(&img, 10, 4),
+                px(&img, 10, 8)
+            ),
+            (red, red, green, green, green)
+        );
+        // Counterclockwise full sweep: travel at the
+        // shared endpoint points north, so the caps
+        // extend south/north on the mirrored even-width
+        // columns and (10,5)/(10,7) stay green.
+        let full_ccw = plus(0x4012, 0, &floats(&[0.0, -360.0, 2.0, 2.0, 8.0, 8.0]));
+        let img = draw(0x06, 2.0, &dwords(&[1, 1]), &full_ccw).unwrap();
+        assert_eq!((px(&img, 10, 5), px(&img, 10, 7)), (green, green));
+        // Outside the subset, capped outlines still fail
+        // cleanly under a pen as wide as the smaller
+        // diameter (pie and full arc alike).
+        assert!(draw(0x06, 8.0, &dwords(&[1, 1]), &pie).is_none());
+        assert!(draw(0x06, 8.0, &dwords(&[1, 1]), &full).is_none());
     }
 
     /// EMF+ dashed-line cap on a circular outline
