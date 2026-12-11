@@ -117,6 +117,21 @@ pub trait PlatformHost: Send + Sync {
     fn watch_any_input(&self, _on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
         None
     }
+    /// Watch physical mouse-move events (C# `PauseOnMouse`'s mouse-only
+    /// `SystemHook`): `on_move` fires once per move event with the
+    /// event's tick (`tick_count` domain), until the returned watch is
+    /// dropped. Self-injected moves must NOT be reported — the original
+    /// hook never saw its own `SetCursorPos` moves, so a backend whose
+    /// injection path is visible to its hook (Windows `SendInput` sets
+    /// `LLMHF_INJECTED`) filters those out. Returning `None` means no
+    /// event source; the engine falls back to its 15 ms cursor poll
+    /// (internal notes D5).
+    fn watch_mouse_moves(
+        &self,
+        _on_move: Box<dyn FnMut(i64) + Send>,
+    ) -> Option<Box<dyn InputWatch>> {
+        None
+    }
 
     // ---- clipboard (text) ----
     fn clipboard_get_text(&self) -> Option<String> {

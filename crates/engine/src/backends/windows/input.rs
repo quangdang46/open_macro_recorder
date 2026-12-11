@@ -857,12 +857,16 @@ pub enum RecordedInput {
         sys: bool,
     },
     /// `msg` is the raw WM_* mouse message; `mouse_data` the raw
-    /// MSLLHOOKSTRUCT.mouseData (wheel delta in the signed high word).
+    /// MSLLHOOKSTRUCT.mouseData (wheel delta in the signed high word);
+    /// `flags` the raw MSLLHOOKSTRUCT.flags (`LLMHF_INJECTED` bit 0 —
+    /// the recorder ignores it like C#, the PauseOnMouse watch filters
+    /// on it).
     Mouse {
         msg: u32,
         x: i32,
         y: i32,
         mouse_data: u32,
+        flags: u32,
     },
 }
 
@@ -1378,6 +1382,7 @@ unsafe extern "system" fn mouse_hook_proc(
                 x: s.pt.x,
                 y: s.pt.y,
                 mouse_data: s.mouseData,
+                flags: s.flags,
             };
             if let Some(slot) = RECORDER_TX
                 .lock()
@@ -1396,6 +1401,42 @@ unsafe extern "system" fn mouse_hook_proc(
         }
     }));
     unsafe { CallNextHookEx(None, n_code, w_param, l_param) }
+}
+
+// ---------------------------------------------------------------------------
+// PauseOnMouse mouse-move watch (mouse-only SystemHook port)
+// ---------------------------------------------------------------------------
+
+/// WM_MOUSEMOVE — the only message C# `PlaybackForm.SysHook_MouseEvent`
+/// counts (`mouseEventCode == 512`).
+const WM_MOUSEMOVE_MSG: u32 = 512;
+/// `LLMHF_INJECTED` (MSLLHOOKSTRUCT.flags bit 0): set on `SendInput`
+/// moves. The C# original moved the cursor with `SetCursorPos`, which
+/// its hook never saw as a move; the port injects via `SendInput`
+/// (D2), so without this filter playback's own moves would trip the
+/// pause rule — the hook-side equivalent of the poll's
+/// `INJECTED_MOVE_GRACE_MS`, but exact instead of time-based.
+const LLMHF_INJECTED: u32 = 0x1;
+
+/// Event-driven PauseOnMouse source: an [`InputHook`] session filtered
+/// to physical WM_MOUSEMOVE, forwarding the proc-side tick. Returns
+/// `None` when the hook slot is taken / install fails — the engine
+/// then keeps its 15 ms cursor poll (D5 fallback), so the feature
+/// degrades instead of disappearing.
+pub fn watch_mouse_moves(mut on_move: Box<dyn FnMut(i64) + Send>) -> Option<Box<dyn InputWatch>> {
+    let gate = Arc::new(AtomicBool::new(true));
+    let hook = InputHook::start_stamped(
+        move |ev, time_ms| {
+            if let RecordedInput::Mouse { msg, flags, .. } = ev {
+                if msg == WM_MOUSEMOVE_MSG && flags & LLMHF_INJECTED == 0 {
+                    on_move(time_ms);
+                }
+            }
+        },
+        gate,
+    )
+    .ok()?;
+    Some(Box::new(hook))
 }
 
 // ---------------------------------------------------------------------------

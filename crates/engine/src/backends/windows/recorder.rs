@@ -212,6 +212,7 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput, event_ms: i64) {
             x,
             y,
             mouse_data,
+            ..
         } => match recorded_mouse_dispatch(msg) {
             RecordedMouseDispatch::Move => rec.on_mouse_move_at(x, y, event_ms, host, &settings),
             RecordedMouseDispatch::Button(code) => {

@@ -113,6 +113,9 @@ pub struct MockHost {
     last_injected_ms: AtomicI64,
     pub hotkey_registration_ok: bool,
     pub watch_supported: bool,
+    /// Return `Some` from `watch_mouse_moves` (default `false` = engine
+    /// uses its cursor poll, like off-Windows backends).
+    pub mouse_watch_supported: bool,
     /// `open_url_checked` result override. `None` (default) = success,
     /// matching the trait default (`open_url` + `Ok(())`). `Some(Err(..))`
     /// scripts the `OPEN WEBSITE` launch-failure path.
@@ -140,6 +143,7 @@ pub struct MockHost {
     /// reinsert (the hotkey stays unregistered, like Win32).
     hotkeys_cancelled: Mutex<std::collections::HashSet<(i32, HotkeyModifiers)>>,
     input_watches: Mutex<Vec<(Box<dyn FnMut() + Send>, Arc<AtomicBool>)>>,
+    mouse_move_watches: Mutex<Vec<(Box<dyn FnMut(i64) + Send>, Arc<AtomicBool>)>>,
 }
 
 impl Default for MockHost {
@@ -177,6 +181,7 @@ impl MockHost {
             last_injected_ms: AtomicI64::new(0),
             hotkey_registration_ok: false,
             watch_supported: false,
+            mouse_watch_supported: false,
             open_url_checked_result: None,
             is_stopped: AtomicBool::new(false),
             confirm_yes_no_result: false,
@@ -186,6 +191,7 @@ impl MockHost {
             hotkeys_in_flight: Mutex::new(std::collections::HashSet::new()),
             hotkeys_cancelled: Mutex::new(std::collections::HashSet::new()),
             input_watches: Mutex::new(Vec::new()),
+            mouse_move_watches: Mutex::new(Vec::new()),
         }
     }
 
@@ -339,6 +345,18 @@ impl MockHost {
             false
         }
     }
+
+    /// Fire every live `watch_mouse_moves` callback with event tick
+    /// `tick_ms`, simulating one physical mouse move. Returns whether
+    /// any watch was live; dropped watches are discarded first.
+    pub fn fire_mouse_move(&self, tick_ms: i64) -> bool {
+        let mut watches = self.mouse_move_watches.lock().unwrap();
+        watches.retain(|(_, armed)| armed.load(Ordering::SeqCst));
+        for (cb, _) in watches.iter_mut() {
+            cb(tick_ms);
+        }
+        !watches.is_empty()
+    }
 }
 
 impl PlatformHost for MockHost {
@@ -442,6 +460,23 @@ impl PlatformHost for MockHost {
                 .lock()
                 .unwrap()
                 .push((on_input, armed.clone()));
+            Some(Box::new(MockInputWatch { armed }))
+        } else {
+            None
+        }
+    }
+
+    fn watch_mouse_moves(
+        &self,
+        on_move: Box<dyn FnMut(i64) + Send>,
+    ) -> Option<Box<dyn InputWatch>> {
+        self.record("watch_mouse_moves", "<callback>".into());
+        if self.mouse_watch_supported {
+            let armed = Arc::new(AtomicBool::new(true));
+            self.mouse_move_watches
+                .lock()
+                .unwrap()
+                .push((on_move, armed.clone()));
             Some(Box::new(MockInputWatch { armed }))
         } else {
             None

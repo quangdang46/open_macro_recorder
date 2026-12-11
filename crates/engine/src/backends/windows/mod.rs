@@ -336,6 +336,13 @@ impl PlatformHost for WindowsHost {
         input::watch_any_input(on_input)
     }
 
+    fn watch_mouse_moves(
+        &self,
+        on_move: Box<dyn FnMut(i64) + Send>,
+    ) -> Option<Box<dyn InputWatch>> {
+        input::watch_mouse_moves(on_move)
+    }
+
     // ---- clipboard ----
 
     fn clipboard_get_text(&self) -> Option<String> {

@@ -412,6 +412,13 @@ struct Shared {
     /// `notify_mouse_move` (which would double-count moves and trip
     /// pause-on-mouse ~2× too easily — the C# reinstalls ONE hook).
     mouse_poll_gen: AtomicU64,
+    /// Live `watch_mouse_moves` hook watch for the current
+    /// pause-on-mouse generation, when the host provides one (Windows
+    /// LL hook). `None` while the cursor-poll fallback runs. Dropped
+    /// on stop/finish/wait-for-user so the hook slot frees for the
+    /// recorder / WAIT FOR USER watch (C# uninstalls its mouse hook
+    /// at the same points).
+    mouse_move_watch: Mutex<Option<Box<dyn crate::host::InputWatch>>>,
 
     // Pause-on-mouse counters (C# `_tmpMouseMoveCounter`/`_timeOfLastMove`).
     mouse_move_counter: AtomicI64,
@@ -1016,6 +1023,21 @@ impl Shared {
     /// during WAIT FOR USER.
     fn stop_mouse_pause_polling(&self) {
         self.mouse_poll_stop.store(true, Ordering::SeqCst);
+        self.drop_mouse_move_watch();
+    }
+
+    /// Drop the live mouse-move hook watch, if any. The drop joins the
+    /// hook pump/dispatcher threads, so it must never run ON the
+    /// dispatcher (the move callback only calls `pause()`, which does
+    /// not drop the watch — C# likewise keeps its hook installed while
+    /// paused and the callback skips moves then).
+    fn drop_mouse_move_watch(&self) {
+        let watch = self
+            .mouse_move_watch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(watch);
     }
 
     /// Port of `PlaybackEngine.RestartMousePausePolling`.
@@ -1076,6 +1098,7 @@ impl Shared {
         // armed into the next play.
         self.waiting_for_user.store(false, Ordering::SeqCst);
         self.mouse_poll_stop.store(true, Ordering::SeqCst);
+        self.drop_mouse_move_watch();
         self.finish_tail();
     }
 
@@ -1116,6 +1139,8 @@ impl Shared {
             }
         };
         if proceed {
+            // Outside the lifecycle lock: dropping joins hook threads.
+            self.drop_mouse_move_watch();
             self.finish_tail();
         }
     }
@@ -1303,6 +1328,46 @@ impl Drop for StartingGuard<'_> {
 
 fn spawn_mouse_poll(this: &Arc<Shared>) {
     let gen = this.mouse_poll_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    // Prefer the host's event-driven mouse-move watch (Windows LL hook,
+    // the C# `SystemHook` original): per-event counting sees sub-15 ms
+    // move bursts the cursor poll coalesces, and injected moves are
+    // filtered by the backend instead of the poll's grace window. The
+    // previous generation's watch drops FIRST — the Windows hook slot
+    // is single-occupancy, so installing over a live watch would fail
+    // and silently degrade to polling.
+    this.drop_mouse_move_watch();
+    let weak = Arc::downgrade(this);
+    let watch = this.host.watch_mouse_moves(Box::new(move |tick_ms| {
+        let Some(shared) = weak.upgrade() else {
+            return;
+        };
+        // Stale generation / stopped / paused: C# uninstalls the hook
+        // at those points, so moves then must not feed the counter.
+        if shared.mouse_poll_gen.load(Ordering::SeqCst) != gen
+            || shared.mouse_poll_stop.load(Ordering::SeqCst)
+            || shared.is_stopped.load(Ordering::SeqCst)
+            || shared.is_paused.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        shared.notify_mouse_move_at(tick_ms);
+    }));
+    if let Some(watch) = watch {
+        *this
+            .mouse_move_watch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(watch);
+        // A stop/finish landing between install and store already ran
+        // its drop against an empty slot — re-check and drop here so
+        // the hook slot never stays occupied past the run.
+        if this.mouse_poll_gen.load(Ordering::SeqCst) != gen
+            || this.mouse_poll_stop.load(Ordering::SeqCst)
+            || this.is_stopped.load(Ordering::SeqCst)
+        {
+            this.drop_mouse_move_watch();
+        }
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("openrecorder-mouse-poll".into())
         .spawn({
@@ -1752,6 +1817,7 @@ impl PlaybackEngine {
             starting: AtomicBool::new(false),
             mouse_poll_stop: AtomicBool::new(true),
             mouse_poll_gen: AtomicU64::new(0),
+            mouse_move_watch: Mutex::new(None),
             mouse_move_counter: AtomicI64::new(0),
             time_of_last_move: AtomicI64::new(0),
             event_handlers: Mutex::new(Vec::new()),
@@ -1973,6 +2039,7 @@ mod tests {
 
     type HotkeyHandlers = Arc<Mutex<Vec<(i32, HotkeyModifiers, Box<dyn FnMut() + Send>)>>>;
     type WatchHandlers = Arc<Mutex<Vec<Box<dyn FnMut() + Send>>>>;
+    type MouseWatchHandlers = Arc<Mutex<Vec<(Box<dyn FnMut(i64) + Send>, Arc<AtomicBool>)>>>;
 
     /// Both `PlatformHost` and `PlaybackHost` on one clone-shared state bag,
     /// so `PlaybackEngine::new` gets two trait objects seeing the same log.
@@ -1992,6 +2059,8 @@ mod tests {
         hotkeys: HotkeyHandlers,
         hotkey_epoch: Arc<AtomicU64>,
         watches: WatchHandlers,
+        mouse_watch_ok: Arc<AtomicBool>,
+        mouse_watches: MouseWatchHandlers,
         messages: Arc<Mutex<Vec<String>>>,
         /// One-shot hook run at the end of the next `run_on_ui_thread`
         /// call — lets a test land a hotkey press inside `start()`'s
@@ -2014,6 +2083,8 @@ mod tests {
                 hotkeys: Arc::new(Mutex::new(Vec::new())),
                 hotkey_epoch: Arc::new(AtomicU64::new(0)),
                 watches: Arc::new(Mutex::new(Vec::new())),
+                mouse_watch_ok: Arc::new(AtomicBool::new(false)),
+                mouse_watches: Arc::new(Mutex::new(Vec::new())),
                 messages: Arc::new(Mutex::new(Vec::new())),
                 ui_hook: Arc::new(Mutex::new(None)),
             }
@@ -2067,6 +2138,17 @@ mod tests {
             true
         }
         /// Fire the most recent `watch_any_input` callback (user input).
+        /// Fire live `watch_mouse_moves` callbacks with event tick
+        /// `tick_ms`; dropped watches are discarded. Returns whether
+        /// any watch was live.
+        fn fire_mouse_move(&self, tick_ms: i64) -> bool {
+            let mut watches = self.mouse_watches.lock().unwrap();
+            watches.retain(|(_, armed)| armed.load(Ordering::SeqCst));
+            for (cb, _) in watches.iter_mut() {
+                cb(tick_ms);
+            }
+            !watches.is_empty()
+        }
         fn fire_watch(&self) -> bool {
             let cb = self.watches.lock().unwrap().pop();
             if let Some(mut cb) = cb {
@@ -2127,6 +2209,27 @@ mod tests {
             self.rec("watch_any_input".into());
             self.watches.lock().unwrap().push(on_input);
             Some(Box::new(()))
+        }
+        fn watch_mouse_moves(
+            &self,
+            on_move: Box<dyn FnMut(i64) + Send>,
+        ) -> Option<Box<dyn crate::host::InputWatch>> {
+            self.rec("watch_mouse_moves".into());
+            if !self.mouse_watch_ok.load(Ordering::SeqCst) {
+                return None;
+            }
+            struct Guard(Arc<AtomicBool>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let armed = Arc::new(AtomicBool::new(true));
+            self.mouse_watches
+                .lock()
+                .unwrap()
+                .push((on_move, armed.clone()));
+            Some(Box::new(Guard(armed)))
         }
         fn clipboard_get_text(&self) -> Option<String> {
             self.clipboard.lock().unwrap().clone()
@@ -2793,6 +2896,36 @@ mod tests {
         assert!(wait_for(|| f.engine.is_paused(), 2000));
         f.engine.stop();
         assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+    }
+
+    #[test]
+    fn pause_on_mouse_prefers_host_move_watch_over_poll() {
+        // Host provides an event-driven move watch (Windows LL hook):
+        // per-event ticks feed the >4/<50 ms rule with NO cursor motion
+        // for a poll to see, and the watch drops on stop so the hook
+        // slot frees (C# uninstalls its mouse hook on stop).
+        let mut s = settings();
+        s.pause_on_mouse = true;
+        let f = fixture(s, vec![delay(60000), kb(65)]);
+        f.host.mouse_watch_ok.store(true, Ordering::SeqCst);
+        f.engine.start();
+        assert!(f.host.has_call("watch_mouse_moves"));
+        // Burst inside one 15 ms poll tick: 6 moves 2 ms apart.
+        for i in 0..6i64 {
+            assert!(f.host.fire_mouse_move(1000 + i * 2));
+        }
+        assert!(wait_for(|| f.engine.is_paused(), 2000));
+        // Moves while paused don't count (hook uninstalled in C#):
+        // resume, then a fresh burst is needed to pause again.
+        f.engine.resume();
+        assert!(wait_for(|| !f.engine.is_paused(), 2000));
+        for i in 0..6i64 {
+            assert!(f.host.fire_mouse_move(5000 + i * 2));
+        }
+        assert!(wait_for(|| f.engine.is_paused(), 2000));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        assert!(!f.host.fire_mouse_move(9000), "watch dropped on stop");
     }
 
     #[test]
