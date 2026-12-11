@@ -432,9 +432,29 @@ struct MetafileBlit {
     src: (i64, i64, i64, i64),  // x, y, w, h
     dest: (i64, i64, i64, i64), // x, y, w, h
     op: MetafileOp,
-    /// Current solid-brush colour, the pattern pixel for
+    /// Current brush paint, the pattern pixel source for
     /// pattern-dependent ROPs (unused otherwise).
-    pattern: [u8; 3],
+    pattern: MetafilePattern,
+}
+
+/// Brush paint snapshot for a pattern-dependent ROP: the brush
+/// plus the bk state and brush origin that resolve a hatched
+/// brush to a per-pixel pattern colour. A hatched brush is only
+/// snapshotted under OPAQUE bk mode (see `pattern_for`), so the
+/// pattern pixel is always defined.
+#[derive(Clone, Copy)]
+struct MetafilePattern {
+    brush: MetafileBrush,
+    bk_color: [u8; 3],
+    org: (i64, i64),
+}
+
+impl MetafilePattern {
+    fn pixel(&self, x: i64, y: i64) -> [u8; 3] {
+        // bk mode was validated OPAQUE when the snapshot was
+        // taken, so a hatched brush always resolves.
+        brush_pixel(self.brush, self.bk_color, 2, self.org, x, y).unwrap_or([0, 0, 0])
+    }
 }
 
 /// How one metafile blit combines with the canvas.
@@ -459,8 +479,9 @@ const ROP_SRCCOPY: u32 = 0x00CC_0020;
 /// SRCERASE, NOTSRCCOPY, NOTSRCERASE, MERGEPAINT, DSTINVERT,
 /// BLACKNESS, WHITENESS) plus the pattern-dependent set
 /// (MERGECOPY, PATCOPY, PATINVERT, PATPAINT), whose pattern
-/// pixel is the current solid brush colour. A pattern ROP with
-/// a non-solid brush still fails the decode.
+/// pixel is the current solid/hatched brush paint. A pattern
+/// ROP with a pattern/null brush (or a hatched brush under
+/// TRANSPARENT bk mode) still fails the decode.
 fn metafile_rop_supported(rop: u32) -> bool {
     matches!(
         rop,
@@ -721,9 +742,10 @@ fn composite_metafile_draws(
                 let src_px = [b.img.rgb24[s], b.img.rgb24[s + 1], b.img.rgb24[s + 2]];
                 match b.op {
                     MetafileOp::Rop(rop) => {
+                        let pattern = b.pattern.pixel(dx, dy);
                         for c in 0..3 {
                             rgb24[d + c] =
-                                apply_metafile_rop(rop, b.pattern[c], src_px[c], rgb24[d + c]);
+                                apply_metafile_rop(rop, pattern[c], src_px[c], rgb24[d + c]);
                         }
                     }
                     MetafileOp::Alpha(a) => {
@@ -750,25 +772,105 @@ fn composite_metafile_draws(
     })
 }
 
-/// Pen as tracked for metafile vector drawing. Only solid and
-/// null pens are reproduced; dashed/pattern pens stay
-/// `Unsupported` and fail the decode if actually drawn with,
-/// rather than rendering a wrong bitmap.
+/// Pen as tracked for metafile vector drawing. Solid, null, and
+/// dashed cosmetic pens are reproduced (`dash` is the on/off run
+/// lengths in device pixels, empty for a solid pen); user-style
+/// and wide geometric dashed pens stay `Unsupported` and fail
+/// the decode if actually drawn with, rather than rendering a
+/// wrong bitmap.
 #[derive(Clone, Copy, PartialEq)]
 enum MetafilePen {
-    Solid { color: [u8; 3], width: i64 },
+    Solid {
+        color: [u8; 3],
+        width: i64,
+        dash: &'static [i64],
+    },
     Null,
     Unsupported,
 }
 
 /// Brush as tracked for metafile vector drawing / pattern ROPs.
-/// Only solid and null brushes are reproduced; hatched/pattern
+/// Solid, null, and hatched brushes are reproduced; pattern
 /// brushes stay `Unsupported` (see [`MetafilePen`]).
 #[derive(Clone, Copy, PartialEq)]
 enum MetafileBrush {
-    Solid { color: [u8; 3] },
+    Solid {
+        color: [u8; 3],
+    },
+    /// BS_HATCHED: foreground colour plus an HS_* hatch style
+    /// (0..=5). The background is the DC bk colour under OPAQUE
+    /// bk mode and untouched under TRANSPARENT.
+    Hatched {
+        color: [u8; 3],
+        hatch: u32,
+    },
     Null,
     Unsupported,
+}
+
+/// Whether the 8x8 GDI hatch pattern is foreground at device
+/// pixel (x, y) for a brush origin `org`. The pattern is a
+/// single line through the middle of the 8x8 cell (horizontal /
+/// vertical at offset 4, diagonals corner to corner), tiled
+/// from the brush origin. The exact phase within the cell is
+/// the same class of residual as the ellipse edge rule (AC27).
+fn hatch_on(hatch: u32, org: (i64, i64), x: i64, y: i64) -> bool {
+    let dx = (x - org.0).rem_euclid(8);
+    let dy = (y - org.1).rem_euclid(8);
+    match hatch {
+        0 => dy == 4,                  // HS_HORIZONTAL
+        1 => dx == 4,                  // HS_VERTICAL
+        2 => dx == dy,                 // HS_FDIAGONAL (\)
+        3 => dx + dy == 7,             // HS_BDIAGONAL (/)
+        4 => dx == 4 || dy == 4,       // HS_CROSS
+        _ => dx == dy || dx + dy == 7, // HS_DIAGCROSS
+    }
+}
+
+/// Resolve a brush to the colour it paints at device pixel
+/// (x, y), or `None` when it paints nothing there (null brush,
+/// or a hatched background under TRANSPARENT bk mode). Callers
+/// validate `bk_mode` is TRANSPARENT (1) or OPAQUE (2) whenever
+/// a hatched brush can be resolved.
+fn brush_pixel(
+    brush: MetafileBrush,
+    bk_color: [u8; 3],
+    bk_mode: u32,
+    org: (i64, i64),
+    x: i64,
+    y: i64,
+) -> Option<[u8; 3]> {
+    match brush {
+        MetafileBrush::Solid { color } => Some(color),
+        MetafileBrush::Hatched { color, hatch } => {
+            if hatch_on(hatch, org, x, y) {
+                Some(color)
+            } else if bk_mode == 1 {
+                None // TRANSPARENT: background untouched
+            } else {
+                Some(bk_color) // OPAQUE
+            }
+        }
+        MetafileBrush::Null | MetafileBrush::Unsupported => None,
+    }
+}
+
+/// Whether a dashed pen is in an "on" run at `distance` device
+/// pixels from the start of the figure. `dash` alternates
+/// on/off run lengths starting with on; empty means solid.
+fn dash_on(dash: &[i64], distance: f64) -> bool {
+    if dash.is_empty() {
+        return true;
+    }
+    let period: i64 = dash.iter().sum();
+    let mut at = distance.rem_euclid(period as f64);
+    for (i, run) in dash.iter().enumerate() {
+        if at < *run as f64 {
+            return i % 2 == 0;
+        }
+        at -= *run as f64;
+    }
+    true
 }
 
 enum MetafileObject {
@@ -798,27 +900,60 @@ fn metafile_color(colorref: u32) -> Option<[u8; 3]> {
     }
 }
 
-fn metafile_pen(style: u32, width: i64, colorref: u32) -> MetafilePen {
-    match style {
+/// Build a tracked pen from a LOGPEN style/width/colour.
+/// `geometric` is the ExtCreatePen PS_GEOMETRIC type; plain
+/// CreatePen pens are cosmetic. Dashed styles are cosmetic-only
+/// in GDI: a CreatePen pen wider than 1 ends up solid, while a
+/// wide geometric dashed pen (dash runs in logical units, brush
+/// fill) is not reproduced. The exact dash run lengths are the
+/// same class of residual as the ellipse edge rule (AC27).
+fn metafile_pen(style: u32, width: i64, colorref: u32, geometric: bool) -> MetafilePen {
+    // Low nibble is the line style; end-cap/join bits do not
+    // change the reproduced rasterization.
+    let dash: &'static [i64] = match style & 0xF {
+        1 => &[9, 3],             // PS_DASH
+        2 => &[3, 3],             // PS_DOT
+        3 => &[9, 3, 3, 3],       // PS_DASHDOT
+        4 => &[9, 3, 3, 3, 3, 3], // PS_DASHDOTDOT
+        8 => &[1, 1],             // PS_ALTERNATE
+        _ => &[],
+    };
+    match style & 0xF {
         // PS_SOLID, PS_INSIDEFRAME (solid; the frame placement
         // difference only matters for wide pens on closed shapes).
         0 | 6 => match metafile_color(colorref) {
             Some(color) => MetafilePen::Solid {
                 color,
                 width: width.max(1),
+                dash: &[],
             },
             None => MetafilePen::Unsupported,
+        },
+        1..=4 | 8 => match metafile_color(colorref) {
+            Some(color) if width <= 1 => MetafilePen::Solid {
+                color,
+                width: 1,
+                dash,
+            },
+            // CreatePen with width > 1 drops the dash style.
+            Some(color) if !geometric => MetafilePen::Solid {
+                color,
+                width,
+                dash: &[],
+            },
+            _ => MetafilePen::Unsupported,
         },
         5 => MetafilePen::Null, // PS_NULL
         _ => MetafilePen::Unsupported,
     }
 }
 
-fn metafile_brush(style: u32, colorref: u32) -> MetafileBrush {
+fn metafile_brush(style: u32, colorref: u32, hatch: u32) -> MetafileBrush {
     match style {
-        0 => match metafile_color(colorref) {
-            // BS_SOLID
-            Some(color) => MetafileBrush::Solid { color },
+        // BS_SOLID / BS_HATCHED (HS_* hatch 0..=5).
+        0 | 2 if style == 0 || hatch <= 5 => match metafile_color(colorref) {
+            Some(color) if style == 0 => MetafileBrush::Solid { color },
+            Some(color) => MetafileBrush::Hatched { color, hatch },
             None => MetafileBrush::Unsupported,
         },
         1 => MetafileBrush::Null, // BS_NULL
@@ -834,13 +969,12 @@ fn metafile_brush(style: u32, colorref: u32) -> MetafileBrush {
 struct MetafileDc {
     pen: MetafilePen,
     brush: MetafileBrush,
-    // Tracked for completeness; consumed only by hatched
-    // brushes and text, which are not reproduced yet.
-    #[allow(dead_code)]
+    /// Background colour/mode: the hatched-brush background and
+    /// the dashed-pen gap fill (OPAQUE), or untouched gaps
+    /// (TRANSPARENT).
     bk_color: [u8; 3],
     #[allow(dead_code)]
     text_color: [u8; 3],
-    #[allow(dead_code)]
     bk_mode: u32,
     rop2: u32,
     polyfill: u32,
@@ -848,7 +982,8 @@ struct MetafileDc {
     /// (2); validated when an arc/pie/chord is drawn.
     arc_direction: u32,
     cur: (i64, i64),
-    #[allow(dead_code)]
+    /// Brush origin the hatch pattern tiles from (EMF
+    /// EMR_SETBRUSHORGEX; WMF has no such record).
     brush_org: (i64, i64),
     /// A bitmap/region is selected: drawing would go somewhere
     /// other than the canvas, or be clipped by the region.
@@ -861,6 +996,7 @@ impl Default for MetafileDc {
             pen: MetafilePen::Solid {
                 color: [0, 0, 0],
                 width: 1,
+                dash: &[],
             },
             brush: MetafileBrush::Solid {
                 color: [255, 255, 255],
@@ -933,12 +1069,14 @@ impl MetafileState {
                 self.dc.pen = MetafilePen::Solid {
                     color: [255, 255, 255],
                     width: 1,
+                    dash: &[],
                 }
             }
             7 => {
                 self.dc.pen = MetafilePen::Solid {
                     color: [0, 0, 0],
                     width: 1,
+                    dash: &[],
                 }
             }
             8 => self.dc.pen = MetafilePen::Null,
@@ -986,19 +1124,64 @@ impl MetafileState {
         }
     }
 
-    /// Pattern colour for a ternary ROP, validating that drawing
+    /// Pattern paint for a ternary ROP, validating that drawing
     /// is not blocked and that a pattern-dependent ROP has a
-    /// solid brush to take the pattern from.
-    fn pattern_for(&self, rop: u32) -> Option<[u8; 3]> {
+    /// solid or hatched brush to take the pattern from. A
+    /// hatched pattern operand is only defined under OPAQUE bk
+    /// mode; TRANSPARENT fails rather than guessing whether the
+    /// background pixels participate in the ROP.
+    fn pattern_for(&self, rop: u32, offset: (i64, i64)) -> Option<MetafilePattern> {
         self.ensure_drawable()?;
         if metafile_rop_needs_pattern(rop) {
             match self.dc.brush {
-                MetafileBrush::Solid { color } => Some(color),
-                _ => None,
+                MetafileBrush::Solid { .. } => {}
+                MetafileBrush::Hatched { .. } if self.dc.bk_mode == 2 => {}
+                _ => return None,
             }
-        } else {
-            Some([0, 0, 0])
         }
+        Some(MetafilePattern {
+            brush: self.dc.brush,
+            bk_color: self.dc.bk_color,
+            org: (
+                self.dc.brush_org.0 + offset.0,
+                self.dc.brush_org.1 + offset.1,
+            ),
+        })
+    }
+
+    /// Validate the current pen for a draw: supported, ROP2 in
+    /// range, bk mode valid when dash gaps consult it, and no
+    /// dashed pen on a curved outline (dash phase along a ring
+    /// is not reproduced).
+    fn validate_pen(&self, curved: bool) -> Option<()> {
+        if self.dc.pen == MetafilePen::Unsupported {
+            return None;
+        }
+        if let MetafilePen::Solid { dash, .. } = self.dc.pen {
+            if !(1..=16).contains(&self.dc.rop2) {
+                return None;
+            }
+            if !dash.is_empty() && (curved || !matches!(self.dc.bk_mode, 1 | 2)) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn shape_snapshot(&self, geom: MetafileGeom, offset: (i64, i64)) -> MetafileDraw {
+        MetafileDraw::Shape(MetafileShape {
+            geom: geom.translated(offset),
+            fill: self.dc.brush,
+            pen: self.dc.pen,
+            rop2: self.dc.rop2,
+            polyfill: self.dc.polyfill,
+            bk_color: self.dc.bk_color,
+            bk_mode: self.dc.bk_mode,
+            brush_org: (
+                self.dc.brush_org.0 + offset.0,
+                self.dc.brush_org.1 + offset.1,
+            ),
+        })
     }
 
     /// Build a filled/outlined shape draw from the current DC,
@@ -1010,64 +1193,53 @@ impl MetafileState {
             if !(1..=16).contains(&self.dc.rop2) {
                 return None;
             }
-        } else if matches!(
+            return Some(self.shape_snapshot(geom, offset));
+        }
+        let pen_only_arc = matches!(
             geom,
             MetafileGeom::Arc(MetafileArc {
                 kind: MetafileArcKind::Arc,
                 ..
             })
-        ) {
+        );
+        let curved = matches!(
+            geom,
+            MetafileGeom::Ellipse(..) | MetafileGeom::RoundRect(..) | MetafileGeom::Arc(_)
+        );
+        self.validate_pen(curved)?;
+        if !pen_only_arc {
             // Arc/ArcTo/AngleArc draw with the pen only; the
             // brush (even an unsupported one) cannot affect them.
-            if self.dc.pen == MetafilePen::Unsupported {
+            if self.dc.brush == MetafileBrush::Unsupported {
                 return None;
             }
-            if matches!(self.dc.pen, MetafilePen::Solid { .. }) && !(1..=16).contains(&self.dc.rop2)
-            {
-                return None;
-            }
-        } else {
-            if self.dc.brush == MetafileBrush::Unsupported
-                || self.dc.pen == MetafilePen::Unsupported
-            {
-                return None;
-            }
-            if matches!(self.dc.pen, MetafilePen::Solid { .. }) && !(1..=16).contains(&self.dc.rop2)
+            if matches!(self.dc.brush, MetafileBrush::Hatched { .. })
+                && !matches!(self.dc.bk_mode, 1 | 2)
             {
                 return None;
             }
         }
         if matches!(geom, MetafileGeom::Polygons(_))
-            && matches!(self.dc.brush, MetafileBrush::Solid { .. })
+            && matches!(
+                self.dc.brush,
+                MetafileBrush::Solid { .. } | MetafileBrush::Hatched { .. }
+            )
             && !matches!(self.dc.polyfill, 1 | 2)
         {
             return None;
         }
-        Some(MetafileDraw::Shape(MetafileShape {
-            geom: geom.translated(offset),
-            fill: self.dc.brush,
-            pen: self.dc.pen,
-            rop2: self.dc.rop2,
-            polyfill: self.dc.polyfill,
-        }))
+        Some(self.shape_snapshot(geom, offset))
     }
 
     /// Build a pen-only polyline draw from the current DC.
     fn lines(&self, polylines: Vec<Vec<(i64, i64)>>, offset: (i64, i64)) -> Option<MetafileDraw> {
         self.ensure_drawable()?;
-        if self.dc.pen == MetafilePen::Unsupported {
-            return None;
+        self.validate_pen(false)?;
+        let mut draw = self.shape_snapshot(MetafileGeom::Lines(polylines), offset);
+        if let MetafileDraw::Shape(shape) = &mut draw {
+            shape.fill = MetafileBrush::Null;
         }
-        if matches!(self.dc.pen, MetafilePen::Solid { .. }) && !(1..=16).contains(&self.dc.rop2) {
-            return None;
-        }
-        Some(MetafileDraw::Shape(MetafileShape {
-            geom: MetafileGeom::Lines(polylines).translated(offset),
-            fill: MetafileBrush::Null,
-            pen: self.dc.pen,
-            rop2: self.dc.rop2,
-            polyfill: self.dc.polyfill,
-        }))
+        Some(draw)
     }
 }
 
@@ -1348,6 +1520,11 @@ struct MetafileShape {
     pen: MetafilePen,
     rop2: u32,
     polyfill: u32,
+    /// Bk state + brush origin snapshot resolving a hatched
+    /// fill and dashed-pen gaps.
+    bk_color: [u8; 3],
+    bk_mode: u32,
+    brush_org: (i64, i64),
 }
 
 /// One drawing operation, in record order: DIB blits and vector
@@ -1471,6 +1648,18 @@ fn apply_rop2(rop2: u32, pen: u8, dest: u8) -> u8 {
     }
 }
 
+/// Pen paint snapshot for rasterizing one shape: colour/width/
+/// dash plus the bk state filling dash gaps and the ROP2.
+#[derive(Clone, Copy)]
+struct MetafilePenPaint {
+    color: [u8; 3],
+    width: i64,
+    dash: &'static [i64],
+    bk_color: [u8; 3],
+    bk_mode: u32,
+    rop2: u32,
+}
+
 /// Raster target for vector shapes, clipped to the canvas.
 struct MetafileCanvas<'a> {
     rgb24: &'a mut [u8],
@@ -1503,14 +1692,6 @@ impl MetafileCanvas<'_> {
         }
     }
 
-    fn fill_rect(&mut self, l: i64, t: i64, r: i64, b: i64, color: [u8; 3]) {
-        let (l, r) = (l.min(r), l.max(r));
-        let (t, b) = (t.min(b), t.max(b));
-        for y in t.max(self.cy)..b.min(self.cy + self.ch) {
-            self.fill_span(y, l, r, color);
-        }
-    }
-
     /// Square pen stamp centred on (x, y). The stamp range is
     /// intersected with the canvas, so a hostile pen width
     /// cannot force unbounded work.
@@ -1528,20 +1709,35 @@ impl MetafileCanvas<'_> {
     /// endpoint (`include_end` only for a closed figure's last
     /// vertex, which the next segment would otherwise cover).
     /// The segment is clipped to the canvas (expanded by the pen
-    /// width) before stepping, bounding the work.
+    /// width) before stepping, bounding the work. `phase` is
+    /// the dash distance already traversed in this figure; it
+    /// advances by the full segment length (clipped or not) so
+    /// the dash pattern continues across polyline vertices.
+    /// Dash gaps paint the bk colour under OPAQUE bk mode and
+    /// stay untouched under TRANSPARENT.
     fn segment(
         &mut self,
         a: (i64, i64),
         b: (i64, i64),
-        width: i64,
-        color: [u8; 3],
-        rop2: u32,
+        paint: MetafilePenPaint,
         include_end: bool,
+        phase: &mut f64,
     ) {
+        let (width, color, rop2) = (paint.width, paint.color, paint.rop2);
         let pad = (width / 2 + 1) as f64;
         let (mut x0, mut y0) = (a.0 as f64, a.1 as f64);
         let (mut x1, mut y1) = (b.0 as f64, b.1 as f64);
         let (dx, dy) = (x1 - x0, y1 - y0);
+        let seg_len = dx.hypot(dy);
+        let start_phase = *phase;
+        *phase += seg_len;
+        let stamp_at = |cv: &mut Self, x: i64, y: i64, distance: f64| {
+            if dash_on(paint.dash, distance) {
+                cv.stamp(x, y, width, color, rop2);
+            } else if paint.bk_mode == 2 {
+                cv.stamp(x, y, width, paint.bk_color, rop2);
+            }
+        };
         let (lo_x, hi_x) = (self.cx as f64 - pad, (self.cx + self.cw) as f64 + pad);
         let (lo_y, hi_y) = (self.cy as f64 - pad, (self.cy + self.ch) as f64 + pad);
         let (mut t0, mut t1) = (0.0f64, 1.0f64);
@@ -1574,7 +1770,7 @@ impl MetafileCanvas<'_> {
         let steps = (x1 - x0).abs().max((y1 - y0).abs()).ceil() as i64;
         if steps == 0 {
             if include_end {
-                self.stamp(a.0, a.1, width, color, rop2);
+                stamp_at(self, a.0, a.1, start_phase);
             }
             return;
         }
@@ -1587,33 +1783,22 @@ impl MetafileCanvas<'_> {
             let t = i as f64 / steps as f64;
             let x = (x0 + (x1 - x0) * t).round() as i64;
             let y = (y0 + (y1 - y0) * t).round() as i64;
-            self.stamp(x, y, width, color, rop2);
+            let distance = start_phase + seg_len * (t0 + (t1 - t0) * t);
+            stamp_at(self, x, y, distance);
         }
     }
 
-    fn polyline(
-        &mut self,
-        points: &[(i64, i64)],
-        closed: bool,
-        width: i64,
-        color: [u8; 3],
-        rop2: u32,
-    ) {
+    fn polyline(&mut self, points: &[(i64, i64)], closed: bool, paint: MetafilePenPaint) {
         if points.len() < 2 {
             return;
         }
+        // One dash phase per figure, continuing across vertices.
+        let mut phase = 0.0;
         for pair in points.windows(2) {
-            self.segment(pair[0], pair[1], width, color, rop2, false);
+            self.segment(pair[0], pair[1], paint, false, &mut phase);
         }
         if closed {
-            self.segment(
-                *points.last().unwrap(),
-                points[0],
-                width,
-                color,
-                rop2,
-                false,
-            );
+            self.segment(*points.last().unwrap(), points[0], paint, false, &mut phase);
         }
     }
 }
@@ -1668,29 +1853,52 @@ fn rasterize_metafile_shape(
         cw: canvas.2,
         ch: canvas.3,
     };
-    let fill_color = match shape.fill {
-        MetafileBrush::Solid { color } => Some(color),
-        _ => None,
+    let has_fill = matches!(
+        shape.fill,
+        MetafileBrush::Solid { .. } | MetafileBrush::Hatched { .. }
+    );
+    let fill_at = |x: i64, y: i64| {
+        brush_pixel(
+            shape.fill,
+            shape.bk_color,
+            shape.bk_mode,
+            shape.brush_org,
+            x,
+            y,
+        )
     };
     let pen = match shape.pen {
-        MetafilePen::Solid { color, width } => Some((color, width)),
+        MetafilePen::Solid { color, width, dash } => Some(MetafilePenPaint {
+            color,
+            width,
+            dash,
+            bk_color: shape.bk_color,
+            bk_mode: shape.bk_mode,
+            rop2: shape.rop2,
+        }),
         _ => None,
     };
     match &shape.geom {
         MetafileGeom::Rect(l, t, r, b) => {
-            if let Some(color) = fill_color {
-                cv.fill_rect(*l, *t, *r, *b, color);
+            if has_fill {
+                let (l, r) = (*l.min(r), *l.max(r));
+                let (t, b) = (*t.min(b), *t.max(b));
+                for y in t.max(cv.cy)..b.min(cv.cy + cv.ch) {
+                    for x in l.max(cv.cx)..r.min(cv.cx + cv.cw) {
+                        if let Some(color) = fill_at(x, y) {
+                            cv.fill_span(y, x, x + 1, color);
+                        }
+                    }
+                }
             }
-            if let Some((color, width)) = pen {
+            if let Some(paint) = pen {
                 let (l, r) = (*l.min(r), *l.max(r));
                 let (t, b) = (*t.min(b), *t.max(b));
                 if r > l && b > t {
                     cv.polyline(
                         &[(l, t), (r - 1, t), (r - 1, b - 1), (l, b - 1)],
                         true,
-                        width,
-                        color,
-                        shape.rop2,
+                        paint,
                     );
                 }
             }
@@ -1698,16 +1906,19 @@ fn rasterize_metafile_shape(
         MetafileGeom::Ellipse(l, t, r, b) => {
             let (l, r) = (*l.min(r), *l.max(r));
             let (t, b) = (*t.min(b), *t.max(b));
-            if let Some(color) = fill_color {
+            if has_fill {
                 for y in t.max(cv.cy)..b.min(cv.cy + cv.ch) {
                     for x in l.max(cv.cx)..r.min(cv.cx + cv.cw) {
                         if ellipse_contains(l, t, r, b, x, y) {
-                            cv.fill_span(y, x, x + 1, color);
+                            if let Some(color) = fill_at(x, y) {
+                                cv.fill_span(y, x, x + 1, color);
+                            }
                         }
                     }
                 }
             }
-            if let Some((color, width)) = pen {
+            if let Some(paint) = pen {
+                let (color, width) = (paint.color, paint.width);
                 // Ring between the ellipse and itself shrunk by
                 // the pen width (pixel-centre sampling; GDI's
                 // exact edge rule is a documented residual).
@@ -1726,16 +1937,19 @@ fn rasterize_metafile_shape(
         MetafileGeom::RoundRect(l, t, r, b, cx, cy) => {
             let (l, r) = (*l.min(r), *l.max(r));
             let (t, b) = (*t.min(b), *t.max(b));
-            if let Some(color) = fill_color {
+            if has_fill {
                 for y in t.max(cv.cy)..b.min(cv.cy + cv.ch) {
                     for x in l.max(cv.cx)..r.min(cv.cx + cv.cw) {
                         if roundrect_contains(l, t, r, b, *cx, *cy, x, y) {
-                            cv.fill_span(y, x, x + 1, color);
+                            if let Some(color) = fill_at(x, y) {
+                                cv.fill_span(y, x, x + 1, color);
+                            }
                         }
                     }
                 }
             }
-            if let Some((color, width)) = pen {
+            if let Some(paint) = pen {
+                let (color, width) = (paint.color, paint.width);
                 let pad = width / 2 + 1;
                 for y in (t - pad).max(cv.cy)..(b + pad).min(cv.cy + cv.ch) {
                     for x in (l - pad).max(cv.cx)..(r + pad).min(cv.cx + cv.cw) {
@@ -1758,7 +1972,7 @@ fn rasterize_metafile_shape(
             }
         }
         MetafileGeom::Polygons(polys) => {
-            if let Some(color) = fill_color {
+            if has_fill {
                 let edges: Vec<((i64, i64), (i64, i64))> = polys
                     .iter()
                     .flat_map(|poly| {
@@ -1804,7 +2018,11 @@ fn rasterize_metafile_shape(
                             (true, false, Some(start)) => {
                                 let x0 = (start - 0.5).ceil() as i64;
                                 let x1 = (x - 0.5).ceil() as i64;
-                                cv.fill_span(y, x0, x1, color);
+                                for fx in x0..x1 {
+                                    if let Some(color) = fill_at(fx, y) {
+                                        cv.fill_span(y, fx, fx + 1, color);
+                                    }
+                                }
                                 span_start = None;
                             }
                             _ => {}
@@ -1812,16 +2030,16 @@ fn rasterize_metafile_shape(
                     }
                 }
             }
-            if let Some((color, width)) = pen {
+            if let Some(paint) = pen {
                 for poly in polys {
-                    cv.polyline(poly, true, width, color, shape.rop2);
+                    cv.polyline(poly, true, paint);
                 }
             }
         }
         MetafileGeom::Lines(lines) => {
-            if let Some((color, width)) = pen {
+            if let Some(paint) = pen {
                 for line in lines {
-                    cv.polyline(line, false, width, color, shape.rop2);
+                    cv.polyline(line, false, paint);
                 }
             }
         }
@@ -1833,7 +2051,7 @@ fn rasterize_metafile_shape(
             // and inside the sector (pie) or on the arc side of
             // the chord line (chord; boundary centres included).
             if arc.kind != MetafileArcKind::Arc {
-                if let Some(color) = fill_color {
+                if has_fill {
                     let a = arc.point_at(arc.start);
                     let end = arc.point_at(arc.start + arc.sweep);
                     let mid = arc.point_at(arc.start + arc.sweep / 2.0);
@@ -1854,13 +2072,16 @@ fn rasterize_metafile_shape(
                                 }
                             };
                             if inside {
-                                cv.fill_span(y, x, x + 1, color);
+                                if let Some(color) = fill_at(x, y) {
+                                    cv.fill_span(y, x, x + 1, color);
+                                }
                             }
                         }
                     }
                 }
             }
-            if let Some((color, width)) = pen {
+            if let Some(paint) = pen {
+                let (color, width) = (paint.color, paint.width);
                 // Arc outline: the ellipse ring (as for Ellipse)
                 // restricted to the sweep.
                 let pad = width / 2 + 1;
@@ -1877,7 +2098,7 @@ fn rasterize_metafile_shape(
                 let start_px = arc.endpoint_px(arc.start);
                 let end_px = arc.endpoint_px(arc.start + arc.sweep);
                 if let Some(from) = arc.connect {
-                    cv.segment(from, start_px, width, color, shape.rop2, false);
+                    cv.segment(from, start_px, paint, false, &mut 0.0);
                 }
                 // Closing outline, drawn as one path so joints
                 // are not double-plotted under XOR ROP2: pie goes
@@ -1889,11 +2110,11 @@ fn rasterize_metafile_shape(
                         MetafileArcKind::Pie => {
                             let (cx, cy, _, _) = arc.centre_radii();
                             let centre_px = (cx.floor() as i64, cy.floor() as i64);
-                            cv.segment(centre_px, start_px, width, color, shape.rop2, false);
-                            cv.segment(end_px, centre_px, width, color, shape.rop2, false);
+                            cv.segment(centre_px, start_px, paint, false, &mut 0.0);
+                            cv.segment(end_px, centre_px, paint, false, &mut 0.0);
                         }
                         MetafileArcKind::Chord => {
-                            cv.segment(end_px, start_px, width, color, shape.rop2, false);
+                            cv.segment(end_px, start_px, paint, false, &mut 0.0);
                         }
                         MetafileArcKind::Arc => {}
                     }
@@ -1937,11 +2158,13 @@ impl MetafileMapping {
 /// WMF/EMF metafile rasterization (the shape GDI+
 /// `Image.FromStream` renders): embedded-DIB blits plus a GDI
 /// vector subset, composited in record order. Reproduced:
-/// ternary ROPs (pattern ROPs take the current solid brush),
-/// constant-alpha EMR_ALPHABLEND, EMR_TRANSPARENTBLT, full-scan
-/// SetDIBitsToDevice, solid/null pen and brush creation and
-/// selection (incl. EMF stock objects), SaveDC/RestoreDC,
-/// bk/text colour, bk mode, ROP2, polyfill mode, MoveTo/LineTo/
+/// ternary ROPs (pattern ROPs take the current solid/hatched
+/// brush paint), constant-alpha EMR_ALPHABLEND,
+/// EMR_TRANSPARENTBLT, full-scan SetDIBitsToDevice, solid/null/
+/// dashed-cosmetic pen and solid/null/hatched brush creation
+/// and selection (incl. EMF stock objects), SaveDC/RestoreDC,
+/// bk/text colour, bk mode (hatched background and dashed-pen
+/// gaps), brush origin, ROP2, polyfill mode, MoveTo/LineTo/
 /// Polyline/PolylineTo, Rectangle/Ellipse/RoundRect, Polygon/
 /// PolyPolygon (ALTERNATE and WINDING), Arc/Pie/Chord (WMF and
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
@@ -1949,10 +2172,12 @@ impl MetafileMapping {
 /// from the current position to the arc start, current
 /// position left at the arc end), SetPixel, and WMF PatBlt. Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
-/// endpoint-exclusion rule; exact GDI edge rules for wide pens
-/// and ellipse outlines are a residual. Anything else drawing —
-/// text, paths, regions, clipping, escapes,
-/// EMF+, hatched/pattern brushes, dashed pens, per-pixel-alpha,
+/// endpoint-exclusion rule; exact GDI edge rules for wide pens,
+/// ellipse outlines, hatch phase, and dash run lengths are a
+/// residual. Anything else drawing — text, paths, regions,
+/// clipping, escapes, EMF+, pattern brushes, user-style or wide
+/// geometric dashed pens, dashed pens on curved outlines,
+/// per-pixel-alpha,
 /// palette-index colours, partial-scanline bands, scaled
 /// mappings — fails the decode rather than returning a partial
 /// image (AC27 residual). A malformed/truncated tail after at
@@ -2032,18 +2257,25 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_u32(rec, 12)?,
                         rd_i32(rec, 16)? as i64,
                         rd_u32(rec, 24)?,
+                        false,
                     )),
                 )?;
             }
             // EMR_EXTCREATEPEN: ihPen, off/cb Bmi, off/cb Bits,
             // then EXTLOGPEN style, width, brush style, colour,
             // hatch, style-entry count. Only a solid brush style
-            // with a solid/null line style is reproduced.
+            // is reproduced; a wide geometric dashed pen and a
+            // hatched/pattern pen brush stay unsupported.
             95 => {
                 let style = rd_u32(rec, 28)?;
                 let brush_style = rd_u32(rec, 36)?;
                 let pen = if brush_style == 0 && rd_u32(rec, 48)? == 0 {
-                    metafile_pen(style & 0xF, rd_i32(rec, 32)? as i64, rd_u32(rec, 40)?)
+                    metafile_pen(
+                        style,
+                        rd_i32(rec, 32)? as i64,
+                        rd_u32(rec, 40)?,
+                        style & 0x1_0000 != 0, // PS_GEOMETRIC
+                    )
                 } else {
                     MetafilePen::Unsupported
                 };
@@ -2053,7 +2285,11 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             39 => {
                 state.set(
                     rd_u32(rec, 8)? as usize,
-                    MetafileObject::Brush(metafile_brush(rd_u32(rec, 12)?, rd_u32(rec, 16)?)),
+                    MetafileObject::Brush(metafile_brush(
+                        rd_u32(rec, 12)?,
+                        rd_u32(rec, 16)?,
+                        rd_u32(rec, 20)?,
+                    )),
                 )?;
             }
             // EMR_SELECTOBJECT (stock objects carry 0x80000000).
@@ -2399,11 +2635,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     None => return None,
                 };
                 let pattern = match op {
-                    MetafileOp::Rop(rop) => state.pattern_for(rop)?,
-                    _ => {
-                        state.ensure_drawable()?;
-                        [0, 0, 0]
-                    }
+                    MetafileOp::Rop(rop) => state.pattern_for(rop, (ox, oy))?,
+                    _ => state.pattern_for(ROP_SRCCOPY, (ox, oy))?,
                 };
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
@@ -2456,7 +2689,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         cy,
                     ),
                     op: MetafileOp::Rop(ROP_SRCCOPY),
-                    pattern: state.pattern_for(ROP_SRCCOPY)?,
+                    pattern: state.pattern_for(ROP_SRCCOPY, (ox, oy))?,
                 }));
             }
             // EMR_STRETCHDIBITS (81)
@@ -2495,7 +2728,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_i32(rec, 76)? as i64,
                     ),
                     op: MetafileOp::Rop(rop),
-                    pattern: state.pattern_for(rop)?,
+                    pattern: state.pattern_for(rop, (ox, oy))?,
                 }));
             }
             // Any other record draws, clips, or escapes in ways
@@ -2560,11 +2793,13 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 rd_u16(rec, 6)? as u32,
                 p(1)?,
                 rd_u32(rec, 12)?,
+                false,
             ))),
             // META_CREATEBRUSHINDIRECT: style, colour, hatch.
             0x02FC => state.alloc(MetafileObject::Brush(metafile_brush(
                 rd_u16(rec, 6)? as u32,
                 rd_u32(rec, 8)?,
+                rd_u16(rec, 12)? as u32,
             ))),
             // META_SELECTOBJECT / META_DELETEOBJECT
             0x012D => state.select(rd_u16(rec, 6)? as usize)?,
@@ -2698,7 +2933,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     src: (0, 0, 1, 1),
                     dest: (p(5)? + offset.0, p(4)? + offset.1, p(3)?, p(2)?),
                     op: MetafileOp::Rop(rop),
-                    pattern: state.pattern_for(rop)?,
+                    pattern: state.pattern_for(rop, offset)?,
                 }));
             }
             // META_SETMAPMODE: identity-scale modes only (see EMF).
@@ -2747,7 +2982,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     src: (p(6)?, p(5)?, p(4)?, p(3)?),
                     dest: (p(10)? + ox, p(9)? + oy, p(8)?, p(7)?),
                     op: MetafileOp::Rop(rop),
-                    pattern: state.pattern_for(rop)?,
+                    pattern: state.pattern_for(rop, (ox, oy))?,
                 }));
             }
             // META_DIBSTRETCHBLT: rop, srcH, srcW, ySrc, xSrc,
@@ -2771,7 +3006,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     src: (p(5)?, p(4)?, p(3)?, p(2)?),
                     dest: (p(9)? + ox, p(8)? + oy, p(7)?, p(6)?),
                     op: MetafileOp::Rop(rop),
-                    pattern: state.pattern_for(rop)?,
+                    pattern: state.pattern_for(rop, (ox, oy))?,
                 }));
             }
             // META_DIBBITBLT: rop, ySrc, xSrc, height, width,
@@ -2797,7 +3032,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     src: (p(3)?, p(2)?, p(5)?, p(4)?),
                     dest: (p(7)? + ox, p(6)? + oy, p(5)?, p(4)?),
                     op: MetafileOp::Rop(rop),
-                    pattern: state.pattern_for(rop)?,
+                    pattern: state.pattern_for(rop, (ox, oy))?,
                 }));
             }
             // META_SETDIBTODEV: usage, numscans, startscan, srcY,
@@ -2827,7 +3062,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     src: (p(4)?, src_y, cx, cy),
                     dest: (p(8)? + ox, p(7)? + oy, cx, cy),
                     op: MetafileOp::Rop(ROP_SRCCOPY),
-                    pattern: state.pattern_for(ROP_SRCCOPY)?,
+                    pattern: state.pattern_for(ROP_SRCCOPY, (ox, oy))?,
                 }));
             }
             // Any other record draws, clips, or escapes in ways
@@ -4768,45 +5003,249 @@ mod tests {
     }
 
     /// Unsupported vector state still fails cleanly instead of
-    /// rendering wrong: hatched brush fill, dashed pen line, and
-    /// a pattern ROP whose brush is hatched. The same pattern ROP
-    /// with a solid brush composites (MERGECOPY = S & brush).
+    /// rendering wrong: pattern brush fill, PS_USERSTYLE pen, an
+    /// out-of-range hatch style, a dashed pen on a curved outline
+    /// (dash phase along a ring is not reproduced), and a pattern
+    /// ROP whose hatched brush has a TRANSPARENT bk mode. The
+    /// same pattern ROP with a solid brush composites
+    /// (MERGECOPY = S & brush).
     #[test]
     fn decode_to_rgb24_metafile_unsupported_vector_state() {
-        // Hatched brush (BS_HATCHED, HS_HORIZONTAL) + rectangle.
+        let rect = |function: u16| {
+            let mut p = Vec::new();
+            for n in [2i16, 2, 0, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            wmf_record(function, &p)
+        };
+        // Pattern brush (BS_PATTERN) + rectangle.
         let mut p = Vec::new();
-        p.extend_from_slice(&2u16.to_le_bytes());
+        p.extend_from_slice(&3u16.to_le_bytes());
         p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
         p.extend_from_slice(&0u16.to_le_bytes());
         let mut recs = wmf_record(0x02FC, &p);
         recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
-        let mut p = Vec::new();
-        for n in [2i16, 2, 0, 0] {
-            p.extend_from_slice(&n.to_le_bytes());
-        }
-        recs.extend_from_slice(&wmf_record(0x041B, &p));
+        recs.extend_from_slice(&rect(0x041B));
         assert!(decode_to_rgb24(&wrap_wmf(&recs)).is_none());
 
-        // Dashed pen (PS_DASH) + line.
+        // Hatched brush with hatch style 6 (past HS_DIAGCROSS).
         let mut p = Vec::new();
-        p.extend_from_slice(&1u16.to_le_bytes());
-        p.extend_from_slice(&1i16.to_le_bytes());
-        p.extend_from_slice(&0i16.to_le_bytes());
+        p.extend_from_slice(&2u16.to_le_bytes());
         p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
-        let mut recs = wmf_record(0x02FA, &p);
+        p.extend_from_slice(&6u16.to_le_bytes());
+        let mut recs = wmf_record(0x02FC, &p);
         recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
-        let mut p = Vec::new();
-        for n in [0i16, 2] {
-            p.extend_from_slice(&n.to_le_bytes());
-        }
-        recs.extend_from_slice(&wmf_record(0x0213, &p));
+        recs.extend_from_slice(&rect(0x041B));
         assert!(decode_to_rgb24(&wrap_wmf(&recs)).is_none());
+
+        // PS_USERSTYLE pen + line, and PS_DASH pen + ellipse.
+        for (style, draw) in [(7u16, rect(0x0213)), (1, rect(0x0418))] {
+            let mut p = Vec::new();
+            p.extend_from_slice(&style.to_le_bytes());
+            p.extend_from_slice(&1i16.to_le_bytes());
+            p.extend_from_slice(&0i16.to_le_bytes());
+            p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+            let mut recs = wmf_record(0x02FA, &p);
+            recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+            recs.extend_from_slice(&draw);
+            assert!(decode_to_rgb24(&wrap_wmf(&recs)).is_none(), "{style}");
+        }
 
         // MERGECOPY with solid brush RGB(255,0,255): S & pattern.
         let mut recs = wmf_solid_brush(0, 0x00FF_00FF);
         recs.extend_from_slice(&wmf_stretch_dib_rop(0x00C0_00CA));
         let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
         assert_eq!(decoded.rgb24, vec![10, 0, 30, 200, 0, 50]);
+    }
+
+    /// Hatched brushes fill with the 8x8 GDI hatch: foreground on
+    /// the hatch lines, bk colour between them under OPAQUE,
+    /// untouched under TRANSPARENT; EMF brush origin shifts the
+    /// pattern; a hatched pattern ROP (PatBlt PATCOPY) takes the
+    /// pattern pixel per destination pixel.
+    #[test]
+    fn decode_to_rgb24_metafile_hatched_brush() {
+        let red = [255, 0, 0];
+        let green = [0, 255, 0];
+        let black = [0, 0, 0];
+        // WMF: HS_HORIZONTAL red brush, null pen, bk green,
+        // RECTANGLE (0,0)-(8,8). The horizontal hatch line sits
+        // at y == 4 (mod 8); other rows are the bk colour.
+        let hatched_rect = |bk_mode: u16| {
+            let mut recs = wmf_record(0x0102, &bk_mode.to_le_bytes()); // SETBKMODE
+            recs.extend_from_slice(&wmf_record(0x0201, &0x0000_FF00u32.to_le_bytes())); // SETBKCOLOR green
+            let mut p = Vec::new();
+            p.extend_from_slice(&5u16.to_le_bytes()); // PS_NULL
+            p.extend_from_slice(&1i16.to_le_bytes());
+            p.extend_from_slice(&0i16.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            recs.extend_from_slice(&wmf_record(0x02FA, &p));
+            recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+            let mut p = Vec::new();
+            p.extend_from_slice(&2u16.to_le_bytes()); // BS_HATCHED
+            p.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // red
+            p.extend_from_slice(&0u16.to_le_bytes()); // HS_HORIZONTAL
+            recs.extend_from_slice(&wmf_record(0x02FC, &p));
+            recs.extend_from_slice(&wmf_record(0x012D, &1u16.to_le_bytes()));
+            let mut p = Vec::new();
+            for n in [8i16, 8, 0, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            recs.extend_from_slice(&wmf_record(0x041B, &p));
+            recs
+        };
+        let decoded = decode_to_rgb24(&wrap_wmf(&hatched_rect(2))).unwrap(); // OPAQUE
+        assert_eq!((decoded.width, decoded.height), (8, 8));
+        for y in 0..8 {
+            for x in 0..8 {
+                let px = &decoded.rgb24[(y * 8 + x) * 3..(y * 8 + x) * 3 + 3];
+                assert_eq!(px, if y == 4 { red } else { green }, "({x},{y})");
+            }
+        }
+        // TRANSPARENT: only the hatch line is painted.
+        let decoded = decode_to_rgb24(&wrap_wmf(&hatched_rect(1))).unwrap();
+        for y in 0..8 {
+            let px = &decoded.rgb24[y * 24..y * 24 + 3];
+            assert_eq!(px, if y == 4 { red } else { black }, "row {y}");
+        }
+
+        // EMF: HS_CROSS red brush, bk green, brush origin
+        // (-4,-4) so the cross lines land on x == 0 / y == 0 of
+        // the 4x3 header canvas; stock null pen; RECTANGLE
+        // (0,0)-(4,3).
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let mut recs = emf_rec(25, &0x0000_FF00u32.to_le_bytes()); // SETBKCOLOR green
+        let mut p = Vec::new();
+        for n in [-4i32, -4] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(13, &p)); // SETBRUSHORGEX
+        recs.extend_from_slice(&emf_rec(37, &0x8000_0008u32.to_le_bytes())); // stock NULL_PEN
+        let mut p = Vec::new();
+        for n in [1u32, 2, 0x0000_00FF, 4] {
+            p.extend_from_slice(&n.to_le_bytes()); // ih, BS_HATCHED, red, HS_CROSS
+        }
+        recs.extend_from_slice(&emf_rec(39, &p)); // CREATEBRUSHINDIRECT
+        recs.extend_from_slice(&emf_rec(37, &1u32.to_le_bytes()));
+        let mut p = Vec::new();
+        for n in [0i32, 0, 4, 3] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(43, &p)); // RECTANGLE
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            red, red, red, red, //
+            red, green, green, green, //
+            red, green, green, green,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // WMF PatBlt PATCOPY (0,0,8,1) with an HS_VERTICAL red
+        // brush over bk green: only x == 4 is foreground.
+        let mut recs = wmf_record(0x0201, &0x0000_FF00u32.to_le_bytes());
+        let mut p = Vec::new();
+        p.extend_from_slice(&2u16.to_le_bytes()); // BS_HATCHED
+        p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes()); // HS_VERTICAL
+        recs.extend_from_slice(&wmf_record(0x02FC, &p));
+        recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00F0_0021u32.to_le_bytes()); // PATCOPY
+        for n in [1i16, 8, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes()); // height, width, y, x
+        }
+        recs.extend_from_slice(&wmf_record(0x0225, &p)); // META_PATBLT
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (8, 1));
+        let want: Vec<u8> = [green, green, green, green, red, green, green, green].concat();
+        assert_eq!(decoded.rgb24, want);
+        // The same PatBlt under TRANSPARENT bk mode is not
+        // reproduced (pattern operand undefined there).
+        let mut transparent = wmf_record(0x0102, &1u16.to_le_bytes());
+        transparent.extend_from_slice(&recs);
+        assert!(decode_to_rgb24(&wrap_wmf(&transparent)).is_none());
+    }
+
+    /// Dashed cosmetic pens: PS_DASH/PS_DOT runs with bk-colour
+    /// gaps under OPAQUE and untouched gaps under TRANSPARENT,
+    /// dash phase continuing across polyline vertices, and a
+    /// width-2 dashed CreatePen pen ending up solid (GDI rule).
+    #[test]
+    fn decode_to_rgb24_metafile_dashed_pen() {
+        let red = [255, 0, 0];
+        let green = [0, 255, 0];
+        let black = [0, 0, 0];
+        let pen_line = |style: u16, width: i16, bk_mode: u16, to_x: i16| {
+            let mut recs = wmf_record(0x0102, &bk_mode.to_le_bytes()); // SETBKMODE
+            recs.extend_from_slice(&wmf_record(0x0201, &0x0000_FF00u32.to_le_bytes())); // bk green
+            let mut p = Vec::new();
+            p.extend_from_slice(&style.to_le_bytes());
+            p.extend_from_slice(&width.to_le_bytes());
+            p.extend_from_slice(&0i16.to_le_bytes());
+            p.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // red
+            recs.extend_from_slice(&wmf_record(0x02FA, &p));
+            recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+            let mut p = Vec::new();
+            for n in [0i16, 0] {
+                p.extend_from_slice(&n.to_le_bytes()); // MOVETO y, x
+            }
+            recs.extend_from_slice(&wmf_record(0x0214, &p));
+            let mut p = Vec::new();
+            for n in [0i16, to_x] {
+                p.extend_from_slice(&n.to_le_bytes()); // LINETO y, x
+            }
+            recs.extend_from_slice(&wmf_record(0x0213, &p));
+            recs
+        };
+        // PS_DASH to x=16 (endpoint excluded): 9 on, 3 gap
+        // (bk green), then on again.
+        let decoded = decode_to_rgb24(&wrap_wmf(&pen_line(1, 1, 2, 16))).unwrap();
+        assert_eq!((decoded.width, decoded.height), (16, 1));
+        let want: Vec<u8> = [
+            red, red, red, red, red, red, red, red, red, green, green, green, red, red, red, red,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // PS_DOT under TRANSPARENT: 3 on, 3 untouched, 3 on.
+        let decoded = decode_to_rgb24(&wrap_wmf(&pen_line(2, 1, 1, 9))).unwrap();
+        let want: Vec<u8> = [red, red, red, black, black, black, red, red, red].concat();
+        assert_eq!(decoded.rgb24, want);
+        // Width 2: the dash style is dropped, the line is solid.
+        let decoded = decode_to_rgb24(&wrap_wmf(&pen_line(1, 2, 2, 4))).unwrap();
+        assert!(decoded.rgb24.chunks_exact(3).all(|px| px == red));
+
+        // Polyline (0,0)-(6,0)-(6,6) with PS_DASH: the phase
+        // continues around the corner, so the vertical run is
+        // on for distances 6,7,8 (y=0,1,2) and in the gap for
+        // distances 9,10,11 (y=3,4,5, bk green).
+        let mut recs = wmf_record(0x0201, &0x0000_FF00u32.to_le_bytes());
+        let mut p = Vec::new();
+        p.extend_from_slice(&1u16.to_le_bytes()); // PS_DASH
+        p.extend_from_slice(&1i16.to_le_bytes());
+        p.extend_from_slice(&0i16.to_le_bytes());
+        p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+        recs.extend_from_slice(&wmf_record(0x02FA, &p));
+        recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+        let mut p = Vec::new();
+        p.extend_from_slice(&3i16.to_le_bytes()); // count
+        for n in [0i16, 0, 6, 0, 6, 6] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x0325, &p)); // META_POLYLINE
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (7, 6));
+        let px = |x: usize, y: usize| &decoded.rgb24[(y * 7 + x) * 3..(y * 7 + x) * 3 + 3];
+        assert_eq!(px(5, 0), red);
+        assert_eq!(px(6, 2), red);
+        assert_eq!(px(6, 3), green);
+        assert_eq!(px(6, 5), green);
     }
 
     /// WMF META_PIE / META_CHORD / META_ARC on the ellipse
@@ -4856,8 +5295,8 @@ mod tests {
             assert_eq!(decoded.rgb24, want, "{function:#x}");
         }
 
-        // META_ARC is pen-only: a selected hatched brush (still
-        // unsupported for fills) must not fail it.
+        // META_ARC is pen-only: a selected hatched brush must
+        // not affect it.
         let mut p = Vec::new();
         p.extend_from_slice(&2u16.to_le_bytes()); // BS_HATCHED
         p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
