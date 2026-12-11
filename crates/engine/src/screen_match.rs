@@ -1144,12 +1144,17 @@ fn metafile_dummy_img() -> Rgb24Image {
 
 /// Composite drawing operations, in record order, onto a black
 /// canvas. `canvas` is (x, y, w, h) in destination coordinates
-/// (EMF header bounds); without it the canvas is the union of
-/// the drawing bounds. Blit scaling is nearest-neighbour; GDI's
-/// stretch mode (halftone etc.) is not reproduced.
+/// (EMF header bounds, WMF placeable frame); without it the
+/// canvas is the union of the drawing bounds. With
+/// `expand_canvas` (WMF placeable frame) drawing outside the
+/// frame grows the canvas instead of clipping, matching the
+/// lenient stance elsewhere; EMF keeps its strict bounds.
+/// Blit scaling is nearest-neighbour; GDI's stretch mode
+/// (halftone etc.) is not reproduced.
 fn composite_metafile_draws(
     draws: Vec<MetafileDraw>,
     canvas: Option<(i64, i64, i64, i64)>,
+    expand_canvas: bool,
 ) -> Option<Rgb24Image> {
     if draws.is_empty() {
         return None;
@@ -1185,20 +1190,28 @@ fn composite_metafile_draws(
             shape => norm.push(shape),
         }
     }
+    let union = |seed: Option<(i64, i64, i64, i64)>| -> Option<(i64, i64, i64, i64)> {
+        let bounds: Vec<(i64, i64, i64, i64)> = norm
+            .iter()
+            .map(|d| d.bounds())
+            .filter(|b| b.2 > 0 && b.3 > 0)
+            .chain(seed)
+            .collect();
+        let x0 = bounds.iter().map(|b| b.0).min()?;
+        let y0 = bounds.iter().map(|b| b.1).min()?;
+        let x1 = bounds.iter().map(|b| b.0 + b.2).max()?;
+        let y1 = bounds.iter().map(|b| b.1 + b.3).max()?;
+        Some((x0, y0, x1 - x0, y1 - y0))
+    };
     let (cx, cy, cw, ch) = match canvas {
-        Some(c) if c.2 > 0 && c.3 > 0 && c.2 * c.3 <= LENIENT_BMP_MAX_PIXELS => c,
-        _ => {
-            let bounds: Vec<(i64, i64, i64, i64)> = norm
-                .iter()
-                .map(|d| d.bounds())
-                .filter(|b| b.2 > 0 && b.3 > 0)
-                .collect();
-            let x0 = bounds.iter().map(|b| b.0).min()?;
-            let y0 = bounds.iter().map(|b| b.1).min()?;
-            let x1 = bounds.iter().map(|b| b.0 + b.2).max()?;
-            let y1 = bounds.iter().map(|b| b.1 + b.3).max()?;
-            (x0, y0, x1 - x0, y1 - y0)
+        Some(c) if c.2 > 0 && c.3 > 0 && c.2 * c.3 <= LENIENT_BMP_MAX_PIXELS => {
+            if expand_canvas {
+                union(Some(c))?
+            } else {
+                c
+            }
         }
+        _ => union(None)?,
     };
     if cw <= 0 || ch <= 0 || cw * ch > LENIENT_BMP_MAX_PIXELS {
         return None;
@@ -4644,7 +4657,7 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT extents ignored, MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with already-equal axis scales, diagonal EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes, mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths convert through it). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT extents ignored, MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with already-equal axis scales, diagonal EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes, mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines, hatch phase, and dash run lengths are a
@@ -5946,7 +5959,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     if state.path_open() {
         return None; // BeginPath without EndPath
     }
-    composite_metafile_draws(draws, Some(canvas))
+    composite_metafile_draws(draws, Some(canvas), false)
 }
 
 /// META_CREATEREGION params: a Region Object — 22-byte header
@@ -6004,11 +6017,8 @@ fn wmf_region_object(rec: &[u8]) -> MetafileObject {
 fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     // Optional 22-byte placeable header (key 0x9AC6CDD7), then the
     // 18-byte standard header: type, header size (9 WORDs), version.
-    let header_off = if rd_u32(encoded, 0) == Some(0x9AC6_CDD7) {
-        22
-    } else {
-        0
-    };
+    let placeable = rd_u32(encoded, 0) == Some(0x9AC6_CDD7);
+    let header_off = if placeable { 22 } else { 0 };
     let header = encoded.get(header_off..header_off + 18)?;
     let kind = rd_u16(header, 0)?;
     if !matches!(kind, 1 | 2) || rd_u16(header, 2)? != 9 {
@@ -6018,6 +6028,37 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         return None;
     }
     let mut state = MetafileState::default();
+    // GDI+ sizes a placeable WMF from its header frame: the
+    // bbox (logical units, `inch` units per inch) becomes a
+    // pixel canvas at 96 dpi with the bbox origin at (0, 0),
+    // and playback starts with that window/viewport mapping
+    // (records may still replace it). A malformed frame (zero
+    // inch, empty bbox, canvas past the pixel cap) fails
+    // cleanly; the checksum word is not validated (lenient).
+    let mut frame_canvas = None;
+    if placeable {
+        let (l, t, r, b) = (
+            rd_i16(encoded, 6)? as i64,
+            rd_i16(encoded, 8)? as i64,
+            rd_i16(encoded, 10)? as i64,
+            rd_i16(encoded, 12)? as i64,
+        );
+        let inch = rd_u16(encoded, 14)? as i64;
+        if inch == 0 || r <= l || b <= t {
+            return None;
+        }
+        let px = |units: i64| ((units * 96 + inch / 2) / inch).max(1);
+        let (pw, ph) = (px(r - l), px(b - t));
+        if pw * ph > LENIENT_BMP_MAX_PIXELS {
+            return None;
+        }
+        let mapping = &mut state.dc.mapping;
+        mapping.mode = 8; // MM_ANISOTROPIC
+        mapping.window_ext = Some(((r - l) as f64, (b - t) as f64));
+        mapping.viewport_ext = Some((pw as f64, ph as f64));
+        mapping.window_org = (l, t);
+        frame_canvas = Some((0, 0, pw, ph));
+    }
     let mut draws: Vec<MetafileDraw> = Vec::new();
     let mut off = header_off + 18;
     while off + 6 <= encoded.len() {
@@ -6476,10 +6517,11 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             _ => return None,
         }
     }
-    // WMF has no pixel-space canvas in the header (the placeable
-    // bbox is in logical units), so the canvas is the union of
-    // the drawing bounds.
-    composite_metafile_draws(draws, None)
+    // Placeable WMF: the header frame is the canvas (drawing
+    // outside it grows the canvas, leniently, instead of
+    // clipping as GDI+ would). Bare WMF has no frame, so the
+    // canvas is the union of the drawing bounds.
+    composite_metafile_draws(draws, frame_canvas, true)
 }
 
 /// Read `count` palette entries of `entry_size` bytes starting at
@@ -7788,6 +7830,12 @@ mod tests {
     /// (bbox 0,0..2,1 at 96 dpi) + 18-byte standard header + records
     /// + META_EOF.
     fn wrap_wmf(records: &[u8]) -> Vec<u8> {
+        wrap_wmf_frame((0, 0, 2, 1), 96, records)
+    }
+
+    /// Placeable WMF with an explicit frame bbox (l, t, r, b)
+    /// and units-per-inch.
+    fn wrap_wmf_frame(bbox: (i16, i16, i16, i16), inch: u16, records: &[u8]) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&2u16.to_le_bytes()); // type: disk metafile
         body.extend_from_slice(&9u16.to_le_bytes()); // header size in WORDs
@@ -7802,10 +7850,10 @@ mod tests {
         let mut v = Vec::new();
         v.extend_from_slice(&0x9AC6_CDD7u32.to_le_bytes()); // placeable key
         v.extend_from_slice(&0u16.to_le_bytes()); // handle
-        for n in [0i16, 0, 2, 1] {
+        for n in [bbox.0, bbox.1, bbox.2, bbox.3] {
             v.extend_from_slice(&n.to_le_bytes()); // bbox l,t,r,b
         }
-        v.extend_from_slice(&96u16.to_le_bytes()); // units per inch
+        v.extend_from_slice(&inch.to_le_bytes()); // units per inch
         v.extend_from_slice(&0u32.to_le_bytes()); // reserved
         let checksum = v
             .chunks_exact(2)
@@ -7850,6 +7898,58 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (4, 2));
         let row = vec![10, 20, 30, 10, 20, 30, 200, 100, 50, 200, 100, 50];
         assert_eq!(decoded.rgb24, [row.clone(), row].concat());
+    }
+
+    /// GDI+ sizes a placeable WMF from its header frame:
+    /// bbox logical units at `inch` units per inch become
+    /// pixels at 96 dpi, the bbox origin maps to (0, 0), and
+    /// undrawn frame area stays black. A bare (non-placeable)
+    /// WMF keeps the drawing-bounds union canvas, and a
+    /// malformed frame (zero inch, empty bbox) fails cleanly.
+    #[test]
+    fn decode_to_rgb24_wmf_placeable_frame_canvas() {
+        // Frame 4x3 at 96/inch, 2x1 blit at the origin: black
+        // margin right and below.
+        let wmf = wrap_wmf_frame((0, 0, 4, 3), 96, &wmf_stretch_dib(&dib_2x1(), 2, 1));
+        let decoded = decode_to_rgb24(&wmf).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let mut expected = vec![10, 20, 30, 200, 100, 50];
+        expected.resize(4 * 3 * 3, 0);
+        assert_eq!(decoded.rgb24, expected);
+        // Bare header: no frame, tight union canvas.
+        let bare = decode_to_rgb24(&wmf[22..]).unwrap();
+        assert_eq!((bare.width, bare.height), (2, 1));
+        // Twips frame 1440x720 at 1440/inch is 96x48 px; a
+        // blit covering the whole frame in logical units
+        // scales down to fill it.
+        let wmf = wrap_wmf_frame(
+            (0, 0, 1440, 720),
+            1440,
+            &wmf_stretch_dib(&dib_2x1(), 1440, 720),
+        );
+        let decoded = decode_to_rgb24(&wmf).unwrap();
+        assert_eq!((decoded.width, decoded.height), (96, 48));
+        assert_eq!(&decoded.rgb24[0..3], &[10, 20, 30]);
+        assert_eq!(&decoded.rgb24[95 * 3..96 * 3], &[200, 100, 50]);
+        // Offset bbox: drawing at the bbox origin lands at
+        // pixel (0, 0) of the 4x3 frame.
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+        p.extend_from_slice(&0u16.to_le_bytes()); // DIB_RGB_COLORS
+        for n in [1i16, 2, 0, 0, 1, 2, 20, 10] {
+            // srcH, srcW, ySrc, xSrc, destH, destW, yDest, xDest
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&dib_2x1());
+        let wmf = wrap_wmf_frame((10, 20, 14, 23), 96, &wmf_record(0x0F43, &p));
+        let decoded = decode_to_rgb24(&wmf).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        assert_eq!(&decoded.rgb24[0..6], &[10, 20, 30, 200, 100, 50]);
+        // Malformed frames fail instead of guessing a canvas.
+        let rec = wmf_stretch_dib(&dib_2x1(), 2, 1);
+        assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 2, 1), 0, &rec)).is_none());
+        assert!(decode_to_rgb24(&wrap_wmf_frame((2, 0, 2, 1), 96, &rec)).is_none());
+        assert!(decode_to_rgb24(&wrap_wmf_frame((0, 1, 2, 1), 96, &rec)).is_none());
     }
 
     /// Vector records outside the reproduced subset (text)
@@ -8640,7 +8740,7 @@ mod tests {
         assert!(decode_to_rgb24(&wrap_emf(&rec)).is_none());
 
         // WMF bottom-up band: header height 4, bits hold only
-        // scans 1..3. Canvas is the dest-rect union (2x2).
+        // scans 1..3. Placeable frame is the dest rect (2x2).
         let full = dib_raw(2, 4, 24, 0, &[], &[&row(40), &row(30), &row(20), &row(10)]);
         let mut band_dib = full[..40].to_vec();
         band_dib.extend_from_slice(&band_bits([20, 30]));
@@ -8651,7 +8751,8 @@ mod tests {
             p.extend_from_slice(&n.to_le_bytes());
         }
         p.extend_from_slice(&band_dib);
-        let decoded = decode_to_rgb24(&wrap_wmf(&wmf_record(0x0D33, &p))).unwrap();
+        let decoded =
+            decode_to_rgb24(&wrap_wmf_frame((0, 1, 2, 3), 96, &wmf_record(0x0D33, &p))).unwrap();
         assert_eq!((decoded.width, decoded.height), (2, 2));
         assert_eq!(decoded.rgb24, vec![30, 0, 0, 31, 0, 0, 20, 0, 0, 21, 0, 0]);
     }
@@ -9578,7 +9679,7 @@ mod tests {
             let mut recs = null_pen(0);
             recs.extend_from_slice(&wmf_solid_brush(1, 0x0000_00FF));
             recs.extend_from_slice(&wmf_record(function, &arc_params(0, 2)));
-            let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+            let decoded = decode_to_rgb24(&wrap_wmf_frame((2, 0, 4, 2), 96, &recs)).unwrap();
             assert_eq!((decoded.width, decoded.height), (2, 2), "{function:#x}");
             assert_eq!(decoded.rgb24, want, "{function:#x}");
         }
@@ -9593,7 +9694,7 @@ mod tests {
         recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
         recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x0000_FF00));
         recs.extend_from_slice(&wmf_record(0x0817, &arc_params(0, 2)));
-        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        let decoded = decode_to_rgb24(&wrap_wmf_frame((2, 0, 4, 2), 96, &recs)).unwrap();
         assert_eq!((decoded.width, decoded.height), (2, 2));
         assert_eq!(decoded.rgb24, vec![green, black, black, green].concat());
 
@@ -9602,7 +9703,7 @@ mod tests {
         let mut recs = null_pen(0);
         recs.extend_from_slice(&wmf_solid_brush(1, 0x0000_00FF));
         recs.extend_from_slice(&wmf_record(0x081A, &arc_params(2, 4)));
-        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        let decoded = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 4), 96, &recs)).unwrap();
         assert_eq!((decoded.width, decoded.height), (4, 4));
         let want: Vec<u8> = [
             black, red, red, black, //
