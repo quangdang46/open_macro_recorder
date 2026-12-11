@@ -4,7 +4,10 @@
 //! a superset of the Rust `regex` crate's: lookahead/lookbehind
 //! (`(?=…)`, `(?!…)`, `(?<=…)`, `(?<!…)`), backreferences (`\1`, `\k<name>`),
 //! conditionals (`(?(…)…|…)`), balancing groups (`(?<a-b>…)`), atomic groups
-//! (`(?>…)`), the contiguous-match anchor (`\G`), .NET named-group spellings
+//! (`(?>…)`), the contiguous-match anchor (`\G`, translated to `\A` —
+//! exact here because every caller does a single-shot `is_match` from
+//! position 0, and .NET satisfies `\G` only at `startat` on the first
+//! match attempt), .NET named-group spellings
 //! (`(?'name'…)` / `(?<name>…)`) and .NET Unicode block names
 //! (`\p{IsGreekandCoptic}`).
 //!
@@ -43,7 +46,7 @@
 //!    capturing group or backreference (duplicating it would renumber
 //!    groups); anything else stays unsupported.
 //! 3. **Detect** the constructs neither engine can evaluate — balancing
-//!    groups (`(?<a-b>…)`), `\G`, lookaround conditions whose assertion
+//!    groups (`(?<a-b>…)`), lookaround conditions whose assertion
 //!    captures, and other unparseable conditional forms — and report them
 //!    as [`UserRegex::UnsupportedDotNet`] instead of letting them reach
 //!    `Regex::new`. Callers treat that as condition-false (jump to
@@ -53,10 +56,19 @@
 //!    ENG-9), so the two cases stay distinguishable.
 //!
 //! Still open: balancing groups (they are stack manipulation, not a
-//! regular-language construct — no translation exists) and `\G` (there is
-//! no "attempt-start" anchor in either Rust engine; `\A` is not
-//! equivalent, because .NET retries the match at later positions where
-//! `\G` still succeeds on an empty prefix).
+//! regular-language construct — no translation exists). `\G` is NOT in
+//! that list anymore: it translates to `\A` (see [`translate_dotnet_pattern`]).
+//! That translation is exact only because every call site in this
+//! codebase is a single-shot `is_match` from position 0 (IF WINDOW IN
+//! FOCUS / IF PROCESS EXISTS / IF WINDOW EXISTS / `TitleMatcher` / the
+//! macOS title matcher) — .NET satisfies `\G` only at `startat` (0 here)
+//! on the first match attempt, so it behaves exactly like `\A` there
+//! (Microsoft Learn, `Regex.Match`: "The `\G` anchor is satisfied at
+//! `startat`"; regular-expressions.info: "During the first match attempt,
+//! `\G` matches at the start of the string in the way `\A` does"). A
+//! future call site doing iterative matching (`Matches` / `NextMatch`)
+//! must NOT reuse this translation: there `\G` means "where the previous
+//! match ended", which `\A` cannot express.
 
 use crate::unicode_blocks::{block_ranges, normalise_block_name};
 use regex::{Regex, RegexBuilder};
@@ -113,9 +125,11 @@ pub enum UserRegex {
 ///   rewritten as `(?:P(?:yes)|N(?:no))` (see [`translate_conditional`]).
 ///   A conditional whose lookaround condition captures, or whose form
 ///   neither engine parses, returns [`TranslatedPattern::UnsupportedDotNet`].
-/// * Balancing groups and `\G` return
-///   [`TranslatedPattern::UnsupportedDotNet`] — the caller must not compile
-///   the pattern at all.
+/// * Balancing groups return [`TranslatedPattern::UnsupportedDotNet`] —
+///   the caller must not compile the pattern at all. `\G` translates to
+///   `\A`: exact for every call site here (all single-shot `is_match`
+///   from position 0 — see the module docs); inside a character class
+///   `\G` is passed through unchanged, as before.
 /// * Everything else is passed through unchanged, including `(?P<name>…)`,
 ///   inline flags and character classes. Escaped parentheses and anything
 ///   inside `[...]` is never mistaken for group syntax.
@@ -157,9 +171,16 @@ pub fn translate_dotnet_pattern(pattern: &str) -> TranslatedPattern {
                     // evaluates them (both `\k<name>` and `\k'name'`).
                     '1'..='9' => needs_fancy = true,
                     'G' => {
-                        return TranslatedPattern::UnsupportedDotNet(
-                            "contiguous-match anchor (\\G)",
-                        );
+                        // `\G` is exactly `\A` for a single-shot
+                        // `is_match` from position 0 (see the module
+                        // docs): .NET satisfies `\G` only at `startat`
+                        // on the first match attempt, and every caller
+                        // here searches from 0 with no previous match.
+                        // Both engines support `\A`, so the pattern
+                        // stays `Ready` — no `fancy-regex` needed.
+                        out.push_str("\\A");
+                        i += 2;
+                        continue;
                     }
                     'k' if i + 2 < chars.len() && (chars[i + 2] == '<' || chars[i + 2] == '\'') => {
                         needs_fancy = true;
@@ -794,7 +815,7 @@ fn translate_conditional(chars: &[char], start: usize) -> Conditional {
 }
 
 /// `Some(what)` when the pattern uses .NET-only syntax neither engine
-/// can evaluate (balancing groups, `\G`, unevaluatable conditionals);
+/// can evaluate (balancing groups, unevaluatable conditionals);
 /// `None` otherwise (the pattern may still be invalid in both engines —
 /// that is [`UserRegex::Invalid`]'s job, not this one's). Lookaround,
 /// backrefs, atomic groups and evaluatable conditionals are NOT reported
@@ -924,9 +945,8 @@ mod tests {
     }
 
     #[test]
-    fn balancing_and_contiguous_stay_unsupported() {
+    fn balancing_groups_stay_unsupported() {
         assert_eq!(unsupported("(?<a-b>x)"), "balancing group");
-        assert_eq!(unsupported("\\Gabc"), "contiguous-match anchor (\\G)");
         // A lookaround condition whose assertion captures cannot be
         // rewritten without renumbering the captures.
         assert_eq!(
@@ -935,6 +955,49 @@ mod tests {
         );
         // A general-expression condition is not a .NET construct.
         assert_eq!(unsupported("(?(a|b)c|d)"), "conditional");
+    }
+
+    #[test]
+    fn contiguous_anchor_translates_to_start_of_input() {
+        // `\G` is `\A` for a single-shot `is_match` from position 0
+        // (see the module docs) — and it stays a plain `Ready`
+        // pattern, no `fancy-regex` needed.
+        assert_eq!(ready("\\Gabc"), "\\Aabc");
+        assert_eq!(ready("a\\Gb"), "a\\Ab");
+        assert_eq!(ready("x|\\Gy"), "x|\\Ay");
+        // Inside a character class `\G` is passed through unchanged,
+        // as before (it is not an anchor there).
+        assert_eq!(ready("[\\G]"), "[\\G]");
+        // …and `unsupported_dotnet_syntax` no longer reports it.
+        assert_eq!(unsupported_dotnet_syntax("\\Gabc"), None);
+    }
+
+    #[test]
+    fn contiguous_anchor_matches_like_dotnet_is_match() {
+        // .NET `Regex.IsMatch` satisfies `\G` only at `startat` (0):
+        // `\Gabc` matches "abc" but not "xabc" — exactly `\Aabc`.
+        let re = compile_user_regex("\\Gabc", true);
+        assert!(matches!(re, UserRegex::Ready(_)));
+        let UserRegex::Ready(re) = re else {
+            unreachable!()
+        };
+        assert!(re.is_match("abc"));
+        assert!(!re.is_match("xabc"));
+        assert!(!re.is_match("ab"));
+        // A bare `\G` matches at the start (including the empty
+        // string, where position 0 is the only position).
+        let UserRegex::Ready(bare) = compile_user_regex("\\G", true) else {
+            panic!("bare \\G should compile")
+        };
+        assert!(bare.is_match(""));
+        assert!(bare.is_match("abc"));
+        // Mid-pattern `\G` can never be satisfied after consuming
+        // input: `a\Gb` matches nothing, as in .NET's single `Match`.
+        let UserRegex::Ready(mid) = compile_user_regex("a\\Gb", true) else {
+            panic!("mid-pattern \\G should compile")
+        };
+        assert!(!mid.is_match("ab"));
+        assert!(!mid.is_match("aab"));
     }
 
     #[test]
@@ -1068,14 +1131,17 @@ mod tests {
             compile_user_regex("a(?=b", true),
             UserRegex::Invalid(_)
         ));
-        // Balancing groups / \G stay unsupported, not invalid.
+        // Balancing groups stay unsupported, not invalid.
         assert!(matches!(
             compile_user_regex("(?<a-b>x)", true),
             UserRegex::UnsupportedDotNet("balancing group")
         ));
+        // `\G` now translates to `\A` and compiles (single-shot
+        // `is_match` from 0 — see the module docs), instead of taking
+        // the unsupported false branch.
         assert!(matches!(
             compile_user_regex("\\Gabc", true),
-            UserRegex::UnsupportedDotNet(_)
+            UserRegex::Ready(_)
         ));
         // Conditionals are now real (fancy) matches, not "unsupported".
         // (The group must be defined before the conditional: a
