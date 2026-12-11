@@ -4941,13 +4941,21 @@ struct MetafilePenPaint<'a> {
 /// incoming/outgoing segment directions, `bisector` the
 /// normalized sum of the outer wall normals, and `limit` the
 /// boundary the mode measures against (the bevel plane's
-/// bisector distance, the round radius, or the clipped
-/// miter distance).
+/// offset along its unit normal `plane`, the round
+/// radius, or the clipped miter distance along the
+/// bisector). The bevel plane passes through both outer
+/// wall corners, so under an anisotropic EMF+ tip --
+/// adjoining segments stroking at different support
+/// widths -- it is the diagonal joining those corners
+/// (Microsoft Learn LineJoin.Bevel: a diagonal corner),
+/// not a plane perpendicular to the bisector; with equal
+/// half widths the two coincide.
 #[derive(Clone, Copy)]
 struct MetafileJoinCut {
     vertex: (f64, f64),
     dirs: [(f64, f64); 2],
     bisector: (f64, f64),
+    plane: (f64, f64),
     mode: u32,
     limit: f64,
 }
@@ -4974,9 +4982,11 @@ impl MetafileJoinCut {
         match self.mode {
             // Round: keep the disc of radius half the width.
             2 => rel.0.hypot(rel.1) > self.limit,
-            // Bevel / miter-clipped: keep up to the plane
-            // perpendicular to the bisector at `limit`.
-            _ => along > self.limit,
+            // Bevel: keep up to the plane through the
+            // outer wall corners. Miter-clipped: `plane`
+            // is the bisector, so the same test truncates
+            // the miter point at `limit`.
+            _ => rel.0 * self.plane.0 + rel.1 * self.plane.1 > self.limit,
         }
     }
 }
@@ -5546,29 +5556,70 @@ impl MetafileCanvas<'_> {
                     continue;
                 }
                 let ratio = 1.0 / cos_half;
-                if paint.style.tip.is_some() && ratio > paint.style.miter_limit {
-                    // An anisotropic tip's bevel past the
-                    // miter limit is not reproduced (the
-                    // adjoining segments stroke at different
-                    // effective widths); fail cleanly.
+                if paint.style.tip.is_some()
+                    && paint.style.join == 0
+                    && ratio > paint.style.miter_limit
+                {
+                    // A miter join past its limit bevels,
+                    // but the limit is a ratio to the line
+                    // width and an elliptical tip makes
+                    // that width direction-dependent, so
+                    // when the bevel would trigger is not
+                    // pinned (DOC-20); fail cleanly. An
+                    // explicit bevel join has no such
+                    // ratio: its diagonal joins the outer
+                    // wall corners, each at half its
+                    // segment's support width.
                     return None;
                 }
+                // Half the width stroked orthogonal to a
+                // segment: half the nominal width, or
+                // half the tip's support width rounded as
+                // `segment` rounds its stamp width.
+                let seg_half = |dir: (f64, f64)| match paint.style.tip {
+                    Some(tip) => {
+                        let (nx, ny) = (-dir.1, dir.0);
+                        (tip[0] * nx + tip[1] * ny)
+                            .hypot(tip[2] * nx + tip[3] * ny)
+                            .round()
+                            .max(1.0)
+                            / 2.0
+                    }
+                    None => half,
+                };
+                let corners = [
+                    (normals[0].0 * seg_half(u), normals[0].1 * seg_half(u)),
+                    (normals[1].0 * seg_half(w), normals[1].1 * seg_half(w)),
+                ];
+                let edge = (corners[1].0 - corners[0].0, corners[1].1 - corners[0].1);
+                let edge_len = edge.0.hypot(edge.1);
+                let (bevel_normal, bevel_limit) = if edge_len < 1e-9 {
+                    (bisector, half * cos_half)
+                } else {
+                    let mut normal = (-edge.1 / edge_len, edge.0 / edge_len);
+                    if normal.0 * bisector.0 + normal.1 * bisector.1 < 0.0 {
+                        normal = (-normal.0, -normal.1);
+                    }
+                    (normal, normal.0 * corners[0].0 + normal.1 * corners[0].1)
+                };
                 let bevel_plane = half * cos_half;
-                let (mode, limit) = match paint.style.join {
-                    1 => (1, bevel_plane),
-                    2 => (2, half),
+                let (mode, plane, limit) = match paint.style.join {
+                    1 => (1, bevel_normal, bevel_limit),
+                    2 => (2, bisector, half),
                     3 if ratio > paint.style.miter_limit => (
                         3,
+                        bisector,
                         (paint.style.miter_limit * paint.width as f64 - half / cos_half)
                             .max(bevel_plane),
                     ),
-                    0 if ratio > paint.style.miter_limit => (1, bevel_plane),
+                    0 if ratio > paint.style.miter_limit => (1, bevel_normal, bevel_limit),
                     _ => continue,
                 };
                 self.join_cuts.push(MetafileJoinCut {
                     vertex: (v.0 as f64, v.1 as f64),
                     dirs: [u, w],
                     bisector,
+                    plane,
                     mode,
                     limit,
                 });
@@ -8175,7 +8226,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// anisotropic/sheared pen transform combined with
 /// caps/a dashed-line cap/a left/outset/right
 /// alignment (or an inset ellipse/arc outline)/
-/// a non-miter join
+/// a round or miter-clipped join
 /// (or
 /// a turn past the miter limit), compound lines on a
 /// curved outline at least the smaller diameter wide or
@@ -10362,9 +10413,13 @@ impl EmfPlusState {
     /// stroke width perpendicular to travel), plain or
     /// compound (compound fractions split that support
     /// width, Microsoft Learn Pen.CompoundArray),
-    /// miter join (the remaining width-relative
-    /// semantics under an elliptical tip
-    /// are not pinned);
+    /// miter join within its limit or bevel join (the
+    /// bevel diagonal joins the outer wall corners,
+    /// each at half its segment's support width --
+    /// Microsoft Learn LineJoin.Bevel, a diagonal
+    /// corner; a round join's arc and the
+    /// miter-limit ratio are width-relative semantics
+    /// the elliptical tip leaves unpinned, DOC-20);
     /// anything else — custom caps, the wider-than-the-line anchor caps
     /// (round/diamond/arrow, whose size the spec leaves
     /// at SHOULD), NoAnchor, an unknown cap/join/
@@ -10566,12 +10621,12 @@ impl EmfPlusState {
                 || end_cap != 0
                 || dash_cap != 0
                 || !matches!(alignment, 0 | 1)
-                || join != 0)
+                || !matches!(join, 0 | 1))
         {
             // Only the flat-cap, flat-dashed-line-cap,
             // centre-or-inset-aligned, solid-or-dashed,
-            // plain-or-compound, miter-join anisotropic
-            // subset is reproduced: a compound fraction
+            // plain-or-compound, miter-or-bevel-join
+            // anisotropic subset is reproduced: a compound fraction
             // is a fraction of the distance across the
             // width of the pen (Pen.CompoundArray), and
             // under the elliptical tip that width is
@@ -18028,12 +18083,12 @@ mod tests {
             (green, red, red, green)
         );
         // A round dashed-line cap, square caps,
-        // left alignment and a bevel join combined
+        // left alignment and a round join combined
         // with an anisotropic tip fail cleanly (their
         // width-relative semantics under an elliptical tip
-        // are not pinned; plain dash, compound and inset
-        // alignment are reproduced, see the fixtures
-        // below).
+        // are not pinned; plain dash, compound, inset
+        // alignment and a bevel join are reproduced, see
+        // the fixtures below).
         let tip = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         let mut optional = tip.clone();
         optional.extend_from_slice(&dwords(&[1, 2])); // Dash + round dash cap
@@ -18045,7 +18100,7 @@ mod tests {
         optional.extend_from_slice(&dwords(&[2])); // alignment Left
         assert!(draw(0x201, 2.0, &optional, &east).is_none());
         let mut optional = tip.clone();
-        optional.extend_from_slice(&dwords(&[1])); // join Bevel
+        optional.extend_from_slice(&dwords(&[2])); // join Round
         assert!(draw(0x09, 2.0, &optional, &east).is_none());
         // A rotated or anisotropic world transform does not
         // commute with the tip; singular and huge matrices
@@ -18589,7 +18644,7 @@ mod tests {
     /// fraction runs across the ring thickness between
     /// the outer ellipse and the tip-shrunk inner
     /// ellipse. Caps, a dashed-line cap, alignment and a
-    /// non-miter join combined with the tip still fail
+    /// round join combined with the tip still fail
     /// cleanly.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic_compound() {
@@ -18765,13 +18820,13 @@ mod tests {
             (green, red, green)
         );
         // The tip combined with a square start cap, a
-        // bevel join, left alignment or a round
+        // round join, left alignment or a round
         // dashed-line cap still fails cleanly, compound
         // or not.
         let mut optional = dwords(&[1]);
         optional.extend_from_slice(&half);
         assert!(draw(0x403, &optional, &east).is_none());
-        let mut optional = dwords(&[1]);
+        let mut optional = dwords(&[2]);
         optional.extend_from_slice(&half);
         assert!(draw(0x409, &optional, &east).is_none());
         let mut optional = dwords(&[2]);
@@ -18946,6 +19001,198 @@ mod tests {
         assert!(draw(0x203, &dwords(&[1, 1]), &rect).is_none());
         let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
         assert!(draw(0x201, &dwords(&[1]), &ellipse).is_none());
+    }
+
+    /// EMF+ anisotropic pen tip with a bevel join
+    /// (ENG-4): Microsoft Learn LineJoin.Bevel produces
+    /// a diagonal corner, and Pen.Transform makes the
+    /// tip elliptical, so each adjoining segment strokes
+    /// at its own support width and the bevel diagonal
+    /// joins the two outer wall corners -- each at half
+    /// its segment's support width, not half the nominal
+    /// width and not a bisector plane at either width.
+    /// Width 4, tip diag(2, 1): north/south segments
+    /// stroke 8 thick, east/west 4. A round join (its
+    /// arc's radius is width-relative), miter-clipped,
+    /// caps with a bevel, a bevel on an arc outline and
+    /// a miter join past its limit (the limit ratio's
+    /// line width is direction-dependent) still fail
+    /// cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic_bevel() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+                                                              // Pen width 4, tip diag(2, 1); `optional` carries
+                                                              // the fields after the transform matrix.
+        let draw = |flags: u32, optional: &[u8], record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[4.0]));
+            pen_data.extend_from_slice(&floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&23i32.to_le_bytes());
+            img[20..24].copy_from_slice(&15i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (24, 16));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 24 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        let lines = |points: &[(f32, f32)]| {
+            let mut data = dwords(&[points.len() as u32]);
+            for (x, y) in points {
+                data.extend_from_slice(&floats(&[*x, *y]));
+            }
+            plus(0x400D, 0, &data)
+        };
+        // L figure north then east through vertex (8, 8):
+        // the outer wall corners are (4, 8) (half the
+        // north segment's support width 8) and (8, 6)
+        // (half the east segment's 4), so the bevel
+        // diagonal is y = 8 - (x - 4) / 2. Pixel centres
+        // above it -- (4, 6), (5, 6), (6, 6), (4, 7) --
+        // are cut; (7, 6) and (5, 7) below it paint. A
+        // nominal-width bevel would also cut (5, 7); a
+        // bevel at the wider support width would keep
+        // (5, 6).
+        let ell = lines(&[(8.0, 14.0), (8.0, 8.0), (20.0, 8.0)]);
+        let img = draw(0x09, &dwords(&[1]), &ell).unwrap();
+        assert_eq!(
+            (
+                px(&img, 4, 6),
+                px(&img, 5, 6),
+                px(&img, 6, 6),
+                px(&img, 7, 6),
+                px(&img, 4, 7),
+                px(&img, 5, 7),
+                px(&img, 3, 8),
+                px(&img, 14, 7),
+                px(&img, 14, 5)
+            ),
+            (green, green, green, red, green, red, green, red, green)
+        );
+        // The same L under a miter join keeps the corner.
+        let img = draw(0x01, &[], &ell).unwrap();
+        assert_eq!(
+            (px(&img, 4, 6), px(&img, 5, 6), px(&img, 4, 7)),
+            (red, red, red)
+        );
+        // Closed figure: DrawRects (8, 4, 12, 8) outline
+        // (8, 4)-(19, 11); the top-left bevel diagonal
+        // runs (4, 4)-(8, 2), cutting (4, 3).
+        let rect = {
+            let mut data = dwords(&[1]);
+            data.extend_from_slice(&floats(&[8.0, 4.0, 12.0, 8.0]));
+            plus(0x400B, 0, &data)
+        };
+        let img = draw(0x09, &dwords(&[1]), &rect).unwrap();
+        assert_eq!(
+            (
+                px(&img, 4, 3),
+                px(&img, 4, 4),
+                px(&img, 7, 3),
+                px(&img, 13, 8)
+            ),
+            (green, red, red, green)
+        );
+        // Dashed bevel: dash runs stay nominal ([8, 4]
+        // along the figure), the bevel still cuts.
+        let img = draw(0x29, &dwords(&[1, 1]), &ell).unwrap();
+        assert_eq!(
+            (
+                px(&img, 5, 6),
+                px(&img, 7, 6),
+                px(&img, 12, 7),
+                px(&img, 14, 7)
+            ),
+            (green, red, green, red)
+        );
+        // Compound bevel: compound [0, 0.5] paints the
+        // left half of each support width (east rows
+        // 6..7, north cols 4..7); the bevel cuts (4, 6)
+        // while (4, 8) below the diagonal paints.
+        let mut optional = dwords(&[1, 2]);
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        let img = draw(0x409, &optional, &ell).unwrap();
+        assert_eq!(
+            (
+                px(&img, 4, 6),
+                px(&img, 4, 8),
+                px(&img, 14, 7),
+                px(&img, 14, 8)
+            ),
+            (green, red, red, green)
+        );
+        // Inset bevel on the closed rect: the left wall
+        // (support width 8) lies inside the outline at
+        // cols 8..15, nothing paints outside it.
+        let img = draw(0x209, &dwords(&[1, 1]), &rect).unwrap();
+        assert_eq!(
+            (px(&img, 9, 8), px(&img, 7, 8), px(&img, 13, 1)),
+            (red, green, green)
+        );
+        // A bevel join is a no-op on the smooth ellipse
+        // ring, which still strokes at the tip's axis
+        // support thicknesses.
+        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 20.0, 12.0]));
+        let img = draw(0x09, &dwords(&[1]), &ellipse).unwrap();
+        assert_eq!((px(&img, 2, 8), px(&img, 12, 8)), (red, green));
+        // Round / miter-clipped joins, a square cap with
+        // a bevel, and a bevel on an arc outline still
+        // fail cleanly.
+        for join in [2, 3] {
+            assert!(draw(0x09, &dwords(&[join]), &ell).is_none());
+        }
+        assert!(draw(0x0B, &dwords(&[1, 1]), &ell).is_none());
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 20.0, 12.0]));
+        assert!(draw(0x09, &dwords(&[1]), &arc).is_none());
+        // A sharp turn past the miter limit fails cleanly
+        // under a miter join; the explicit bevel join
+        // strokes it.
+        let sharp = lines(&[(2.0, 8.0), (20.0, 8.0), (4.0, 9.0)]);
+        assert!(draw(0x01, &[], &sharp).is_none());
+        assert!(draw(0x09, &dwords(&[1]), &sharp).is_some());
     }
 
     /// EMF+ linear gradient brush (ENG-4): BrushType 4 with
