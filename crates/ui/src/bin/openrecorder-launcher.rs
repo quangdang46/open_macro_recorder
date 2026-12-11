@@ -1,3 +1,10 @@
+// The launcher is a GUI app: build it as a Windows-subsystem binary so
+// launching it on Windows does not flash a console window (the C#
+// `MacroLauncher` original is `WinExe`). Ignored on non-Windows
+// targets. `not(test)` keeps the test harness on a console so
+// `cargo test` output still works on Windows. APP-6.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 //! `openrecorder-launcher` — the Hotkey Macro Launcher executable, port of
 //! reference-design `MacroLauncher.WinForms/Program.cs` + `MainForm.cs`.
 //!

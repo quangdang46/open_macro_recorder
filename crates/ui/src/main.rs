@@ -1,3 +1,12 @@
+// The recorder is a GUI app: build it as a Windows-subsystem binary so
+// launching it on Windows does not flash a console window (the C#
+// original is `WinExe`). Ignored on non-Windows targets. `not(test)`
+// keeps the test harness on a console so `cargo test` output still
+// works on Windows. The CLI bins (`openrecorder-run`,
+// `openrecorder-compile`) stay console-subsystem deliberately
+// (internal notes.md E5). APP-6.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 //! `openrecorder` — the recorder application entry point: the Rust port of
 //! `MacroRecorder/Program.cs` `Main` plus the `MainForm` startup argument
 //! handling (`.mcr` positional, `/a`, `/c`, `/sched`, headless `--play`).
