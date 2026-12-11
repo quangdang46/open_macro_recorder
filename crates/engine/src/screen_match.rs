@@ -5140,6 +5140,29 @@ fn arc_join_cut(
     })
 }
 
+/// Inverse of an anisotropic tip matrix (row-major),
+/// for the tip-ellipse test in the join/cap cuts.
+fn tip_inverse(tip: [f64; 4]) -> Option<[f64; 4]> {
+    let [a, b, c, d] = tip;
+    let det = a * d - b * c;
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    Some([d / det, -c / det, -b / det, a / det])
+}
+
+/// Width an anisotropic tip strokes perpendicular to
+/// the unit travel direction `u`: the ellipse's
+/// support width `|tip^T n|` for the unit normal `n`,
+/// rounded as `segment` rounds its stamp width.
+fn tip_support_width(tip: [f64; 4], u: (f64, f64)) -> i64 {
+    let (nx, ny) = (-u.1, u.0);
+    (tip[0] * nx + tip[1] * ny)
+        .hypot(tip[2] * nx + tip[3] * ny)
+        .round()
+        .max(1.0) as i64
+}
+
 /// End-cap cut of one open polyline figure under an
 /// EMF+ pen: pen pixels past the endpoint (`s > 0` along
 /// the outward direction, in pixel offsets from the
@@ -5163,6 +5186,25 @@ struct MetafileCapCut {
     half: f64,
     lo: f64,
     hi: f64,
+    /// Effective width across the cap (the nominal
+    /// width, or the elliptical tip's support width
+    /// perpendicular to travel), for compound fractions.
+    width: f64,
+    /// Inverse tip matrix for a round cap under an
+    /// anisotropic tip: MS-EMFPLUS LineCapTypeRound is
+    /// the circle of diameter the line width centred on
+    /// the last point, and Pen.Transform defines the
+    /// tip as that default circle through the matrix,
+    /// so the cap is the tip ellipse itself, tested as
+    /// in `MetafileJoinCut`. Square/triangle caps and a
+    /// round/triangle dashed-line cap under a tip stay
+    /// unsupported: their shapes are defined by "the
+    /// line width" (MS-EMFPLUS LineCapType;
+    /// DashedLineCapType names no size at all), which
+    /// an elliptical tip makes direction-dependent
+    /// with no official pin for which width sizes the
+    /// extension (DOC-20).
+    tip_inv: Option<[f64; 4]>,
     /// Device (width, height, middle inset) of a filled
     /// adjustable arrow custom cap (cap 4); `None`
     /// otherwise.
@@ -5225,7 +5267,16 @@ impl MetafileCapCut {
         }
         match self.cap {
             1 => s <= self.half,
-            2 => s * s + t * t <= self.half * self.half,
+            2 => match self.tip_inv {
+                Some(inv) => {
+                    let q = (
+                        2.0 * (inv[0] * dx + inv[1] * dy),
+                        2.0 * (inv[2] * dx + inv[3] * dy),
+                    );
+                    q.0 * q.0 + q.1 * q.1 <= 1.0
+                }
+                None => s * s + t * t <= self.half * self.half,
+            },
             3 => s <= self.half - t.abs(),
             _ => false,
         }
@@ -5818,13 +5869,7 @@ impl MetafileCanvas<'_> {
                 // circle by [[a, c], [b, d]] (GDI+ row
                 // vector), scaled by the nominal width.
                 let tip_inv = match (mode, paint.style.tip) {
-                    (2, Some([a, b, c, d])) => {
-                        let det = a * d - b * c;
-                        if det == 0.0 || !det.is_finite() {
-                            return None;
-                        }
-                        Some([d / det, -c / det, -b / det, a / det])
-                    }
+                    (2, Some(tip)) => Some(tip_inverse(tip)?),
                     _ => None,
                 };
                 self.join_cuts.push(MetafileJoinCut {
@@ -5862,7 +5907,6 @@ impl MetafileCanvas<'_> {
                 .windows(2)
                 .map(|pair| ((pair[1].0 - pair[0].0) as f64).hypot((pair[1].1 - pair[0].1) as f64))
                 .sum();
-            let lo = -(paint.width / 2);
             let ends = [
                 (
                     points[0],
@@ -5883,14 +5927,37 @@ impl MetafileCanvas<'_> {
             ];
             for (endpoint, outward, cap, arrow, at, start) in ends {
                 let Some(outward) = outward else { continue };
+                // Under an anisotropic tip the cap spans
+                // the end segment's support width (its
+                // stamp rows), and a round cap's reach is
+                // the tip ellipse's longest semi-axis
+                // (bounded by the Frobenius norm).
+                let travel = if start {
+                    (-outward.0, -outward.1)
+                } else {
+                    outward
+                };
+                let eff_width = match paint.style.tip {
+                    Some(tip) => tip_support_width(tip, travel),
+                    None => paint.width,
+                };
+                let lo = -(eff_width / 2);
                 let cut = MetafileCapCut {
                     endpoint,
                     outward,
                     start,
                     cap,
-                    half: paint.width as f64 / 2.0,
+                    half: match paint.style.tip {
+                        Some(tip) => tip.iter().map(|v| v * v).sum::<f64>().sqrt() / 2.0,
+                        None => paint.width as f64 / 2.0,
+                    },
                     lo: lo as f64,
-                    hi: (lo + paint.width - 1) as f64,
+                    hi: (lo + eff_width - 1) as f64,
+                    width: eff_width as f64,
+                    tip_inv: match paint.style.tip {
+                        Some(tip) if cap == 2 => Some(tip_inverse(tip)?),
+                        _ => None,
+                    },
                     arrow,
                 };
                 self.cap_cuts.push(cut);
@@ -5929,10 +5996,7 @@ impl MetafileCanvas<'_> {
                             cut.outward
                         };
                         let t = -(dx + 0.5) * travel.1 + (dy + 0.5) * travel.0;
-                        compound_on(
-                            &paint.style.compound,
-                            (t + paint.width as f64 / 2.0) / paint.width as f64,
-                        )
+                        compound_on(&paint.style.compound, (t + cut.width / 2.0) / cut.width)
                     };
                     if compound_on && cut.contains(dx, dy) {
                         self.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
@@ -6896,7 +6960,7 @@ fn rasterize_metafile_shape(
                 // diameter wide, or a dashed-line cap on the
                 // outside ring (Outset/Left), still fails
                 // cleanly.
-                // An anisotropic tip (flat caps and flat
+                // An anisotropic tip (flat/round caps and flat
                 // dashed-line cap, any alignment on this
                 // ring, solid or
                 // dashed, plain or compound) shrinks the
@@ -7359,7 +7423,10 @@ fn rasterize_metafile_shape(
                     4 => arc.sweep < 0.0,
                     _ => false,
                 };
-                if (paint.style.tip.is_some() && (caps || dash_cap_on))
+                if (paint.style.tip.is_some()
+                    && (dash_cap_on
+                        || !matches!(paint.style.start_cap, 0 | 2)
+                        || !matches!(paint.style.end_cap, 0 | 2)))
                     || (matches!(paint.style.alignment, 2 | 4)
                         && (arc.sweep == 0.0 || arc.connect.is_some()))
                     || (matches!(paint.style.alignment, 2 | 3 | 4)
@@ -7766,7 +7833,6 @@ fn rasterize_metafile_shape(
                         (outer_radii.0 + inner_radii.0) / 2.0,
                         (outer_radii.1 + inner_radii.1) / 2.0,
                     );
-                    let lo = -(width / 2);
                     let ends = [
                         (
                             arc.start,
@@ -7824,6 +7890,16 @@ fn rasterize_metafile_shape(
                         } else {
                             travel
                         };
+                        // As on a straight figure: under
+                        // an anisotropic tip the cap spans
+                        // the support width perpendicular
+                        // to the tangent and a round cap is
+                        // the tip ellipse.
+                        let eff_width = match paint.style.tip {
+                            Some(tip) => tip_support_width(tip, travel),
+                            None => width,
+                        };
+                        let lo = -(eff_width / 2);
                         let cut = MetafileCapCut {
                             endpoint: (
                                 (cx + mid_rx * angle.cos()).round() as i64,
@@ -7832,9 +7908,22 @@ fn rasterize_metafile_shape(
                             outward,
                             start,
                             cap,
-                            half: width as f64 / 2.0,
+                            half: match paint.style.tip {
+                                Some(tip) => tip.iter().map(|v| v * v).sum::<f64>().sqrt() / 2.0,
+                                None => width as f64 / 2.0,
+                            },
                             lo: lo as f64,
-                            hi: (lo + width - 1) as f64,
+                            hi: (lo + eff_width - 1) as f64,
+                            width: eff_width as f64,
+                            tip_inv: match paint.style.tip {
+                                Some(tip) if cap == 2 => {
+                                    let Some(inv) = tip_inverse(tip) else {
+                                        return None;
+                                    };
+                                    Some(inv)
+                                }
+                                _ => None,
+                            },
                             arrow,
                         };
                         let reach = cut.reach();
@@ -7851,7 +7940,7 @@ fn rasterize_metafile_shape(
                                     let t = -(dx + 0.5) * travel.1 + (dy + 0.5) * travel.0;
                                     compound_on(
                                         &paint.style.compound,
-                                        (t + width as f64 / 2.0) / width as f64,
+                                        (t + cut.width / 2.0) / cut.width,
                                     )
                                 };
                                 if compound_on && cut.contains(dx, dy) {
@@ -8787,7 +8876,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// segment at the elliptical tip's support width and
 /// the ellipse/arc/pie ring
 /// with its inner ellipse shrunk by the tip's axis
-/// support thicknesses (flat caps and flat
+/// support thicknesses (flat/round caps and flat
 /// dashed-line cap, any PenAlignment,
 /// solid or dashed, plain or compound, miter,
 /// bevel or round join), custom
@@ -11038,7 +11127,11 @@ impl EmfPlusState {
     /// and the circular outline (ellipse/arc/pie),
     /// each segment
     /// stroking at the tip's support width perpendicular
-    /// to it — flat caps and a flat dashed-line cap,
+    /// to it — flat/round caps (the round cap is the
+    /// tip ellipse itself: LineCapTypeRound's circle of
+    /// diameter the line width is the default tip
+    /// Pen.Transform transforms) and a flat
+    /// dashed-line cap,
     /// any PenAlignment (a non-centre alignment shifts
     /// each segment by half its support width, so the
     /// stroke lies on the aligned side of the
@@ -11354,9 +11447,12 @@ impl EmfPlusState {
             _ => Arc::default(),
         };
         if tip.is_some()
-            && (start_cap != 0 || end_cap != 0 || dash_cap != 0 || !matches!(join, 0 | 1 | 2))
+            && (!matches!(start_cap, 0 | 2)
+                || !matches!(end_cap, 0 | 2)
+                || dash_cap != 0
+                || !matches!(join, 0 | 1 | 2))
         {
-            // Only the flat-cap, flat-dashed-line-cap,
+            // Only the flat/round-cap, flat-dashed-line-cap,
             // solid-or-dashed,
             // plain-or-compound, miter/bevel/round-join
             // anisotropic subset is reproduced: a compound fraction
@@ -19240,6 +19336,64 @@ mod tests {
         optional.extend_from_slice(&dwords(&[1, 1])); // square caps
         assert!(draw(0x07, 2.0, &optional, &east).is_none());
         let mut optional = tip.clone();
+        optional.extend_from_slice(&dwords(&[3, 3])); // triangle caps
+        assert!(draw(0x07, 2.0, &optional, &east).is_none());
+        // Round caps are the elliptical tip itself:
+        // MS-EMFPLUS LineCapTypeRound is the circle of
+        // diameter the line width centred on the last
+        // point, and Pen.Transform defines the tip as
+        // that default circle through the matrix, so
+        // diag(2, 1) at width 4 caps a horizontal line
+        // (support width 4) with the ellipse of semi-axes
+        // (4, 2) at each endpoint: (14, 6) and (13, 5)
+        // paint past the (10, 6) end, (15, 6), (13, 4)
+        // and (12, 4) do not; the start cap mirrors it.
+        let mut optional = tip.clone();
+        optional.extend_from_slice(&dwords(&[2, 2])); // round caps
+        let img = draw(0x07, 4.0, &optional, &lines(&[(6.0, 6.0), (10.0, 6.0)])).unwrap();
+        assert_eq!(
+            (
+                px(&img, 14, 6),
+                px(&img, 13, 5),
+                px(&img, 13, 7),
+                px(&img, 15, 6),
+                px(&img, 13, 4),
+                px(&img, 12, 4),
+                px(&img, 2, 6),
+                px(&img, 3, 5),
+                px(&img, 1, 6),
+            ),
+            (red, red, red, green, green, green, red, red, green)
+        );
+        // A vertical line strokes at support width 8 and
+        // the same ellipse caps it: semi-axis 2 past the
+        // (8, 8) end, 4 to the side.
+        let img = draw(0x07, 4.0, &optional, &lines(&[(8.0, 4.0), (8.0, 8.0)])).unwrap();
+        assert_eq!(
+            (
+                px(&img, 8, 10),
+                px(&img, 11, 9),
+                px(&img, 5, 9),
+                px(&img, 8, 11),
+                px(&img, 12, 9),
+            ),
+            (red, red, red, green, green)
+        );
+        // Compound fractions across the support width
+        // gate the cap extension: [0, 0.5] is the left
+        // half of travel, east of a southbound line.
+        let mut optional = tip.clone();
+        optional.extend_from_slice(&dwords(&[2, 2, 2]));
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        let img = draw(0x407, 4.0, &optional, &lines(&[(8.0, 4.0), (8.0, 8.0)])).unwrap();
+        assert_eq!((px(&img, 11, 9), px(&img, 5, 9)), (red, green));
+        // Left alignment shifts the centreline (and its
+        // cap centre) north of an eastbound line.
+        let mut optional = tip.clone();
+        optional.extend_from_slice(&dwords(&[2, 2, 2])); // caps + Left
+        let img = draw(0x207, 4.0, &optional, &lines(&[(6.0, 6.0), (10.0, 6.0)])).unwrap();
+        assert_eq!((px(&img, 14, 4), px(&img, 14, 6)), (red, green));
+        let mut optional = tip.clone();
         optional.extend_from_slice(&dwords(&[2])); // alignment Left
         assert!(draw(0x201, 2.0, &optional, &east).is_some());
         let mut optional = tip.clone();
@@ -19436,6 +19590,43 @@ mod tests {
                 px(&img, 7, 8),
             ),
             (green, green, red, red, red)
+        );
+        // Round caps on an open arc are the elliptical
+        // tip at each centreline endpoint (see the
+        // straight-figure fixture): rect (1,1,14,10),
+        // centre (8, 6), mid radii (5, 4), width 2
+        // diag(2, 1) — cap semi-axes (2, 1), so one
+        // pixel north of each endpoint (13, 6)/(3, 6)
+        // paints and the diagonal neighbours do not.
+        let draw_caps = |record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, 0x07, 0]);
+            pen_data.extend_from_slice(&floats(&[2.0]));
+            pen_data.extend_from_slice(&floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+            pen_data.extend_from_slice(&dwords(&[2, 2, 0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            decode_to_rgb24(&img)
+        };
+        let img = draw_caps(&plus(
+            0x4012,
+            0,
+            &floats(&[0.0, 180.0, 1.0, 1.0, 14.0, 10.0]),
+        ))
+        .unwrap();
+        assert_eq!(
+            (
+                px(&img, 13, 5),
+                px(&img, 3, 5),
+                px(&img, 14, 5),
+                px(&img, 2, 5),
+                px(&img, 13, 4),
+            ),
+            (red, red, green, green, green)
         );
         // A tip at least a radius thick on either axis
         // (side thickness 6 >= rx 5, top thickness 8 >=
