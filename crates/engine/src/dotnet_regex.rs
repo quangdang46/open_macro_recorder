@@ -64,7 +64,19 @@
 //!    only when that group is defined, otherwise as an octal
 //!    character escape (up to three octal digits), and a multi-digit
 //!    escape starting with `8`/`9` that names no group as a literal
-//!    digit — exactly what the evaluator implements.
+//!    digit — exactly what the evaluator implements. Inside a
+//!    character class a digit escape is never a backreference in
+//!    .NET: `\0`–`\7` start an octal character escape of up to
+//!    three octal digits (`[\16]` is U+000E, `[\1]` is U+0001) and
+//!    `\8` / `\9` are the literal digits (Microsoft Learn,
+//!    "Character Escapes": `\nnn` is octal, and an unrecognized
+//!    escape matches the character itself). Neither engine accepts
+//!    those spellings in a class (both report a backreference
+//!    error), so the translator rewrites them to `\u{…}` / the
+//!    literal digit in place, keeping the pattern's existing
+//!    `regex` / `fancy-regex` routing; patterns routed to the
+//!    evaluator for another construct get the same semantics from
+//!    its class parser.
 //! 4. **Detect** the constructs no engine here can evaluate —
 //!    unparseable conditional forms and the evaluator's own bounded
 //!    subset limits — and report them as
@@ -167,6 +179,12 @@ pub enum UserRegex {
 ///   `\A`: exact for every call site here (all single-shot `is_match`
 ///   from position 0 — see the module docs); inside a character class
 ///   `\G` is passed through unchanged, as before.
+/// * Digit escapes inside a character class are rewritten: `\0`–`\7`
+///   plus up to two more octal digits become `\u{…}` (`[\16]` →
+///   `[\u{E}]`, `[\0-\7]` → `[\u{0}-\u{7}]`) and `\8` / `\9`
+///   become the literal digit — .NET never reads a class digit
+///   escape as a backreference, but both engines reject the
+///   spelling as one.
 /// * Everything else is passed through unchanged, including `(?P<name>…)`,
 ///   inline flags and character classes. Escaped parentheses and anything
 ///   inside `[...]` is never mistaken for group syntax.
@@ -200,6 +218,12 @@ pub fn translate_dotnet_pattern(pattern: &str) -> TranslatedPattern {
         let c = chars[i];
         if c == '\\' && i + 1 < chars.len() {
             let n = chars[i + 1];
+            // An escape is a class element, so a `]` after it closes
+            // the class (`[\d](?=x)` — without this the class never
+            // closed in the scan and the lookahead was missed).
+            if in_class {
+                class_first = false;
+            }
             // .NET Unicode block names: `\p{Is…}` / `\P{Is…}`. Expanded
             // here (both inside and outside character classes); an
             // unknown block name is left untouched so compilation fails,
@@ -212,6 +236,33 @@ pub fn translate_dotnet_pattern(pattern: &str) -> TranslatedPattern {
                     i = end;
                     continue;
                 }
+            }
+            if in_class && n.is_ascii_digit() {
+                // .NET class digit escapes are never backreferences:
+                // `\0`-`\7` start an octal character escape of up
+                // to three octal digits, `\8` / `\9` are the
+                // literal digits. Both engines reject the spelling
+                // as a backreference, so rewrite it in place; the
+                // digits the escape does not consume stay literal
+                // class members (`[\1011]` is `A` and `1`,
+                // `[\18]` is U+0001 and `8`).
+                if n == '8' || n == '9' {
+                    out.push(n);
+                    i += 2;
+                    continue;
+                }
+                let mut value = n as u32 - '0' as u32;
+                let mut consumed = 1usize;
+                while consumed < 3
+                    && i + 1 + consumed < chars.len()
+                    && ('0'..='7').contains(&chars[i + 1 + consumed])
+                {
+                    value = value * 8 + (chars[i + 1 + consumed] as u32 - '0' as u32);
+                    consumed += 1;
+                }
+                out.push_str(&format!("\\u{{{value:X}}}"));
+                i += 1 + consumed;
+                continue;
             }
             if !in_class {
                 match n {
@@ -1086,10 +1137,12 @@ fn contains_class_subtraction_or_numbered_group(pattern: &str) -> bool {
 /// "Backreference Constructs"). The balancing evaluator implements
 /// exactly that, so these patterns route there whole. Single-digit
 /// escapes (`\1`–`\9`, always backreferences; `\0`, the null
-/// character) keep their existing routing, as do digit escapes
-/// inside a character class, `\k<16>` named references and
-/// conditional group references (`(?(16)…)`), none of which is a
-/// digit escape.
+/// character) keep their existing routing, as do `\k<16>` named
+/// references and conditional group references (`(?(16)…)`),
+/// neither of which is a digit escape. Digit escapes inside a
+/// character class do not route either: they are never
+/// backreferences in .NET, and the translator rewrites them to
+/// `\u{…}` / the literal digit (see [`translate_dotnet_pattern`]).
 fn contains_multi_digit_digit_escape(pattern: &str) -> bool {
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0;
@@ -1584,10 +1637,12 @@ mod tests {
             assert_eq!(unsupported_dotnet_syntax(pat), None);
         }
         // Lookalikes keep their existing routing bit-for-bit: a
-        // digit escape inside a class, an escaped backslash before
-        // the digits, comment text, single-digit backreferences,
-        // named references and conditional group references.
-        assert_eq!(ready(r"^[\16]$"), r"^[\16]$");
+        // digit escape inside a class (rewritten to `\u{…}`, still
+        // Ready — see `class_digit_escapes_translate_to_unicode`),
+        // an escaped backslash before the digits, comment text,
+        // single-digit backreferences, named references and
+        // conditional group references.
+        assert_eq!(ready(r"^[\16]$"), r"^[\u{E}]$");
         assert_eq!(ready(r"^\\16$"), r"^\\16$");
         assert_eq!(ready(r"(?#\16)x"), "x");
         assert_eq!(fancy(r"^(\w)\1$"), r"^(\w)\1$");
@@ -1643,6 +1698,95 @@ mod tests {
         assert!(eval_matches(r"^\80(?=x)", "80x"));
         assert!(eval_matches(r"^(?(?=8)\80|9)$", "80"));
         assert!(eval_matches(r"^(?(?=8)\80|9)$", "9"));
+    }
+
+    #[test]
+    fn class_digit_escapes_translate_to_unicode() {
+        // Inside a class .NET never reads a digit escape as a
+        // backreference (Microsoft Learn, "Character Escapes"):
+        // `\0`-`\7` start an octal escape of up to three octal
+        // digits, `\8` / `\9` are the literal digits. Both
+        // engines reject the spelling as a backreference, so the
+        // translator rewrites it and routing stays Ready/Fancy.
+        assert_eq!(ready(r"^[\0]$"), r"^[\u{0}]$");
+        assert_eq!(ready(r"^[\1]$"), r"^[\u{1}]$");
+        assert_eq!(ready(r"^[\7]$"), r"^[\u{7}]$");
+        assert_eq!(ready(r"^[\16]$"), r"^[\u{E}]$");
+        assert_eq!(ready(r"^[\101]$"), r"^[\u{41}]$");
+        assert_eq!(ready(r"^[\040]$"), r"^[\u{20}]$");
+        assert_eq!(ready(r"^[\8]$"), r"^[8]$");
+        assert_eq!(ready(r"^[\9]$"), r"^[9]$");
+        // Digits the escape does not consume stay literal members:
+        // only three octal digits, and `8`/`9` end an octal escape.
+        assert_eq!(ready(r"^[\1011]$"), r"^[\u{41}1]$");
+        assert_eq!(ready(r"^[\18]$"), r"^[\u{1}8]$");
+        assert_eq!(ready(r"^[\80]$"), r"^[80]$");
+        // Range endpoints rewrite the same way.
+        assert_eq!(ready(r"^[\0-\7]$"), r"^[\u{0}-\u{7}]$");
+        assert_eq!(ready(r"^[\101-\132]$"), r"^[\u{41}-\u{5A}]$");
+        assert_eq!(ready(r"^[\8-\9]$"), r"^[8-9]$");
+        // An escaped backslash before the digits is not an escape.
+        assert_eq!(ready(r"^[\\16]$"), r"^[\\16]$");
+        // A fancy-routed pattern rewrites in place too. (The class
+        // scan must close a class whose first element is an escape,
+        // or the lookahead after it is never seen.)
+        assert_eq!(fancy(r"^[\d](?=x)"), r"^[\d](?=x)");
+        assert_eq!(fancy(r"^[\16](?=x)"), r"^[\u{E}](?=x)");
+        assert_eq!(fancy(r"^[\8](?=x)"), r"^[8](?=x)");
+    }
+
+    #[test]
+    fn compile_user_regex_class_digit_escapes_match_like_dotnet() {
+        fn matches(pattern: &str, text: &str) -> bool {
+            match compile_user_regex(pattern, true) {
+                UserRegex::Ready(re) => re.is_match(text),
+                UserRegex::Fancy(re) => fancy_is_match(&re, text),
+                UserRegex::Balancing(re) => re.is_match(text),
+                other => panic!("{pattern:?} unexpectedly compiled as {}", describe(&other)),
+            }
+        }
+        // Octal character, not a backreference, not its digits.
+        assert!(matches(r"^[\16]$", "\u{e}"));
+        assert!(!matches(r"^[\16]$", "1"));
+        assert!(!matches(r"^[\16]$", "6"));
+        assert!(matches(r"^[\1]$", "\u{1}"));
+        assert!(matches(r"^[\0]$", "\u{0}"));
+        assert!(matches(r"^[\101]$", "A"));
+        // Case-insensitivity reaches the rewritten character.
+        assert!(matches(r"^[\101]$", "a"));
+        // `\8` / `\9` are the literal digits.
+        assert!(matches(r"^[\8]$", "8"));
+        assert!(!matches(r"^[\8]$", "\u{8}"));
+        assert!(matches(r"^[\9]$", "9"));
+        // Leftover digits are separate class members.
+        assert!(matches(r"^[\1011]$", "A"));
+        assert!(matches(r"^[\1011]$", "1"));
+        assert!(matches(r"^[\18]$", "\u{1}"));
+        assert!(matches(r"^[\18]$", "8"));
+        assert!(matches(r"^[\80]$", "8"));
+        assert!(matches(r"^[\80]$", "0"));
+        // Ranges over octal and literal-digit endpoints.
+        assert!(matches(r"^[\0-\7]$", "\u{3}"));
+        assert!(!matches(r"^[\0-\7]$", "a"));
+        assert!(matches(r"^[\101-\132]$", "M"));
+        assert!(matches(r"^[\8-\9]$", "9"));
+        // Fancy-routed (lookahead) and evaluator-routed
+        // (subtraction, incl. digit escapes in the excluded set)
+        // patterns get the same class semantics.
+        assert!(matches(r"^[\16](?=x)", "\u{e}x"));
+        assert!(matches(r"^[\8](?=x)", "8x"));
+        assert!(matches(r"^[\16-[a]]$", "\u{e}"));
+        assert!(matches(r"^[\8-[a]]$", "8"));
+        assert!(matches(r"^[\0-\7-[a]]$", "\u{3}"));
+        assert!(matches(r"^[a-z-[\16]]$", "b"));
+        assert!(!matches(r"^[a-z-[\16]]$", "\u{e}"));
+        assert!(matches(r"^[a-z-[\8]]$", "b"));
+        assert!(!matches(r"^[a-z-[\8]]$", "8"));
+        // A reversed octal range is invalid, as in .NET.
+        assert!(matches!(
+            compile_user_regex(r"^[\20-\16]$", true),
+            UserRegex::Invalid(_)
+        ));
     }
 
     #[test]
@@ -1765,8 +1909,9 @@ mod tests {
         // `]` right after `[` / `[^` is literal, not the class close.
         assert_eq!(ready("[]a]"), "[]a]");
         assert_eq!(ready("[^]a]"), "[^]a]");
-        // Backrefs inside a class are .NET octal escapes, not backrefs.
-        assert_eq!(ready("[\\1]"), "[\\1]");
+        // Digit escapes inside a class are .NET octal escapes, not
+        // backrefs: rewritten to the character they denote.
+        assert_eq!(ready("[\\1]"), "[\\u{1}]");
     }
 
     #[test]

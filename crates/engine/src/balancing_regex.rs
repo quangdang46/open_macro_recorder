@@ -56,7 +56,10 @@
 //! octal character escapes (up to three octal digits) otherwise,
 //! and a multi-digit escape starting with `8`/`9` whose number no
 //! group defines is a literal digit (Microsoft Learn,
-//! "Backreference Constructs").
+//! "Backreference Constructs"). Inside a character class a digit
+//! escape is never a backreference: `\0`–`\7` start an octal
+//! character escape of up to three octal digits and `\8` / `\9`
+//! are the literal digits, at either end of a range too.
 //!
 //! Constructs outside that subset report
 //! [`BalancingError::Unsupported`] so the caller keeps the logged
@@ -1523,6 +1526,34 @@ impl Parser {
         unicode_property_pred(&name, negated)
     }
 
+    /// The literal character a class escape denotes (cursor just
+    /// past the escaped character). Digit escapes are never
+    /// backreferences inside a class in .NET: `\0`-`\7` start an
+    /// octal character escape of up to three octal digits
+    /// (`[\16]` is U+000E; digits past the third, or an `8`/`9`,
+    /// stay literal class members) and `\8` / `\9` are the
+    /// literal digits. `\b` is backspace here, not a boundary.
+    fn class_escape_char(&mut self, e: char) -> Result<char, BalancingError> {
+        match e {
+            'b' => Ok('\u{8}'),
+            '8' | '9' => Ok(e),
+            '0'..='7' => {
+                let mut value = e as u32 - '0' as u32;
+                for _ in 0..2 {
+                    match self.peek() {
+                        Some(d @ '0'..='7') => {
+                            value = value * 8 + (d as u32 - '0' as u32);
+                            self.pos += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                char::from_u32(value).ok_or_else(|| invalid("invalid octal escape"))
+            }
+            _ => self.escape_char(e),
+        }
+    }
+
     fn parse_class(&mut self, flags: &Flags) -> Result<Node, BalancingError> {
         Ok(Node::Class(self.parse_class_node(flags)?))
     }
@@ -1588,21 +1619,7 @@ impl Parser {
                         items.push(ClassItem::Pred(self.parse_unicode_property(e == 'P')?));
                         continue;
                     }
-                    'b' => '\u{8}', // backspace inside a class
-                    '0'..='7' => {
-                        let mut value = e as u32 - '0' as u32;
-                        for _ in 0..2 {
-                            match self.peek() {
-                                Some(d @ '0'..='7') => {
-                                    value = value * 8 + (d as u32 - '0' as u32);
-                                    self.pos += 1;
-                                }
-                                _ => break,
-                            }
-                        }
-                        char::from_u32(value).ok_or_else(|| invalid("invalid octal escape"))?
-                    }
-                    _ => self.escape_char(e)?,
+                    _ => self.class_escape_char(e)?,
                 }
             } else {
                 self.pos += 1;
@@ -1635,8 +1652,7 @@ impl Parser {
                         'd' | 'D' | 'w' | 'W' | 's' | 'S' | 'p' | 'P' => {
                             return Err(invalid("invalid character class range"));
                         }
-                        'b' => '\u{8}',
-                        _ => self.escape_char(e)?,
+                        _ => self.class_escape_char(e)?,
                     }
                 } else {
                     self.bump()
@@ -1976,6 +1992,34 @@ mod tests {
         // invalid, never an octal escape.
         assert!(matches!(
             BalancingRegex::compile(r"\9", true),
+            Err(BalancingError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn class_digit_escapes_are_octal_or_literal_never_backrefs() {
+        // In a class `\0`-`\7` start an octal escape of up to
+        // three octal digits and `\8` / `\9` are literal digits,
+        // at either end of a range and in a subtraction's excluded
+        // set too (the translator rewrites these for the other
+        // engines; evaluator-routed patterns parse them here).
+        assert!(matches(r"^[\16]$", "\u{e}"));
+        assert!(matches(r"^[\1]$", "\u{1}"));
+        assert!(matches(r"^[\0]$", "\u{0}"));
+        assert!(matches(r"^[\8]$", "8"));
+        assert!(!matches(r"^[\8]$", "\u{8}"));
+        assert!(matches(r"^[\9]$", "9"));
+        assert!(matches(r"^[\1011]$", "A"));
+        assert!(matches(r"^[\1011]$", "1"));
+        assert!(matches(r"^[\18]$", "8"));
+        assert!(matches(r"^[\0-\7]$", "\u{3}"));
+        assert!(!matches(r"^[\0-\7]$", "a"));
+        assert!(matches(r"^[\101-\132]$", "M"));
+        assert!(matches(r"^[\8-\9]$", "9"));
+        assert!(matches(r"^[a-z-[\8]]$", "b"));
+        assert!(!matches(r"^[a-z-[\8]]$", "8"));
+        assert!(matches!(
+            BalancingRegex::compile(r"^[\20-\16]$", true),
             Err(BalancingError::Invalid(_))
         ));
     }
