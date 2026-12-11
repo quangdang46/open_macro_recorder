@@ -66,7 +66,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
     }
 
     // rbAll (15,111); rbNotLess (15,134,~257x30); rbNotGreater (15,170,~282x30).
-    WinRadioML {
+    rb-all := WinRadioML {
         x: 15px;
         y: 111px;
         width: 277px;
@@ -74,8 +74,10 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         checked: root.mode == 0;
         tab-stop: root.mode == 0;
         clicked => { root.mode = 0; }
+        arrow-prev => { root.mode = 2; rb-not-greater.focus-control(); }
+        arrow-next => { root.mode = 1; rb-not-less.focus-control(); }
     }
-    WinRadioML {
+    rb-not-less := WinRadioML {
         x: 15px;
         y: 134px;
         width: 257px;
@@ -84,8 +86,10 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         checked: root.mode == 1;
         tab-stop: root.mode == 1;
         clicked => { root.mode = 1; }
+        arrow-prev => { root.mode = 0; rb-all.focus-control(); }
+        arrow-next => { root.mode = 2; rb-not-greater.focus-control(); }
     }
-    WinRadioML {
+    rb-not-greater := WinRadioML {
         x: 15px;
         y: 170px;
         width: 282px;
@@ -94,6 +98,8 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         checked: root.mode == 2;
         tab-stop: root.mode == 2;
         clicked => { root.mode = 2; }
+        arrow-prev => { root.mode = 1; rb-not-less.focus-control(); }
+        arrow-next => { root.mode = 0; rb-all.focus-control(); }
     }
 
     // btnOk (141,233,75x23); btnCancel (222,233,75x23).

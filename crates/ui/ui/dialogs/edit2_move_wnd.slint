@@ -207,6 +207,8 @@ export component EditMoveWndForm inherits EditDialogBase {
             checked: root.window-state == 0;
             tab-stop: root.window-state == 0;
             clicked => { root.window-state = 0; }
+            arrow-prev => { root.window-state = 2; rb-normal.focus-control(); }
+            arrow-next => { root.window-state = 1; rb-minimize.focus-control(); }
         }
         rb-minimize := DlgRadioButton {
             x: 271px;
@@ -215,6 +217,8 @@ export component EditMoveWndForm inherits EditDialogBase {
             checked: root.window-state == 1;
             tab-stop: root.window-state == 1;
             clicked => { root.window-state = 1; }
+            arrow-prev => { root.window-state = 0; rb-maximize.focus-control(); }
+            arrow-next => { root.window-state = 2; rb-normal.focus-control(); }
         }
         rb-normal := DlgRadioButton {
             x: 271px;
@@ -223,6 +227,8 @@ export component EditMoveWndForm inherits EditDialogBase {
             checked: root.window-state == 2;
             tab-stop: root.window-state == 2;
             clicked => { root.window-state = 2; }
+            arrow-prev => { root.window-state = 1; rb-minimize.focus-control(); }
+            arrow-next => { root.window-state = 0; rb-maximize.focus-control(); }
         }
     }
 

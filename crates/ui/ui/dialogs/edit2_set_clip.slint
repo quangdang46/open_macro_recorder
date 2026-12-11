@@ -51,6 +51,8 @@ export component EditSetClipForm inherits EditDialogBase {
         checked: !root.prompt-for-value;
         tab-stop: !root.prompt-for-value;
         clicked => { root.prompt-for-value = false; }
+        arrow-prev => { root.prompt-for-value = true; rb-prompt.focus-control(); }
+        arrow-next => { root.prompt-for-value = true; rb-prompt.focus-control(); }
     }
 
     // rbPromptForValue @12,236 "Prompt the user for a value during playback"
@@ -61,6 +63,8 @@ export component EditSetClipForm inherits EditDialogBase {
         checked: root.prompt-for-value;
         tab-stop: root.prompt-for-value;
         clicked => { root.prompt-for-value = true; }
+        arrow-prev => { root.prompt-for-value = false; rb-explicit.focus-control(); }
+        arrow-next => { root.prompt-for-value = false; rb-explicit.focus-control(); }
     }
 
     // tbPromptText @248,235 244x20

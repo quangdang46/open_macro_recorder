@@ -332,15 +332,22 @@ export component WinRadioML inherits Rectangle {
 
     // WinForms keyboard focus: Space selects like a click, Tab stops here
     // only when this radio is its group's representative (`tab-stop`),
-    // and the dotted focus rectangle shows while focused. NOTE: WinForms
-    // also moves the selection with arrow keys inside a focused group;
-    // that per-dialog wiring is still a gap.
+    // and the dotted focus rectangle shows while focused. Bare arrows move
+    // the selection within the focused group (UI-7 F5): `arrow-prev` /
+    // `arrow-next` are wired per dialog to the neighbouring radio in
+    // declaration order (= Tab order), wrapping; the dialog also moves
+    // focus to the newly checked radio via `focus-control()`. Groups in
+    // this codebase share one `enabled` condition (or none), so there is
+    // no disabled-radio skipping to wire.
     kb-scope := WinKeyScope {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
         focus-on-tab-navigation: root.tab-stop;
+        arrow-nav: true;
         space-pressed => { root.clicked(); }
+        arrow-prev => { root.arrow-prev(); }
+        arrow-next => { root.arrow-next(); }
 
         lbl := Text {
             x: 18px;
@@ -379,6 +386,12 @@ export component WinRadioML inherits Rectangle {
     }
 
     callback clicked();
+    /// Arrow-key group navigation (UI-7 F5): fired on bare Up/Left
+    /// (`arrow-prev`) / Down/Right (`arrow-next`) while focused. The
+    /// dialog binds these to the neighbouring radio in declaration order
+    /// (= Tab order), wrapping, setting the selection and moving focus.
+    callback arrow-prev();
+    callback arrow-next();
 }
 
 // ---------------------------------------------------------------------------

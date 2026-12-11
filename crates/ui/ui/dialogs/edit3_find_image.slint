@@ -119,6 +119,8 @@ export component EditFindImageForm inherits EditDialogBase {
         checked: root.region-index == 0;
         tab-stop: root.region-index == 0;
         clicked => { root.region-index = 0; }
+        arrow-prev => { root.region-index = 1; rb-fg.focus-control(); }
+        arrow-next => { root.region-index = 2; rb-specific.focus-control(); }
     }
     rb-specific := DlgRadioButton {
         x: 15px;
@@ -127,6 +129,8 @@ export component EditFindImageForm inherits EditDialogBase {
         checked: root.region-index == 2;
         tab-stop: root.region-index == 2;
         clicked => { root.region-index = 2; }
+        arrow-prev => { root.region-index = 0; rb-all.focus-control(); }
+        arrow-next => { root.region-index = 1; rb-fg.focus-control(); }
     }
     rb-fg := DlgRadioButton {
         x: 15px;
@@ -135,6 +139,8 @@ export component EditFindImageForm inherits EditDialogBase {
         checked: root.region-index == 1;
         tab-stop: root.region-index == 1;
         clicked => { root.region-index = 1; }
+        arrow-prev => { root.region-index = 2; rb-specific.focus-control(); }
+        arrow-next => { root.region-index = 0; rb-all.focus-control(); }
     }
 
     // Specific-region fields — single row, verbatim designer coords

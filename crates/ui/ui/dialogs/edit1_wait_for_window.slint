@@ -55,6 +55,8 @@ export component EditWaitForWindowForm inherits EditDialogBase {
             checked: root.wait-index == 0;
             tab-stop: root.wait-index == 0;
             clicked => { root.wait-index = 0; }
+            arrow-prev => { root.wait-index = 1; rb-not-exists.focus-control(); }
+            arrow-next => { root.wait-index = 1; rb-not-exists.focus-control(); }
         }
         // rbNotExists @6,56 "Wait for window to disappear"
         rb-not-exists := DlgRadioButton {
@@ -64,6 +66,8 @@ export component EditWaitForWindowForm inherits EditDialogBase {
             checked: root.wait-index == 1;
             tab-stop: root.wait-index == 1;
             clicked => { root.wait-index = 1; }
+            arrow-prev => { root.wait-index = 0; rb-exists.focus-control(); }
+            arrow-next => { root.wait-index = 0; rb-exists.focus-control(); }
         }
     }
 

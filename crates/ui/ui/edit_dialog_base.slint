@@ -128,6 +128,14 @@ export component WinKeyScope inherits FocusScope {
     /// WinForms: Space on a focused Button/CheckBox/RadioButton/LinkLabel
     /// performs the control's click action.
     callback space-pressed();
+    /// WinForms `RadioButton`: bare Up/Left/Down/Right move `Checked`
+    /// within the focused group (wrapping). Only the radio components
+    /// opt in (`arrow-nav`); buttons/checkboxes/links keep arrows falling
+    /// through to the dialog. `arrow-nav` defaults to false so existing
+    /// users are unaffected.
+    in property <bool> arrow-nav: false;
+    callback arrow-prev();
+    callback arrow-next();
     /// WinForms `Button` also activates on Enter (the FOCUSED button, not
     /// the AcceptButton). Only DlgButton sets this — CheckBox/RadioButton/
     /// LinkLabel keep the default so Enter still reaches the dialog's
@@ -148,6 +156,23 @@ export component WinKeyScope inherits FocusScope {
             && !event.modifiers.shift) {
             root.space-pressed();
             return accept;
+        }
+        // Radio-group arrows (UI-7 F5): WinForms moves `Checked` within
+        // the focused group on bare Up/Left (previous) and Down/Right
+        // (next), wrapping. Only radios opt in (`arrow-nav`); `meta` IS
+        // excluded here (Win+Arrow is a window-management chord, not a
+        // group key), unlike the Enter branch above.
+        if (root.arrow-nav && root.enabled
+            && !event.modifiers.control && !event.modifiers.alt
+            && !event.modifiers.shift && !event.modifiers.meta) {
+            if (event.text == Key.UpArrow || event.text == Key.LeftArrow) {
+                root.arrow-prev();
+                return accept;
+            }
+            if (event.text == Key.DownArrow || event.text == Key.RightArrow) {
+                root.arrow-next();
+                return accept;
+            }
         }
         reject
     }
@@ -494,15 +519,22 @@ export component DlgRadioButton inherits Rectangle {
 
     // WinForms keyboard focus: Space selects like a click, Tab stops here
     // only when this radio is its group's representative (`tab-stop`),
-    // and the dotted focus rectangle shows while focused. NOTE: WinForms
-    // also moves the selection with arrow keys inside a focused group;
-    // that per-dialog wiring is still a gap.
+    // and the dotted focus rectangle shows while focused. Bare arrows move
+    // the selection within the focused group (UI-7 F5): `arrow-prev` /
+    // `arrow-next` are wired per dialog to the neighbouring radio in
+    // declaration order (= Tab order), wrapping; the dialog also moves
+    // focus to the newly checked radio via `focus-control()`. Groups in
+    // this codebase share one `enabled` condition (or none), so there is
+    // no disabled-radio skipping to wire.
     kb-scope := WinKeyScope {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
         focus-on-tab-navigation: root.tab-stop;
+        arrow-nav: true;
         space-pressed => { root.clicked(); }
+        arrow-prev => { root.arrow-prev(); }
+        arrow-next => { root.arrow-next(); }
 
         lbl := Text {
             x: 18px;
@@ -537,6 +569,12 @@ export component DlgRadioButton inherits Rectangle {
     }
 
     callback clicked();
+    /// Arrow-key group navigation (UI-7 F5): fired on bare Up/Left
+    /// (`arrow-prev`) / Down/Right (`arrow-next`) while focused. The
+    /// dialog binds these to the neighbouring radio in declaration order
+    /// (= Tab order), wrapping, setting the selection and moving focus.
+    callback arrow-prev();
+    callback arrow-next();
 }
 
 /// Editable WinForms ComboBox (DropDownStyle=DropDown): a text field plus a

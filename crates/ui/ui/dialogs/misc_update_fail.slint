@@ -74,8 +74,10 @@ export component UpdateFailForm inherits DialogWindow {
         checked: root.choice == 0;
         tab-stop: root.choice == 0;
         clicked => { root.choice = 0; }
+        arrow-prev => { root.choice = 1; rb-dismiss.focus-control(); }
+        arrow-next => { root.choice = 2; rb-enter-serial.focus-control(); }
     }
-    WinRadioML {
+    rb-enter-serial := WinRadioML {
         x: 125px;
         y: 193px;
         width: 172px;
@@ -83,8 +85,10 @@ export component UpdateFailForm inherits DialogWindow {
         checked: root.choice == 2;
         tab-stop: root.choice == 2;
         clicked => { root.choice = 2; }
+        arrow-prev => { root.choice = 0; rb-check-pricing.focus-control(); }
+        arrow-next => { root.choice = 1; rb-dismiss.focus-control(); }
     }
-    WinRadioML {
+    rb-dismiss := WinRadioML {
         x: 125px;
         y: 134px;
         width: 339px;
@@ -93,6 +97,8 @@ export component UpdateFailForm inherits DialogWindow {
         checked: root.choice == 1;
         tab-stop: root.choice == 1;
         clicked => { root.choice = 1; }
+        arrow-prev => { root.choice = 2; rb-enter-serial.focus-control(); }
+        arrow-next => { root.choice = 0; rb-check-pricing.focus-control(); }
     }
 
     // grpSerial (144,216,266x76) — no caption; children group coords:

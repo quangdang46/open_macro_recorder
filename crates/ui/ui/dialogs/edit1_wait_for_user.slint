@@ -54,6 +54,8 @@ export component EditWaitForUserForm inherits EditDialogBase {
             checked: root.wait-index == 0;
             tab-stop: root.wait-index == 0;
             clicked => { root.wait-index = 0; }
+            arrow-prev => { root.wait-index = 1; rb-hotkey.focus-control(); }
+            arrow-next => { root.wait-index = 1; rb-hotkey.focus-control(); }
         }
         // rbWaitForHotkey @6,60 "Wait for particular keyboard shortcut"
         rb-hotkey := DlgRadioButton {
@@ -63,6 +65,8 @@ export component EditWaitForUserForm inherits EditDialogBase {
             checked: root.wait-index == 1;
             tab-stop: root.wait-index == 1;
             clicked => { root.wait-index = 1; }
+            arrow-prev => { root.wait-index = 0; rb-any.focus-control(); }
+            arrow-next => { root.wait-index = 0; rb-any.focus-control(); }
         }
 
         // lblHotkey @22,86 "Keyboard shortcut to wait for:"

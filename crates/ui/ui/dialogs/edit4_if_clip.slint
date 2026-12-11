@@ -72,37 +72,45 @@ export component EditIfClipForm inherits EditDialogBase {
         height: 116px;
         title: "Comparision mode";
 
-        DlgRadioButton {
+        rb-equals := DlgRadioButton {
             x: 7px;
             y: 20px;
             text: "Clipboard equals the above";
             checked: root.compare-mode == 0;
             tab-stop: root.compare-mode == 0;
             clicked => { root.compare-mode = 0; }
+            arrow-prev => { root.compare-mode = 3; rb-empty.focus-control(); }
+            arrow-next => { root.compare-mode = 1; rb-contains.focus-control(); }
         }
-        DlgRadioButton {
+        rb-contains := DlgRadioButton {
             x: 7px;
             y: 44px;
             text: "Clipboard contains the above";
             checked: root.compare-mode == 1;
             tab-stop: root.compare-mode == 1;
             clicked => { root.compare-mode = 1; }
+            arrow-prev => { root.compare-mode = 0; rb-equals.focus-control(); }
+            arrow-next => { root.compare-mode = 2; rb-greater.focus-control(); }
         }
-        DlgRadioButton {
+        rb-greater := DlgRadioButton {
             x: 7px;
             y: 67px;
             text: "Clipboard is greater than the above (works with numeric values only)";
             checked: root.compare-mode == 2;
             tab-stop: root.compare-mode == 2;
             clicked => { root.compare-mode = 2; }
+            arrow-prev => { root.compare-mode = 1; rb-contains.focus-control(); }
+            arrow-next => { root.compare-mode = 3; rb-empty.focus-control(); }
         }
-        DlgRadioButton {
+        rb-empty := DlgRadioButton {
             x: 7px;
             y: 90px;
             text: "Clipboard is EMPTY";
             checked: root.compare-mode == 3;
             tab-stop: root.compare-mode == 3;
             clicked => { root.compare-mode = 3; }
+            arrow-prev => { root.compare-mode = 2; rb-greater.focus-control(); }
+            arrow-next => { root.compare-mode = 0; rb-equals.focus-control(); }
         }
     }
 

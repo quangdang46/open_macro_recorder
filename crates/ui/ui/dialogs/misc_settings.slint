@@ -349,7 +349,7 @@ export component SettingsForm inherits DialogWindow {
             // 2-line captions; record-mouse-moves == rbRecMouse.Checked.
             // WinForms collapses the pair to one tab stop; keep them
             // adjacent in declaration order.
-            WinRadioML {
+            rb-clicks-only := WinRadioML {
                 x: 42px;
                 y: 19px;
                 width: 220px;
@@ -360,8 +360,10 @@ export component SettingsForm inherits DialogWindow {
                 // Frozen at Load — see `mouse-radios-enabled`.
                 enabled: root.mouse-radios-enabled;
                 clicked => { root.record-mouse-moves = false; }
+                arrow-prev => { root.record-mouse-moves = true; rb-moves-also.focus-control(); }
+                arrow-next => { root.record-mouse-moves = true; rb-moves-also.focus-control(); }
             }
-            WinRadioML {
+            rb-moves-also := WinRadioML {
                 x: 42px;
                 y: 55px;
                 width: 220px;
@@ -372,6 +374,8 @@ export component SettingsForm inherits DialogWindow {
                 // Frozen at Load — see `mouse-radios-enabled`.
                 enabled: root.mouse-radios-enabled;
                 clicked => { root.record-mouse-moves = true; }
+                arrow-prev => { root.record-mouse-moves = false; rb-clicks-only.focus-control(); }
+                arrow-next => { root.record-mouse-moves = false; rb-clicks-only.focus-control(); }
             }
             WinCheckBox {
                 x: 42px;

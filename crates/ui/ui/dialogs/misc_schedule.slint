@@ -116,7 +116,7 @@ export component ScheduleForm inherits DialogWindow {
 
         // Radios at group coords (6,19/42/65/88/111); "Every" row also holds
         // hours/hr/minutes/min nudges (enabled only in hourly mode).
-        WinRadioML {
+        freq-daily := WinRadioML {
             x: 6px;
             y: 19px;
             width: 48px;
@@ -124,8 +124,10 @@ export component ScheduleForm inherits DialogWindow {
             checked: root.frequency == 0;
             tab-stop: root.frequency == 0;
             clicked => { root.frequency = 0; }
+            arrow-prev => { root.frequency = 4; freq-every.focus-control(); }
+            arrow-next => { root.frequency = 1; freq-weekly.focus-control(); }
         }
-        WinRadioML {
+        freq-weekly := WinRadioML {
             x: 6px;
             y: 42px;
             width: 61px;
@@ -133,8 +135,10 @@ export component ScheduleForm inherits DialogWindow {
             checked: root.frequency == 1;
             tab-stop: root.frequency == 1;
             clicked => { root.frequency = 1; }
+            arrow-prev => { root.frequency = 0; freq-daily.focus-control(); }
+            arrow-next => { root.frequency = 2; freq-monthly.focus-control(); }
         }
-        WinRadioML {
+        freq-monthly := WinRadioML {
             x: 6px;
             y: 65px;
             width: 62px;
@@ -142,8 +146,10 @@ export component ScheduleForm inherits DialogWindow {
             checked: root.frequency == 2;
             tab-stop: root.frequency == 2;
             clicked => { root.frequency = 2; }
+            arrow-prev => { root.frequency = 1; freq-weekly.focus-control(); }
+            arrow-next => { root.frequency = 3; freq-onetime.focus-control(); }
         }
-        WinRadioML {
+        freq-onetime := WinRadioML {
             x: 6px;
             y: 88px;
             width: 67px;
@@ -151,8 +157,10 @@ export component ScheduleForm inherits DialogWindow {
             checked: root.frequency == 3;
             tab-stop: root.frequency == 3;
             clicked => { root.frequency = 3; }
+            arrow-prev => { root.frequency = 2; freq-monthly.focus-control(); }
+            arrow-next => { root.frequency = 4; freq-every.focus-control(); }
         }
-        WinRadioML {
+        freq-every := WinRadioML {
             x: 6px;
             y: 111px;
             width: 52px;
@@ -160,6 +168,8 @@ export component ScheduleForm inherits DialogWindow {
             checked: root.frequency == 4;
             tab-stop: root.frequency == 4;
             clicked => { root.frequency = 4; }
+            arrow-prev => { root.frequency = 3; freq-onetime.focus-control(); }
+            arrow-next => { root.frequency = 0; freq-daily.focus-control(); }
         }
         // hours NumericUpDown (62,110,36x20) max 23; "hr" (100,113);
         // minutes (119,110,36x20) 1..59; "min" (158,113).

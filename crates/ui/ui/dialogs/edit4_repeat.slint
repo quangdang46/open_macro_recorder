@@ -52,37 +52,45 @@ export component EditRepeatForm inherits EditDialogBase {
 
     // rbNumber (12,98), rbPrompt (12,125), rbClipboard (12,152), rbRandom (12,179).
     // Declared in C# TabIndex order (see above), not visual order.
-    DlgRadioButton {
+    rb-clipboard := DlgRadioButton {
         x: 12px;
         y: 152px;
         text: "Use the number from clipboard (should be numeric)";
         checked: root.repeat-mode == 2;
         tab-stop: root.repeat-mode == 2;
         clicked => { root.repeat-mode = 2; }
+        arrow-prev => { root.repeat-mode = 3; rb-random.focus-control(); }
+        arrow-next => { root.repeat-mode = 0; rb-count.focus-control(); }
     }
-    DlgRadioButton {
+    rb-count := DlgRadioButton {
         x: 12px;
         y: 98px;
         text: "Number of times to repeat:";
         checked: root.repeat-mode == 0;
         tab-stop: root.repeat-mode == 0;
         clicked => { root.repeat-mode = 0; }
+        arrow-prev => { root.repeat-mode = 2; rb-clipboard.focus-control(); }
+        arrow-next => { root.repeat-mode = 1; rb-prompt.focus-control(); }
     }
-    DlgRadioButton {
+    rb-prompt := DlgRadioButton {
         x: 12px;
         y: 125px;
         text: "Prompt the user for how many times to repeat";
         checked: root.repeat-mode == 1;
         tab-stop: root.repeat-mode == 1;
         clicked => { root.repeat-mode = 1; }
+        arrow-prev => { root.repeat-mode = 0; rb-count.focus-control(); }
+        arrow-next => { root.repeat-mode = 3; rb-random.focus-control(); }
     }
-    DlgRadioButton {
+    rb-random := DlgRadioButton {
         x: 12px;
         y: 179px;
         text: "Repeat random number of times between 0 and ";
         checked: root.repeat-mode == 3;
         tab-stop: root.repeat-mode == 3;
         clicked => { root.repeat-mode = 3; }
+        arrow-prev => { root.repeat-mode = 1; rb-prompt.focus-control(); }
+        arrow-next => { root.repeat-mode = 2; rb-clipboard.focus-control(); }
     }
     // tbPromptText (255,124,187x20) — enabled only in prompt mode.
     DlgEdit {

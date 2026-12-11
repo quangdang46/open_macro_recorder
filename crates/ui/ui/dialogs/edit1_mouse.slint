@@ -185,6 +185,8 @@ export component EditMouseForm inherits EditDialogBase {
             tab-stop: root.coords-mode == 0;
             enabled: !root.use-current-coords;
             clicked => { root.coords-mode = 0; }
+            arrow-prev => { root.coords-mode = 2; rb-relative-curr.focus-control(); }
+            arrow-next => { root.coords-mode = 1; rb-relative-wnd.focus-control(); }
         }
         rb-relative-wnd := DlgRadioButton {
             x: 9px;
@@ -194,6 +196,8 @@ export component EditMouseForm inherits EditDialogBase {
             tab-stop: root.coords-mode == 1;
             enabled: !root.use-current-coords;
             clicked => { root.coords-mode = 1; }
+            arrow-prev => { root.coords-mode = 0; rb-absolute.focus-control(); }
+            arrow-next => { root.coords-mode = 2; rb-relative-curr.focus-control(); }
         }
         rb-relative-curr := DlgRadioButton {
             x: 9px;
@@ -203,6 +207,8 @@ export component EditMouseForm inherits EditDialogBase {
             tab-stop: root.coords-mode == 2;
             enabled: !root.use-current-coords;
             clicked => { root.coords-mode = 2; }
+            arrow-prev => { root.coords-mode = 1; rb-relative-wnd.focus-control(); }
+            arrow-next => { root.coords-mode = 0; rb-absolute.focus-control(); }
         }
 
         // lnkRelativeCurrHelp "?" @350,124
