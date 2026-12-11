@@ -38,10 +38,12 @@
 //!   `apply_all` skips entries whose recorded spec fingerprint
 //!   (`scheduled.applied.json` sidecar) is unchanged — no per-launch
 //!   `/create /f`, so deleted tasks stay deleted and repetition
-//!   anchors survive restarts — and a reported nonzero schtasks exit
-//!   surfaces as [`ApplyOutcome::Failed`] instead of an unconditional
-//!   `Applied` (runners without a status channel keep the old
-//!   best-effort `Applied`).
+//!   anchors survive restarts — and a nonzero schtasks exit, or an
+//!   exit status the runner cannot determine, surfaces as
+//!   [`ApplyOutcome::Failed`] instead of an unconditional `Applied`:
+//!   no applied-marker is recorded, so the next `apply_all` retries
+//!   instead of deduping a task that may never have registered
+//!   (APP-3 unknown-status masking).
 //! - **Linux**: a marker-delimited block in the user's crontab
 //!   (`# openrecorder-begin/end: <task>`), installed via
 //!   `(crontab -l | sed .../d; printf ... ) | crontab -` — the cron
@@ -331,12 +333,13 @@ pub trait CommandRunner {
     /// exit, `Some(false)` on a nonzero exit or a killed/timed-out
     /// child, `None` when the status cannot be determined (spawn
     /// failure is `Some(false)` — the command definitively did not
-    /// run). The default forwards to [`run_argv`] and reports `None`,
-    /// preserving the C# `Run` swallow-everything contract for runners
-    /// that cannot report status; [`ProcessRunner`] overrides with a
-    /// real status so `schtasks /create` failures surface as
-    /// [`ApplyOutcome::Failed`] (the `RegisterTaskDefinition` throw
-    /// analogue — b2q/K13).
+    /// run). The default forwards to [`run_argv`] and reports `None`;
+    /// [`ProcessRunner`] overrides with a real status. Callers treat
+    /// `None` as failure, NOT success (APP-3): an unverifiable
+    /// `schtasks /create` / `crontab` install must not be recorded
+    /// `Applied` with a dedup marker, or it would never be retried.
+    /// The original's `RegisterTaskDefinition` either registers the
+    /// task or throws — there is no "unknown, assume applied" state.
     fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
         self.run_argv(program, args);
         None
@@ -627,17 +630,24 @@ impl ScheduledMacros {
             }
         } else if cfg!(windows) {
             match self.write_schtasks(m, hh, mm, env) {
-                // schtasks reported failure (nonzero exit / spawn
-                // error) — the `RegisterTaskDefinition` throw analogue:
-                // `register` must NOT persist the entry (b2q/K13). A
-                // runner without a status channel reports `None` and
-                // stays best-effort `Applied`, matching the C# `Run`
-                // swallow.
-                Some(false) => ApplyOutcome::Failed("schtasks /create failed".to_string()),
-                _ => {
+                Some(true) => {
                     self.record_schtasks_marker(m, env);
                     ApplyOutcome::Applied
                 }
+                // schtasks reported failure (nonzero exit / spawn
+                // error) — the `RegisterTaskDefinition` throw analogue:
+                // `register` must NOT persist the entry (b2q/K13), and
+                // no marker is recorded, so `apply_all` retries.
+                Some(false) => ApplyOutcome::Failed("schtasks /create failed".to_string()),
+                // Status unknown (runner cannot report one, or the
+                // child's status could not be reaped): the task may
+                // never have registered, so this is a failure too —
+                // recording `Applied` + the dedup marker here masked
+                // the failure forever (APP-3). No marker => retried
+                // on the next `apply_all`/startup.
+                None => ApplyOutcome::Failed(
+                    "schtasks /create status unknown; will retry".to_string(),
+                ),
             }
         } else if cfg!(target_os = "linux") {
             match self.write_crontab(m, hh, mm, env) {
@@ -649,12 +659,17 @@ impl ScheduledMacros {
                 // `crontab` reported failure (nonzero exit / spawn
                 // error — e.g. no cron installed): same
                 // `RegisterTaskDefinition` throw analogue as the
-                // schtasks arm. `None` (status unknown) stays
-                // best-effort `Applied` like the C# `Run` swallow.
+                // schtasks arm.
                 Ok(Some(false)) => ApplyOutcome::Failed(
                     "crontab failed to install the scheduled task (is cron installed?)".to_string(),
                 ),
-                Ok(_) => {
+                // Status unknown: same APP-3 masking fix as the
+                // schtasks arm — fail without recording the dedup
+                // marker so the next `apply_all` retries.
+                Ok(None) => ApplyOutcome::Failed(
+                    "crontab install status unknown; will retry".to_string(),
+                ),
+                Ok(Some(true)) => {
                     self.record_cron_marker(m, env);
                     ApplyOutcome::Applied
                 }
@@ -759,14 +774,16 @@ impl ScheduledMacros {
     ///
     /// Returns the child's exit status when the runner can report one
     /// ([`CommandRunner::try_run_argv`]); `None` means "unknown" and
-    /// the caller treats it like the C# `Run` swallow — `Applied`.
+    /// the caller treats it as failure without recording the dedup
+    /// marker (APP-3), so the entry is retried on the next
+    /// `apply_all`.
     ///
     /// `schtasks /create` has no description flag, so the original's
     /// `RegistrationInfo.Description` is applied afterwards with a
     /// best-effort `powershell Set-ScheduledTask` call (see
-    /// [`powershell_set_description_args`]) whenever the create did
-    /// not definitively fail — a missing/blocked PowerShell must never
-    /// fail an otherwise-registered task, and the description is
+    /// [`powershell_set_description_args`]) after a confirmed create
+    /// (`Some(true)`) — a missing/blocked PowerShell must never fail
+    /// an otherwise-registered task, and the description is
     /// cosmetic. `apply_all` dedups on the spec fingerprint, so this
     /// second call only runs when the entry actually (re-)applies.
     fn write_schtasks(
@@ -778,7 +795,7 @@ impl ScheduledMacros {
     ) -> Option<bool> {
         let args = schtasks_create_argv(m, &env.exe, hh, mm);
         let status = env.runner.try_run_argv("schtasks", &args);
-        if status != Some(false) {
+        if status == Some(true) {
             env.runner
                 .run_argv("powershell", &powershell_set_description_args(m));
         }
@@ -796,7 +813,8 @@ impl ScheduledMacros {
     //
     // Returns the child's exit status when the runner can report one
     // ([`CommandRunner::try_run_argv`]); `None` means "unknown" and
-    // the caller treats it like the C# `Run` swallow — `Applied`.
+    // the caller treats it as failure without the dedup marker
+    // (APP-3), so the entry is retried on the next `apply_all`.
     // `Err` means the interval cannot be expressed as a cron schedule
     // at all ([`cron_schedule_exprs`]) — nothing is run, so the
     // caller can report `Failed` instead of installing a wrong
@@ -1760,14 +1778,19 @@ mod tests {
                 .borrow_mut()
                 .push((program.to_string(), args.to_string()));
         }
+
+        /// `Rec` simulates a successful spawn: report `Some(true)` so
+        /// status-gated backends (schtasks/crontab) take the `Applied`
+        /// path. Status-less/failed runners are [`StatusRec`].
+        fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
+            self.run_argv(program, args);
+            Some(true)
+        }
     }
 
     /// Runner that records calls like [`Rec`] AND reports a scripted
     /// exit status from [`CommandRunner::try_run_argv`] — the b2q
-    /// schtasks failure-channel tests. Only the `cfg(windows)` tests
-    /// consume it (the status channel only affects the schtasks
-    /// branch), so it is gated to avoid dead code elsewhere.
-    #[cfg(windows)]
+    /// schtasks / APP-3 crontab failure-channel tests.
     #[derive(Clone, Default)]
     struct StatusRec {
         rec: Rec,
@@ -1776,14 +1799,12 @@ mod tests {
         status: Option<bool>,
     }
 
-    #[cfg(windows)]
     impl StatusRec {
         fn calls(&self) -> Vec<(String, String)> {
             self.rec.calls()
         }
     }
 
-    #[cfg(windows)]
     impl CommandRunner for StatusRec {
         fn run(&self, program: &str, args: &str) {
             self.rec.run(program, args);
@@ -2348,7 +2369,7 @@ mod tests {
     /// `schtasks /create` (`Some(false)`) from `try_run_argv` — the
     /// status channel only affects the Windows branch, but
     /// [`write_schtasks`] itself is platform-independent, so this
-    /// runs on every platform (unlike the `cfg(windows)` `StatusRec`).
+    /// runs on every platform.
     #[derive(Clone, Default)]
     struct FailRec {
         rec: Rec,
@@ -2417,8 +2438,9 @@ mod tests {
         let env = test_env(rec.clone(), tmpdir("desc").join("LaunchAgents"));
         let store = ScheduledMacros::at_path(tmpdir("desc").join("scheduled.json"));
         let status = store.write_schtasks(&entry(Frequency::Daily), 14, 30, &env);
-        // The default runner reports no status (the C# Run swallow).
-        assert_eq!(status, None);
+        // `Rec` simulates a successful create (`Some(true)`), so the
+        // description stamp runs.
+        assert_eq!(status, Some(true));
         let calls = rec.calls();
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert_eq!(calls[0].0, "schtasks");
@@ -3396,9 +3418,10 @@ mod tests {
     /// [`ApplyOutcome::Failed`], the `RegisterTaskDefinition` throw
     /// analogue: `register` early-returns BEFORE upsert+save so the
     /// entry is NOT persisted, and no applied-marker is recorded so the
-    /// next `apply_all` retries the heal. Runners without a status
-    /// channel (`Rec`, status `None`) keep the old best-effort `Applied`
-    /// — matching the C# `Run` swallow for unverifiable outcomes.
+    /// next `apply_all` retries the heal. APP-3: a runner that cannot
+    /// report a status (`None`) is a failure too — no persist, no
+    /// marker — instead of the old best-effort `Applied` that masked
+    /// the failure forever.
     /// schtasks `/st`+`/sd` acceptance on `/sc minute` remains
     /// unverified (needs a real Windows smoke test — w4 T12).
     #[cfg(windows)]
@@ -3435,16 +3458,99 @@ mod tests {
         assert!(!store_path.exists());
         assert!(!dir.join("scheduled.applied.json").exists());
 
-        // Status-unknown runner (default `try_run_argv` -> None): the
-        // old best-effort `Applied` + persist + marker path.
-        let rec2 = Rec::default();
+        // Status-unknown runner (`None`): APP-3 — NOT `Applied`, not
+        // persisted, no marker, so a later `apply_all` retries instead
+        // of deduping a task that may never have registered.
+        let rec2 = StatusRec {
+            status: None,
+            ..StatusRec::default()
+        };
         let env2 = test_env(rec2.clone(), dir.join("LaunchAgents"));
         let mut store2 = ScheduledMacros::at_path(store_path.clone());
         let outcome = store2.register(&file_entry(&pm, Frequency::Hourly), &env2);
-        assert_eq!(outcome, ApplyOutcome::Applied);
-        assert_eq!(store2.all.len(), 1);
-        assert!(store_path.exists());
-        assert!(dir.join("scheduled.applied.json").exists());
+        assert!(
+            matches!(outcome, ApplyOutcome::Failed(_)),
+            "unknown schtasks status must surface Failed, got {outcome:?}"
+        );
+        assert!(store2.all.is_empty());
+        assert!(!store_path.exists());
+        assert!(!dir.join("scheduled.applied.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// APP-3 (Linux arm, same masking as schtasks): a `crontab`
+    /// install whose exit status is unknown (`None`) must NOT be
+    /// recorded `Applied` with the dedup marker — that masked the
+    /// failure forever. It surfaces `Failed`, records no marker, and
+    /// the next `apply_all` retries. Known failure (`Some(false)`)
+    /// keeps its existing behaviour; success (`Some(true)`) is
+    /// `Applied` + marker + deduped thereafter.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_linux_unknown_status_fails_without_marker_and_retries() {
+        let dir = tmpdir("apply_linux_unknown");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let pm = mcr.to_string_lossy().into_owned();
+        let marker = dir.join("scheduled.applied.json");
+
+        // Entry already persisted (e.g. from an earlier session), so
+        // `apply_all` is the retry path under test.
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(file_entry(&pm, Frequency::Daily));
+
+        // Unknown status: Failed, no marker, retried every apply_all.
+        let rec = StatusRec {
+            status: None,
+            ..StatusRec::default()
+        };
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let outcome = store.apply(&store.all[0].clone(), &env);
+        assert!(
+            matches!(outcome, ApplyOutcome::Failed(_)),
+            "unknown crontab status must surface Failed, got {outcome:?}"
+        );
+        assert!(!marker.exists(), "unknown status must not record a marker");
+        store.apply_all(&env);
+        store.apply_all(&env);
+        assert_eq!(
+            rec.calls().len(),
+            3,
+            "unknown-status entry must be retried, not deduped: {:?}",
+            rec.calls()
+        );
+        assert!(!marker.exists());
+
+        // Known failure: existing behaviour unchanged (Failed, no marker).
+        let rec_fail = StatusRec {
+            status: Some(false),
+            ..StatusRec::default()
+        };
+        let env_fail = test_env(rec_fail, dir.join("LaunchAgents"));
+        assert!(matches!(
+            store.apply(&store.all[0].clone(), &env_fail),
+            ApplyOutcome::Failed(_)
+        ));
+        assert!(!marker.exists());
+
+        // Success: Applied + marker, then apply_all dedups.
+        let rec_ok = StatusRec {
+            status: Some(true),
+            ..StatusRec::default()
+        };
+        let env_ok = test_env(rec_ok.clone(), dir.join("LaunchAgents"));
+        assert_eq!(
+            store.apply(&store.all[0].clone(), &env_ok),
+            ApplyOutcome::Applied
+        );
+        assert!(marker.exists());
+        store.apply_all(&env_ok);
+        assert_eq!(
+            rec_ok.calls().len(),
+            1,
+            "applied entry must be deduped by the marker"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
