@@ -1699,7 +1699,8 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         // still usable.
                         win.window()
                             .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
-                                DESIGNER_WINDOW_LOGICAL.0, DESIGNER_WINDOW_LOGICAL.1,
+                                DESIGNER_WINDOW_LOGICAL.0,
+                                DESIGNER_WINDOW_LOGICAL.1,
                             )));
                         geometry_applied = true;
                     }
@@ -1727,12 +1728,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // the *current* file — "Untitled" after New no-ops like the
                 // C# `File.Exists("Untitled")` check.
                 for _changed in ctx.state.borrow().take_file_watch_events() {
-                    let reload = dialog_shell::message_dialog()
-                        .set_title("Reload")
-                        .set_description("The macro was changed by another program. Reload?")
-                        .set_buttons(rfd::MessageButtons::YesNo)
-                        .show()
-                        == rfd::MessageDialogResult::Yes;
+                    // C# FSW handler: `MessageBox.Show(text, "Reload",
+                    // YesNo)` — no icon (w8-error-ux B1).
+                    let reload = dialog_shell::native_message_box(
+                        "Reload",
+                        "The macro was changed by another program. Reload?",
+                        dialog_shell::NativeMessageIcon::None,
+                        dialog_shell::NativeMessageButtons::YesNo,
+                    ) == dialog_shell::NativeMessageResult::Yes;
                     if reload {
                         let current = ctx.state.borrow().file_path().map(str::to_string);
                         if let Some(path) = current {

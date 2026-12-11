@@ -1514,30 +1514,29 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         return;
     }
     // `MessageBox.Show("Are you sure?", "Confirm", YesNo, Question)` —
-    // the C# icon is Question (32); rfd has no Question level, so Info
-    // is the closest available — same H13 choice as the recorder's
-    // Question prompts (`dialog_shell.rs`). rfd runs a
-    // nested run loop on macOS — mark the owner modal so a second
-    // Delete keypress can't stack another confirm.
+    // exact Question icon on Windows via `native_message_box` (rfd
+    // has no Question level, UI-10/H13). The modal loop runs nested
+    // on macOS — mark the owner modal so a second Delete keypress
+    // can't stack another confirm.
     state.borrow_mut().dialog_open = true;
     // rfd's modal loop is panic-capable: an unwind must not latch
     // `dialog_open` (every owner handler early-returns on it) — reset
     // before resuming so `guard_ui_action`'s ExceptionForm still leaves
     // a usable window.
     let confirmed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        openrecorder_ui::dialog_shell::message_dialog()
-            .set_title("Confirm")
-            .set_description("Are you sure?")
-            .set_level(rfd::MessageLevel::Info)
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show()
+        openrecorder_ui::dialog_shell::native_message_box(
+            "Confirm",
+            "Are you sure?",
+            openrecorder_ui::dialog_shell::NativeMessageIcon::Question,
+            openrecorder_ui::dialog_shell::NativeMessageButtons::YesNo,
+        )
     }));
     state.borrow_mut().dialog_open = false;
     let confirmed = match confirmed {
         Ok(v) => v,
         Err(payload) => std::panic::resume_unwind(payload),
     };
-    if confirmed != rfd::MessageDialogResult::Yes {
+    if confirmed != openrecorder_ui::dialog_shell::NativeMessageResult::Yes {
         return;
     }
     let mut st = state.borrow_mut();
@@ -1895,14 +1894,14 @@ fn edit_dialog_modal(
                             }
                             // `MessageBox.Show("Please enter a valid path.")` —
                             // the single-arg overload: empty caption, no icon,
-                            // OK only. rfd has no icon-less level, so Info is
-                            // the least-intrusive available — matching the
-                            // recorder's documented H13 Question→Info choice.
-                            openrecorder_ui::dialog_shell::message_dialog()
-                                .set_title("")
-                                .set_description(message)
-                                .set_level(rfd::MessageLevel::Info)
-                                .show();
+                            // OK only (exact on Windows via
+                            // `native_message_box`, UI-10/H13).
+                            openrecorder_ui::dialog_shell::native_message_box(
+                                "",
+                                message,
+                                openrecorder_ui::dialog_shell::NativeMessageIcon::None,
+                                openrecorder_ui::dialog_shell::NativeMessageButtons::Ok,
+                            );
                             form.invoke_focus_path();
                         }
                     }

@@ -477,35 +477,44 @@ pub enum FileOutcome {
     ParseError(String),
 }
 
+/// C# `MessageBoxIcon` for a [`NotifyMsg`] — the exact values the
+/// routed call sites pass (None / 48 Exclamation / 64 Asterisk).
+/// Kept distinct because rfd collapsed None and Asterisk onto the
+/// same Info level (UI-10/H13); the shell maps this onto
+/// `NativeMessageIcon` for the exact Windows icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyIcon {
+    None,
+    Warning,
+    Information,
+}
+
 /// A C# `MessageBox.Show(text[, caption][, buttons][, icon])` info box.
-/// `title: None` shows the app name; `warning` maps `MessageBoxIcon`
-/// 32/48 (Question/Exclamation) onto rfd's Warning level, everything
-/// else stays Info (64 Asterisk / no icon).
+/// `title: None` is the single-arg overload (empty caption).
 #[derive(Clone, Debug)]
 pub struct NotifyMsg {
     pub text: String,
     pub title: Option<String>,
-    pub warning: bool,
+    pub icon: NotifyIcon,
 }
 
 impl NotifyMsg {
     /// `MessageBox.Show(text)` — the single-arg overload passes
-    /// `String.Empty` as the caption (and `MessageBoxIcon.None`, which
-    /// rfd cannot express; Info is used as the closest level).
+    /// `String.Empty` as the caption and `MessageBoxIcon.None`.
     pub fn plain(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             title: None,
-            warning: false,
+            icon: NotifyIcon::None,
         }
     }
 
     /// `MessageBox.Show(text, caption, OK, icon)`.
-    pub fn boxed(text: impl Into<String>, title: &str, warning: bool) -> Self {
+    pub fn boxed(text: impl Into<String>, title: &str, icon: NotifyIcon) -> Self {
         Self {
             text: text.into(),
             title: Some(title.to_string()),
-            warning,
+            icon,
         }
     }
 }
@@ -1970,7 +1979,7 @@ impl AppState {
             return MenuOutcome::Notify(NotifyMsg::boxed(
                 "Please select a continuous range for moving",
                 "Error",
-                true,
+                NotifyIcon::Warning,
             ));
         }
         if (delta < 0 && first == 0) || (delta > 0 && last + 1 >= len) {
@@ -2514,10 +2523,13 @@ impl AppState {
             return match self.save_file(&path) {
                 Ok(()) => MenuOutcome::Handled,
                 // Match the save-as/close/compile paths' error-level
-                // "Error" dialog — `NotifyMsg` has no Error level, so
-                // `warning: true` (rfd Warning) is the closest surface,
-                // same as the other "Error"-caption notifications.
-                Err(e) => MenuOutcome::Notify(NotifyMsg::boxed(e.to_string(), "Error", true)),
+                // "Error" dialog — Warning icon, same as the other
+                // "Error"-caption notifications.
+                Err(e) => MenuOutcome::Notify(NotifyMsg::boxed(
+                    e.to_string(),
+                    "Error",
+                    NotifyIcon::Warning,
+                )),
             };
         }
         if self.collection.is_empty() {
@@ -2534,7 +2546,7 @@ impl AppState {
             return MenuOutcome::Notify(NotifyMsg::boxed(
                 "Nothing to save. The list is empty",
                 "Error",
-                false,
+                NotifyIcon::None,
             ));
         }
         MenuOutcome::PickSaveFile
@@ -2709,7 +2721,7 @@ impl AppState {
             return MenuOutcome::Notify(NotifyMsg::boxed(
                 "Please save your changes first.",
                 "Cannot open",
-                true,
+                NotifyIcon::Warning,
             ));
         }
         match &self.file_path {
@@ -3400,7 +3412,7 @@ impl AppState {
                     MenuOutcome::Notify(NotifyMsg::boxed(
                         "Please save your changes first.",
                         "Cannot schedule",
-                        true,
+                        NotifyIcon::Warning,
                     ))
                 } else {
                     MenuOutcome::ShowMiscDialog(MiscDialog::Schedule)
@@ -3412,7 +3424,7 @@ impl AppState {
                     MenuOutcome::Notify(NotifyMsg::boxed(
                         "Please save your changes first",
                         "Error",
-                        false,
+                        NotifyIcon::Information,
                     ))
                 } else {
                     MenuOutcome::LaunchHotkeyLauncher

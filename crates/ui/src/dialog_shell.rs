@@ -29,7 +29,10 @@
 //! internal notes (all documented, none silent):
 //!
 //! - `MessageBox.Show` is `rfd::MessageDialog` (modal, blocks the UI
-//!   thread like WinForms); `OpenFileDialog`/`SaveFileDialog` are
+//!   thread like WinForms), except the Question/icon-less prompts
+//!   routed through [`native_message_box`], which calls `MessageBoxW`
+//!   directly on Windows (rfd has no Question or icon-less level —
+//!   UI-10/H13); `OpenFileDialog`/`SaveFileDialog` are
 //!   `rfd::FileDialog`. On a headless Linux without GTK/portal the rfd
 //!   calls degrade to `None`/`false`.
 //! - rfd's Windows backend never sets `FOS_OVERWRITEPROMPT`, so the
@@ -79,7 +82,8 @@ use crate::dialogs_edit3;
 use crate::dialogs_edit4;
 use crate::dialogs_misc::{self, UpdateFailChoice};
 use crate::edit_flow::{
-    AppState, DialogKind, FileOutcome, IntegerPrompt, MenuOutcome, MiscDialog, PlayRequest,
+    AppState, DialogKind, FileOutcome, IntegerPrompt, MenuOutcome, MiscDialog, NotifyIcon,
+    PlayRequest,
 };
 use crate::record_play::{PlayMode, RecorderApp, UiRequest};
 use crate::{
@@ -201,14 +205,13 @@ impl PlaybackHost for ShellPlaybackHost {
     }
     fn confirm_yes_no(&self, text: &str) -> bool {
         // C# `IfMessageCommand` -> `TopMostMessageBox(text, form,
-        // "Question", YesNo, Question)` — rfd has no question level.
-        message_dialog()
-            .set_title("Question")
-            .set_description(text)
-            .set_level(rfd::MessageLevel::Info)
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show()
-            == rfd::MessageDialogResult::Yes
+        // "Question", YesNo, Question)`.
+        native_message_box(
+            "Question",
+            text,
+            NativeMessageIcon::Question,
+            NativeMessageButtons::YesNo,
+        ) == NativeMessageResult::Yes
     }
     fn prompt_string(&self, _text: &str, _multiline: bool) -> String {
         String::new()
@@ -508,6 +511,166 @@ pub fn message_dialog() -> rfd::MessageDialog {
             None => dialog.set_parent(&handle),
         },
         None => dialog,
+    }
+}
+
+/// C# `MessageBoxIcon` values the port actually passes. rfd's
+/// `MessageLevel` has no Question and no icon-less level (UI-10/H13),
+/// so on Windows [`native_message_box`] calls `MessageBoxW` directly
+/// — the same bypass `message_box_command_dialog` already uses for
+/// `MB_DEFAULT_DESKTOP_ONLY`. Off Windows the rfd approximation is
+/// unchanged (Question/icon-less -> Info).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NativeMessageIcon {
+    None,
+    Question,
+    Information,
+    Warning,
+    Error,
+}
+
+/// C# `MessageBoxButtons` values routed through [`native_message_box`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NativeMessageButtons {
+    Ok,
+    YesNo,
+    YesNoCancel,
+}
+
+/// `DialogResult` subset [`native_message_box`] can return.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NativeMessageResult {
+    Ok,
+    Yes,
+    No,
+    Cancel,
+}
+
+/// Win32 `MB_*` style bits for `icon`/`buttons` (values from
+/// `WinUser.h`: `MB_YESNOCANCEL` 0x3, `MB_YESNO` 0x4,
+/// `MB_ICONERROR` 0x10, `MB_ICONQUESTION` 0x20, `MB_ICONWARNING`
+/// 0x30, `MB_ICONINFORMATION` 0x40; `MB_OK`/`MB_DEFBUTTON1` are 0,
+/// matching the C# `MessageBoxDefaultButton.Button1` default).
+/// Pure so the mapping is unit-testable off Windows.
+fn windows_message_box_style(icon: NativeMessageIcon, buttons: NativeMessageButtons) -> u32 {
+    let icon_bits = match icon {
+        NativeMessageIcon::None => 0,
+        NativeMessageIcon::Error => 0x10,
+        NativeMessageIcon::Question => 0x20,
+        NativeMessageIcon::Warning => 0x30,
+        NativeMessageIcon::Information => 0x40,
+    };
+    let button_bits = match buttons {
+        NativeMessageButtons::Ok => 0,
+        NativeMessageButtons::YesNoCancel => 0x3,
+        NativeMessageButtons::YesNo => 0x4,
+    };
+    icon_bits | button_bits
+}
+
+/// Win32 `ID*` return of `MessageBoxW` -> [`NativeMessageResult`]
+/// (`IDOK` 1, `IDCANCEL` 2, `IDYES` 6, `IDNO` 7). Anything else
+/// (0 = failure, e.g. no desktop) maps to `Cancel`, the safe
+/// non-affirmative answer for every routed prompt.
+fn native_message_result_from_id(id: i32) -> NativeMessageResult {
+    match id {
+        1 => NativeMessageResult::Ok,
+        6 => NativeMessageResult::Yes,
+        7 => NativeMessageResult::No,
+        _ => NativeMessageResult::Cancel,
+    }
+}
+
+/// HWND of the registered dialog parent when it is visible. A hidden
+/// owner (main window hidden during playback) would keep the box
+/// off the taskbar and behind the strip, so the caller falls back
+/// to a NULL owner — still modal to this thread, like the C#
+/// ownerless `MessageBox.Show(text, caption, ...)` overloads.
+#[cfg(windows)]
+fn visible_parent_hwnd() -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = PARENT_WINDOW.with(|p| {
+        let guard = p.borrow();
+        match guard.as_ref() {
+            Some(DialogParent::Main(w)) => w
+                .upgrade()
+                .filter(|c| c.window().is_visible())
+                .map(|c| c.window().window_handle()),
+            Some(DialogParent::Launcher(w)) => w
+                .upgrade()
+                .filter(|c| c.window().is_visible())
+                .map(|c| c.window().window_handle()),
+            None => None,
+        }
+    })?;
+    let rwh = handle.window_handle().ok()?;
+    let RawWindowHandle::Win32(w) = rwh.as_raw() else {
+        return None;
+    };
+    Some(w.hwnd.get())
+}
+
+/// Blocking `MessageBox.Show(text, title, buttons, icon)` with the
+/// exact C# icon on Windows (see [`NativeMessageIcon`]); rfd
+/// approximation elsewhere. The native modal loop also disables a
+/// visible owner for the box's lifetime, matching WinForms.
+pub fn native_message_box(
+    title: &str,
+    text: &str,
+    icon: NativeMessageIcon,
+    buttons: NativeMessageButtons,
+) -> NativeMessageResult {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+        let text_w = wide(text);
+        let caption_w = wide(title);
+        let owner = visible_parent_hwnd().unwrap_or(0) as HWND;
+        // SAFETY: both buffers are NUL-terminated UTF-16 and outlive
+        // the call; `owner` is the live visible parent HWND or NULL.
+        // `MessageBoxW` blocks until dismissed — the modal contract.
+        let id = unsafe {
+            MessageBoxW(
+                owner,
+                text_w.as_ptr(),
+                caption_w.as_ptr(),
+                windows_message_box_style(icon, buttons),
+            )
+        };
+        native_message_result_from_id(id)
+    }
+    #[cfg(not(windows))]
+    {
+        let level = match icon {
+            // rfd has no Question/icon-less level; Info is the
+            // documented closest surface (H13).
+            NativeMessageIcon::None
+            | NativeMessageIcon::Question
+            | NativeMessageIcon::Information => rfd::MessageLevel::Info,
+            NativeMessageIcon::Warning => rfd::MessageLevel::Warning,
+            NativeMessageIcon::Error => rfd::MessageLevel::Error,
+        };
+        let rfd_buttons = match buttons {
+            NativeMessageButtons::Ok => rfd::MessageButtons::Ok,
+            NativeMessageButtons::YesNo => rfd::MessageButtons::YesNo,
+            NativeMessageButtons::YesNoCancel => rfd::MessageButtons::YesNoCancel,
+        };
+        match message_dialog()
+            .set_title(title)
+            .set_description(text)
+            .set_level(level)
+            .set_buttons(rfd_buttons)
+            .show()
+        {
+            rfd::MessageDialogResult::Yes => NativeMessageResult::Yes,
+            rfd::MessageDialogResult::No => NativeMessageResult::No,
+            rfd::MessageDialogResult::Cancel => NativeMessageResult::Cancel,
+            _ => NativeMessageResult::Ok,
+        }
     }
 }
 
@@ -832,30 +995,30 @@ fn notify_user_titled(text: &str, title: &str) {
 /// C# call site (`"Error"`+Warning for validation, titled info boxes
 /// for IF-test/help).
 fn notify_request(request: &NotifyRequest) {
-    message_dialog()
-        .set_title(request.title.unwrap_or(""))
-        .set_description(&request.text)
-        .set_level(if request.warning {
-            rfd::MessageLevel::Warning
+    // `NotifyRequest.warning` is `MessageBoxIcon.Warning` (48); the
+    // non-warning forms are the no-icon overloads (see
+    // `NotifyRequest`), exact on Windows via `native_message_box`.
+    native_message_box(
+        request.title.unwrap_or(""),
+        &request.text,
+        if request.warning {
+            NativeMessageIcon::Warning
         } else {
-            rfd::MessageLevel::Info
-        })
-        .show();
+            NativeMessageIcon::None
+        },
+        NativeMessageButtons::Ok,
+    );
 }
 
 /// Yes/No `MessageBox` — `true` on Yes. `title` is the C# caption
 /// (`"Confirmation"` for the dirty/record prompts, app name elsewhere).
 fn confirm_yes_no_titled(text: &str, title: &str) -> bool {
-    // C# `MessageBoxIcon.Question` (32) — rfd has no question level;
-    // Info is the closest (same choice as `UiRequest::ConfirmYesNo`),
-    // Warning would wrongly imply an error.
-    message_dialog()
-        .set_title(title)
-        .set_description(text)
-        .set_level(rfd::MessageLevel::Info)
-        .set_buttons(rfd::MessageButtons::YesNo)
-        .show()
-        == rfd::MessageDialogResult::Yes
+    // C# `MessageBoxIcon.Question` (32) at every routed call site.
+    confirm_yes_no_titled_icon(text, title, NativeMessageIcon::Question)
+}
+
+fn confirm_yes_no_titled_icon(text: &str, title: &str, icon: NativeMessageIcon) -> bool {
+    native_message_box(title, text, icon, NativeMessageButtons::YesNo) == NativeMessageResult::Yes
 }
 
 /// The C# `ConfirmDiscard` text (`MainForm.ConfirmDiscard`).
@@ -890,12 +1053,14 @@ fn confirm_save_overwrite(path: &Path) -> bool {
     }
     // Closest rfd surface to the OS prompt: same caption and Yes/No
     // shape; the body keeps the OS wording with the full path.
-    confirm_yes_no_titled(
+    // The OS "Confirm Save As" prompt carries a warning icon.
+    confirm_yes_no_titled_icon(
         &format!(
             "\"{}\" already exists.\nDo you want to replace it?",
             path.display()
         ),
         "Confirm Save As",
+        NativeMessageIcon::Warning,
     )
 }
 
@@ -2567,10 +2732,13 @@ pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
         UpdateCheck::Silent => {}
         UpdateCheck::LatestVersion => {
             // `MessageBox.Show("You are using the latest version!")` —
-            // plain OK box, no icon.
-            message_dialog()
-                .set_description(licensing::UPDATE_LATEST_VERSION_MESSAGE)
-                .show();
+            // single-arg overload: empty caption, no icon, OK only.
+            native_message_box(
+                "",
+                licensing::UPDATE_LATEST_VERSION_MESSAGE,
+                NativeMessageIcon::None,
+                NativeMessageButtons::Ok,
+            );
         }
         UpdateCheck::ExpiredLicense => open_update_fail_dialog(ctx),
         UpdateCheck::NewVersionPrompt => {
@@ -3615,16 +3783,14 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
         }
         UiRequest::ConfirmYesNo { text, reply } => {
             // C# `IfMessageCommand` -> `TopMostMessageBox(text, form,
-            // "Question", YesNo, Question)` — rfd has no question level;
-            // Info is the closest and the topmost flag is not exposed.
+            // "Question", YesNo, Question)`.
             guarded_reply_rfd(reply, false, || {
-                message_dialog()
-                    .set_title("Question")
-                    .set_description(&text)
-                    .set_level(rfd::MessageLevel::Info)
-                    .set_buttons(rfd::MessageButtons::YesNo)
-                    .show()
-                    == rfd::MessageDialogResult::Yes
+                native_message_box(
+                    "Question",
+                    &text,
+                    NativeMessageIcon::Question,
+                    NativeMessageButtons::YesNo,
+                ) == NativeMessageResult::Yes
             });
         }
         UiRequest::PromptString {
@@ -3758,13 +3924,12 @@ pub fn service_playback_ui_request(req: UiRequest) {
         UiRequest::PlaybackWaitUser { .. } => {}
         UiRequest::ConfirmYesNo { text, reply } => {
             guarded_reply_rfd(reply, false, || {
-                message_dialog()
-                    .set_title("Question")
-                    .set_description(&text)
-                    .set_level(rfd::MessageLevel::Info)
-                    .set_buttons(rfd::MessageButtons::YesNo)
-                    .show()
-                    == rfd::MessageDialogResult::Yes
+                native_message_box(
+                    "Question",
+                    &text,
+                    NativeMessageIcon::Question,
+                    NativeMessageButtons::YesNo,
+                ) == NativeMessageResult::Yes
             });
         }
         UiRequest::PromptString {
@@ -3853,15 +4018,19 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
         }
         MenuOutcome::Unhandled => {}
         MenuOutcome::Notify(msg) => {
-            // C# callers use `MessageBox.Show` — a modal box, not a log.
-            // Untitled = the single-arg overload -> empty caption.
-            let mut dialog = message_dialog()
-                .set_title(msg.title.as_deref().unwrap_or(""))
-                .set_description(&msg.text);
-            if msg.warning {
-                dialog = dialog.set_level(rfd::MessageLevel::Warning);
-            }
-            dialog.show();
+            // C# callers use `MessageBox.Show` — a modal box, not a log,
+            // with the exact per-site icon (see `NotifyIcon`).
+            let icon = match msg.icon {
+                NotifyIcon::None => NativeMessageIcon::None,
+                NotifyIcon::Warning => NativeMessageIcon::Warning,
+                NotifyIcon::Information => NativeMessageIcon::Information,
+            };
+            native_message_box(
+                msg.title.as_deref().unwrap_or(""),
+                &msg.text,
+                icon,
+                NativeMessageButtons::Ok,
+            );
             ctx.refresh.set(true);
         }
         MenuOutcome::ConfirmDiscard(payload) => {
@@ -4034,25 +4203,23 @@ pub fn confirm_app_close(ctx: &ShellCtx) -> bool {
     if !ctx.state.borrow().dirty() {
         return true;
     }
-    // C# `MessageBoxIcon.Question` (32) — rfd has no question level;
-    // Info is the closest (same choice as `confirm_yes_no_titled` and
-    // `UiRequest::ConfirmYesNo`), Warning would wrongly imply an error.
-    // Residual: C# also passes `MessageBoxDefaultButton.Button1`; rfd's
-    // `MessageDialog` exposes no default-button API, so the platform
-    // default applies (on macOS NSAlert's first button = Yes, which
-    // coincidentally matches Button1).
-    let choice = message_dialog()
-        .set_title("Confirm")
-        .set_description("Changes are not saved! Would you like to save your changes?")
-        .set_level(rfd::MessageLevel::Info)
-        .set_buttons(rfd::MessageButtons::YesNoCancel)
-        .show();
+    // C# `MessageBoxIcon.Question` (32) + `MessageBoxDefaultButton`
+    // `.Button1` (Yes) — exact on Windows via `MessageBoxW`
+    // (`MB_DEFBUTTON1` is 0); off Windows rfd has neither a Question
+    // level nor a default-button API (macOS NSAlert's first button =
+    // Yes coincidentally matches Button1).
+    let choice = native_message_box(
+        "Confirm",
+        "Changes are not saved! Would you like to save your changes?",
+        NativeMessageIcon::Question,
+        NativeMessageButtons::YesNoCancel,
+    );
     match choice {
-        rfd::MessageDialogResult::Yes => {
+        NativeMessageResult::Yes => {
             save_for_close(ctx);
             true
         }
-        rfd::MessageDialogResult::No => true,
+        NativeMessageResult::No => true,
         _ => false, // Cancel — FormClosing sets e.Cancel = true.
     }
 }
@@ -4728,6 +4895,40 @@ mod tests {
         assert_eq!(owner_disable_release_depth(2), (1, false));
         assert_eq!(owner_disable_release_depth(1), (0, true));
         assert_eq!(owner_disable_release_depth(0), (0, false));
+    }
+
+    /// UI-10: the Win32 style bits must stay the exact `MB_*` values
+    /// for every routed icon/button pair — Question (0x20) and the
+    /// icon-less single-arg overload (0) are the two rfd cannot
+    /// express; `MB_DEFBUTTON1` is 0 so Yes stays the default.
+    #[test]
+    fn windows_message_box_style_bits() {
+        use NativeMessageButtons::*;
+        use NativeMessageIcon::*;
+        assert_eq!(windows_message_box_style(None, Ok), 0);
+        assert_eq!(windows_message_box_style(Question, YesNo), 0x24);
+        assert_eq!(windows_message_box_style(Question, YesNoCancel), 0x23);
+        assert_eq!(windows_message_box_style(Warning, YesNo), 0x34);
+        assert_eq!(windows_message_box_style(Information, Ok), 0x40);
+        assert_eq!(windows_message_box_style(Error, Ok), 0x10);
+        assert_eq!(windows_message_box_style(None, YesNo), 0x04);
+    }
+
+    /// UI-10: `MessageBoxW` IDs map to the safe result — a failed
+    /// call (0) or an unexpected ID is never read as Yes/OK.
+    #[test]
+    fn native_message_result_from_id_mapping() {
+        assert_eq!(native_message_result_from_id(1), NativeMessageResult::Ok);
+        assert_eq!(native_message_result_from_id(6), NativeMessageResult::Yes);
+        assert_eq!(native_message_result_from_id(7), NativeMessageResult::No);
+        assert_eq!(
+            native_message_result_from_id(2),
+            NativeMessageResult::Cancel
+        );
+        assert_eq!(
+            native_message_result_from_id(0),
+            NativeMessageResult::Cancel
+        );
     }
 
     /// No '.' in the last component -> no extension, regardless of dots
