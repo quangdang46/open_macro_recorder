@@ -4218,6 +4218,7 @@ dependencies = [
  "sha1",
  "windows 0.62.2",
  "winreg",
+ "x11rb",
  "xcap",
 ]
 

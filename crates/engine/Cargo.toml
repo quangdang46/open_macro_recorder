@@ -62,10 +62,13 @@ xcap = "0.8"
 arboard = "3.7"
 
 # Linux backend (backends/linux.rs, ENG-10): X11 input injection via
-# enigo's pure-Rust x11rb transport (no libxdo) and X11 clipboard via
-# arboard. Both already in the workspace lockfile (spike-screen /
-# macOS backend). Screen capture (xcap) is deliberately NOT pulled in:
-# its Linux build needs pipewire/zbus system libs.
+# enigo's pure-Rust x11rb transport (no libxdo), X11 clipboard via
+# arboard, and screen capture/pixel reads via a direct x11rb
+# GetImage on the root window. All three already in the workspace
+# lockfile (spike-screen / macOS backend). Screen capture via xcap
+# is deliberately NOT pulled in: its Linux build needs
+# pipewire/zbus system libs.
 [target.'cfg(target_os = "linux")'.dependencies]
 enigo = "0.6"
 arboard = { version = "3.7", default-features = false }
+x11rb = "0.13"
