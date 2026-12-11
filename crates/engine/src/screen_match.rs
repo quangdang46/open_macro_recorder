@@ -2310,6 +2310,14 @@ type MetafileRects = Vec<(i64, i64, i64, i64)>;
 enum MetafileClip {
     Rects(MetafileRects),
     Polys(Vec<Vec<(i64, i64)>>),
+    /// Filled area of a path (EMF+ SetClipPath): every
+    /// figure casts together, so a nested figure is a hole
+    /// under the alternate rule and fills under winding —
+    /// unlike `Polys`, a union of separate polygons.
+    Path {
+        polys: Vec<Vec<(i64, i64)>>,
+        winding: bool,
+    },
     And(Box<MetafileClip>, Box<MetafileClip>),
     Or(Box<MetafileClip>, Box<MetafileClip>),
     Not(Box<MetafileClip>),
@@ -2340,6 +2348,31 @@ impl MetafileClip {
                 }
                 inside
             }),
+            Self::Path { polys, winding } => {
+                // Same pixel-centre ray cast as Polys, but
+                // crossings accumulate across every figure:
+                // alternate toggles, winding counts direction.
+                let (xc, yc) = (x as f64 + 0.5, y as f64 + 0.5);
+                let mut crossings = 0i64;
+                for poly in polys {
+                    for i in 0..poly.len() {
+                        let (x1, y1) = poly[i];
+                        let (x2, y2) = poly[(i + 1) % poly.len()];
+                        let (y1f, y2f) = (y1 as f64, y2 as f64);
+                        if (y1f <= yc && yc < y2f) || (y2f <= yc && yc < y1f) {
+                            let cross = x1 as f64 + (yc - y1f) * (x2 - x1) as f64 / (y2f - y1f);
+                            if cross <= xc {
+                                crossings += if y2f > y1f { 1 } else { -1 };
+                            }
+                        }
+                    }
+                }
+                if *winding {
+                    crossings != 0
+                } else {
+                    crossings % 2 != 0
+                }
+            }
             Self::And(a, b) => a.contains(x, y) && b.contains(x, y),
             Self::Or(a, b) => a.contains(x, y) || b.contains(x, y),
             Self::Not(a) => !a.contains(x, y),
@@ -2352,6 +2385,7 @@ impl MetafileClip {
         match self {
             Self::Rects(rects) => rects.iter().all(|r| r.2 <= r.0 || r.3 <= r.1),
             Self::Polys(polys) => polys.iter().all(|p| p.len() < 3),
+            Self::Path { polys, .. } => polys.iter().all(|p| p.len() < 3),
             Self::And(a, b) => a.is_empty() || b.is_empty(),
             Self::Or(a, b) => a.is_empty() && b.is_empty(),
             Self::Not(_) => false,
@@ -2372,7 +2406,7 @@ impl MetafileClip {
                 .iter()
                 .filter(|r| r.2 > r.0 && r.3 > r.1)
                 .fold(None, |acc, &r| union(acc, Some(r))),
-            Self::Polys(polys) => polys
+            Self::Polys(polys) | Self::Path { polys, .. } => polys
                 .iter()
                 .flatten()
                 .fold(None, |acc, &(x, y)| union(acc, Some((x, y, x + 1, y + 1)))),
@@ -2394,7 +2428,7 @@ impl MetafileClip {
     /// cannot force unbounded per-pixel evaluation.
     fn nodes(&self) -> usize {
         match self {
-            Self::Rects(_) | Self::Polys(_) => 1,
+            Self::Rects(_) | Self::Polys(_) | Self::Path { .. } => 1,
             Self::And(a, b) | Self::Or(a, b) => 1 + a.nodes() + b.nodes(),
             Self::Not(a) => 1 + a.nodes(),
         }
@@ -2411,7 +2445,7 @@ impl MetafileClip {
                 }
                 rects.retain(|r| r.2 > r.0 && r.3 > r.1);
             }
-            Self::Polys(polys) => {
+            Self::Polys(polys) | Self::Path { polys, .. } => {
                 for poly in polys.iter_mut() {
                     for pt in poly.iter_mut() {
                         pt.0 = pt.0.saturating_add(dx).clamp(-CLIP_INF, CLIP_INF);
@@ -5633,6 +5667,13 @@ impl MetafileXform {
                     .map(|poly| poly.into_iter().map(|pt| self.point(pt)).collect())
                     .collect::<Option<_>>()?,
             ),
+            MetafileClip::Path { polys, winding } => MetafileClip::Path {
+                polys: polys
+                    .into_iter()
+                    .map(|poly| poly.into_iter().map(|pt| self.point(pt)).collect())
+                    .collect::<Option<_>>()?,
+                winding,
+            },
             MetafileClip::And(a, b) => {
                 MetafileClip::And(Box::new(self.clip(*a)?), Box::new(self.clip(*b)?))
             }
@@ -6072,8 +6113,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// table, continued objects reassembled), Clear, FillRects /
 /// DrawRects / FillEllipse / DrawEllipse / DrawLines /
 /// FillPolygon / FillPath / DrawPath with solid opaque
-/// colours, world/page transforms, rect clipping,
-/// Save/Restore, and the inert property records. Anything
+/// colours, world/page transforms, rect and path clipping
+/// (every CombineMode), Save/Restore, and the inert
+/// property records. Anything
 /// else — text, images, regions, gradient/hatch/texture
 /// brushes, dashed or
 /// otherwise optional pen data, alpha below 255, containers,
@@ -6487,6 +6529,45 @@ impl EmfPlusState {
         Some((figures, winding))
     }
 
+    /// Combine the current clip (`None` is the unbounded
+    /// clip) with `new` under a CombineMode value: Replace
+    /// 0, Intersect 1, Union 2, Xor 3, Exclude 4 (current
+    /// minus new), Complement 5 (new minus current).
+    /// Anything else fails cleanly.
+    fn combine_clip(&mut self, mode: u16, new: MetafileClip) -> Option<()> {
+        let and = |a: MetafileClip, b: MetafileClip| MetafileClip::And(Box::new(a), Box::new(b));
+        let or = |a: MetafileClip, b: MetafileClip| MetafileClip::Or(Box::new(a), Box::new(b));
+        let not = |a: MetafileClip| MetafileClip::Not(Box::new(a));
+        self.graphics.clip = match (mode, self.graphics.clip.take()) {
+            (0, _) => Some(new),
+            (1, Some(current)) => Some(and(current, new)),
+            (1, None) => Some(new),
+            (2, Some(current)) => Some(or(current, new)),
+            (2, None) => None,
+            (3, Some(current)) => Some(or(
+                and(current.clone(), not(new.clone())),
+                and(not(current), new),
+            )),
+            (3, None) => Some(not(new)),
+            (4, Some(current)) => Some(and(current, not(new))),
+            (4, None) => Some(not(new)),
+            (5, Some(current)) => Some(and(new, not(current))),
+            (5, None) => Some(MetafileClip::Rects(Vec::new())),
+            _ => return None,
+        };
+        // Xor clones the current tree; cap repeated combines
+        // like the GDI clip algebra.
+        if self
+            .graphics
+            .clip
+            .as_ref()
+            .is_some_and(|clip| clip.nodes() > MAX_CLIP_NODES)
+        {
+            return None;
+        }
+        Some(())
+    }
+
     fn object(&mut self, object_type: u32, data: &[u8]) -> Option<EmfPlusObject> {
         // Every graphics object starts with a version dword.
         rd_u32(data, 0)?;
@@ -6860,8 +6941,7 @@ impl EmfPlusState {
                 // EmfPlusResetClip.
                 0x4031 => self.graphics.clip = None,
                 // EmfPlusSetClipRect: combine mode in flag bits
-                // 8..11 (Replace 0 / Intersect 1 reproduced),
-                // then an EmfPlusRectF.
+                // 8..11, then an EmfPlusRectF.
                 0x4032 => {
                     let mode = (flags >> 8) & 0xF;
                     let rect = (
@@ -6876,12 +6956,29 @@ impl EmfPlusState {
                         MetafileGeom::Polygons(polys) => MetafileClip::Polys(polys),
                         _ => return None,
                     };
-                    self.graphics.clip = Some(match (mode, self.graphics.clip.take()) {
-                        (0, _) => clip,
-                        (1, Some(current)) => MetafileClip::And(Box::new(current), Box::new(clip)),
-                        (1, None) => clip,
-                        _ => return None,
-                    });
+                    self.combine_clip(mode, clip)?;
+                }
+                // EmfPlusSetClipPath: combine mode in flag bits
+                // 8..11, path object id in the low byte, no
+                // body. The clip is the path's filled area
+                // (figures implicitly closed, the path's
+                // alternate/winding rule) under the current
+                // transform. EmfPlusSetClipRegion (0x4034)
+                // stays unsupported: region objects are
+                // outside the subset.
+                0x4033 => {
+                    let mode = (flags >> 8) & 0xF;
+                    let m = self.xform()?;
+                    let (figures, winding) = self.path_figures(flags, m)?;
+                    let polys: Vec<Vec<(i64, i64)>> =
+                        figures.into_iter().map(|figure| figure.points).collect();
+                    // Clip membership is evaluated per pixel;
+                    // cap the total figure points like the
+                    // other hostile-record limits.
+                    if polys.iter().map(|poly| poly.len()).sum::<usize>() > 0x10000 {
+                        return None;
+                    }
+                    self.combine_clip(mode, MetafileClip::Path { polys, winding })?;
                 }
                 // EmfPlusOffsetClip: dx, dy in world units.
                 0x4035 => {
@@ -6899,7 +6996,7 @@ impl EmfPlusState {
                                     rect.3 += oy;
                                 }
                             }
-                            MetafileClip::Polys(polys) => {
+                            MetafileClip::Polys(polys) | MetafileClip::Path { polys, .. } => {
                                 for poly in polys {
                                     for point in poly {
                                         point.0 += ox;
@@ -10846,6 +10943,179 @@ mod tests {
         ] {
             let mut stream = header.clone();
             stream.extend_from_slice(&bad);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ clip path (ENG-4): EmfPlusSetClipPath combines
+    /// the current clip with a path object's filled area in
+    /// every CombineMode (replace/intersect/union/xor/
+    /// exclude/complement), honouring the path's alternate
+    /// vs winding fill rule (a nested figure is a hole only
+    /// under alternate) and OffsetClip; SetClipRect takes
+    /// the same combine modes. An unknown mode, a missing
+    /// path object, and EmfPlusSetClipRegion (region objects
+    /// are outside the subset) fail cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_clip_path() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let path = |id: u16, flags: u32, points: &[u8], types: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, types.len() as u32, flags]);
+            data.extend_from_slice(points);
+            data.extend_from_slice(types);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            plus(0x4008, 0x0300 | id, &data)
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // Fill the whole 4x3 canvas inline (200,0,0).
+        let mut fill_data = dwords(&[0xFFC8_0000, 1]);
+        for n in [0i16, 0, 4, 3] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill_all = plus(0x400A, 0xC000, &fill_data);
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let red = [200, 0, 0];
+        let white = [255, 255, 255];
+        // Replace with the rect path (0,0)-(2,3): only the
+        // left half paints. Flags: combine mode in bits
+        // 8..11, path object id in the low byte, no body.
+        let rect_path = path(
+            2,
+            0,
+            &floats(&[0.0, 0.0, 2.0, 0.0, 2.0, 3.0, 0.0, 3.0]),
+            &[0, 1, 1, 0x81],
+        );
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&rect_path);
+        stream.extend_from_slice(&plus(0x4033, 2, &[]));
+        stream.extend_from_slice(&fill_all);
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 0, 0), red);
+        assert_eq!(px(&decoded, 1, 2), red);
+        assert_eq!(px(&decoded, 2, 0), white);
+        assert_eq!(px(&decoded, 3, 2), white);
+        // Nested figures: outer (0,0)-(4,3), inner (1,1)-(3,2)
+        // wound the same way. Alternate leaves the inner rect
+        // a hole; the winding flag fills it.
+        let nested = floats(&[
+            0.0, 0.0, 4.0, 0.0, 4.0, 3.0, 0.0, 3.0, 1.0, 1.0, 3.0, 1.0, 3.0, 2.0, 1.0, 2.0,
+        ]);
+        for (flags, centre) in [(0u32, white), (0x2000, red)] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&path(2, flags, &nested, &[0, 1, 1, 0x81, 0, 1, 1, 0x81]));
+            stream.extend_from_slice(&plus(0x4033, 2, &[]));
+            stream.extend_from_slice(&fill_all);
+            let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+            assert_eq!(px(&decoded, 0, 0), red, "flags {flags:#x}");
+            assert_eq!(px(&decoded, 1, 1), centre, "flags {flags:#x}");
+            assert_eq!(px(&decoded, 2, 1), centre, "flags {flags:#x}");
+        }
+        // Combine modes against a current clip rect covering
+        // columns 0..3, with the path rect covering columns
+        // 2..4: intersect {2}, union {0,1,2,3}, xor {0,1,3},
+        // exclude {0,1}, complement {3} (row 0 shown).
+        let right_path = path(
+            2,
+            0,
+            &floats(&[2.0, 0.0, 4.0, 0.0, 4.0, 3.0, 2.0, 3.0]),
+            &[0, 1, 1, 0x81],
+        );
+        for (mode, painted) in [
+            (1u16, [false, false, true, false]),
+            (2, [true, true, true, true]),
+            (3, [true, true, false, true]),
+            (4, [true, true, false, false]),
+            (5, [false, false, false, true]),
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&right_path);
+            // SetClipRect replace (0,0,3,3), then SetClipPath.
+            stream.extend_from_slice(&plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 3.0])));
+            stream.extend_from_slice(&plus(0x4033, (mode << 8) | 2, &[]));
+            stream.extend_from_slice(&fill_all);
+            let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+            for (x, &want) in painted.iter().enumerate() {
+                assert_eq!(
+                    px(&decoded, x, 0),
+                    if want { red } else { white },
+                    "mode {mode} x {x}"
+                );
+            }
+        }
+        // The same combine modes on SetClipRect itself:
+        // exclude the right half from the full canvas.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&plus(0x4032, 4 << 8, &floats(&[2.0, 0.0, 2.0, 3.0])));
+        stream.extend_from_slice(&fill_all);
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 1, 0), red);
+        assert_eq!(px(&decoded, 2, 0), white);
+        // OffsetClip shifts a path clip like a rect clip.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&rect_path);
+        stream.extend_from_slice(&plus(0x4033, 2, &[]));
+        stream.extend_from_slice(&plus(0x4035, 0, &floats(&[2.0, 0.0])));
+        stream.extend_from_slice(&fill_all);
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 0, 0), white);
+        assert_eq!(px(&decoded, 3, 0), red);
+        // Outside the subset: unknown combine mode, a path id
+        // naming no path object, and SetClipRegion.
+        for bad in [
+            {
+                let mut s = rect_path.clone();
+                s.extend_from_slice(&plus(0x4033, (6 << 8) | 2, &[]));
+                s
+            },
+            plus(0x4033, 2, &[]),
+            plus(0x4034, 2, &[]),
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&bad);
+            stream.extend_from_slice(&fill_all);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
     }
