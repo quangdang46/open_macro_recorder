@@ -2812,16 +2812,20 @@ fn parse_palette_entries(bytes: &[u8], count: usize) -> Option<MetafilePalette> 
 /// are cosmetic-only in CreatePen (width > 1 ends up solid),
 /// but a geometric pen keeps its dash at any width, and a
 /// cosmetic ExtCreatePen pen must be width 1. Predefined
-/// dash runs are the GDI style-unit tables (PS_DASH {6, 2},
-/// PS_DOT {1, 1}, PS_DASHDOT {3, 2, 1, 2}, PS_DASHDOTDOT
-/// {3, 1, 1, 1, 1, 1}) at the display style unit of 3 device
-/// pixels, i.e. 18/6, 3/3, 9/6/3/6, 9/3/3/3/3/3; a cosmetic
-/// PS_USERSTYLE array is likewise in style units (ExtCreatePen
-/// documents style units for cosmetic pens, logical units
-/// for geometric ones), so its entries also scale by 3,
-/// while PS_ALTERNATE ignores the style unit and sets every
-/// other pixel. A geometric pen's runs are logical units,
-/// converted with the mapping at draw time.
+/// dash runs are the GDI predefined styling arrays (PS_DASH
+/// {6, 2}, PS_DOT {1, 1}, PS_DASHDOT {3, 2, 1, 2},
+/// PS_DASHDOTDOT {3, 1, 1, 1, 1, 1}). A cosmetic pen reads
+/// a styling array in style units — the display style unit
+/// of 3 device pixels, i.e. 18/6, 3/3, 9/6/3/6,
+/// 9/3/3/3/3/3 — while a geometric pen reads it in logical
+/// units, exactly as ExtCreatePen documents for a
+/// PS_USERSTYLE array (style units cosmetic, logical units
+/// geometric), so a geometric predefined pen's runs are
+/// {6, 2} etc. logical units, independent of its width and
+/// converted with the mapping at draw time. A cosmetic
+/// PS_USERSTYLE array likewise scales by 3, while
+/// PS_ALTERNATE ignores the style unit and sets every other
+/// pixel.
 fn metafile_pen(
     style: u32,
     width: i64,
@@ -2857,16 +2861,22 @@ fn metafile_pen(
     if (style & 0xF == 7) != !user_style.is_empty() || user_style.len() > 16 {
         return MetafilePen::Unsupported;
     }
+    // Predefined styling arrays: style units (x3 device
+    // pixels) for a cosmetic pen, logical units for a
+    // geometric one.
+    let unit = if geometric { 1 } else { 3 };
+    let predefined = |runs: &[i64]| -> Arc<[i64]> {
+        Arc::from(runs.iter().map(|run| run * unit).collect::<Vec<i64>>())
+    };
     let dash: Arc<[i64]> = match style & 0xF {
-        1 => Arc::from(&[18, 6][..]),            // PS_DASH
-        2 => Arc::from(&[3, 3][..]),             // PS_DOT
-        3 => Arc::from(&[9, 6, 3, 6][..]),       // PS_DASHDOT
-        4 => Arc::from(&[9, 3, 3, 3, 3, 3][..]), // PS_DASHDOTDOT
+        1 => predefined(&[6, 2]),             // PS_DASH
+        2 => predefined(&[1, 1]),             // PS_DOT
+        3 => predefined(&[3, 2, 1, 2]),       // PS_DASHDOT
+        4 => predefined(&[3, 1, 1, 1, 1, 1]), // PS_DASHDOTDOT
         7 => {
             // PS_USERSTYLE: dash/gap lengths as recorded
             // (logical units geometric, style units cosmetic,
             // at 3 device pixels per style unit).
-            let unit = if geometric { 1 } else { 3 };
             let mut runs: Vec<i64> = user_style.iter().map(|&n| n as i64 * unit).collect();
             if runs.len() % 2 == 1 {
                 let repeat = runs.clone();
@@ -22681,10 +22691,11 @@ mod tests {
         assert_eq!(px(&img, 29, 14), green);
         assert_eq!(px(&img, 0, 10), red);
 
-        // EMF: wide geometric PS_DASH (width 3) and cosmetic
-        // PS_USERSTYLE [2, 1] on the same r=10 ellipse. The
-        // wide ring's top column is all bk green (the dash end
-        // cuts across the ring width); the userstyle runs are
+        // EMF: wide geometric PS_DASH (width 3, runs [6, 2]
+        // logical units) and cosmetic PS_USERSTYLE [2, 1] on
+        // the same r=10 ellipse. The wide ring's top column
+        // is all bk green (47.65 mod 8 = 7.65, in the gap);
+        // the userstyle runs are
         // [6, 3] device pixels (style units), making (18,5)
         // on (57.96 mod 9 = 3.96).
         let emf_ellipse = |style: u32, width: u32, entries: &[u32]| {
@@ -22836,19 +22847,70 @@ mod tests {
                 "row {y}"
             );
         }
-        // Wide geometric PS_DASHDOT width 3: predefined runs
-        // 9/6/3/6 in logical units, width honoured (previously
-        // Unsupported).
-        let decoded = decode_to_rgb24(&wrap(&pen_line(0x1_0000 | 3, 3, &[], 16))).unwrap();
-        assert_eq!(
-            row(&decoded, 1)[..16],
-            [
-                red, red, red, red, red, red, red, red, red, green, green, green, green, green,
-                green, red
-            ]
-        );
-        assert_eq!(row(&decoded, 0)[..16], row(&decoded, 1)[..16]);
-        assert_eq!(row(&decoded, 2)[..16], row(&decoded, 1)[..16]);
+        // Wide geometric predefined styles width 3: the
+        // predefined styling array is in logical units for a
+        // geometric pen (as a geometric PS_USERSTYLE array
+        // is), NOT style units — PS_DASH {6, 2}, PS_DOT
+        // {1, 1}, PS_DASHDOT {3, 2, 1, 2}, PS_DASHDOTDOT
+        // {3, 1, 1, 1, 1, 1} logical units, independent of
+        // the pen width, width honoured on all stamp rows.
+        for (style, want) in [
+            (
+                1u32,
+                [
+                    red, red, red, red, red, red, green, green, red, red, red, red, red, red,
+                    green, green,
+                ],
+            ),
+            (
+                2,
+                [
+                    red, green, red, green, red, green, red, green, red, green, red, green, red,
+                    green, red, green,
+                ],
+            ),
+            (
+                3,
+                [
+                    red, red, red, green, green, red, green, green, red, red, red, green, green,
+                    red, green, green,
+                ],
+            ),
+            (
+                4,
+                [
+                    red, red, red, green, red, green, red, green, red, red, red, green, red, green,
+                    red, green,
+                ],
+            ),
+        ] {
+            let decoded = decode_to_rgb24(&wrap(&pen_line(0x1_0000 | style, 3, &[], 16))).unwrap();
+            assert_eq!(row(&decoded, 1)[..16], want, "style {style}");
+            assert_eq!(row(&decoded, 0)[..16], row(&decoded, 1)[..16]);
+            assert_eq!(row(&decoded, 2)[..16], row(&decoded, 1)[..16]);
+        }
+        // Geometric predefined runs are logical units, so a
+        // scale-2 world transform doubles them with the
+        // width: PS_DASH width 1 becomes width 2, runs
+        // [12, 4] device pixels.
+        let mut recs = pen_line(0x1_0000 | 1, 1, &[], 8);
+        let mut p = Vec::new();
+        for n in [2.0f32, 0.0, 0.0, 2.0, 0.0, 0.0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        let at = recs.len() - 32; // before MOVETOEX + LINETO
+        recs.splice(at..at, emf_rec(35, &p)); // SETWORLDTRANSFORM
+        let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+        for y in 1..3 {
+            assert_eq!(
+                row(&decoded, y)[..16],
+                [
+                    red, red, red, red, red, red, red, red, red, red, red, red, green, green,
+                    green, green
+                ],
+                "scaled predefined row {y}"
+            );
+        }
         // Geometric entries are logical units: under a scale-2
         // world transform width 1 / entries [2, 1] become width
         // 2 / runs [4, 2] in device pixels.
@@ -23971,9 +24033,10 @@ mod tests {
         assert!(decode_to_rgb24(&wrap(&recs)).is_none());
 
         // Dashed geometric pen: only the dash-on portions widen,
-        // as separate figures. PS_DOT runs are 3 on / 3 off, so
-        // the segment (0,4)-(8,4) at width 2 with flat caps
-        // fills cols 0..3 and 6..8 on rows 3..5, gap between.
+        // as separate figures. Geometric PS_DOT runs are
+        // 1 on / 1 off logical units, so the segment
+        // (0,4)-(8,4) at width 2 with flat caps fills cols
+        // 0, 2, 4, 6 on rows 3..5, gaps between.
         let mut recs = bg();
         recs.extend_from_slice(&line_path(0, 4, 8, 4));
         recs.extend_from_slice(&ext_pen(3, flat_bevel | 2, 2)); // PS_DOT
@@ -23982,7 +24045,7 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
         for y in 0..9 {
             for x in 0..9 {
-                let want = if (3..5).contains(&y) && (x < 3 || (6..8).contains(&x)) {
+                let want = if (3..5).contains(&y) && x % 2 == 0 && x < 8 {
                     red
                 } else {
                     blue
@@ -24015,12 +24078,9 @@ mod tests {
             assert_eq!(px(&decoded, x, 2), blue, "userstyle widen above {x}");
         }
 
-        // Closed figure: rectangle (2,2)-(6,5) under PS_DOT
-        // width 2. Perimeter 14, on-runs at arc distances
-        // 0..3, 6..9, 12..14 (the last wraps through the start
-        // corner into the first), so the ring has gaps on the
-        // top-right, right-upper, and bottom-left stretches
-        // and the hole stays blue.
+        // Closed figure: rectangle (2,2)-(6,5) under geometric
+        // PS_DOT width 2. Perimeter 14, runs 1 on / 1 off, so
+        // on-runs at even arc distances; the hole stays blue.
         let mut recs = bg();
         recs.extend_from_slice(&emf_rec(59, &[]));
         recs.extend_from_slice(&emf_rec(43, &i32s(&[2, 2, 6, 5])));
@@ -24031,11 +24091,12 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
         assert_eq!(px(&decoded, 2, 1), red, "top dash");
         assert_eq!(px(&decoded, 5, 1), blue, "top gap");
-        assert_eq!(px(&decoded, 6, 2), blue, "right gap");
+        assert_eq!(px(&decoded, 6, 2), red, "right dash");
         assert_eq!(px(&decoded, 6, 4), red, "right dash");
         assert_eq!(px(&decoded, 4, 5), red, "bottom dash");
-        assert_eq!(px(&decoded, 2, 5), blue, "bottom gap");
-        assert_eq!(px(&decoded, 1, 2), red, "left dash wraps start");
+        assert_eq!(px(&decoded, 2, 5), red, "bottom dash");
+        assert_eq!(px(&decoded, 1, 3), red, "left dash");
+        assert_eq!(px(&decoded, 1, 2), blue, "left gap");
         assert_eq!(px(&decoded, 1, 4), blue, "left gap");
         assert_eq!(px(&decoded, 4, 3), blue, "hole");
 
