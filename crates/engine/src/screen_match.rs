@@ -4949,7 +4949,15 @@ struct MetafilePenPaint<'a> {
 /// widths -- it is the diagonal joining those corners
 /// (Microsoft Learn LineJoin.Bevel: a diagonal corner),
 /// not a plane perpendicular to the bisector; with equal
-/// half widths the two coincide.
+/// half widths the two coincide. A round join under an
+/// anisotropic tip keeps the elliptical tip itself
+/// centred on the vertex (Microsoft Learn LineJoin.Round:
+/// a circular arc between the lines; Pen.Transform: the
+/// tip is that circle under the transform matrix), which
+/// is tangent to both segment walls at their support
+/// widths; `tip_inv` is the inverse of the tip matrix
+/// (row-major), so a pixel centre at offset `rel` is
+/// inside the tip ellipse iff `|2 * tip_inv * rel| <= 1`.
 #[derive(Clone, Copy)]
 struct MetafileJoinCut {
     vertex: (f64, f64),
@@ -4958,6 +4966,7 @@ struct MetafileJoinCut {
     plane: (f64, f64),
     mode: u32,
     limit: f64,
+    tip_inv: Option<[f64; 4]>,
 }
 
 impl MetafileJoinCut {
@@ -4980,8 +4989,19 @@ impl MetafileJoinCut {
             return false;
         }
         match self.mode {
-            // Round: keep the disc of radius half the width.
-            2 => rel.0.hypot(rel.1) > self.limit,
+            // Round: keep the disc of radius half the
+            // width, or the elliptical tip under an
+            // anisotropic transform.
+            2 => match self.tip_inv {
+                Some(inv) => {
+                    let q = (
+                        2.0 * (inv[0] * rel.0 + inv[1] * rel.1),
+                        2.0 * (inv[2] * rel.0 + inv[3] * rel.1),
+                    );
+                    q.0 * q.0 + q.1 * q.1 > 1.0
+                }
+                None => rel.0.hypot(rel.1) > self.limit,
+            },
             // Bevel: keep up to the plane through the
             // outer wall corners. Miter-clipped: `plane`
             // is the bisector, so the same test truncates
@@ -5615,6 +5635,22 @@ impl MetafileCanvas<'_> {
                     0 if ratio > paint.style.miter_limit => (1, bevel_normal, bevel_limit),
                     _ => continue,
                 };
+                // Round join under an anisotropic tip:
+                // the inverse tip matrix for the ellipse
+                // test in `MetafileJoinCut::cuts`. The
+                // tip matrix [a, b, c, d] maps the unit
+                // circle by [[a, c], [b, d]] (GDI+ row
+                // vector), scaled by the nominal width.
+                let tip_inv = match (mode, paint.style.tip) {
+                    (2, Some([a, b, c, d])) => {
+                        let det = a * d - b * c;
+                        if det == 0.0 || !det.is_finite() {
+                            return None;
+                        }
+                        Some([d / det, -c / det, -b / det, a / det])
+                    }
+                    _ => None,
+                };
                 self.join_cuts.push(MetafileJoinCut {
                     vertex: (v.0 as f64, v.1 as f64),
                     dirs: [u, w],
@@ -5622,6 +5658,7 @@ impl MetafileCanvas<'_> {
                     plane,
                     mode,
                     limit,
+                    tip_inv,
                 });
             }
         }
@@ -8295,8 +8332,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// with its inner ellipse shrunk by the tip's axis
 /// support thicknesses (flat caps and flat
 /// dashed-line cap, centre or inset alignment,
-/// solid or dashed, plain or compound, miter
-/// join), custom
+/// solid or dashed, plain or compound, miter,
+/// bevel or round join), custom
 /// caps only at GDI+ defaults),
 /// path, region
 /// and bitmap image objects, uncompressed or compressed
@@ -8335,7 +8372,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// outside the boundary), anchor/custom pen caps, an
 /// anisotropic/sheared pen transform combined with
 /// caps/a dashed-line cap/a left/outset/right
-/// alignment/a round or miter-clipped join
+/// alignment/a miter-clipped join
 /// (or
 /// a turn past the miter limit), compound lines on a
 /// curved outline at least the smaller diameter wide or
@@ -10524,13 +10561,19 @@ impl EmfPlusState {
     /// stroke width perpendicular to travel), plain or
     /// compound (compound fractions split that support
     /// width, Microsoft Learn Pen.CompoundArray),
-    /// miter join within its limit or bevel join (the
+    /// miter join within its limit, bevel join (the
     /// bevel diagonal joins the outer wall corners,
     /// each at half its segment's support width --
     /// Microsoft Learn LineJoin.Bevel, a diagonal
-    /// corner; a round join's arc and the
-    /// miter-limit ratio are width-relative semantics
-    /// the elliptical tip leaves unpinned, DOC-20);
+    /// corner) or round join (the outer boundary is
+    /// the elliptical tip centred on the vertex,
+    /// tangent to both walls -- Microsoft Learn
+    /// LineJoin.Round, a circular arc, under the
+    /// Pen.Transform ellipse; a miter-clipped join's
+    /// clipped distance and the miter-limit ratio are
+    /// multiples of the line width, which the tip
+    /// makes direction-dependent and unpinned,
+    /// DOC-20);
     /// anything else — custom caps, the wider-than-the-line anchor caps
     /// (round/diamond/arrow, whose size the spec leaves
     /// at SHOULD), NoAnchor, an unknown cap/join/
@@ -10732,11 +10775,11 @@ impl EmfPlusState {
                 || end_cap != 0
                 || dash_cap != 0
                 || !matches!(alignment, 0 | 1)
-                || !matches!(join, 0 | 1))
+                || !matches!(join, 0 | 1 | 2))
         {
             // Only the flat-cap, flat-dashed-line-cap,
             // centre-or-inset-aligned, solid-or-dashed,
-            // plain-or-compound, miter-or-bevel-join
+            // plain-or-compound, miter/bevel/round-join
             // anisotropic subset is reproduced: a compound fraction
             // is a fraction of the distance across the
             // width of the pen (Pen.CompoundArray), and
@@ -18204,13 +18247,13 @@ mod tests {
             ),
             (green, red, red, green)
         );
-        // A round dashed-line cap, square caps,
-        // left alignment and a round join combined
-        // with an anisotropic tip fail cleanly (their
-        // width-relative semantics under an elliptical tip
-        // are not pinned; plain dash, compound, inset
-        // alignment and a bevel join are reproduced, see
-        // the fixtures below).
+        // A round dashed-line cap, square caps and
+        // left alignment combined with an anisotropic
+        // tip fail cleanly (their width-relative
+        // semantics under an elliptical tip are not
+        // pinned; plain dash, compound, inset
+        // alignment and bevel/round joins are
+        // reproduced, see the fixtures below).
         let tip = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         let mut optional = tip.clone();
         optional.extend_from_slice(&dwords(&[1, 2])); // Dash + round dash cap
@@ -18222,7 +18265,7 @@ mod tests {
         optional.extend_from_slice(&dwords(&[2])); // alignment Left
         assert!(draw(0x201, 2.0, &optional, &east).is_none());
         let mut optional = tip.clone();
-        optional.extend_from_slice(&dwords(&[2])); // join Round
+        optional.extend_from_slice(&dwords(&[3])); // join MiterClipped
         assert!(draw(0x09, 2.0, &optional, &east).is_none());
         // A rotated or anisotropic world transform does not
         // commute with the tip; singular and huge matrices
@@ -18766,9 +18809,8 @@ mod tests {
     /// nominal width. On the ellipse/arc ring the
     /// fraction runs across the ring thickness between
     /// the outer ellipse and the tip-shrunk inner
-    /// ellipse. Caps, a dashed-line cap, alignment and a
-    /// round join combined with the tip still fail
-    /// cleanly.
+    /// ellipse. Caps, a dashed-line cap and alignment
+    /// combined with the tip still fail cleanly.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic_compound() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -18942,16 +18984,17 @@ mod tests {
             (px(&img, 11, 6), px(&img, 8, 6), px(&img, 7, 2)),
             (green, red, green)
         );
-        // The tip combined with a square start cap, a
-        // round join, left alignment or a round
-        // dashed-line cap still fails cleanly, compound
-        // or not.
+        // The tip combined with a square start cap,
+        // left alignment or a round dashed-line cap
+        // still fails cleanly, compound or not; a
+        // compound round join strokes (the bevel
+        // fixture below pins its ellipse boundary).
         let mut optional = dwords(&[1]);
         optional.extend_from_slice(&half);
         assert!(draw(0x403, &optional, &east).is_none());
         let mut optional = dwords(&[2]);
         optional.extend_from_slice(&half);
-        assert!(draw(0x409, &optional, &east).is_none());
+        assert!(draw(0x409, &optional, &east).is_some());
         let mut optional = dwords(&[2]);
         optional.extend_from_slice(&half);
         assert!(draw(0x601, &optional, &east).is_none());
@@ -19217,20 +19260,26 @@ mod tests {
         assert_eq!((px(&img, 10, 5), px(&img, 10, 7)), (red, green));
     }
 
-    /// EMF+ anisotropic pen tip with a bevel join
-    /// (ENG-4): Microsoft Learn LineJoin.Bevel produces
-    /// a diagonal corner, and Pen.Transform makes the
-    /// tip elliptical, so each adjoining segment strokes
-    /// at its own support width and the bevel diagonal
-    /// joins the two outer wall corners -- each at half
-    /// its segment's support width, not half the nominal
-    /// width and not a bisector plane at either width.
-    /// Width 4, tip diag(2, 1): north/south segments
-    /// stroke 8 thick, east/west 4. A round join (its
-    /// arc's radius is width-relative), miter-clipped,
-    /// caps with a bevel, a bevel on an arc outline and
-    /// a miter join past its limit (the limit ratio's
-    /// line width is direction-dependent) still fail
+    /// EMF+ anisotropic pen tip with bevel and round
+    /// joins (ENG-4): Microsoft Learn LineJoin.Bevel
+    /// produces a diagonal corner and LineJoin.Round a
+    /// circular arc between the lines, and
+    /// Pen.Transform makes the tip elliptical, so each
+    /// adjoining segment strokes at its own support
+    /// width, the bevel diagonal joins the two outer
+    /// wall corners -- each at half its segment's
+    /// support width, not half the nominal width and
+    /// not a bisector plane at either width -- and the
+    /// round join's outer boundary is the elliptical
+    /// tip centred on the vertex, tangent to both
+    /// walls. Width 4, tip diag(2, 1): north/south
+    /// segments stroke 8 thick, east/west 4, tip
+    /// semi-axes 4 and 2. A miter-clipped join (its
+    /// clipped distance is a multiple of the line
+    /// width), caps with a bevel/round join, a
+    /// bevel/round join on an arc outline and a miter
+    /// join past its limit (the limit ratio's line
+    /// width is direction-dependent) still fail
     /// cleanly.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic_bevel() {
@@ -19392,21 +19441,95 @@ mod tests {
         let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 20.0, 12.0]));
         let img = draw(0x09, &dwords(&[1]), &ellipse).unwrap();
         assert_eq!((px(&img, 2, 8), px(&img, 12, 8)), (red, green));
-        // Round / miter-clipped joins, a square cap with
-        // a bevel, and a bevel on an arc outline still
-        // fail cleanly.
-        for join in [2, 3] {
-            assert!(draw(0x09, &dwords(&[join]), &ell).is_none());
-        }
+        // Round join: the outer boundary is the
+        // elliptical tip itself centred on the vertex
+        // (semi-axes 4 and 2), tangent to both segment
+        // walls. On the L, (5, 6) and (4, 7) lie inside
+        // that ellipse but outside a nominal-width
+        // circle of radius 2, while (4, 6) and (4, 5)
+        // lie outside the ellipse but inside a circle
+        // of radius 4 (the wider support half width).
+        let img = draw(0x09, &dwords(&[2]), &ell).unwrap();
+        assert_eq!(
+            (
+                px(&img, 4, 5),
+                px(&img, 4, 6),
+                px(&img, 5, 6),
+                px(&img, 6, 6),
+                px(&img, 4, 7),
+                px(&img, 5, 7),
+                px(&img, 3, 8),
+                px(&img, 14, 7),
+                px(&img, 14, 5)
+            ),
+            (green, green, red, red, red, red, green, red, green)
+        );
+        // Closed rect, top-left vertex (8, 4): the tip
+        // ellipse keeps (4, 3) and (5, 2) (a bevel or a
+        // nominal circle cuts both) and cuts (4, 2).
+        let img = draw(0x09, &dwords(&[2]), &rect).unwrap();
+        assert_eq!(
+            (
+                px(&img, 4, 2),
+                px(&img, 5, 2),
+                px(&img, 4, 3),
+                px(&img, 13, 8)
+            ),
+            (green, red, red, green)
+        );
+        // Dashed and compound round joins cut to the
+        // same ellipse; an inset round join on the
+        // closed rect stays inside the outline, and a
+        // round join is a no-op on the ellipse ring.
+        // (6, 6) is inside the tip ellipse and in the
+        // dash run continuing through the vertex.
+        let img = draw(0x29, &dwords(&[2, 1]), &ell).unwrap();
+        assert_eq!(
+            (
+                px(&img, 4, 6),
+                px(&img, 6, 6),
+                px(&img, 12, 7),
+                px(&img, 14, 7)
+            ),
+            (green, red, green, red)
+        );
+        let mut optional = dwords(&[2, 2]);
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        let img = draw(0x409, &optional, &ell).unwrap();
+        assert_eq!(
+            (
+                px(&img, 4, 6),
+                px(&img, 5, 6),
+                px(&img, 14, 7),
+                px(&img, 14, 8)
+            ),
+            (green, red, red, green)
+        );
+        let img = draw(0x209, &dwords(&[2, 1]), &rect).unwrap();
+        assert_eq!(
+            (px(&img, 9, 8), px(&img, 7, 8), px(&img, 13, 1)),
+            (red, green, green)
+        );
+        let img = draw(0x09, &dwords(&[2]), &ellipse).unwrap();
+        assert_eq!((px(&img, 2, 8), px(&img, 12, 8)), (red, green));
+        // A miter-clipped join (its clipped distance is
+        // a multiple of the line width, which the tip
+        // makes direction-dependent), a square cap with
+        // a bevel or round join, and a bevel or round
+        // join on an arc outline still fail cleanly.
+        assert!(draw(0x09, &dwords(&[3]), &ell).is_none());
         assert!(draw(0x0B, &dwords(&[1, 1]), &ell).is_none());
+        assert!(draw(0x0B, &dwords(&[1, 2]), &ell).is_none());
         let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 20.0, 12.0]));
         assert!(draw(0x09, &dwords(&[1]), &arc).is_none());
+        assert!(draw(0x09, &dwords(&[2]), &arc).is_none());
         // A sharp turn past the miter limit fails cleanly
         // under a miter join; the explicit bevel join
         // strokes it.
         let sharp = lines(&[(2.0, 8.0), (20.0, 8.0), (4.0, 9.0)]);
         assert!(draw(0x01, &[], &sharp).is_none());
         assert!(draw(0x09, &dwords(&[1]), &sharp).is_some());
+        assert!(draw(0x09, &dwords(&[2]), &sharp).is_some());
     }
 
     /// EMF+ linear gradient brush (ENG-4): BrushType 4 with
