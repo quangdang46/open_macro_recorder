@@ -518,7 +518,7 @@ fn decode_png_lenient(encoded: &[u8]) -> Option<Rgb24Image> {
 struct MetafileBlit {
     img: Rgb24Image,
     src: (i64, i64, i64, i64),  // x, y, w, h
-    dest: (i64, i64, i64, i64), // x, y, w, h (parallelogram bbox for PlgBlt)
+    dest: (i64, i64, i64, i64), // x, y, w, h (parallelogram bbox when affine)
     op: MetafileOp,
     /// MaskBlt/PlgBlt mask bitmap; `org` is the mask pixel
     /// aligned with the dest (MaskBlt) or source (PlgBlt)
@@ -527,9 +527,10 @@ struct MetafileBlit {
     /// Per-pixel alpha plane (AC_SRC_ALPHA), same dimensions
     /// as `img`, row-major top-down.
     alpha: Option<Vec<u8>>,
-    /// PlgBlt dest parallelogram corners (upper-left,
-    /// upper-right, lower-left) in device coordinates.
-    plg: Option<[(i64, i64); 3]>,
+    /// Dest parallelogram for PlgBlt and for a blit under a
+    /// rotated/sheared world transform; `None` is the plain
+    /// dest-rect blit.
+    affine: Option<MetafileAffine>,
     /// Current brush paint, the pattern pixel source for
     /// pattern-dependent ROPs (unused otherwise).
     pattern: MetafilePattern,
@@ -539,6 +540,25 @@ struct MetafileBlit {
     stretch_mode: u32,
     /// Clip snapshot at record time (device coords).
     clip: Option<MetafileClip>,
+}
+
+/// Affine dest parallelogram of a blit: corners (origin,
+/// origin + logical width, origin + logical height) in
+/// device coordinates, inverse-mapped per dest pixel.
+/// `mask_skip` is PlgBlt semantics (mask aligned with the
+/// source rect, bit 0 leaves the dest untouched); a rotated
+/// MaskBlt instead aligns its mask with the logical dest
+/// rect (`dest_size`, absolute logical units) and selects
+/// the ROP4 half by the bit. `filter` applies the stretch
+/// mode's footprint filtering when the map shrinks the
+/// source (PlgBlt and SetDIBitsToDevice sample nearest, as
+/// in GDI).
+#[derive(Clone, Copy)]
+struct MetafileAffine {
+    corners: [(i64, i64); 3],
+    dest_size: (i64, i64),
+    mask_skip: bool,
+    filter: bool,
 }
 
 /// Brush paint snapshot for a pattern-dependent ROP: the brush
@@ -1274,6 +1294,92 @@ fn metafile_stretch_pixel(b: &MetafileBlit, dx: i64, dy: i64) -> Option<([u8; 3]
     })
 }
 
+/// Filtered source pixel for an affine blit at parallelogram
+/// coordinates `(u, v)` (pixel centre), under the same
+/// stretch modes as [`metafile_stretch_pixel`]: the device
+/// pixel's footprint in source space is the parallelogram
+/// the inverse Jacobian maps the unit square to, approximated
+/// by its axis-aligned bounding box (exact for a 90-degree
+/// rotation, where the footprint stays axis-aligned). An
+/// axis that does not shrink keeps the single nearest pixel.
+fn metafile_affine_stretch_pixel(
+    b: &MetafileBlit,
+    affine: &MetafileAffine,
+    u: f64,
+    v: f64,
+) -> Option<([u8; 3], Option<u8>)> {
+    let [p0, p1, p2] = affine.corners;
+    let (ax, ay) = ((p1.0 - p0.0) as f64, (p1.1 - p0.1) as f64);
+    let (bx, by) = ((p2.0 - p0.0) as f64, (p2.1 - p0.1) as f64);
+    let det = ax * by - ay * bx;
+    if det == 0.0 {
+        return None;
+    }
+    // Source-space offset per device pixel step, per axis.
+    let dsx = |dx: f64, dy: f64| (dx * by - dy * bx) / det * b.src.2 as f64;
+    let dsy = |dx: f64, dy: f64| (ax * dy - ay * dx) / det * b.src.3 as f64;
+    let hx = 0.5 * (dsx(1.0, 0.0).abs() + dsx(0.0, 1.0).abs());
+    let hy = 0.5 * (dsy(1.0, 0.0).abs() + dsy(0.0, 1.0).abs());
+    let (cx, cy) = (
+        b.src.0 as f64 + u * b.src.2 as f64,
+        b.src.1 as f64 + v * b.src.3 as f64,
+    );
+    // An axis eliminates source pixels only when the source
+    // extent exceeds the dest edge's device length; the
+    // other axis keeps the single nearest pixel, as the
+    // rect-blit filtering does (the footprint bbox alone
+    // would widen it under shear).
+    let shrink_x = (b.src.2 as f64).abs() > (ax * ax + ay * ay).sqrt() * (1.0 + 1e-9);
+    let shrink_y = (b.src.3 as f64).abs() > (bx * bx + by * by).sqrt() * (1.0 + 1e-9);
+    let axis = |c: f64, h: f64, shrink: bool, img_len: i64| -> Option<(i64, i64, f64, f64)> {
+        let (lo, hi) = if !shrink || 2.0 * h <= 1.0 {
+            (c.floor(), c.floor() + 1.0)
+        } else {
+            (c - h, c + h)
+        };
+        let start = (lo.floor() as i64).max(0);
+        let end = (hi.ceil() as i64 - 1).min(img_len - 1);
+        (start <= end).then_some((start, end, lo, hi))
+    };
+    let (x0, x1, xlo, xhi) = axis(cx, hx, shrink_x, b.img.width as i64)?;
+    let (y0, y1, ylo, yhi) = axis(cy, hy, shrink_y, b.img.height as i64)?;
+    let mut and = [255u8; 3];
+    let mut or = [0u8; 3];
+    let (mut and_a, mut or_a) = (255u8, 0u8);
+    let mut sum = [0f64; 3];
+    let (mut sum_a, mut wsum) = (0f64, 0f64);
+    for sy in y0..=y1 {
+        let wy = (yhi.min(sy as f64 + 1.0) - ylo.max(sy as f64)).max(0.0);
+        for sx in x0..=x1 {
+            let wx = (xhi.min(sx as f64 + 1.0) - xlo.max(sx as f64)).max(0.0);
+            let w = wx * wy;
+            let idx = (sy * b.img.width as i64 + sx) as usize;
+            for c in 0..3 {
+                let val = b.img.rgb24[idx * 3 + c];
+                and[c] &= val;
+                or[c] |= val;
+                sum[c] += val as f64 * w;
+            }
+            if let Some(plane) = &b.alpha {
+                let a = plane[idx];
+                and_a &= a;
+                or_a |= a;
+                sum_a += a as f64 * w;
+            }
+            wsum += w;
+        }
+    }
+    let avg = |s: f64| (s / wsum + 0.5).floor().clamp(0.0, 255.0) as u8;
+    Some(match b.stretch_mode {
+        1 => (and, b.alpha.as_ref().map(|_| and_a)),
+        2 => (or, b.alpha.as_ref().map(|_| or_a)),
+        _ => (
+            [avg(sum[0]), avg(sum[1]), avg(sum[2])],
+            b.alpha.as_ref().map(|_| avg(sum_a)),
+        ),
+    })
+}
+
 /// Composite drawing operations, in record order, onto a black
 /// canvas. `canvas` is (x, y, w, h) in destination coordinates
 /// (EMF header bounds, WMF placeable frame); without it the
@@ -1380,19 +1486,33 @@ fn composite_metafile_draws(
         // footprint per dest pixel; cap that work so a hostile
         // shrink ratio cannot force unbounded filtering (the
         // decode fails cleanly instead).
-        if !no_source && b.plg.is_none() && matches!(b.stretch_mode, 1 | 2 | 4) {
-            let fx = if b.src.2.abs() > b.dest.2 {
-                b.src.2.abs() / b.dest.2 + 2
-            } else {
-                1
+        if !no_source && matches!(b.stretch_mode, 1 | 2 | 4) {
+            let footprint = match &b.affine {
+                // Source pixels per device pixel of the
+                // parallelogram, plus the footprint border.
+                Some(affine) if affine.filter => {
+                    let [p0, p1, p2] = affine.corners;
+                    let det = ((p1.0 - p0.0) * (p2.1 - p0.1) - (p1.1 - p0.1) * (p2.0 - p0.0))
+                        .abs()
+                        .max(1) as i128;
+                    (b.src.2.abs() as i128 * b.src.3.abs() as i128) / det + 4
+                }
+                Some(_) => 1,
+                None => {
+                    let fx = if b.src.2.abs() > b.dest.2 {
+                        b.src.2.abs() / b.dest.2 + 2
+                    } else {
+                        1
+                    };
+                    let fy = if b.src.3.abs() > b.dest.3 {
+                        b.src.3.abs() / b.dest.3 + 2
+                    } else {
+                        1
+                    };
+                    fx as i128 * fy as i128
+                }
             };
-            let fy = if b.src.3.abs() > b.dest.3 {
-                b.src.3.abs() / b.dest.3 + 2
-            } else {
-                1
-            };
-            let visits =
-                (dx1 - dx0).max(0) as i128 * (dy1 - dy0).max(0) as i128 * fx as i128 * fy as i128;
+            let visits = (dx1 - dx0).max(0) as i128 * (dy1 - dy0).max(0) as i128 * footprint;
             if visits > 1 << 28 {
                 return None;
             }
@@ -1406,9 +1526,11 @@ fn composite_metafile_draws(
                 }
                 // Source pixel and mask bit for this dest pixel.
                 // Rect blits scale the source rect onto the dest
-                // rect; PlgBlt inverse-maps the pixel centre
-                // through the parallelogram affine transform.
-                let (sx, sy, mask_bit) = if let Some([p0, p1, p2]) = b.plg {
+                // rect; an affine blit (PlgBlt, or a dest rect
+                // under a rotated/sheared transform) inverse-maps
+                // the pixel centre through the parallelogram.
+                let (sx, sy, mask_bit, affine_uv) = if let Some(affine) = &b.affine {
+                    let [p0, p1, p2] = affine.corners;
                     let (ax, ay) = ((p1.0 - p0.0) as f64, (p1.1 - p0.1) as f64);
                     let (bx, by) = ((p2.0 - p0.0) as f64, (p2.1 - p0.1) as f64);
                     let det = ax * by - ay * bx;
@@ -1424,10 +1546,18 @@ fn composite_metafile_draws(
                     let iu = (u * b.src.2 as f64).floor() as i64;
                     let iv = (v * b.src.3 as f64).floor() as i64;
                     let mask_bit = match &b.mask {
-                        Some(mask) => Some(mask.bit(mask.org.0 + iu, mask.org.1 + iv)?),
+                        Some(mask) if affine.mask_skip => {
+                            Some(mask.bit(mask.org.0 + iu, mask.org.1 + iv)?)
+                        }
+                        // Rotated MaskBlt: the mask aligns with
+                        // the logical dest rect.
+                        Some(mask) => Some(mask.bit(
+                            mask.org.0 + (u * affine.dest_size.0 as f64).floor() as i64,
+                            mask.org.1 + (v * affine.dest_size.1 as f64).floor() as i64,
+                        )?),
                         None => None,
                     };
-                    (b.src.0 + iu, b.src.1 + iv, mask_bit)
+                    (b.src.0 + iu, b.src.1 + iv, mask_bit, Some((u, v)))
                 } else {
                     let sx =
                         b.src.0 + (((dx - b.dest.0) * 2 + 1) * b.src.2).div_euclid(2 * b.dest.2);
@@ -1439,40 +1569,49 @@ fn composite_metafile_draws(
                         }
                         None => None,
                     };
-                    (sx, sy, mask_bit)
+                    (sx, sy, mask_bit, None)
                 };
                 // PlgBlt mask bit 0 leaves the dest untouched.
-                if b.plg.is_some() && mask_bit == Some(false) {
+                if b.affine.is_some_and(|a| a.mask_skip) && mask_bit == Some(false) {
                     continue;
                 }
                 let d = (((dy - cy) * cw + (dx - cx)) * 3) as usize;
                 // Filtering stretch modes combine the whole
-                // source footprint; COLORONCOLOR, PlgBlt, and
-                // source-free ROPs take the nearest pixel.
-                let (src_px, src_alpha) =
-                    if !no_source && b.plg.is_none() && matches!(b.stretch_mode, 1 | 2 | 4) {
-                        match metafile_stretch_pixel(b, dx, dy) {
-                            Some(v) => v,
-                            None => continue,
-                        }
-                    } else {
-                        if !no_source
-                            && (sx < 0
-                                || sx >= b.img.width as i64
-                                || sy < 0
-                                || sy >= b.img.height as i64)
-                        {
-                            continue;
-                        }
-                        let s_idx = (sy.clamp(0, b.img.height as i64 - 1) * b.img.width as i64
-                            + sx.clamp(0, b.img.width as i64 - 1))
-                            as usize;
-                        let s = s_idx * 3;
-                        (
-                            [b.img.rgb24[s], b.img.rgb24[s + 1], b.img.rgb24[s + 2]],
-                            b.alpha.as_ref().map(|plane| plane[s_idx]),
-                        )
-                    };
+                // source footprint; COLORONCOLOR, PlgBlt,
+                // SetDIBitsToDevice, and source-free ROPs take
+                // the nearest pixel.
+                let filtered = if no_source || !matches!(b.stretch_mode, 1 | 2 | 4) {
+                    None
+                } else if let (Some(affine), Some((u, v))) = (&b.affine, affine_uv) {
+                    affine
+                        .filter
+                        .then(|| metafile_affine_stretch_pixel(b, affine, u, v))
+                } else {
+                    Some(metafile_stretch_pixel(b, dx, dy))
+                };
+                let (src_px, src_alpha) = if let Some(filtered) = filtered {
+                    match filtered {
+                        Some(v) => v,
+                        None => continue,
+                    }
+                } else {
+                    if !no_source
+                        && (sx < 0
+                            || sx >= b.img.width as i64
+                            || sy < 0
+                            || sy >= b.img.height as i64)
+                    {
+                        continue;
+                    }
+                    let s_idx = (sy.clamp(0, b.img.height as i64 - 1) * b.img.width as i64
+                        + sx.clamp(0, b.img.width as i64 - 1))
+                        as usize;
+                    let s = s_idx * 3;
+                    (
+                        [b.img.rgb24[s], b.img.rgb24[s + 1], b.img.rgb24[s + 2]],
+                        b.alpha.as_ref().map(|plane| plane[s_idx]),
+                    )
+                };
                 match b.op {
                     MetafileOp::Rop(rop) => {
                         let pattern = b.pattern.pixel(dx, dy);
@@ -1939,7 +2078,7 @@ enum MetafileObject {
     /// WMF region object: rect list in logical coordinates,
     /// converted with the mapping at use time (selecting it, or
     /// META_SELECTCLIPREGION, makes it the clip region).
-    Region(MetafileClip),
+    Region(MetafileRects),
     /// Font/colorspace: selecting it cannot change how the
     /// reproduced records rasterize (text records fail).
     Other,
@@ -2150,15 +2289,144 @@ fn stock_brush(index: u32, dc_brush_color: [u8; 3]) -> Option<MetafileBrush> {
     })
 }
 
-/// Clip region as a union of rects `(left, top, right, bottom)`
-/// (right/bottom exclusive) in device coordinates. `None` in
-/// the DC means no clip region (drawing unbounded); an empty
-/// vec is an empty clip (nothing draws). Rect-list algebra
-/// covers IntersectClipRect / ExcludeClipRect / OffsetClipRgn,
-/// EMR_EXTSELECTCLIPRGN combine modes, and region objects
-/// (WMF scan bands, EMF RGNDATA rect lists, and the filled
-/// area of an EMR_SELECTCLIPPATH path as scanline spans).
-type MetafileClip = Vec<(i64, i64, i64, i64)>;
+/// Rect list `(left, top, right, bottom)` (right/bottom
+/// exclusive): region objects in logical coordinates, and the
+/// rect leaves of a device clip region.
+type MetafileRects = Vec<(i64, i64, i64, i64)>;
+
+/// Clip region in device coordinates. `None` in the DC means
+/// no clip region (drawing unbounded); an empty leaf is an
+/// empty clip (nothing draws). Axis-aligned regions stay rect
+/// lists, whose algebra covers IntersectClipRect /
+/// ExcludeClipRect / OffsetClipRgn, EMR_EXTSELECTCLIPRGN
+/// combine modes, region objects (WMF scan bands, EMF
+/// RGNDATA rect lists), and the filled area of an
+/// EMR_SELECTCLIPPATH path as scanline spans. A region or
+/// clip rect taken under a rotated/sheared world transform is
+/// a union of device polygons instead, and combining it with
+/// the current clip builds a predicate tree over the leaves
+/// (pixel-centre membership, the polygon fill rule).
+#[derive(Clone)]
+enum MetafileClip {
+    Rects(MetafileRects),
+    Polys(Vec<Vec<(i64, i64)>>),
+    And(Box<MetafileClip>, Box<MetafileClip>),
+    Or(Box<MetafileClip>, Box<MetafileClip>),
+    Not(Box<MetafileClip>),
+}
+
+impl MetafileClip {
+    fn contains(&self, x: i64, y: i64) -> bool {
+        match self {
+            Self::Rects(rects) => rects
+                .iter()
+                .any(|&(l, t, r, b)| x >= l && x < r && y >= t && y < b),
+            Self::Polys(polys) => polys.iter().any(|poly| {
+                // Even-odd ray cast at the pixel centre, with
+                // polygon_spans' half-open edge rule: crossings
+                // at or left of the centre toggle membership.
+                let (xc, yc) = (x as f64 + 0.5, y as f64 + 0.5);
+                let mut inside = false;
+                for i in 0..poly.len() {
+                    let (x1, y1) = poly[i];
+                    let (x2, y2) = poly[(i + 1) % poly.len()];
+                    let (y1f, y2f) = (y1 as f64, y2 as f64);
+                    if (y1f <= yc && yc < y2f) || (y2f <= yc && yc < y1f) {
+                        let cross = x1 as f64 + (yc - y1f) * (x2 - x1) as f64 / (y2f - y1f);
+                        if cross <= xc {
+                            inside = !inside;
+                        }
+                    }
+                }
+                inside
+            }),
+            Self::And(a, b) => a.contains(x, y) && b.contains(x, y),
+            Self::Or(a, b) => a.contains(x, y) || b.contains(x, y),
+            Self::Not(a) => !a.contains(x, y),
+        }
+    }
+
+    /// Definitely empty (a leaf with no area, or an And with
+    /// an empty side); conservative for the tree forms.
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Rects(rects) => rects.iter().all(|r| r.2 <= r.0 || r.3 <= r.1),
+            Self::Polys(polys) => polys.iter().all(|p| p.len() < 3),
+            Self::And(a, b) => a.is_empty() || b.is_empty(),
+            Self::Or(a, b) => a.is_empty() && b.is_empty(),
+            Self::Not(_) => false,
+        }
+    }
+
+    /// Bounding rect `(left, top, right, bottom)`, or `None`
+    /// when unbounded (a Not node) or empty.
+    fn bbox(&self) -> Option<(i64, i64, i64, i64)> {
+        let union = |a: Option<(i64, i64, i64, i64)>, b: Option<(i64, i64, i64, i64)>| match (a, b)
+        {
+            (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))),
+            (a, None) => a,
+            (None, b) => b,
+        };
+        match self {
+            Self::Rects(rects) => rects
+                .iter()
+                .filter(|r| r.2 > r.0 && r.3 > r.1)
+                .fold(None, |acc, &r| union(acc, Some(r))),
+            Self::Polys(polys) => polys
+                .iter()
+                .flatten()
+                .fold(None, |acc, &(x, y)| union(acc, Some((x, y, x + 1, y + 1)))),
+            Self::And(a, b) => match (a.bbox(), b.bbox()) {
+                (Some(a), Some(b)) => clip_rect_intersect(a, b),
+                // An unbounded side does not bound the And;
+                // the other side does. Both unbounded: None.
+                (a, b) => a.or(b),
+            },
+            Self::Or(a, b) => match (a.bbox(), b.bbox()) {
+                (Some(a), Some(b)) => union(Some(a), Some(b)),
+                _ => None,
+            },
+            Self::Not(_) => None,
+        }
+    }
+
+    /// Predicate-tree size, capped so hostile clip records
+    /// cannot force unbounded per-pixel evaluation.
+    fn nodes(&self) -> usize {
+        match self {
+            Self::Rects(_) | Self::Polys(_) => 1,
+            Self::And(a, b) | Self::Or(a, b) => 1 + a.nodes() + b.nodes(),
+            Self::Not(a) => 1 + a.nodes(),
+        }
+    }
+
+    fn offset(&mut self, dx: i64, dy: i64) {
+        match self {
+            Self::Rects(rects) => {
+                for r in rects.iter_mut() {
+                    r.0 = r.0.saturating_add(dx).clamp(-CLIP_INF, CLIP_INF);
+                    r.2 = r.2.saturating_add(dx).clamp(-CLIP_INF, CLIP_INF);
+                    r.1 = r.1.saturating_add(dy).clamp(-CLIP_INF, CLIP_INF);
+                    r.3 = r.3.saturating_add(dy).clamp(-CLIP_INF, CLIP_INF);
+                }
+                rects.retain(|r| r.2 > r.0 && r.3 > r.1);
+            }
+            Self::Polys(polys) => {
+                for poly in polys.iter_mut() {
+                    for pt in poly.iter_mut() {
+                        pt.0 = pt.0.saturating_add(dx).clamp(-CLIP_INF, CLIP_INF);
+                        pt.1 = pt.1.saturating_add(dy).clamp(-CLIP_INF, CLIP_INF);
+                    }
+                }
+            }
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.offset(dx, dy);
+                b.offset(dx, dy);
+            }
+            Self::Not(a) => a.offset(dx, dy),
+        }
+    }
+}
 
 /// One path figure: device-coordinate points (converted with the
 /// mapping at record time, as GDI stores paths in device space)
@@ -2204,13 +2472,17 @@ fn clip_unbounded(bound: Option<(i64, i64, i64, i64)>) -> MetafileClip {
     // pixel-space canvas in the header). The distinction is
     // observable when OffsetClipRgn shifts a region derived
     // from excluding part of the surface.
-    vec![bound.unwrap_or((-CLIP_INF, -CLIP_INF, CLIP_INF, CLIP_INF))]
+    MetafileClip::Rects(vec![
+        bound.unwrap_or((-CLIP_INF, -CLIP_INF, CLIP_INF, CLIP_INF))
+    ])
 }
 
-fn clip_contains(clip: &[(i64, i64, i64, i64)], x: i64, y: i64) -> bool {
-    clip.iter()
-        .any(|&(l, t, r, b)| x >= l && x < r && y >= t && y < b)
+fn clip_contains(clip: &MetafileClip, x: i64, y: i64) -> bool {
+    clip.contains(x, y)
 }
+
+/// Hostile-record cap on clip predicate-tree nodes.
+const MAX_CLIP_NODES: usize = 1024;
 
 fn clip_rect_intersect(
     a: (i64, i64, i64, i64),
@@ -2222,7 +2494,7 @@ fn clip_rect_intersect(
 
 /// `rects` minus one hole rect, splitting overlapped rects
 /// into at most four strips each.
-fn clip_subtract(rects: MetafileClip, hole: (i64, i64, i64, i64)) -> Option<MetafileClip> {
+fn clip_subtract(rects: MetafileRects, hole: (i64, i64, i64, i64)) -> Option<MetafileRects> {
     if hole.2 <= hole.0 || hole.3 <= hole.1 {
         return Some(rects);
     }
@@ -2246,7 +2518,7 @@ fn clip_subtract(rects: MetafileClip, hole: (i64, i64, i64, i64)) -> Option<Meta
     Some(out)
 }
 
-fn clip_intersect_lists(a: &MetafileClip, b: &MetafileClip) -> Option<MetafileClip> {
+fn clip_intersect_lists(a: &MetafileRects, b: &MetafileRects) -> Option<MetafileRects> {
     let mut out = Vec::new();
     for &ra in a {
         for &rb in b {
@@ -2415,12 +2687,7 @@ impl MetafileState {
             MetafileObject::Brush(brush) => self.dc.brush = brush.clone(),
             MetafileObject::Region(rects) => {
                 let xform = region_xform?;
-                self.dc.clip = Some(
-                    rects
-                        .iter()
-                        .map(|&r| xform.rect(r))
-                        .collect::<Option<_>>()?,
-                );
+                self.dc.clip = Some(xform.region_clip(rects)?);
             }
             MetafileObject::Palette(palette) => self.dc.palette = Some(palette.clone()),
             MetafileObject::Other => {}
@@ -2440,7 +2707,7 @@ impl MetafileState {
     }
 
     /// The region object at `index`, in logical coordinates.
-    fn region_object(&self, index: usize) -> Option<MetafileClip> {
+    fn region_object(&self, index: usize) -> Option<MetafileRects> {
         match self.objects.get(index).and_then(|slot| slot.as_ref())? {
             MetafileObject::Region(rects) => Some(rects.clone()),
             _ => None,
@@ -2621,47 +2888,70 @@ impl MetafileState {
         Some(())
     }
 
-    /// IntersectClipRect: clip := clip ∩ rect (device coords).
-    fn clip_intersect_rect(&mut self, rect: (i64, i64, i64, i64)) -> Option<()> {
+    /// IntersectClipRect: clip := clip ∩ region (device
+    /// coords; a rect, or its rotated polygon form).
+    fn clip_intersect(&mut self, region: MetafileClip) -> Option<()> {
         let cur = self
             .dc
             .clip
             .take()
             .unwrap_or_else(|| clip_unbounded(self.clip_bound));
-        self.dc.clip = Some(clip_intersect_lists(&cur, &vec![rect])?);
+        self.dc.clip = Some(match (cur, region) {
+            (MetafileClip::Rects(a), MetafileClip::Rects(b)) => {
+                MetafileClip::Rects(clip_intersect_lists(&a, &b)?)
+            }
+            (cur, region) => {
+                let out = MetafileClip::And(Box::new(cur), Box::new(region));
+                if out.nodes() > MAX_CLIP_NODES {
+                    return None;
+                }
+                out
+            }
+        });
         Some(())
     }
 
-    /// ExcludeClipRect: clip := clip \ rect (device coords).
-    fn clip_exclude_rect(&mut self, rect: (i64, i64, i64, i64)) -> Option<()> {
+    /// ExcludeClipRect: clip := clip \ region (device coords).
+    fn clip_exclude(&mut self, region: MetafileClip) -> Option<()> {
         let cur = self
             .dc
             .clip
             .take()
             .unwrap_or_else(|| clip_unbounded(self.clip_bound));
-        self.dc.clip = Some(clip_subtract(cur, rect)?);
+        self.dc.clip = Some(match (cur, region) {
+            (MetafileClip::Rects(mut a), MetafileClip::Rects(b)) => {
+                for &hole in &b {
+                    a = clip_subtract(a, hole)?;
+                }
+                MetafileClip::Rects(a)
+            }
+            (cur, region) => {
+                let out =
+                    MetafileClip::And(Box::new(cur), Box::new(MetafileClip::Not(Box::new(region))));
+                if out.nodes() > MAX_CLIP_NODES {
+                    return None;
+                }
+                out
+            }
+        });
         Some(())
     }
 
     /// OffsetClipRgn: translate the clip; no clip is a no-op.
     fn clip_offset(&mut self, dx: i64, dy: i64) {
         if let Some(clip) = &mut self.dc.clip {
-            for r in clip.iter_mut() {
-                r.0 = r.0.saturating_add(dx).clamp(-CLIP_INF, CLIP_INF);
-                r.2 = r.2.saturating_add(dx).clamp(-CLIP_INF, CLIP_INF);
-                r.1 = r.1.saturating_add(dy).clamp(-CLIP_INF, CLIP_INF);
-                r.3 = r.3.saturating_add(dy).clamp(-CLIP_INF, CLIP_INF);
-            }
-            clip.retain(|r| r.2 > r.0 && r.3 > r.1);
+            clip.offset(dx, dy);
         }
     }
 
-    /// EMR_EXTSELECTCLIPRGN combine: `region` (device coords)
-    /// combined with the current clip by RGN_AND/OR/XOR/DIFF/
-    /// COPY (1..=5). An unbounded current clip participates as
-    /// the infinite region.
+    /// EMR_EXTSELECTCLIPRGN / EMR_SELECTCLIPPATH combine:
+    /// `region` (device coords) combined with the current
+    /// clip by RGN_AND/OR/XOR/DIFF/COPY (1..=5). An unbounded
+    /// current clip participates as the infinite region.
+    /// Rect lists combine by rect algebra; a polygon region
+    /// (rotated/sheared) combines as a predicate tree.
     fn clip_combine(&mut self, mode: u32, region: MetafileClip) -> Option<()> {
-        if region.len() > MAX_CLIP_RECTS {
+        if !matches!(mode, 1..=5) {
             return None;
         }
         let cur = self
@@ -2669,56 +2959,86 @@ impl MetafileState {
             .clip
             .take()
             .unwrap_or_else(|| clip_unbounded(self.clip_bound));
-        let out = match mode {
-            1 => clip_intersect_lists(&cur, &region)?, // RGN_AND
-            2 => {
-                // RGN_OR
-                let mut out = cur;
-                out.extend(region);
-                if out.len() > MAX_CLIP_RECTS {
+        let out = match (cur, region) {
+            (MetafileClip::Rects(cur), MetafileClip::Rects(region)) => {
+                if region.len() > MAX_CLIP_RECTS {
                     return None;
                 }
-                out
+                MetafileClip::Rects(match mode {
+                    1 => clip_intersect_lists(&cur, &region)?, // RGN_AND
+                    2 => {
+                        // RGN_OR
+                        let mut out = cur;
+                        out.extend(region);
+                        if out.len() > MAX_CLIP_RECTS {
+                            return None;
+                        }
+                        out
+                    }
+                    3 => {
+                        // RGN_XOR: (cur \ region) ∪ (region \ cur)
+                        let mut a = cur.clone();
+                        for &hole in &region {
+                            a = clip_subtract(a, hole)?;
+                        }
+                        let mut b = region;
+                        for &hole in &cur {
+                            b = clip_subtract(b, hole)?;
+                        }
+                        a.extend(b);
+                        if a.len() > MAX_CLIP_RECTS {
+                            return None;
+                        }
+                        a
+                    }
+                    4 => {
+                        // RGN_DIFF
+                        let mut out = cur;
+                        for &hole in &region {
+                            out = clip_subtract(out, hole)?;
+                        }
+                        out
+                    }
+                    _ => region, // RGN_COPY
+                })
             }
-            3 => {
-                // RGN_XOR: (cur \ region) ∪ (region \ cur)
-                let mut a = cur.clone();
-                for &hole in &region {
-                    a = clip_subtract(a, hole)?;
+            (cur, region) => {
+                let not = |c: MetafileClip| MetafileClip::Not(Box::new(c));
+                let and =
+                    |a: MetafileClip, b: MetafileClip| MetafileClip::And(Box::new(a), Box::new(b));
+                match mode {
+                    1 => and(cur, region),
+                    2 => MetafileClip::Or(Box::new(cur), Box::new(region)),
+                    3 => MetafileClip::Or(
+                        Box::new(and(cur.clone(), not(region.clone()))),
+                        Box::new(and(not(cur), region)),
+                    ),
+                    4 => and(cur, not(region)),
+                    _ => region,
                 }
-                let mut b = region;
-                for &hole in &cur {
-                    b = clip_subtract(b, hole)?;
-                }
-                a.extend(b);
-                if a.len() > MAX_CLIP_RECTS {
-                    return None;
-                }
-                a
             }
-            4 => {
-                // RGN_DIFF
-                let mut out = cur;
-                for &hole in &region {
-                    out = clip_subtract(out, hole)?;
-                }
-                out
-            }
-            5 => region, // RGN_COPY
-            _ => return None,
         };
+        if out.nodes() > MAX_CLIP_NODES {
+            return None;
+        }
         self.dc.clip = Some(out);
         Some(())
     }
 
     /// Clip snapshot for a draw: the DC clip region intersected
     /// with the meta region. `None` (outer) only when the
-    /// intersection exceeds the rect cap.
+    /// intersection exceeds the rect/node cap.
     fn effective_clip(&self) -> Option<Option<MetafileClip>> {
         match (&self.meta_clip, &self.dc.clip) {
             (None, clip) => Some(clip.clone()),
             (Some(meta), None) => Some(Some(meta.clone())),
-            (Some(meta), Some(clip)) => clip_intersect_lists(meta, clip).map(Some),
+            (Some(MetafileClip::Rects(meta)), Some(MetafileClip::Rects(clip))) => {
+                clip_intersect_lists(meta, clip).map(|r| Some(MetafileClip::Rects(r)))
+            }
+            (Some(meta), Some(clip)) => {
+                let out = MetafileClip::And(Box::new(meta.clone()), Box::new(clip.clone()));
+                (out.nodes() <= MAX_CLIP_NODES).then_some(Some(out))
+            }
         }
     }
 
@@ -2735,7 +3055,18 @@ impl MetafileState {
             .clip
             .take()
             .unwrap_or_else(|| clip_unbounded(self.clip_bound));
-        self.meta_clip = Some(clip_intersect_lists(&meta, &clip)?);
+        self.meta_clip = Some(match (meta, clip) {
+            (MetafileClip::Rects(a), MetafileClip::Rects(b)) => {
+                MetafileClip::Rects(clip_intersect_lists(&a, &b)?)
+            }
+            (meta, clip) => {
+                let out = MetafileClip::And(Box::new(meta), Box::new(clip));
+                if out.nodes() > MAX_CLIP_NODES {
+                    return None;
+                }
+                out
+            }
+        });
         Some(())
     }
 
@@ -3395,15 +3726,19 @@ enum MetafileRegionOp {
     Fill,
     /// InvertRgn: XOR every pixel in the region.
     Invert,
-    /// FrameRgn: border of (width, height) inside the region,
-    /// filled with the shape's brush.
-    Frame(i64, i64),
+    /// FrameRgn: border inside the region, filled with the
+    /// shape's brush. The stroke (width, height) in logical
+    /// units is carried as the device vectors of the logical
+    /// x and y axes, so a rotated/sheared frame erodes along
+    /// the transformed axes.
+    Frame((i64, i64), (i64, i64)),
 }
 
 enum MetafileGeom {
     /// (left, top, right, bottom), right/bottom exclusive.
     Rect(i64, i64, i64, i64),
-    /// Region rect list (device coords) and its operation.
+    /// Region (device coords: rect list, or polygons under a
+    /// rotated/sheared transform) and its operation.
     Region(MetafileClip, MetafileRegionOp),
     Ellipse(i64, i64, i64, i64),
     /// Rect plus corner-ellipse (width, height).
@@ -3429,8 +3764,7 @@ impl MetafileGeom {
     /// capped) and converted, so fills are the polygon
     /// pixel-centre rule and strokes the sampled polyline —
     /// an approximation of GDI's transformed conic, where
-    /// the decode previously failed outright. Region rect
-    /// lists have no rotated form and fail.
+    /// the decode previously failed outright.
     fn transformed(self, xform: MetafileXform) -> Option<Self> {
         let pt = |p: (i64, i64)| xform.point(p);
         let pts = |groups: Vec<Vec<(i64, i64)>>| -> Option<Vec<Vec<(i64, i64)>>> {
@@ -3463,13 +3797,7 @@ impl MetafileGeom {
                         Self::Polygons(pts(vec![vec![(l, t), (r, t), (r, b), (l, b)]])?)
                     }
                 }
-                Self::Region(rects, op) => Self::Region(
-                    rects
-                        .into_iter()
-                        .map(|r| xform.rect(r))
-                        .collect::<Option<_>>()?,
-                    op,
-                ),
+                Self::Region(region, op) => Self::Region(xform.clip(region)?, op),
                 Self::Ellipse(l, t, r, b) => {
                     let arc = MetafileArc {
                         rect: (l, t, r, b),
@@ -3546,13 +3874,7 @@ impl MetafileGeom {
                 let (l, t, r, b) = xform.rect((l, t, r, b))?;
                 Self::Rect(l, t, r, b)
             }
-            Self::Region(rects, op) => Self::Region(
-                rects
-                    .into_iter()
-                    .map(|r| xform.rect(r))
-                    .collect::<Option<_>>()?,
-                op,
-            ),
+            Self::Region(region, op) => Self::Region(xform.clip(region)?, op),
             Self::Ellipse(l, t, r, b) => {
                 let (l, t, r, b) = xform.rect((l, t, r, b))?;
                 Self::Ellipse(l, t, r, b)
@@ -3612,22 +3934,10 @@ impl MetafileGeom {
             }
         };
         match self {
-            Self::Region(rects, _) => {
-                let mut it = rects.iter().filter(|r| r.2 > r.0 && r.3 > r.1);
-                match it.next() {
-                    None => (0, 0, 0, 0),
-                    Some(&(l, t, r, b)) => {
-                        let (mut lo_x, mut lo_y, mut hi_x, mut hi_y) = (l, t, r, b);
-                        for &(l, t, r, b) in it {
-                            lo_x = lo_x.min(l);
-                            lo_y = lo_y.min(t);
-                            hi_x = hi_x.max(r);
-                            hi_y = hi_y.max(b);
-                        }
-                        (lo_x, lo_y, hi_x - lo_x, hi_y - lo_y)
-                    }
-                }
-            }
+            Self::Region(region, _) => match region.bbox() {
+                Some((l, t, r, b)) => (l, t, r - l, b - t),
+                None => (0, 0, 0, 0),
+            },
             Self::Rect(l, t, r, b)
             | Self::Ellipse(l, t, r, b)
             | Self::RoundRect(l, t, r, b, ..) => {
@@ -3727,10 +4037,9 @@ impl MetafileDraw {
         if clip.is_empty() || base.2 <= 0 || base.3 <= 0 {
             return (0, 0, 0, 0);
         }
-        let bbox = clip.iter().fold(
-            (i64::MAX, i64::MAX, i64::MIN, i64::MIN),
-            |(l, t, r, b), c| (l.min(c.0), t.min(c.1), r.max(c.2), b.max(c.3)),
-        );
+        let Some(bbox) = clip.bbox() else {
+            return base; // unbounded clip (a Not node)
+        };
         match clip_rect_intersect((base.0, base.1, base.0 + base.2, base.1 + base.3), bbox) {
             Some((l, t, r, b)) => (l, t, r - l, b - t),
             None => (0, 0, 0, 0),
@@ -3870,7 +4179,7 @@ struct MetafileCanvas<'a> {
     cw: i64,
     ch: i64,
     /// Clip snapshot of the shape being rasterized.
-    clip: Option<&'a [(i64, i64, i64, i64)]>,
+    clip: Option<&'a MetafileClip>,
 }
 
 impl MetafileCanvas<'_> {
@@ -4255,9 +4564,9 @@ fn path_fill_rects(figures: &[MetafilePathFigure], polyfill: u32) -> Option<Meta
         }
     }
     if lo_y > hi_y {
-        return Some(Vec::new());
+        return Some(MetafileClip::Rects(Vec::new()));
     }
-    let mut rects: MetafileClip = Vec::new();
+    let mut rects: MetafileRects = Vec::new();
     for (y, x0, x1) in polygon_spans(&groups, polyfill, lo_y, hi_y)? {
         if x1 <= x0 {
             continue;
@@ -4272,7 +4581,7 @@ fn path_fill_rects(figures: &[MetafilePathFigure], polyfill: u32) -> Option<Meta
             }
         }
     }
-    Some(rects)
+    Some(MetafileClip::Rects(rects))
 }
 
 /// Arc points (endpoints included) of radius `h` around
@@ -4734,7 +5043,7 @@ fn rasterize_metafile_shape(
         cy: canvas.1,
         cw: canvas.2,
         ch: canvas.3,
-        clip: shape.clip.as_deref(),
+        clip: shape.clip.as_ref(),
     };
     let has_fill = matches!(
         shape.fill,
@@ -5046,21 +5355,26 @@ fn rasterize_metafile_shape(
                 }
             }
         }
-        MetafileGeom::Region(rects, op) => {
+        MetafileGeom::Region(region, op) => {
             let (bx, by, bw, bh) = shape.geom.bounds();
             let x0 = bx.max(cv.cx);
             let x1 = (bx + bw).min(cv.cx + cv.cw);
             let y0 = by.max(cv.cy);
             let y1 = (by + bh).min(cv.cy + cv.ch);
-            // Per-pixel region tests are O(rects); cap the total
-            // work like the polygon scanline cap.
+            // Per-pixel region tests are O(leaves); cap the
+            // total work like the polygon scanline cap.
+            let leaves = match region {
+                MetafileClip::Rects(rects) => rects.len(),
+                MetafileClip::Polys(polys) => polys.iter().map(|p| p.len()).sum(),
+                _ => region.nodes(),
+            };
             let work = (x1 - x0).max(0).saturating_mul((y1 - y0).max(0));
-            if work.saturating_mul(rects.len() as i64) > 64_000_000 {
+            if work.saturating_mul(leaves.max(1) as i64) > 64_000_000 {
                 return None;
             }
             for y in y0..y1 {
                 for x in x0..x1 {
-                    if !clip_contains(rects, x, y) {
+                    if !clip_contains(region, x, y) {
                         continue;
                     }
                     match *op {
@@ -5071,28 +5385,46 @@ fn rasterize_metafile_shape(
                         }
                         // R2_NOT inverts regardless of the colour.
                         MetafileRegionOp::Invert => cv.plot(x, y, [0, 0, 0], 6),
-                        MetafileRegionOp::Frame(fw, fh) => {
+                        MetafileRegionOp::Frame(vx, vy) => {
                             // Interior pixels have their whole
-                            // (2fw+1)x(2fh+1) neighbourhood inside
-                            // the region; the rest is border. The
-                            // subset test (not per-rect erosion)
-                            // keeps seams between abutting rects
-                            // from drawing.
-                            let test = vec![(x - fw, y - fh, x + fw + 1, y + fh + 1)];
-                            let mut rest = Some(test);
-                            for &hole in rects {
-                                rest = rest.and_then(|r| clip_subtract(r, hole));
-                                if rest.as_ref().is_none_or(|r| r.is_empty()) {
-                                    break;
-                                }
-                            }
-                            match rest {
-                                None => return None, // rect cap hit
-                                Some(r) if r.is_empty() => {}
-                                Some(_) => {
-                                    if let Some(color) = fill_at(x, y) {
-                                        cv.fill_span(y, x, x + 1, color);
+                            // stroke neighbourhood inside the
+                            // region; the rest is border. For a
+                            // rect list the subset test (not
+                            // per-rect erosion) keeps seams
+                            // between abutting rects from
+                            // drawing. A polygon region (rotated
+                            // frame) samples the neighbourhood
+                            // corners/edge midpoints along the
+                            // transformed logical axes.
+                            let interior = match region {
+                                MetafileClip::Rects(rects) if vx.1 == 0 && vy.0 == 0 => {
+                                    let (fw, fh) = (vx.0.abs(), vy.1.abs());
+                                    let test = vec![(x - fw, y - fh, x + fw + 1, y + fh + 1)];
+                                    let mut rest = Some(test);
+                                    for &hole in rects {
+                                        rest = rest.and_then(|r| clip_subtract(r, hole));
+                                        if rest.as_ref().is_none_or(|r| r.is_empty()) {
+                                            break;
+                                        }
                                     }
+                                    match rest {
+                                        None => return None, // rect cap hit
+                                        Some(r) => r.is_empty(),
+                                    }
+                                }
+                                _ => [-1i64, 0, 1].iter().all(|&i| {
+                                    [-1i64, 0, 1].iter().all(|&j| {
+                                        clip_contains(
+                                            region,
+                                            x + i * vx.0 + j * vy.0,
+                                            y + i * vx.1 + j * vy.1,
+                                        )
+                                    })
+                                }),
+                            };
+                            if !interior {
+                                if let Some(color) = fill_at(x, y) {
+                                    cv.fill_span(y, x, x + 1, color);
                                 }
                             }
                         }
@@ -5113,12 +5445,11 @@ fn rasterize_metafile_shape(
 /// from the world transform under the diagonal page mapping.
 /// Coordinates round to the nearest device pixel, as LPtoDP
 /// does. A diagonal transform (b = c = 0, negative scales
-/// mirror) keeps every consumer; a rotated/sheared one
-/// converts point/line/polygon/path geometry and rect-like
-/// shapes (as polygons) but not the consumers whose device
-/// form is an axis-aligned rect — DIB blit dest rects, clip
-/// and region rect lists, frame stroke sizes — which fail
-/// the decode cleanly instead of returning wrong pixels.
+/// mirror) keeps every consumer in axis-aligned form; a
+/// rotated/sheared one converts point/line/polygon/path
+/// geometry and rect-like shapes as polygons, DIB blit dest
+/// rects as parallelograms (inverse-mapped per pixel), and
+/// clip/region rect lists as device polygons.
 #[derive(Clone, Copy)]
 struct MetafileXform {
     a: f64,
@@ -5195,22 +5526,124 @@ impl MetafileXform {
         Some((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)))
     }
 
-    /// Logical dest rect `(x, y, w, h)` to a signed device
-    /// dest rect: a mirroring scale (or negative logical
-    /// size) keeps the size signed so the blit compositor
-    /// flips the source, as GDI mirroring does. Diagonal
-    /// transforms only: a rotated blit dest is a
-    /// parallelogram the blit compositor does not reproduce.
-    fn dest_rect(&self, (x, y, w, h): (i64, i64, i64, i64)) -> Option<(i64, i64, i64, i64)> {
-        if !self.is_diagonal() {
-            return None;
+    /// Logical dest rect `(x, y, w, h)` to its device form:
+    /// a signed dest rect under a diagonal transform (a
+    /// mirroring scale or negative logical size keeps the
+    /// size signed so the blit compositor flips the source,
+    /// as GDI mirroring does), or the dest parallelogram's
+    /// bounding box plus the affine corners under a
+    /// rotated/sheared transform. `filter` is the stretch
+    /// mode footprint filtering (off for SetDIBitsToDevice).
+    fn blit_dest(
+        &self,
+        (x, y, w, h): (i64, i64, i64, i64),
+        filter: bool,
+    ) -> Option<((i64, i64, i64, i64), Option<MetafileAffine>)> {
+        if self.is_diagonal() {
+            let (x0, y0) = self.point((x, y))?;
+            let (x1, y1) = self.point((x.checked_add(w)?, y.checked_add(h)?))?;
+            return Some(((x0, y0, x1 - x0, y1 - y0), None));
         }
-        let (x0, y0) = self.point((x, y))?;
-        let (x1, y1) = self.point((x.checked_add(w)?, y.checked_add(h)?))?;
-        Some((x0, y0, x1 - x0, y1 - y0))
+        let corners = [
+            self.point((x, y))?,
+            self.point((x.checked_add(w)?, y))?,
+            self.point((x, y.checked_add(h)?))?,
+        ];
+        let (ax, ay) = (corners[1].0 - corners[0].0, corners[1].1 - corners[0].1);
+        let (bx, by) = (corners[2].0 - corners[0].0, corners[2].1 - corners[0].1);
+        if ax * by - ay * bx == 0 {
+            return None; // degenerate dest parallelogram
+        }
+        let p3 = (corners[1].0 + bx, corners[1].1 + by);
+        let xs = [corners[0].0, corners[1].0, corners[2].0, p3.0];
+        let ys = [corners[0].1, corners[1].1, corners[2].1, p3.1];
+        let dest = (
+            *xs.iter().min().unwrap(),
+            *ys.iter().min().unwrap(),
+            xs.iter().max().unwrap() - xs.iter().min().unwrap(),
+            ys.iter().max().unwrap() - ys.iter().min().unwrap(),
+        );
+        Some((
+            dest,
+            Some(MetafileAffine {
+                corners,
+                dest_size: (w.abs(), h.abs()),
+                mask_skip: false,
+                filter,
+            }),
+        ))
     }
 
-    /// Device size of a logical size (frame-region stroke).
+    /// Device vector of a logical size (frame-region stroke
+    /// axes, brush-origin-style offsets): the linear part
+    /// only, rounded like a point.
+    fn vector(&self, (x, y): (i64, i64)) -> Option<(i64, i64)> {
+        Some((
+            Self::coord(x as f64 * self.a + y as f64 * self.c)?,
+            Self::coord(x as f64 * self.b + y as f64 * self.d)?,
+        ))
+    }
+
+    /// Logical rect as a device clip region: the rect itself
+    /// under a diagonal transform, its corner polygon under a
+    /// rotated/sheared one. A degenerate rect is empty.
+    fn rect_clip(&self, rect: (i64, i64, i64, i64)) -> Option<MetafileClip> {
+        if rect.2 == rect.0 || rect.3 == rect.1 {
+            return Some(MetafileClip::Rects(Vec::new()));
+        }
+        if self.is_diagonal() {
+            return Some(MetafileClip::Rects(vec![self.rect(rect)?]));
+        }
+        let (l, t, r, b) = rect;
+        Some(MetafileClip::Polys(vec![vec![
+            self.point((l, t))?,
+            self.point((r, t))?,
+            self.point((r, b))?,
+            self.point((l, b))?,
+        ]]))
+    }
+
+    /// Logical region rect list as a device clip region.
+    fn region_clip(&self, rects: &MetafileRects) -> Option<MetafileClip> {
+        if rects.len() > MAX_CLIP_RECTS {
+            return None;
+        }
+        if self.is_diagonal() {
+            return Some(MetafileClip::Rects(
+                rects.iter().map(|&r| self.rect(r)).collect::<Option<_>>()?,
+            ));
+        }
+        let mut polys = Vec::new();
+        for &rect in rects {
+            if let MetafileClip::Polys(mut p) = self.rect_clip(rect)? {
+                polys.append(&mut p);
+            }
+        }
+        Some(MetafileClip::Polys(polys))
+    }
+
+    /// Transform a clip region's leaves (region geometry
+    /// recorded in logical coordinates).
+    fn clip(&self, clip: MetafileClip) -> Option<MetafileClip> {
+        Some(match clip {
+            MetafileClip::Rects(rects) => self.region_clip(&rects)?,
+            MetafileClip::Polys(polys) => MetafileClip::Polys(
+                polys
+                    .into_iter()
+                    .map(|poly| poly.into_iter().map(|pt| self.point(pt)).collect())
+                    .collect::<Option<_>>()?,
+            ),
+            MetafileClip::And(a, b) => {
+                MetafileClip::And(Box::new(self.clip(*a)?), Box::new(self.clip(*b)?))
+            }
+            MetafileClip::Or(a, b) => {
+                MetafileClip::Or(Box::new(self.clip(*a)?), Box::new(self.clip(*b)?))
+            }
+            MetafileClip::Not(a) => MetafileClip::Not(Box::new(self.clip(*a)?)),
+        })
+    }
+
+    /// Device size of a logical size (roundrect corner ellipse).
     /// Diagonal transforms only.
     fn size(&self, (w, h): (i64, i64)) -> Option<(i64, i64)> {
         if !self.is_diagonal() {
@@ -5237,11 +5670,9 @@ impl MetafileXform {
 /// (scale/translate/mirroring, rotation, shear) composed
 /// under the page mapping. The window/viewport origins
 /// apply in every mode. A rotated/sheared world transform
-/// converts vector geometry through the full affine; the
-/// rect-shaped consumers (blits, clip/region rects) fail
-/// the decode when drawn under it rather than returning
-/// wrong pixels, and setting such a state and then
-/// replacing it before drawing is fine. Approximations vs
+/// converts vector geometry through the full affine, blit
+/// dest rects as inverse-mapped parallelograms, and
+/// clip/region rect lists as device polygons. Approximations vs
 /// GDI: the
 /// adjusted viewport extent is kept fractional (GDI stores
 /// integer extents, so its adjustment rounds), and with
@@ -5461,7 +5892,7 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit, clip/region rect, or frame stroke under a rotated/sheared transform still fails, its device form not being an axis-aligned rect), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines and dash origin on a
@@ -5470,8 +5901,7 @@ impl MetafileMapping {
 /// within the 8x8 cell are reproduced). Anything else drawing — text with characters
 /// (including text recorded into a path), drawing escapes and embedded
 /// EMF/WMF/multiformats comments, EMF+,
-/// blits/clip/region rects under a rotated/sheared world
-/// transform, anisotropic (elliptical) pen widths — fails
+/// anisotropic (elliptical) pen widths — fails
 /// the decode rather than returning a partial
 /// image (AC27 residual). A malformed/truncated tail after at
 /// least one complete drawing operation is tolerated, matching
@@ -5558,7 +5988,8 @@ fn emf_empty_text_rects(rec: &[u8], kind: u32) -> Option<Vec<(i64, i64, i64, i64
 }
 
 /// RGNDATA rect list (32-byte header + RECTs) converted to
-/// device coordinates with the mapping transform. Only
+/// a device clip region with the mapping transform (rects,
+/// or polygons under a rotated/sheared transform). Only
 /// RDH_RECTANGLES data is reproduced.
 fn emf_rgn_data(data: &[u8], xform: MetafileXform) -> Option<MetafileClip> {
     if data.len() < 32 || rd_u32(data, 0)? < 32 || rd_u32(data, 4)? != 1 {
@@ -5568,17 +5999,18 @@ fn emf_rgn_data(data: &[u8], xform: MetafileXform) -> Option<MetafileClip> {
     if count > MAX_CLIP_RECTS || data.len() < 32usize.checked_add(count.checked_mul(16)?)? {
         return None;
     }
-    (0..count)
+    let rects: MetafileRects = (0..count)
         .map(|i| {
             let o = 32 + i * 16;
-            xform.rect((
+            Some((
                 rd_i32(data, o)? as i64,
                 rd_i32(data, o + 4)? as i64,
                 rd_i32(data, o + 8)? as i64,
                 rd_i32(data, o + 12)? as i64,
             ))
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    xform.region_clip(&rects)
 }
 
 /// Brush named by an EMF record: handle-table index, or a stock
@@ -5892,16 +6324,16 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }
             29 | 30 => {
                 let xform = state.dc.mapping.xform()?;
-                let rect = xform.rect((
+                let rect = xform.rect_clip((
                     rd_i32(rec, 8)? as i64,
                     rd_i32(rec, 12)? as i64,
                     rd_i32(rec, 16)? as i64,
                     rd_i32(rec, 20)? as i64,
                 ))?;
                 if kind == 29 {
-                    state.clip_exclude_rect(rect)?;
+                    state.clip_exclude(rect)?;
                 } else {
-                    state.clip_intersect_rect(rect)?;
+                    state.clip_intersect(rect)?;
                 }
             }
             // EMR_EXTSELECTCLIPRGN: cbRgnData, iMode, then
@@ -5944,7 +6376,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         (
                             Some(emf_brush(&state, rd_u32(rec, 28)?)?),
                             40,
-                            MetafileRegionOp::Frame(fw, fh),
+                            MetafileRegionOp::Frame((fw, 0), (0, fh)),
                         )
                     }
                     73 => (None, 28, MetafileRegionOp::Invert),
@@ -5952,14 +6384,13 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 };
                 let xform = state.dc.mapping.xform()?;
                 let op = match op {
-                    MetafileRegionOp::Frame(fw, fh) => {
-                        let (fw, fh) = xform.size((fw, fh))?;
-                        MetafileRegionOp::Frame(fw, fh)
+                    MetafileRegionOp::Frame(vx, vy) => {
+                        MetafileRegionOp::Frame(xform.vector(vx)?, xform.vector(vy)?)
                     }
                     other => other,
                 };
                 let rects = if cb == 0 {
-                    Vec::new()
+                    MetafileClip::Rects(Vec::new())
                 } else {
                     emf_rgn_data(rec.get(data_off..data_off.checked_add(cb)?)?, xform)?
                 };
@@ -6584,7 +7015,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     rd_i32(rec, 32)? as i64,
                     rd_i32(rec, 36)? as i64,
                 );
-                let dest = xform.dest_rect(logical_dest)?;
+                let (dest, affine) = xform.blit_dest(logical_dest, true)?;
                 let src = if kind == 76 {
                     // BitBlt source size is the logical dest size.
                     (
@@ -6648,7 +7079,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     op,
                     mask: None,
                     alpha,
-                    plg: None,
+                    affine,
                     pattern,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
@@ -6676,7 +7107,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     return None;
                 }
                 let xform = state.dc.mapping.xform()?;
-                let (op, src, dest, plg, cover) = if kind == 78 {
+                let (op, src, dest, affine, cover) = if kind == 78 {
                     let rop4 = rd_u32(rec, 40)?;
                     let (fore, back) = ((rop4 >> 16) as u8, (rop4 >> 24) as u8);
                     if !metafile_rop_table_supported(fore) || !metafile_rop_table_supported(back) {
@@ -6688,7 +7119,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_i32(rec, 32)? as i64,
                         rd_i32(rec, 36)? as i64,
                     );
-                    let dest = xform.dest_rect(logical_dest)?;
+                    let (dest, affine) = xform.blit_dest(logical_dest, true)?;
                     let src = (
                         rd_i32(rec, 44)? as i64,
                         rd_i32(rec, 48)? as i64,
@@ -6699,8 +7130,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         MetafileOp::Rop4(rop4),
                         src,
                         dest,
-                        None,
-                        (dest.2.abs(), dest.3.abs()),
+                        affine,
+                        (logical_dest.2.abs(), logical_dest.3.abs()),
                     )
                 } else {
                     let points = [
@@ -6737,7 +7168,12 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         MetafileOp::Rop(ROP_SRCCOPY),
                         src,
                         dest,
-                        Some(points),
+                        Some(MetafileAffine {
+                            corners: points,
+                            dest_size: (src.2, src.3),
+                            mask_skip: true,
+                            filter: false,
+                        }),
                         (src.2, src.3),
                     )
                 };
@@ -6804,7 +7240,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     op,
                     mask,
                     alpha: None,
-                    plg,
+                    affine,
                     pattern,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
@@ -6846,14 +7282,15 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         cy,
                     ) {
                         let xform = state.dc.mapping.xform()?;
+                        let (dest, affine) = xform.blit_dest(dest, false)?;
                         draws.push(MetafileDraw::Blit(MetafileBlit {
                             img: band.img,
                             src,
-                            dest: xform.dest_rect(dest)?,
+                            dest,
                             op: MetafileOp::Rop(ROP_SRCCOPY),
                             mask: None,
                             alpha: None,
-                            plg: None,
+                            affine,
                             pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
                             stretch_mode: state.dc.stretch_mode,
                             clip: state.effective_clip()?,
@@ -6884,6 +7321,15 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     None => return None,
                 };
                 let xform = state.dc.mapping.xform()?;
+                let (dest, affine) = xform.blit_dest(
+                    (
+                        rd_i32(rec, 24)? as i64,
+                        rd_i32(rec, 28)? as i64,
+                        rd_i32(rec, 72)? as i64,
+                        rd_i32(rec, 76)? as i64,
+                    ),
+                    true,
+                )?;
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (
@@ -6892,16 +7338,11 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_i32(rec, 40)? as i64,
                         rd_i32(rec, 44)? as i64,
                     ),
-                    dest: xform.dest_rect((
-                        rd_i32(rec, 24)? as i64,
-                        rd_i32(rec, 28)? as i64,
-                        rd_i32(rec, 72)? as i64,
-                        rd_i32(rec, 76)? as i64,
-                    ))?,
+                    dest,
                     op: MetafileOp::Rop(rop),
                     mask: None,
                     alpha: None,
-                    plg: None,
+                    affine,
                     pattern: state.pattern_for(rop, xform)?,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
@@ -6926,7 +7367,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
 /// malformed object allocates as unsupported, like a malformed
 /// pattern brush.
 fn wmf_region_object(rec: &[u8]) -> MetafileObject {
-    let parse = || -> Option<MetafileClip> {
+    let parse = || -> Option<MetafileRects> {
         let params = rec.get(6..)?;
         if params.len() < 22 || rd_u16(params, 2)? != 6 {
             return None;
@@ -7124,12 +7565,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             0x012C => {
                 let rects = state.region_object(rd_u16(rec, 6)? as usize)?;
                 let xform = state.dc.mapping.xform()?;
-                state.dc.clip = Some(
-                    rects
-                        .iter()
-                        .map(|&r| xform.rect(r))
-                        .collect::<Option<_>>()?,
-                );
+                state.dc.clip = Some(xform.region_clip(&rects)?);
             }
             // META_FILLREGION (region, brush) / META_FRAMEREGION
             // (region, brush, height, width) / META_INVERTREGION
@@ -7148,7 +7584,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         }
                         (
                             Some(state.brush_object(rd_u16(rec, 8)? as usize)?),
-                            MetafileRegionOp::Frame(fw, fh),
+                            MetafileRegionOp::Frame((fw, 0), (0, fh)),
                         )
                     }
                     0x012A => (None, MetafileRegionOp::Invert),
@@ -7156,16 +7592,12 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 };
                 let xform = state.dc.mapping.xform()?;
                 let op = match op {
-                    MetafileRegionOp::Frame(fw, fh) => {
-                        let (fw, fh) = xform.size((fw, fh))?;
-                        MetafileRegionOp::Frame(fw, fh)
+                    MetafileRegionOp::Frame(vx, vy) => {
+                        MetafileRegionOp::Frame(xform.vector(vx)?, xform.vector(vy)?)
                     }
                     other => other,
                 };
-                let rects = rects
-                    .iter()
-                    .map(|&r| xform.rect(r))
-                    .collect::<Option<_>>()?;
+                let rects = xform.region_clip(&rects)?;
                 draws.push(state.region_draw(rects, op, brush, Some(xform))?);
             }
             // META_SAVEDC / META_RESTOREDC
@@ -7202,11 +7634,11 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }
             0x0415 | 0x0416 => {
                 let xform = state.dc.mapping.xform()?;
-                let rect = xform.rect((p(3)?, p(2)?, p(1)?, p(0)?))?;
+                let rect = xform.rect_clip((p(3)?, p(2)?, p(1)?, p(0)?))?;
                 if function == 0x0415 {
-                    state.clip_exclude_rect(rect)?;
+                    state.clip_exclude(rect)?;
                 } else {
-                    state.clip_intersect_rect(rect)?;
+                    state.clip_intersect(rect)?;
                 }
             }
             // META_MOVETO / META_LINETO: params are (y, x).
@@ -7315,14 +7747,15 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     return None;
                 }
                 let xform = state.dc.mapping.xform()?;
+                let (dest, affine) = xform.blit_dest((p(5)?, p(4)?, p(3)?, p(2)?), true)?;
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img: metafile_dummy_img(),
                     src: (0, 0, 1, 1),
-                    dest: xform.dest_rect((p(5)?, p(4)?, p(3)?, p(2)?))?,
+                    dest,
                     op: MetafileOp::Rop(rop),
                     mask: None,
                     alpha: None,
-                    plg: None,
+                    affine,
                     pattern: state.pattern_for(rop, xform)?,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
@@ -7393,14 +7826,15 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     None => return None,
                 };
                 let xform = state.dc.mapping.xform()?;
+                let (dest, affine) = xform.blit_dest((p(10)?, p(9)?, p(8)?, p(7)?), true)?;
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (p(6)?, p(5)?, p(4)?, p(3)?),
-                    dest: xform.dest_rect((p(10)?, p(9)?, p(8)?, p(7)?))?,
+                    dest,
                     op: MetafileOp::Rop(rop),
                     mask: None,
                     alpha: None,
-                    plg: None,
+                    affine,
                     pattern: state.pattern_for(rop, xform)?,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
@@ -7422,14 +7856,15 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     None => return None,
                 };
                 let xform = state.dc.mapping.xform()?;
+                let (dest, affine) = xform.blit_dest((p(9)?, p(8)?, p(7)?, p(6)?), true)?;
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (p(5)?, p(4)?, p(3)?, p(2)?),
-                    dest: xform.dest_rect((p(9)?, p(8)?, p(7)?, p(6)?))?,
+                    dest,
                     op: MetafileOp::Rop(rop),
                     mask: None,
                     alpha: None,
-                    plg: None,
+                    affine,
                     pattern: state.pattern_for(rop, xform)?,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
@@ -7453,14 +7888,15 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     None => return None,
                 };
                 let xform = state.dc.mapping.xform()?;
+                let (dest, affine) = xform.blit_dest((p(7)?, p(6)?, p(5)?, p(4)?), true)?;
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (p(3)?, p(2)?, p(5)?, p(4)?),
-                    dest: xform.dest_rect((p(7)?, p(6)?, p(5)?, p(4)?))?,
+                    dest,
                     op: MetafileOp::Rop(rop),
                     mask: None,
                     alpha: None,
-                    plg: None,
+                    affine,
                     pattern: state.pattern_for(rop, xform)?,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
@@ -7484,14 +7920,15 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         dib_band_geometry(&band, p(8)?, p(7)?, p(4)?, p(3)?, cx, cy)
                     {
                         let xform = state.dc.mapping.xform()?;
+                        let (dest, affine) = xform.blit_dest(dest, false)?;
                         draws.push(MetafileDraw::Blit(MetafileBlit {
                             img: band.img,
                             src,
-                            dest: xform.dest_rect(dest)?,
+                            dest,
                             op: MetafileOp::Rop(ROP_SRCCOPY),
                             mask: None,
                             alpha: None,
-                            plg: None,
+                            affine,
                             pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
                             stretch_mode: state.dc.stretch_mode,
                             clip: state.effective_clip()?,
@@ -12633,8 +13070,9 @@ mod tests {
     /// mapping; MM_ISOTROPIC adjusts the viewport extent to
     /// the smaller axis scale at set time; fixed metric
     /// modes scale at 96 dpi with y up; rotated/sheared world
-    /// transforms convert vector geometry, while blits and
-    /// clip rects under them still fail cleanly.
+    /// transforms convert vector geometry, blits (inverse-
+    /// mapped parallelograms), and clip/region rects
+    /// (device polygons).
     #[test]
     fn decode_to_rgb24_metafile_scaled_mapping() {
         let red = [255, 0, 0];
@@ -13040,22 +13478,262 @@ mod tests {
         ]
         .concat();
         assert_eq!(decoded.rgb24, want);
-        // What rotation does not reproduce still fails cleanly:
-        // a DIB blit (its dest rect would rotate) and a clip
-        // rect (the clip algebra is rect lists).
+        // Blits under a rotated/sheared transform inverse-map
+        // the dest parallelogram: the 2x1 DIB at dest (1,1)
+        // 2x1 under the 90-degree rotation covers column x=0,
+        // rows 1..3, first source pixel on top.
+        let (px_a, px_b) = ([10, 20, 30], [200, 100, 50]);
         let mut recs = emf_brush_pen();
         recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 2.0, 0.0]));
         recs.extend_from_slice(&emf_stretch_dibits(&dib_2x1()));
-        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black, black, black, black, px_a, black, black, black, px_b, black, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // Sheared blit x' = x + y: dest (0,0) 2x2 (source
+        // stretched vertically) is the parallelogram
+        // (0,0),(2,0),(3,2),(1,2); row 0 takes A,B at x=0,1
+        // and row 1 at x=1,2.
+        let dib = dib_2x1();
+        let (bmi, bits) = dib.split_at(40);
+        let mut blit = Vec::new();
+        blit.extend_from_slice(&81u32.to_le_bytes()); // STRETCHDIBITS
+        blit.extend_from_slice(&((80 + dib.len()) as u32).to_le_bytes());
+        for n in [0i32, 0, 3, 2, 0, 0, 0, 0, 2, 1] {
+            blit.extend_from_slice(&n.to_le_bytes());
+        }
+        blit.extend_from_slice(&80u32.to_le_bytes());
+        blit.extend_from_slice(&(bmi.len() as u32).to_le_bytes());
+        blit.extend_from_slice(&((80 + bmi.len()) as u32).to_le_bytes());
+        blit.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+        blit.extend_from_slice(&0u32.to_le_bytes());
+        blit.extend_from_slice(&0x00CC_0020u32.to_le_bytes());
+        for n in [2i32, 2] {
+            blit.extend_from_slice(&n.to_le_bytes()); // cxDest, cyDest
+        }
+        blit.extend_from_slice(bmi);
+        blit.extend_from_slice(bits);
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([1.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
+        recs.extend_from_slice(&blit);
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            px_a, px_b, black, black, black, px_a, px_b, black, black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // Clip rects under a sheared transform clip as the
+        // transformed polygon, and stay in device coordinates
+        // after the transform resets: clip (0,0)-(2,2) under
+        // x' = x + y is the parallelogram (0,0),(2,0),(4,2),
+        // (2,2), so a full-canvas fill shows x=0,1 on row 0
+        // and x=1,2 on row 1.
+        let clip_rect = |kind: u32, l: i32, t: i32, r: i32, b: i32| {
+            let mut p = Vec::new();
+            for n in [l, t, r, b] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            emf_rec(kind, &p)
+        };
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([1.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
+        recs.extend_from_slice(&clip_rect(30, 0, 0, 2, 2)); // INTERSECTCLIPRECT
+        recs.extend_from_slice(&world([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        recs.extend_from_slice(&emf_rect(0, 0, 4, 3));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            red, red, black, black, black, red, red, black, black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // ExcludeClipRect under the same shear removes that
+        // parallelogram from the full-canvas fill.
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([1.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
+        recs.extend_from_slice(&clip_rect(29, 0, 0, 2, 2)); // EXCLUDECLIPRECT
+        recs.extend_from_slice(&world([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        recs.extend_from_slice(&emf_rect(0, 0, 4, 3));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black, black, red, red, red, black, black, red, red, red, red, red,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // Region records under rotation: RGNDATA rects become
+        // device polygons. FillRgn (0,0)-(2,1) under the
+        // 90-degree rotation fills column x=1, rows 0..2 with
+        // the named brush (handle 1, red).
+        let rgn_data = |rects: &[(i32, i32, i32, i32)]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&32u32.to_le_bytes()); // dwSize
+            p.extend_from_slice(&1u32.to_le_bytes()); // RDH_RECTANGLES
+            p.extend_from_slice(&(rects.len() as u32).to_le_bytes());
+            p.extend_from_slice(&((rects.len() * 16) as u32).to_le_bytes());
+            for n in [0i32, 0, 4, 3] {
+                p.extend_from_slice(&n.to_le_bytes()); // rclBound
+            }
+            for rect in rects {
+                for n in [rect.0, rect.1, rect.2, rect.3] {
+                    p.extend_from_slice(&n.to_le_bytes());
+                }
+            }
+            p
+        };
+        let region_rec = |kind: u32, rects: &[(i32, i32, i32, i32)]| {
+            let data = rgn_data(rects);
+            let mut p = Vec::new();
+            for n in [0i32, 0, 4, 3] {
+                p.extend_from_slice(&n.to_le_bytes()); // rclBounds
+            }
+            p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            match kind {
+                71 => p.extend_from_slice(&1u32.to_le_bytes()), // ihBrush
+                72 => {
+                    p.extend_from_slice(&1u32.to_le_bytes()); // ihBrush
+                    for n in [1i32, 1] {
+                        p.extend_from_slice(&n.to_le_bytes()); // szlStroke
+                    }
+                }
+                _ => {}
+            }
+            p.extend_from_slice(&data);
+            emf_rec(kind, &p)
+        };
         let mut recs = emf_brush_pen();
         recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 2.0, 0.0]));
+        recs.extend_from_slice(&region_rec(71, &[(0, 0, 2, 1)])); // FILLRGN
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black, red, black, black, black, red, black, black, black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // FrameRgn (0,0)-(3,3) stroke 1x1 under the rotation
+        // (eDx=3) frames the device square x=0..3, y=0..3:
+        // border red, centre untouched.
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 3.0, 0.0]));
+        recs.extend_from_slice(&region_rec(72, &[(0, 0, 3, 3)])); // FRAMERGN
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            red, red, red, black, red, black, red, black, red, red, red, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // PaintRgn under the shear paints the parallelogram
+        // with the DC brush, like the clip case above.
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([1.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
+        recs.extend_from_slice(&region_rec(74, &[(0, 0, 2, 2)])); // PAINTRGN
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            red, red, black, black, black, red, red, black, black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // ExtSelectClipRgn RGN_COPY under the shear replaces
+        // the clip with the transformed region.
+        let data = rgn_data(&[(0, 0, 2, 2)]);
         let mut p = Vec::new();
-        for n in [0i32, 0, 2, 2] {
-            p.extend_from_slice(&n.to_le_bytes());
+        p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        p.extend_from_slice(&5u32.to_le_bytes()); // RGN_COPY
+        p.extend_from_slice(&data);
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([1.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
+        recs.extend_from_slice(&emf_rec(75, &p)); // EXTSELECTCLIPRGN
+        recs.extend_from_slice(&world([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        recs.extend_from_slice(&emf_rect(0, 0, 4, 3));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            red, red, black, black, black, red, red, black, black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // MaskBlt under the rotation: the mask aligns with
+        // the logical dest rect, so mask bit 1 (first dest
+        // pixel) copies A at (0,1) and bit 0 applies the
+        // background WHITENESS at (0,2).
+        let mask = mask_dib(&[&[1, 0]]);
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 2.0, 0.0]));
+        recs.extend_from_slice(&emf_mask_plg(
+            78,
+            0xFFCC_0000,
+            (1, 1, 2, 1),
+            [(0, 0); 3],
+            &dib_2x1(),
+            (2, 1),
+            Some((&mask, 0, 0)),
+        ));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black, black, black, black, px_a, black, black, black, white, black, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // AlphaBlend (constant alpha 128 over black) under
+        // the rotation lands like the StretchDIBits case.
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 2.0, 0.0]));
+        recs.extend_from_slice(&emf_blit108(114, 128 << 16, &dib_2x1()));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black,
+            black,
+            black,
+            black,
+            [5, 10, 15],
+            black,
+            black,
+            black,
+            [100, 50, 25],
+            black,
+            black,
+            black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // A shrinking rotated blit filters by the stretch
+        // mode: dest 1x1 logical under the rotation, default
+        // BLACKONWHITE ANDs both source pixels into (0,0).
+        let mut blit = Vec::new();
+        blit.extend_from_slice(&81u32.to_le_bytes());
+        blit.extend_from_slice(&((80 + dib.len()) as u32).to_le_bytes());
+        for n in [0i32, 0, 1, 1, 0, 0, 0, 0, 2, 1] {
+            blit.extend_from_slice(&n.to_le_bytes());
         }
-        recs.extend_from_slice(&emf_rec(30, &p)); // INTERSECTCLIPRECT
-        recs.extend_from_slice(&emf_rect(0, 0, 2, 1));
-        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        blit.extend_from_slice(&80u32.to_le_bytes());
+        blit.extend_from_slice(&(bmi.len() as u32).to_le_bytes());
+        blit.extend_from_slice(&((80 + bmi.len()) as u32).to_le_bytes());
+        blit.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+        blit.extend_from_slice(&0u32.to_le_bytes());
+        blit.extend_from_slice(&0x00CC_0020u32.to_le_bytes());
+        for n in [1i32, 1] {
+            blit.extend_from_slice(&n.to_le_bytes()); // cxDest, cyDest
+        }
+        blit.extend_from_slice(bmi);
+        blit.extend_from_slice(bits);
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 1.0, 0.0]));
+        recs.extend_from_slice(&blit);
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(&decoded.rgb24[..3], &[8, 4, 18]);
+        assert!(decoded.rgb24[3..].iter().all(|&v| v == 0));
+        // InvertRgn under the shear XORs the parallelogram.
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([1.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
+        recs.extend_from_slice(&region_rec(73, &[(0, 0, 2, 2)])); // INVERTRGN
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            white, white, black, black, black, white, white, black, black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
 
         // Fixed metric modes scale at the 96-dpi playback
         // device with y up: one inch of logical units is a
