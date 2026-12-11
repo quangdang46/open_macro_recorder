@@ -11049,6 +11049,102 @@ mod tests {
         assert_eq!(px(16, 1), red);
         assert_eq!(px(16, 2), green);
         assert_eq!(px(16, 5), green);
+
+        // Closed figures: the dash phase starts at the
+        // figure's first point and runs clockwise around it
+        // (the same start/direction the path flattener
+        // records: rectangle from its top-left corner, polygon
+        // from its first vertex; ellipse/roundrect origins are
+        // pinned in the curved test below). Whether GDI's own
+        // origin matches is unverified (DOC-20); this pins the
+        // decoder's so it cannot drift silently. PS_DASH runs
+        // are [18, 6], bk green OPAQUE, null brush.
+        let closed_setup = || {
+            let mut recs = wmf_record(0x0102, &2u16.to_le_bytes()); // SETBKMODE OPAQUE
+            recs.extend_from_slice(&wmf_record(0x0201, &0x0000_FF00u32.to_le_bytes()));
+            let mut p = Vec::new();
+            p.extend_from_slice(&1u16.to_le_bytes()); // BS_NULL
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes());
+            recs.extend_from_slice(&wmf_record(0x02FC, &p));
+            recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+            let mut p = Vec::new();
+            p.extend_from_slice(&1u16.to_le_bytes()); // PS_DASH
+            p.extend_from_slice(&1i16.to_le_bytes());
+            p.extend_from_slice(&0i16.to_le_bytes());
+            p.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // red
+            recs.extend_from_slice(&wmf_record(0x02FA, &p));
+            recs.extend_from_slice(&wmf_record(0x012D, &1u16.to_le_bytes()));
+            recs
+        };
+        let i16s = |ns: &[i16]| {
+            let mut p = Vec::new();
+            for n in ns {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p
+        };
+        // META_RECTANGLE (0,0)-(20,10): outline (0,0)->(19,0)
+        // ->(19,9)->(0,9)->close, perimeter distances: top
+        // edge on to x=17, gap x=18..19 and down the right
+        // edge to y=4 (distances 18..23), on again y=5..9 and
+        // along the bottom to x=6 (24..41), gap x=5..0 and
+        // the bottom-left corner (42..47), on up the left
+        // edge y=8..1 (48..55); (0,0) itself stays red.
+        let mut recs = closed_setup();
+        recs.extend_from_slice(&wmf_record(0x041B, &i16s(&[10, 20, 0, 0])));
+        let decoded = decode_to_rgb24(&wrap_wmf_frame((0, 0, 20, 10), 96, &recs)).unwrap();
+        let px = |x: usize, y: usize| {
+            let at = (y * decoded.width as usize + x) * 3;
+            [
+                decoded.rgb24[at],
+                decoded.rgb24[at + 1],
+                decoded.rgb24[at + 2],
+            ]
+        };
+        assert_eq!(px(0, 0), red);
+        assert_eq!(px(17, 0), red);
+        assert_eq!(px(18, 0), green);
+        assert_eq!(px(19, 0), green);
+        assert_eq!(px(19, 4), green);
+        assert_eq!(px(19, 5), red);
+        assert_eq!(px(19, 9), red);
+        assert_eq!(px(6, 9), red);
+        assert_eq!(px(5, 9), green);
+        assert_eq!(px(0, 9), green);
+        assert_eq!(px(0, 8), red);
+        assert_eq!(px(0, 1), red);
+        assert_eq!(px(10, 5), black); // null brush interior
+                                      // META_POLYGON (0,0),(20,0),(20,10): phase from the
+                                      // first vertex; top gap x=18..20, right edge gap to
+                                      // y=3 (distances 20..23), on y=4..10, then the
+                                      // hypotenuse (length 22.36, phase 30 at (20,10)) is on
+                                      // to (10,5), gap (9,5)..(4,2), on again (3,2)..(1,1).
+        let mut recs = closed_setup();
+        let mut p = Vec::new();
+        p.extend_from_slice(&3i16.to_le_bytes());
+        p.extend_from_slice(&i16s(&[0, 0, 20, 0, 20, 10]));
+        recs.extend_from_slice(&wmf_record(0x0324, &p));
+        let decoded = decode_to_rgb24(&wrap_wmf_frame((0, 0, 21, 11), 96, &recs)).unwrap();
+        let px = |x: usize, y: usize| {
+            let at = (y * decoded.width as usize + x) * 3;
+            [
+                decoded.rgb24[at],
+                decoded.rgb24[at + 1],
+                decoded.rgb24[at + 2],
+            ]
+        };
+        assert_eq!(px(17, 0), red);
+        assert_eq!(px(18, 0), green);
+        assert_eq!(px(20, 0), green);
+        assert_eq!(px(20, 3), green);
+        assert_eq!(px(20, 4), red);
+        assert_eq!(px(20, 10), red);
+        assert_eq!(px(10, 5), red);
+        assert_eq!(px(9, 5), green);
+        assert_eq!(px(4, 2), green);
+        assert_eq!(px(3, 2), red);
+        assert_eq!(px(1, 1), red);
     }
 
     /// Dashed pens on curved outlines: the dash phase is the
