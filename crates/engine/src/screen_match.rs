@@ -1760,8 +1760,13 @@ enum MetafileBrush {
     /// (0 Tile, 1 TileFlipX, 2 TileFlipY, 3 TileFlipXY,
     /// 4 Clamp) applied per axis before projecting, except
     /// Clamp, which clamps the parameter itself to the
-    /// boundary lines. Colours are opaque; alpha gradient
-    /// brushes stay unsupported.
+    /// boundary lines. The parameter then maps through
+    /// `stops` (preset colours, or the plain start/end
+    /// pair) or, when `blend` is present, through its
+    /// (position, factor) table to a factor of the ending
+    /// colour between `start` and `end`; `gamma`
+    /// interpolates channels in gamma space. Colours are
+    /// opaque; alpha gradient brushes stay unsupported.
     LinearGradient {
         s: [f64; 3],
         r: [f64; 3],
@@ -1770,6 +1775,9 @@ enum MetafileBrush {
         wrap: u32,
         start: [u8; 3],
         end: [u8; 3],
+        stops: Arc<Vec<(f64, [u8; 3])>>,
+        blend: Option<Arc<Vec<(f64, f64)>>>,
+        gamma: bool,
     },
     /// EMF+ hatch brush (BrushType 1): an 8x8 GDI+ pattern
     /// (HatchStyle 0..=52) in device space, fore colour on
@@ -1970,6 +1978,9 @@ fn brush_pixel(
             wrap,
             start,
             end,
+            stops,
+            blend,
+            gamma,
         } => {
             // Sample at the pixel centre, as the shape
             // rasterizer's fill rule does.
@@ -1995,11 +2006,54 @@ fn brush_pixel(
             if !t.is_finite() {
                 return None;
             }
-            Some(std::array::from_fn(|i| {
-                (start[i] as f64 + (end[i] as f64 - start[i] as f64) * t)
-                    .round()
-                    .clamp(0.0, 255.0) as u8
-            }))
+            // Piecewise-linear segment of a (position,
+            // value) table at t; tables span 0..=1 with
+            // non-decreasing positions, so t outside a
+            // segment clamps to its end values and a
+            // zero-width segment takes the later value.
+            let segment = |table: &[(f64, f64)]| -> f64 {
+                let mut prev = table[0];
+                for &next in &table[1..] {
+                    if t <= next.0 {
+                        if next.0 <= prev.0 {
+                            return next.1;
+                        }
+                        let u = (t - prev.0) / (next.0 - prev.0);
+                        return prev.1 + (next.1 - prev.1) * u.clamp(0.0, 1.0);
+                    }
+                    prev = next;
+                }
+                prev.1
+            };
+            let lerp = |a: [u8; 3], b: [u8; 3], u: f64| -> [u8; 3] {
+                std::array::from_fn(|i| {
+                    let v = if *gamma {
+                        let ga = (a[i] as f64 / 255.0).powf(2.2);
+                        let gb = (b[i] as f64 / 255.0).powf(2.2);
+                        (ga + (gb - ga) * u).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0
+                    } else {
+                        a[i] as f64 + (b[i] as f64 - a[i] as f64) * u
+                    };
+                    v.round().clamp(0.0, 255.0) as u8
+                })
+            };
+            if let Some(blend) = blend {
+                // The factor is the percentage of the
+                // ending colour (SetBlend semantics).
+                return Some(lerp(*start, *end, segment(blend)));
+            }
+            let mut prev = stops[0];
+            for &next in &stops[1..] {
+                if t <= next.0 {
+                    if next.0 <= prev.0 {
+                        return Some(next.1);
+                    }
+                    let u = ((t - prev.0) / (next.0 - prev.0)).clamp(0.0, 1.0);
+                    return Some(lerp(prev.1, next.1, u));
+                }
+                prev = next;
+            }
+            Some(prev.1)
         }
         MetafileBrush::HatchPlus { style, fore, back } => {
             Some(hatch_plus_pixel(*style, *fore, *back, org, x, y))
@@ -6315,8 +6369,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// ones, sharing the Save stack), and the inert
 /// property records. Anything
 /// else — text, images, texture/path-gradient
-/// brushes, gradient optional data (transform, preset
-/// colours, blend factors, gamma), dashed or
+/// brushes, dashed or
 /// otherwise optional pen data, alpha below 255,
 /// multi-format sections — fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
@@ -6355,6 +6408,13 @@ enum EmfPlusBrush {
         rect: (f64, f64, f64, f64),
         start: [u8; 3],
         end: [u8; 3],
+        /// Brush transform (BrushDataTransform): maps
+        /// brush-local coordinates into world space, so it
+        /// composes inside the fill's world transform.
+        transform: Option<[f64; 6]>,
+        stops: Arc<Vec<(f64, [u8; 3])>>,
+        blend: Option<Arc<Vec<(f64, f64)>>>,
+        gamma: bool,
     },
 }
 
@@ -6616,8 +6676,19 @@ impl EmfPlusState {
                 rect,
                 start,
                 end,
+                transform,
+                stops,
+                blend,
+                gamma,
             })) => {
                 let (rx, ry, w, h) = *rect;
+                // The brush transform maps brush-local
+                // coordinates into world space, inside the
+                // fill's world/page transform.
+                let m = match transform {
+                    Some(t) => Self::compose(m, *t),
+                    None => m,
+                };
                 let det = m[0] * m[3] - m[1] * m[2];
                 if det == 0.0 || !det.is_finite() {
                     return None;
@@ -6653,6 +6724,9 @@ impl EmfPlusState {
                     wrap: *wrap,
                     start: *start,
                     end: *end,
+                    stops: stops.clone(),
+                    blend: blend.clone(),
+                    gamma: *gamma,
                 })
             }
             _ => None,
@@ -7343,14 +7417,28 @@ impl EmfPlusState {
     /// BrushType dwords: BrushDataFlags, WrapMode, RectF
     /// (upper-left is the gradient start, lower-right the
     /// end), StartColor, EndColor, two reserved dwords,
-    /// then optional data. Only the plain two-colour form
-    /// is reproduced: any BrushDataFlags bit (transform,
-    /// preset colours, blend factors, gamma), an unknown
-    /// WrapMode, a degenerate rect, or an alpha colour
-    /// returns `None`, stored unsupported and failing
-    /// cleanly if the brush is used.
+    /// then EmfPlusLinearGradientBrushOptionalData in
+    /// MS-EMFPLUS order: TransformMatrix (flag 0x02, six
+    /// floats m11/m12/m21/m22/dx/dy), then the blend
+    /// pattern — EmfPlusBlendColors (preset colours,
+    /// 0x04) or EmfPlusBlendFactors (blend factors H 0x08
+    /// / V 0x10), each PositionCount, positions, then
+    /// colours/factors — with gamma correction (0x80)
+    /// carrying no data. Blend factors are the percentage
+    /// of the ending colour, as SetBlend defines them and
+    /// GDI+ records them (the MS-EMFPLUS BlendFactors
+    /// wording states the inverse). Preset colours and
+    /// blend factors together, H and V together (two
+    /// tables, semantics unverified), an unknown flag or
+    /// WrapMode, a degenerate rect, a singular transform,
+    /// a malformed table (count outside 2..=1024,
+    /// positions not spanning 0..=1 non-decreasing,
+    /// factors outside 0..=1), trailing optional bytes, or
+    /// an alpha colour returns `None`, stored unsupported
+    /// and failing cleanly if the brush is used.
     fn linear_gradient_brush(data: &[u8]) -> Option<EmfPlusBrush> {
-        if rd_u32(data, 8)? != 0 {
+        let flags = rd_u32(data, 8)?;
+        if flags & !0x9E != 0 || (flags & 0x04 != 0 && flags & 0x18 != 0) || flags & 0x18 == 0x18 {
             return None;
         }
         let wrap = rd_u32(data, 12)?;
@@ -7370,11 +7458,75 @@ impl EmfPlusState {
         // requires; they must still be present.
         rd_u32(data, 40)?;
         rd_u32(data, 44)?;
+        let start = emf_plus_argb(rd_u32(data, 32)?)?;
+        let end = emf_plus_argb(rd_u32(data, 36)?)?;
+        let mut off = 48usize;
+        let transform = if flags & 0x02 != 0 {
+            let mut matrix = [0.0f64; 6];
+            for (i, value) in matrix.iter_mut().enumerate() {
+                *value = emf_plus_f32(data, off + i * 4)?;
+            }
+            off += 24;
+            let det = matrix[0] * matrix[3] - matrix[1] * matrix[2];
+            if det == 0.0 || !det.is_finite() {
+                return None;
+            }
+            Some(matrix)
+        } else {
+            None
+        };
+        let mut stops = vec![(0.0, start), (1.0, end)];
+        let mut blend = None;
+        if flags & 0x1C != 0 {
+            let count = rd_u32(data, off)? as usize;
+            if !(2..=1024).contains(&count) {
+                return None;
+            }
+            off += 4;
+            let mut positions = Vec::with_capacity(count);
+            for i in 0..count {
+                positions.push(emf_plus_f32(data, off + i * 4)?);
+            }
+            off += count * 4;
+            if positions[0] != 0.0
+                || positions[count - 1] != 1.0
+                || positions
+                    .windows(2)
+                    .any(|pair| pair[0] > pair[1] || !(0.0..=1.0).contains(&pair[0]))
+            {
+                return None;
+            }
+            if flags & 0x04 != 0 {
+                let mut preset = Vec::with_capacity(count);
+                for (i, &position) in positions.iter().enumerate() {
+                    preset.push((position, emf_plus_argb(rd_u32(data, off + i * 4)?)?));
+                }
+                stops = preset;
+            } else {
+                let mut factors = Vec::with_capacity(count);
+                for (i, &position) in positions.iter().enumerate() {
+                    let factor = emf_plus_f32(data, off + i * 4)?;
+                    if !(0.0..=1.0).contains(&factor) {
+                        return None;
+                    }
+                    factors.push((position, factor));
+                }
+                blend = Some(Arc::new(factors));
+            }
+            off += count * 4;
+        }
+        if flags != 0 && off != data.len() {
+            return None;
+        }
         Some(EmfPlusBrush::LinearGradient {
             wrap,
             rect,
-            start: emf_plus_argb(rd_u32(data, 32)?)?,
-            end: emf_plus_argb(rd_u32(data, 36)?)?,
+            start,
+            end,
+            transform,
+            stops: Arc::new(stops),
+            blend,
+            gamma: flags & 0x80 != 0,
         })
     }
 
@@ -7403,8 +7555,9 @@ impl EmfPlusState {
         Some(match object_type {
             // EmfPlusBrush: version, BrushType, BrushData.
             // Solid (0), hatch (1) and linear gradient (4)
-            // are reproduced; texture/path-gradient and
-            // gradient optional data stay unsupported.
+            // are reproduced (linear gradient including
+            // its optional data); texture/path-gradient
+            // brushes stay unsupported.
             1 => match rd_u32(data, 4)? {
                 0 => EmfPlusObject::Brush(EmfPlusBrush::Solid(emf_plus_argb(rd_u32(data, 8)?)?)),
                 1 => Self::hatch_brush(data)
@@ -11851,11 +12004,12 @@ mod tests {
     /// gradient running from the RectF upper-left corner
     /// (StartColor) to its lower-right corner (EndColor),
     /// sampled at pixel centres and interpolated per channel
-    /// rounded to nearest, under the world transform. Any
-    /// optional data (transform/preset colours/blend
-    /// factors/gamma), an alpha colour, an unknown wrap
-    /// mode, a degenerate rect, or a path gradient brush
-    /// stays unsupported and fails cleanly if used (AC27).
+    /// rounded to nearest, under the world transform
+    /// (optional data has its own fixture below). A
+    /// preset-colours flag without its table, an alpha
+    /// colour, an unknown wrap mode, a degenerate rect,
+    /// or a path gradient brush stays unsupported and
+    /// fails cleanly if used (AC27).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_linear_gradient() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -12022,6 +12176,128 @@ mod tests {
             let mut stream = header.clone();
             stream.extend_from_slice(&bad);
             stream.extend_from_slice(&fill([0.0, 0.0, 4.0, 1.0]));
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ linear gradient optional data (ENG-4):
+    /// EmfPlusLinearGradientBrushOptionalData after the
+    /// fixed BrushType 4 fields — TransformMatrix (flag
+    /// 0x02), then a BlendPattern: EmfPlusBlendColors for
+    /// preset colours (0x04) or one EmfPlusBlendFactors
+    /// for blend factors H (0x08) / V (0x10), plus gamma
+    /// correction (0x80, no data). Blend factors are the
+    /// percentage of the ending colour, as
+    /// LinearGradientBrush::SetBlend defines them and
+    /// GDI+ records them. Preset+blend together, H+V
+    /// together, unknown flags, malformed tables, alpha
+    /// preset colours, and a singular transform stay
+    /// unsupported and fail cleanly if used (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_linear_gradient_optional() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Gradient brush object 0, Clamp, horizontal
+        // black -> white over x 0.5..3.5 (pixel centres on
+        // t = 0, 1/3, 2/3, 1), with optional data appended.
+        let gradient = |flags: u32, optional: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 4, flags, 4]);
+            data.extend_from_slice(&floats(&[0.5, 0.0, 3.0, 0.0]));
+            data.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0, 0xFFFF_FFFF]));
+            data.extend_from_slice(optional);
+            plus(0x4008, 0x0100, &data)
+        };
+        let fill = plus(0x400A, 0, &{
+            let mut data = dwords(&[0, 1]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 1.0]));
+            data
+        });
+        let row = |brush: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(brush);
+            stream.extend_from_slice(&fill);
+            let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+            [0usize, 1, 2, 3].map(|x| img.rgb24[x * 3])
+        };
+        // Preset colours black -> white -> black at
+        // 0 / 0.5 / 1: t = 1/3 and 2/3 sit 2/3 along a leg.
+        let mut preset = dwords(&[3]);
+        preset.extend_from_slice(&floats(&[0.0, 0.5, 1.0]));
+        preset.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0xFF00_0000]));
+        assert_eq!(row(&gradient(0x04, &preset)), [0, 170, 170, 0]);
+        // Blend factors (H, then V alone): factor held at
+        // 0 until t = 0.5, then rising to 1 at t = 1, so
+        // t = 2/3 blends 1/3 of the ending colour.
+        let mut blend = dwords(&[3]);
+        blend.extend_from_slice(&floats(&[0.0, 0.5, 1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(row(&gradient(0x08, &blend)), [0, 0, 85, 255]);
+        assert_eq!(row(&gradient(0x10, &blend)), [0, 0, 85, 255]);
+        // Brush transform translating the gradient +1 in x:
+        // the boundary lines move to x = 1.5 and 4.5.
+        let shift = floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0]);
+        assert_eq!(row(&gradient(0x02, &shift)), [0, 0, 85, 170]);
+        // Gamma correction interpolates in gamma space:
+        // 255 * t^(1/2.2) for black -> white.
+        assert_eq!(row(&gradient(0x80, &[])), [0, 155, 212, 255]);
+        // Combined transform + preset + gamma: shifted
+        // t = 0, 0, 1/3, 2/3 through the preset legs in
+        // gamma space (white leg at 2/3: 255*(2/3)^(1/2.2)).
+        let mut both = shift.clone();
+        both.extend_from_slice(&preset);
+        assert_eq!(row(&gradient(0x02 | 0x04 | 0x80, &both)), [0, 0, 212, 212]);
+        // Unsupported / malformed optional data fails
+        // cleanly when the brush is used.
+        let mut alpha_preset = dwords(&[2]);
+        alpha_preset.extend_from_slice(&floats(&[0.0, 1.0]));
+        alpha_preset.extend_from_slice(&dwords(&[0x8000_0000, 0xFFFF_FFFF]));
+        let mut unsorted = dwords(&[3]);
+        unsorted.extend_from_slice(&floats(&[0.0, 1.0, 0.5]));
+        unsorted.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0xFF00_0000]));
+        for bad in [
+            gradient(0x04 | 0x08, &preset),              // preset + blend
+            gradient(0x08 | 0x10, &blend),               // H + V blend
+            gradient(0x20, &[]),                         // unknown flag
+            gradient(0x04, &preset[..preset.len() - 4]), // truncated
+            gradient(0x04, &alpha_preset),               // alpha preset colour
+            gradient(0x04, &unsorted),                   // positions unsorted
+            gradient(0x02, &floats(&[0.0; 6])),          // singular transform
+            gradient(0x80, &dwords(&[0])),               // trailing data
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&bad);
+            stream.extend_from_slice(&fill);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
     }
