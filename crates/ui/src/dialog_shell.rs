@@ -297,12 +297,139 @@ fn resume_main_hotkeys(ctx: &ShellCtx) {
 /// blocked.
 fn modal_dialog_open(ctx: &ShellCtx) {
     ctx.state.borrow_mut().modal_dialog_opened();
+    owner_disable_acquire(ctx);
 }
 
 /// [`modal_dialog_open`] counterpart — call BEFORE `hide()` on every
 /// close path so a `hide` panic can't latch the count.
 fn modal_dialog_close(ctx: &ShellCtx) {
     ctx.state.borrow_mut().modal_dialog_closed();
+    owner_disable_release(ctx);
+}
+
+// ---------------------------------------------------------------------------
+// OS-level owner-disable (UI-1 remainder)
+// ---------------------------------------------------------------------------
+//
+// The dispatch/list freezes above stop in-process actions while a
+// dialog is up, but the owner window itself could still be focused,
+// moved, minimized or closed — WinForms `ShowDialog(owner)` disables
+// the owner HWND for the dialog's whole lifetime. Windows gets the
+// real thing (`EnableWindow`, the same primitive the WelcomeForm
+// modality already used); the depth counter below is shared by the
+// counted misc dialogs (`modal_dialog_open`/`close`) and the edit
+// dialogs (`open_edit_dialog`/`finish_edit*`, which track modality
+// via `pending_dialog` instead of the misc count), so nested or
+// overlapping dialogs only re-enable the owner when the LAST one
+// closes. Panic recovery in `handle_menu_outcome` resets the depth
+// outright, mirroring `modal_dialogs_reset`.
+//
+// macOS/Linux keep the documented gap for general dialogs: the only
+// AppKit owner-modal primitive is a sheet (`beginSheet:`), which
+// re-anchors the dialog to the owner's titlebar (undoing the
+// CenterParent placement every dialog here is built around) and
+// needs the dialog's `NSWindow` at close time — the batch-1/3/4 edit
+// openers encapsulate their form and expose only an `on_closed`
+// outcome, so there is no handle to `endSheet:` from `finish_edit`.
+// `NSWindow.ignoresMouseEvents` was rejected: clicks pass THROUGH the
+// owner to whatever is behind it, and keyboard activation
+// (Cmd-` cycling) is unaffected. WelcomeForm keeps its sheet (its
+// form handle is available on every close path). Linux has no
+// portable equivalent in this stack: Wayland exposes no
+// client-driven modal/owner-disable at all, and X11
+// `_NET_WM_STATE_MODAL` + `WM_TRANSIENT_FOR` would need an X
+// connection the ui crate does not carry (winit sets no transient
+// parent for Slint windows).
+
+thread_local! {
+    /// Depth of dialogs currently holding the owner disabled.
+    static OWNER_DISABLE_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Pure depth transition for [`owner_disable_acquire`] — returns the
+/// new depth and whether this acquire is the one that must disable
+/// the owner (0 -> 1).
+fn owner_disable_acquire_depth(depth: u32) -> (u32, bool) {
+    (depth + 1, depth == 0)
+}
+
+/// Pure depth transition for [`owner_disable_release`] — returns the
+/// new depth and whether this release is the one that must re-enable
+/// the owner (1 -> 0). A stray release at depth 0 is a no-op, matching
+/// the saturating `modal_dialog_closed`.
+fn owner_disable_release_depth(depth: u32) -> (u32, bool) {
+    if depth == 0 {
+        (0, false)
+    } else {
+        (depth - 1, depth == 1)
+    }
+}
+
+fn owner_disable_depth() -> u32 {
+    OWNER_DISABLE_DEPTH.with(Cell::get)
+}
+
+/// A modal dialog (misc or edit) became visible — disable the owner
+/// window at the OS level on the outermost acquire.
+fn owner_disable_acquire(ctx: &ShellCtx) {
+    let (depth, disable_now) = owner_disable_acquire_depth(owner_disable_depth());
+    OWNER_DISABLE_DEPTH.with(|d| d.set(depth));
+    if disable_now {
+        set_owner_window_enabled(ctx, false);
+    }
+}
+
+/// Counterpart of [`owner_disable_acquire`] — re-enable the owner on
+/// the last release and hand activation back to it (a disabled owner
+/// does not regain focus by itself when the dialog hides; WinForms
+/// reactivates the owner as `ShowDialog` returns). Skipped while the
+/// Welcome sheet owns the disable, and the foreground restore only
+/// fires for a visible, non-minimized owner so the startup Trial
+/// gate and tray-minimized schedule opens don't surface the main
+/// window early.
+fn owner_disable_release(ctx: &ShellCtx) {
+    let (depth, enable_now) = owner_disable_release_depth(owner_disable_depth());
+    OWNER_DISABLE_DEPTH.with(|d| d.set(depth));
+    // Only Windows actually disabled the owner, so only Windows gets
+    // the re-enable + foreground restore — on macOS
+    // `foreground_window` would activate/deminiaturize a main window
+    // that was never disabled.
+    #[cfg(windows)]
+    if enable_now && !welcome_dialog_open() {
+        set_owner_window_enabled(ctx, true);
+        if let Some(win) = ctx.window.upgrade() {
+            let window = win.window();
+            if window.is_visible() && !window.is_minimized() {
+                crate::strips::foreground_window(window);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ctx, enable_now);
+    }
+}
+
+/// Panic recovery only: zero the depth and re-enable the owner
+/// outright — a faulted open/close path must never leave the main
+/// window permanently disabled. No foreground restore: the
+/// ExceptionForm is about to take activation.
+fn owner_disable_reset(ctx: &ShellCtx) {
+    OWNER_DISABLE_DEPTH.with(|d| d.set(0));
+    if !welcome_dialog_open() {
+        set_owner_window_enabled(ctx, true);
+    }
+}
+
+/// `EnableWindow` on the owner HWND (Windows); no-op elsewhere — see
+/// the module note above for why macOS/Linux have no equivalent here.
+fn set_owner_window_enabled(ctx: &ShellCtx, enabled: bool) {
+    #[cfg(windows)]
+    set_main_window_enabled(ctx, enabled);
+    #[cfg(not(windows))]
+    {
+        let _ = (ctx, enabled);
+    }
 }
 
 /// `CenterParent` anchor for dialog placement — the recorder's
@@ -934,6 +1061,9 @@ fn finish_edit(ctx: &ShellCtx, dialog_id: u64, outcome: DialogOutcome) {
     if ctx.state.borrow().pending_dialog_id() != Some(dialog_id) {
         return;
     }
+    // Re-enable the owner BEFORE the state ops, same panic-ordering
+    // rule as the hotkey resume below.
+    owner_disable_release(ctx);
     // C# `OpenSelectedItemForEditing` re-registers hotkeys after the
     // edit form closes (insert dialogs never suspended them) — the
     // `hotkeys_suspended` flag knows which case this was. Resume
@@ -972,6 +1102,8 @@ fn finish_edit3(
     if ctx.state.borrow().pending_dialog_id() != Some(dialog_id) {
         return;
     }
+    // Same owner re-enable rule as `finish_edit`.
+    owner_disable_release(ctx);
     // Same hotkey-resume rule as `finish_edit` — resume BEFORE the
     // state ops so a panic can't latch `hotkeys_suspended`.
     resume_main_hotkeys(ctx);
@@ -1224,6 +1356,11 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
     ctx.state
         .borrow_mut()
         .note_pending_dialog_presented(dialog_id);
+    // `ShowDialog(owner)` owner-disable for the edit dialog's whole
+    // lifetime — paired with the release in `finish_edit`/
+    // `finish_edit3` (every opener outcome, incl. the no-command and
+    // opener-error paths below, funnels through one of those).
+    owner_disable_acquire(ctx);
     let Some(cmd) = command_at(ctx, index) else {
         // Opener can't run — consume the pending state through the
         // Cancel path or every later edit/insert stays refused.
@@ -2883,7 +3020,12 @@ fn release_welcome_modality(ctx: &ShellCtx, form: &WelcomeForm) {
     #[cfg(windows)]
     {
         let _ = form;
-        set_main_window_enabled(ctx, true);
+        // A counted modal/edit dialog may still hold the owner
+        // disabled (see `owner_disable_acquire`) — only re-enable
+        // when nothing else does.
+        if owner_disable_depth() == 0 {
+            set_main_window_enabled(ctx, true);
+        }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -3681,6 +3823,10 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
             // toolbar actions aren't blocked forever (a dialog that
             // closes later saturates at 0 harmlessly).
             ctx.state.borrow_mut().modal_dialogs_reset();
+            // Same latch risk for the OS-level owner-disable depth —
+            // a faulted dialog path must not leave the main window
+            // `EnableWindow(FALSE)` forever.
+            owner_disable_reset(ctx);
             ctx.recorder.cancel_record_start();
             resume_main_hotkeys(ctx);
             post_dialog(ctx);
@@ -4568,6 +4714,20 @@ mod tests {
         assert!(!dotnet_has_extension(Path::new("foo.bar.")));
         assert!(!dotnet_has_extension(Path::new(".")));
         assert!(!dotnet_has_extension(Path::new("..")));
+    }
+
+    /// UI-1 owner-disable depth: only the outermost acquire disables
+    /// the owner and only the last release re-enables it, so a misc
+    /// dialog stacked over an edit dialog (or vice versa) can't
+    /// re-enable the main window early; a stray release at depth 0
+    /// saturates instead of underflowing into a phantom hold.
+    #[test]
+    fn owner_disable_depth_transitions() {
+        assert_eq!(owner_disable_acquire_depth(0), (1, true));
+        assert_eq!(owner_disable_acquire_depth(1), (2, false));
+        assert_eq!(owner_disable_release_depth(2), (1, false));
+        assert_eq!(owner_disable_release_depth(1), (0, true));
+        assert_eq!(owner_disable_release_depth(0), (0, false));
     }
 
     /// No '.' in the last component -> no extension, regardless of dots
