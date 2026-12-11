@@ -1855,9 +1855,15 @@ enum MetafileBrush {
     /// EMF+ DrawImage / DrawImagePoints image, resolved
     /// into device space at draw time like `Texture`, but
     /// bounded by the SrcRect (`src` x/y/w/h in image
-    /// pixels): a pixel centre mapping outside it (or
-    /// outside the image) paints nothing instead of
-    /// wrapping. `pixels` is row-major RGBA; alpha
+    /// pixels): a pixel centre mapping outside it paints
+    /// nothing. Inside the SrcRect but outside the image
+    /// (a SrcRect larger than the image) the
+    /// ImageAttributes `wrap` decides: `None` (no
+    /// attributes object named; the SrcRect is then
+    /// inside the image) paints nothing, Tile/TileFlipX/
+    /// TileFlipY/TileFlipXY (0..=3) tile or mirror per
+    /// axis like `Texture`, and Clamp (4) paints the
+    /// ClampColor. `pixels` is row-major RGBA; alpha
     /// composites source-over unless `copy`.
     Image {
         pixels: Arc<Vec<u8>>,
@@ -1866,6 +1872,7 @@ enum MetafileBrush {
         u: [f64; 3],
         v: [f64; 3],
         src: (f64, f64, f64, f64),
+        wrap: Option<(u32, ([u8; 3], u8))>,
         copy: bool,
     },
     Null,
@@ -2321,12 +2328,13 @@ fn brush_pixel(
             u,
             v,
             src,
+            wrap,
             copy,
         } => {
             let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
             let (su, sv) = (u[0] * px + u[1] * py + u[2], v[0] * px + v[1] * py + v[2]);
-            // Inside the SrcRect (either orientation) and
-            // inside the image; nearest pixel by floor.
+            // Inside the SrcRect (either orientation);
+            // nearest pixel by floor.
             let inside = |value: f64, start: f64, size: f64| {
                 value >= start.min(start + size) && value < start.max(start + size)
             };
@@ -2337,9 +2345,33 @@ fn brush_pixel(
             {
                 return None;
             }
-            let (sx, sy) = (su.floor() as i64, sv.floor() as i64);
+            let (mut sx, mut sy) = (su.floor() as i64, sv.floor() as i64);
             if sx < 0 || sy < 0 || sx >= *width || sy >= *height {
-                return None;
+                // Inside the SrcRect but outside the image:
+                // the ImageAttributes WrapMode decides (see
+                // the variant doc). Clamp paints the
+                // ClampColor; the tile modes wrap per axis
+                // exactly as the texture brush does.
+                let (mode, clamp) = (*wrap)?;
+                if mode == 4 {
+                    let (rgb, alpha) = clamp;
+                    return Some((rgb, if *copy { 255 } else { alpha }));
+                }
+                let axis = |index: i64, size: i64, flip: bool| -> i64 {
+                    if flip {
+                        let period = 2 * size;
+                        let m = index.rem_euclid(period);
+                        if m < size {
+                            m
+                        } else {
+                            period - 1 - m
+                        }
+                    } else {
+                        index.rem_euclid(size)
+                    }
+                };
+                sx = axis(sx, *width, mode & 1 != 0);
+                sy = axis(sy, *height, mode & 2 != 0);
             }
             let i = (sy as usize * *width as usize + sx as usize) * 4;
             Some((
@@ -6751,7 +6783,10 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// DrawClosedCurve / DrawCurve / DrawBeziers (cardinal
 /// splines flattened through their Bezier form) /
 /// DrawImage / DrawImagePoints (nearest sampling, no
-/// ImageAttributes or effect), brush/pen colours at any
+/// effect; an ImageAttributes object contributes its
+/// WrapMode/ClampColor for a SrcRect larger than the
+/// image — the GDI+ colour adjustments are not
+/// serialised in EMF+), brush/pen colours at any
 /// alpha composited source-over onto the opaque canvas
 /// (CompositingMode SourceCopy overwrites instead; Clear
 /// writes its RGB outright, alpha untracked),
@@ -6762,7 +6797,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// a nested world transform and clip inside the outer
 /// ones, sharing the Save stack), and the inert
 /// property records. Anything
-/// else — text, image attributes,
+/// else — text, a malformed image-attributes object,
 /// path-gradient brushes outside that subset (tiling
 /// WrapMode, differing surrounding colours, centre
 /// outside the boundary), non-default optional pen data
@@ -6800,9 +6835,13 @@ enum EmfPlusObject {
         width: i64,
         height: i64,
     },
-    /// EmfPlusImageAttributes: recorded but not
-    /// reproduced; a DrawImage naming one fails cleanly.
-    ImageAttributes,
+    /// EmfPlusImageAttributes (MS-EMFPLUS 2.2.1.5, 24
+    /// bytes): the WrapMode and ClampColor a DrawImage
+    /// naming it samples a too-large SrcRect by, or
+    /// `None` for a malformed object (wrong length,
+    /// WrapMode > 4, ObjectClamp > 1), which fails
+    /// cleanly when named and is inert otherwise.
+    ImageAttributes(Option<(u32, ([u8; 3], u8))>),
     Unsupported,
 }
 
@@ -7335,9 +7374,10 @@ impl EmfPlusState {
     /// the destination RectData (compressed with C) or
     /// Count + three parallelogram PointData (C/P forms).
     /// The image object id is the low flag byte. Only the
-    /// bitmap image subset, a SrcRect inside
-    /// the image (UnitPixel, either orientation), no real
-    /// ImageAttributes object named, no effect (E flag),
+    /// bitmap image subset, a SrcRect in UnitPixel (either
+    /// orientation; inside the image, or larger than it
+    /// when an ImageAttributes object is named, sampled
+    /// by its WrapMode/ClampColor), no effect (E flag),
     /// and nearest (or unset) interpolation are
     /// reproduced, sampled nearest at pixel centres under
     /// the world transform and clip; anything else
@@ -7348,17 +7388,16 @@ impl EmfPlusState {
             return None; // SrcUnit must be UnitTypePixel
         }
         // An ImageAttributesID naming a recorded
-        // attributes object is outside the subset; any
-        // other value (the no-attributes recording) draws
-        // unadjusted.
-        if attributes <= 63
-            && matches!(
-                self.objects.get(attributes as usize),
-                Some(Some(EmfPlusObject::ImageAttributes))
-            )
-        {
-            return None;
-        }
+        // attributes object contributes its wrap/clamp; a
+        // malformed one fails cleanly. Any other value
+        // (the no-attributes recording) draws unadjusted
+        // and keeps the SrcRect-inside-the-image rule.
+        let wrap = match self.objects.get(attributes as usize) {
+            Some(Some(EmfPlusObject::ImageAttributes(attrs))) if attributes <= 63 => {
+                Some((*attrs)?)
+            }
+            _ => None,
+        };
         if self.graphics().interpolation.is_some_and(|mode| mode != 5) {
             return None; // only NearestNeighbor sampling
         }
@@ -7383,7 +7422,10 @@ impl EmfPlusState {
         let inside = |start: f64, size: f64, limit: i64| {
             size != 0.0 && start.min(start + size) >= 0.0 && start.max(start + size) <= limit as f64
         };
-        if !inside(src.0, src.2, width) || !inside(src.1, src.3, height) {
+        if src.2 == 0.0 || src.3 == 0.0 {
+            return None;
+        }
+        if wrap.is_none() && (!inside(src.0, src.2, width) || !inside(src.1, src.3, height)) {
             return None;
         }
         let m = self.xform()?;
@@ -7477,6 +7519,7 @@ impl EmfPlusState {
                 u,
                 v,
                 src,
+                wrap,
                 copy: self.graphics().compositing_copy,
             }),
             None,
@@ -8992,9 +9035,23 @@ impl EmfPlusState {
                 },
                 None => EmfPlusObject::Unsupported,
             },
-            // EmfPlusImageAttributes: not reproduced; a
-            // DrawImage naming one fails cleanly.
-            8 => EmfPlusObject::ImageAttributes,
+            // EmfPlusImageAttributes: Version, Reserved1,
+            // WrapMode, ClampColor, ObjectClamp, Reserved2
+            // (24 bytes exactly; the reserved fields are
+            // ignored). ObjectClamp RectClamp (0) /
+            // BitmapClamp (1) is validated but its
+            // distinction is not reproduced (unverified
+            // against GDI+, DOC-20).
+            8 => EmfPlusObject::ImageAttributes(
+                (data.len() == 24)
+                    .then(|| {
+                        let wrap = rd_u32(data, 8)?;
+                        let clamp = emf_plus_argb(rd_u32(data, 12)?);
+                        let object_clamp = rd_u32(data, 16)?;
+                        (wrap <= 4 && object_clamp <= 1).then_some((wrap, clamp))
+                    })
+                    .flatten(),
+            ),
             _ => EmfPlusObject::Unsupported,
         })
     }
@@ -14587,8 +14644,8 @@ mod tests {
     /// under the world transform and clip, alpha
     /// source-over (SourceCopy overwrites). A malformed
     /// metafile image, another pixel format, a negative
-    /// stride, truncated pixels, a real ImageAttributes
-    /// object, a non-pixel SrcUnit, an effect, a
+    /// stride, truncated pixels, a malformed
+    /// ImageAttributes object, a non-pixel SrcUnit, an effect, a
     /// non-nearest interpolation mode, or a SrcRect
     /// outside the image fails cleanly (AC27).
     #[test]
@@ -14737,8 +14794,9 @@ mod tests {
             stream.extend_from_slice(&full);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
-        // A real ImageAttributes object (type 8, id 1)
-        // named by the draw.
+        // A malformed ImageAttributes object (type 8,
+        // id 1, 8 bytes instead of 24) named by the draw;
+        // the well-formed subset has its own fixture.
         let mut extra = plus(0x4008, 0x0801, &dwords(&[0xDBC0_1002, 0]));
         extra.extend_from_slice(&draw(1, 2, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]));
         assert!(scene(&extra).is_none());
@@ -14757,6 +14815,178 @@ mod tests {
         let mut extra = plus(0x4021, 3, &[]);
         extra.extend_from_slice(&full);
         assert!(scene(&extra).is_none());
+    }
+
+    /// EMF+ ImageAttributes (ENG-4): the object is exactly
+    /// 24 bytes (MS-EMFPLUS 2.2.1.5: Version, Reserved1,
+    /// WrapMode, ClampColor, ObjectClamp, Reserved2) — the
+    /// GDI+ colour adjustments (matrix/gamma/threshold/
+    /// remap) are not serialised in EMF+ at all. A draw
+    /// naming one samples a SrcRect larger than the image
+    /// by the WrapMode (2.1.1.34: Tile/TileFlipX/TileFlipY/
+    /// TileFlipXY tile or mirror per axis, Clamp paints the
+    /// ClampColor outside the image, alpha source-over);
+    /// a SrcRect inside the image draws unadjusted. A
+    /// malformed object (wrong length, WrapMode > 4,
+    /// ObjectClamp > 1) fails cleanly when named, and is
+    /// inert when not named.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_image_attributes() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Image object 0: 2x2 32bppARGB red, green / blue,
+        // half-alpha white (as in the DrawImage fixture).
+        let mut image_data = dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]);
+        image_data.extend_from_slice(&dwords(&[
+            0xFFFF_0000,
+            0xFF00_FF00,
+            0xFF00_00FF,
+            0x80FF_FFFF,
+        ]));
+        let image = plus(0x4008, 0x0500, &image_data);
+        // Attributes object 1: Version, Reserved1, WrapMode,
+        // ClampColor, ObjectClamp, Reserved2.
+        let attrs = |wrap: u32, clamp: u32, object_clamp: u32| {
+            plus(
+                0x4008,
+                0x0801,
+                &dwords(&[0xDBC0_1002, 0, wrap, clamp, object_clamp, 0]),
+            )
+        };
+        let draw = |attr: u32, src: [f32; 4], dest: [f32; 4]| {
+            let mut data = dwords(&[attr, 2]);
+            data.extend_from_slice(&floats(&src));
+            data.extend_from_slice(&floats(&dest));
+            plus(0x401A, 0, &data)
+        };
+        let scene = |extra: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFF00_0000])));
+            stream.extend_from_slice(&image);
+            stream.extend_from_slice(extra);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let row = |img: &Rgb24Image, y: usize| {
+            [px(img, 0, y), px(img, 1, y), px(img, 2, y), px(img, 3, y)]
+        };
+        let (red, green, blue, half, black, yellow) = (
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [128, 128, 128],
+            [0, 0, 0],
+            [255, 255, 0],
+        );
+        let with_attrs = |wrap: u32, clamp: u32, src: [f32; 4], dest: [f32; 4]| {
+            let mut extra = attrs(wrap, clamp, 0);
+            extra.extend_from_slice(&draw(1, src, dest));
+            scene(&extra)
+        };
+        // SrcRect inside the image: unadjusted.
+        let img = with_attrs(0, 0, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]).unwrap();
+        assert_eq!(row(&img, 0), [red, green, black, black]);
+        assert_eq!(row(&img, 1), [blue, half, black, black]);
+        // Tile: SrcRect twice the image width repeats it.
+        let img = with_attrs(0, 0, [0.0, 0.0, 4.0, 2.0], [0.0, 0.0, 4.0, 2.0]).unwrap();
+        assert_eq!(row(&img, 0), [red, green, red, green]);
+        assert_eq!(row(&img, 1), [blue, half, blue, half]);
+        // TileFlipX mirrors the repeat horizontally.
+        let img = with_attrs(1, 0, [0.0, 0.0, 4.0, 2.0], [0.0, 0.0, 4.0, 2.0]).unwrap();
+        assert_eq!(row(&img, 0), [red, green, green, red]);
+        assert_eq!(row(&img, 1), [blue, half, half, blue]);
+        // TileFlipY mirrors vertically (third row repeats
+        // the second, not the first).
+        let img = with_attrs(2, 0, [0.0, 0.0, 2.0, 3.0], [0.0, 0.0, 2.0, 3.0]).unwrap();
+        assert_eq!(row(&img, 0), [red, green, black, black]);
+        assert_eq!(row(&img, 1), [blue, half, black, black]);
+        assert_eq!(row(&img, 2), [blue, half, black, black]);
+        // TileFlipXY mirrors both axes; negative SrcRect
+        // origin tiles from before the image too.
+        let img = with_attrs(3, 0, [0.0, 0.0, 4.0, 3.0], [0.0, 0.0, 4.0, 3.0]).unwrap();
+        assert_eq!(row(&img, 0), [red, green, green, red]);
+        assert_eq!(row(&img, 1), [blue, half, half, blue]);
+        assert_eq!(row(&img, 2), [blue, half, half, blue]);
+        let img = with_attrs(0, 0, [-1.0, -1.0, 4.0, 3.0], [0.0, 0.0, 4.0, 3.0]).unwrap();
+        assert_eq!(row(&img, 0), [half, blue, half, blue]);
+        assert_eq!(row(&img, 1), [green, red, green, red]);
+        // Clamp: outside the image paints ClampColor
+        // (opaque yellow, then half-alpha yellow over the
+        // black clear).
+        let img = with_attrs(4, 0xFFFF_FF00, [-1.0, 0.0, 4.0, 2.0], [0.0, 0.0, 4.0, 2.0]).unwrap();
+        assert_eq!(row(&img, 0), [yellow, red, green, yellow]);
+        assert_eq!(row(&img, 1), [yellow, blue, half, yellow]);
+        let img = with_attrs(4, 0x80FF_FF00, [-1.0, 0.0, 4.0, 2.0], [0.0, 0.0, 4.0, 2.0]).unwrap();
+        assert_eq!(px(&img, 0, 0), [128, 128, 0]);
+        // BitmapClamp (ObjectClamp 1) is accepted alike.
+        let mut extra = attrs(0, 0, 1);
+        extra.extend_from_slice(&draw(1, [0.0, 0.0, 4.0, 2.0], [0.0, 0.0, 4.0, 2.0]));
+        let img = scene(&extra).unwrap();
+        assert_eq!(row(&img, 0), [red, green, red, green]);
+        // DrawImagePoints with attributes tiles the same.
+        let mut extra = attrs(0, 0, 0);
+        let mut data = dwords(&[1, 2]);
+        data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 2.0]));
+        data.extend_from_slice(&dwords(&[3]));
+        data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 0.0, 2.0]));
+        extra.extend_from_slice(&plus(0x401B, 0, &data));
+        let img = scene(&extra).unwrap();
+        assert_eq!(row(&img, 0), [red, green, red, green]);
+        assert_eq!(row(&img, 1), [blue, half, blue, half]);
+        // Malformed attributes fail cleanly when named:
+        // short, long, WrapMode out of range, ObjectClamp
+        // out of range.
+        for bad in [
+            plus(0x4008, 0x0801, &dwords(&[0xDBC0_1002, 0, 0, 0, 0])),
+            plus(0x4008, 0x0801, &dwords(&[0xDBC0_1002, 0, 0, 0, 0, 0, 0])),
+            attrs(5, 0, 0),
+            attrs(0, 0, 2),
+        ] {
+            let mut extra = bad;
+            extra.extend_from_slice(&draw(1, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]));
+            assert!(scene(&extra).is_none());
+        }
+        // A malformed attributes object that no draw names
+        // is inert; a degenerate SrcRect still fails.
+        let mut extra = attrs(5, 0, 0);
+        extra.extend_from_slice(&draw(0, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]));
+        assert!(scene(&extra).is_some());
+        assert!(with_attrs(0, 0, [0.0, 0.0, 0.0, 2.0], [0.0, 0.0, 2.0, 2.0]).is_none());
     }
 
     /// EMF+ compressed image (ENG-4): EmfPlusBitmap with
