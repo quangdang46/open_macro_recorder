@@ -1724,17 +1724,25 @@ struct MetafilePenWiden {
 /// shifts the first dash forward along the figure), the
 /// LineJoinType (0 miter, 1 bevel, 2 round, 3
 /// miter-clipped) with its miter limit (maximum miter
-/// length to line width ratio), and the PenAlignment
-/// (0 centre, 1 inset, 2 left, 3 outset, 4 right). An
+/// length to line width ratio), the PenAlignment
+/// (0 centre, 1 inset, 2 left, 3 outset, 4 right), the
+/// LineCapType start/end caps (0 flat, 1 square, 2
+/// round, 3 triangle; SquareAnchor is stored as square,
+/// the shape MS-EMFPLUS gives it), and the
+/// DashedLineCapType (0 flat, 2 round, 3 triangle). An
 /// EMF+ pen without the optional fields carries the
-/// GDI+ defaults (miter join, limit 10); a GDI pen
-/// carries an infinite limit, so its joins never cut.
+/// GDI+ defaults (miter join, limit 10, flat caps); a
+/// GDI pen carries an infinite limit, so its joins and
+/// caps never cut.
 #[derive(Clone, Copy, PartialEq)]
 struct MetafilePenStyle {
     dash_offset: i64,
     join: u32,
     miter_limit: f64,
     alignment: u32,
+    start_cap: u32,
+    end_cap: u32,
+    dash_cap: u32,
 }
 
 impl Default for MetafilePenStyle {
@@ -1744,6 +1752,9 @@ impl Default for MetafilePenStyle {
             join: 0,
             miter_limit: f64::INFINITY,
             alignment: 0,
+            start_cap: 0,
+            end_cap: 0,
+            dash_cap: 0,
         }
     }
 }
@@ -4870,6 +4881,56 @@ impl MetafileJoinCut {
     }
 }
 
+/// End-cap cut of one open polyline figure under an
+/// EMF+ pen: pen pixels past the endpoint (`s > 0` along
+/// the outward direction, in pixel offsets from the
+/// endpoint pixel) paint only inside the cap shape —
+/// nothing for Flat (the line ends at its last point),
+/// the width-sized square for Square, the disc of
+/// diameter the line width for Round, and the isosceles
+/// triangle of base the line width (height half the
+/// width) for Triangle (MS-EMFPLUS LineCapType). The
+/// perpendicular offset `t` is measured from the stamp
+/// centre, so the cap spans the same rows as the line
+/// body; `lo..=hi` is the stamp's perpendicular range.
+#[derive(Clone, Copy)]
+struct MetafileCapCut {
+    endpoint: (i64, i64),
+    outward: (f64, f64),
+    cap: u32,
+    half: f64,
+    lo: f64,
+    hi: f64,
+}
+
+impl MetafileCapCut {
+    /// Whether the pixel offset `(dx, dy)` from the
+    /// endpoint lies inside the cap shape past the
+    /// endpoint.
+    fn contains(&self, dx: f64, dy: f64) -> bool {
+        let s = dx * self.outward.0 + dy * self.outward.1;
+        if s <= 0.0 {
+            return false;
+        }
+        let t = -dx * self.outward.1 + dy * self.outward.0;
+        if t < self.lo || t > self.hi {
+            return false;
+        }
+        let t = t - (self.lo + self.hi) / 2.0;
+        match self.cap {
+            1 => s <= self.half,
+            2 => s * s + t * t <= self.half * self.half,
+            3 => s <= self.half - t.abs(),
+            _ => false,
+        }
+    }
+
+    fn cuts(&self, x: i64, y: i64) -> bool {
+        let (dx, dy) = ((x - self.endpoint.0) as f64, (y - self.endpoint.1) as f64);
+        dx * self.outward.0 + dy * self.outward.1 > 0.0 && !self.contains(dx, dy)
+    }
+}
+
 /// Raster target for vector shapes, clipped to the canvas.
 struct MetafileCanvas<'a> {
     rgb24: &'a mut [u8],
@@ -4888,6 +4949,9 @@ struct MetafileCanvas<'a> {
     /// a miter join within its limit and for every GDI
     /// pen).
     join_cuts: Vec<MetafileJoinCut>,
+    /// End-cap cuts of the open polyline being stroked
+    /// (empty for closed figures and every GDI pen).
+    cap_cuts: Vec<MetafileCapCut>,
 }
 
 /// Source-over blend of a solid EMF+ colour over the
@@ -4924,6 +4988,9 @@ impl MetafileCanvas<'_> {
             }
         }
         if self.join_cuts.iter().any(|cut| cut.cuts(x, y)) {
+            return;
+        }
+        if self.cap_cuts.iter().any(|cut| cut.cuts(x, y)) {
             return;
         }
         if alpha < 255 && !self.pen_seen.insert((x, y)) {
@@ -5025,7 +5092,47 @@ impl MetafileCanvas<'_> {
                 for sx in (x + lo).max(cv.cx)..(x + hi).min(cv.cx + cv.cw) {
                     let at = distance + (sx - x) as f64 * ux + (sy - y) as f64 * uy
                         - paint.style.dash_offset as f64;
-                    if dash_on(paint.dash, at) {
+                    // A round/triangle DashedLineCap paints
+                    // into the gap at both ends of each dash:
+                    // the semicircle of diameter the line
+                    // width, or the isosceles triangle of
+                    // base the line width, centred on the
+                    // dash boundary. `t` is the pixel's
+                    // perpendicular offset from the stamp
+                    // centre, as for the line caps.
+                    let dash_cap = paint.style.dash_cap != 0 && {
+                        let period: i64 = paint.dash.iter().sum();
+                        let mut pos = at.rem_euclid(period as f64);
+                        let mut gap = None;
+                        for (i, run) in paint.dash.iter().enumerate() {
+                            if pos < *run as f64 {
+                                if i % 2 == 1 {
+                                    gap = Some((pos, *run as f64 - pos));
+                                }
+                                break;
+                            }
+                            pos -= *run as f64;
+                        }
+                        match gap {
+                            Some((before, after)) => {
+                                let t = -((sx - x) as f64) * uy + (sy - y) as f64 * ux
+                                    - (2 * lo + width - 1) as f64 / 2.0;
+                                let half = width as f64 / 2.0;
+                                let covers = |d: f64| match paint.style.dash_cap {
+                                    2 => d * d + t * t <= half * half,
+                                    3 => d <= half - t.abs(),
+                                    _ => false,
+                                };
+                                // The preceding dash must have
+                                // started inside this figure; a
+                                // boundary before its start is
+                                // the line cap's business.
+                                (distance - before >= 0.0 && covers(before)) || covers(after)
+                            }
+                            None => false,
+                        }
+                    };
+                    if dash_on(paint.dash, at) || dash_cap {
                         cv.plot_alpha(sx, sy, color, paint.alpha, rop2);
                     } else if paint.bk_mode == 2 {
                         cv.plot(sx, sy, paint.bk_color, rop2);
@@ -5251,6 +5358,62 @@ impl MetafileCanvas<'_> {
                 });
             }
         }
+        // End caps of an open figure under an EMF+ pen
+        // (finite miter limit): the square stamp's
+        // overshoot past each endpoint is cut to the cap
+        // shape, and the shape's extension past the
+        // endpoint is painted after the segments. A cap
+        // whose dash run is off at that end of the figure
+        // paints no extension.
+        let saved_caps = std::mem::take(&mut self.cap_cuts);
+        let mut cap_paints: Vec<MetafileCapCut> = Vec::new();
+        if !closed && paint.style.miter_limit.is_finite() {
+            let unit = |p: (i64, i64), q: (i64, i64)| {
+                let (dx, dy) = ((q.0 - p.0) as f64, (q.1 - p.1) as f64);
+                let len = dx.hypot(dy);
+                (len > 0.0).then(|| (dx / len, dy / len))
+            };
+            let first = points.windows(2).find_map(|pair| unit(pair[0], pair[1]));
+            let last = points
+                .windows(2)
+                .rev()
+                .find_map(|pair| unit(pair[0], pair[1]));
+            let total: f64 = points
+                .windows(2)
+                .map(|pair| ((pair[1].0 - pair[0].0) as f64).hypot((pair[1].1 - pair[0].1) as f64))
+                .sum();
+            let lo = -(paint.width / 2);
+            let ends = [
+                (
+                    points[0],
+                    first.map(|u| (-u.0, -u.1)),
+                    paint.style.start_cap,
+                    0.0,
+                ),
+                (*points.last().unwrap(), last, paint.style.end_cap, total),
+            ];
+            for (endpoint, outward, cap, at) in ends {
+                let Some(outward) = outward else { continue };
+                let cut = MetafileCapCut {
+                    endpoint,
+                    outward,
+                    cap,
+                    half: paint.width as f64 / 2.0,
+                    lo: lo as f64,
+                    hi: (lo + paint.width - 1) as f64,
+                };
+                self.cap_cuts.push(cut);
+                if cap != 0
+                    && (paint.dash.is_empty()
+                        || dash_on(
+                            paint.dash,
+                            at - paint.style.dash_offset as f64 - if at > 0.0 { 0.5 } else { 0.0 },
+                        ))
+                {
+                    cap_paints.push(cut);
+                }
+            }
+        }
         // One dash phase per figure, continuing across vertices.
         let mut phase = 0.0;
         for pair in points.windows(2) {
@@ -5259,6 +5422,17 @@ impl MetafileCanvas<'_> {
         if closed {
             self.segment(*points.last().unwrap(), points[0], paint, false, &mut phase);
         }
+        for cut in cap_paints {
+            let reach = cut.half.ceil() as i64 + 1;
+            for y in cut.endpoint.1 - reach..=cut.endpoint.1 + reach {
+                for x in cut.endpoint.0 - reach..=cut.endpoint.0 + reach {
+                    if cut.contains((x - cut.endpoint.0) as f64, (y - cut.endpoint.1) as f64) {
+                        self.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
+                    }
+                }
+            }
+        }
+        self.cap_cuts = saved_caps;
         self.join_cuts = saved_cuts;
     }
 
@@ -5957,6 +6131,7 @@ fn rasterize_metafile_shape(
         clip: shape.clip.as_ref(),
         pen_seen: HashSet::new(),
         join_cuts: Vec::new(),
+        cap_cuts: Vec::new(),
     };
     let has_fill = matches!(
         shape.fill,
@@ -6049,7 +6224,12 @@ fn rasterize_metafile_shape(
                 // Left/Right alignment is not reproduced. A
                 // dashed pen's phase is the arc length from
                 // angle 0 (the rightmost point) clockwise, as
-                // `flatten_ellipse` records the figure.
+                // `flatten_ellipse` records the figure. A
+                // round/triangle dashed-line cap on the
+                // curved outline is not reproduced.
+                if !paint.dash.is_empty() && paint.style.dash_cap != 0 {
+                    return None;
+                }
                 let (outer, inner) = match paint.style.alignment {
                     0 | 1 => ((l, t, r, b), (l + width, t + width, r - width, b - width)),
                     3 => ((l - width, t - width, r + width, b + width), (l, t, r, b)),
@@ -6101,7 +6281,12 @@ fn rasterize_metafile_shape(
                 // each side), Left/Right not reproduced.
                 // Dashed phase: perimeter arc length from the
                 // left-middle point clockwise (see
-                // `roundrect_dash_distance`).
+                // `roundrect_dash_distance`). A
+                // round/triangle dashed-line cap on the
+                // curved outline is not reproduced.
+                if !paint.dash.is_empty() && paint.style.dash_cap != 0 {
+                    return None;
+                }
                 let (outer, inner) = match paint.style.alignment {
                     0 | 1 => (
                         (l, t, r, b, *cx, *cy),
@@ -6242,9 +6427,16 @@ fn rasterize_metafile_shape(
                 }
             }
             if let Some(paint) = pen {
-                // PenAlignment and a non-miter join are not
-                // reproduced on an arc/pie/chord outline.
-                if paint.style.alignment != 0 || paint.style.join != 0 {
+                // PenAlignment, a non-miter join, non-flat
+                // line caps and a round/triangle dashed-line
+                // cap are not reproduced on an arc/pie/chord
+                // outline.
+                if paint.style.alignment != 0
+                    || paint.style.join != 0
+                    || paint.style.start_cap != 0
+                    || paint.style.end_cap != 0
+                    || (!paint.dash.is_empty() && paint.style.dash_cap != 0)
+                {
                     return None;
                 }
                 let width = paint.width;
@@ -7155,9 +7347,11 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// path-gradient (WrapMode Clamp, one surrounding
 /// colour, centre inside the boundary) brush, solid
 /// and dashed pen (LineStyle / custom dash pattern, dash
-/// offset, join/miter limit and pen alignment; caps, dash
-/// caps, pen transform and compound/custom caps only at
-/// GDI+ defaults), path, region
+/// offset, join/miter limit, pen alignment, flat/square/
+/// round/triangle line caps and flat/round/triangle
+/// dashed-line caps on straight figures; pen transform
+/// and compound/custom caps only at GDI+ defaults),
+/// path, region
 /// and bitmap image objects, uncompressed or compressed
 /// (64-slot object table, continued objects reassembled),
 /// Clear, FillRects /
@@ -7185,8 +7379,10 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// else — text, a malformed image-attributes object,
 /// path-gradient brushes outside that subset (tiling
 /// WrapMode, differing surrounding colours, centre
-/// outside the boundary), non-default pen caps/dash
-/// caps/transform, compound/custom caps, the reserved
+/// outside the boundary), anchor/custom pen caps, a
+/// non-identity pen transform, compound lines, caps on
+/// an arc outline or dashed-line caps on a curved
+/// outline, the reserved
 /// MultiFormat records (0x4005..0x4007) —
 /// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
@@ -7210,6 +7406,9 @@ enum EmfPlusObject {
         join: u32,
         miter_limit: f64,
         alignment: u32,
+        start_cap: u32,
+        end_cap: u32,
+        dash_cap: u32,
     },
     Path {
         points: Vec<(f64, f64)>,
@@ -7736,6 +7935,9 @@ impl EmfPlusState {
                 join,
                 miter_limit,
                 alignment,
+                start_cap,
+                end_cap,
+                dash_cap,
             }) => {
                 let scale = if *unit == 0 {
                     (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
@@ -7782,6 +7984,9 @@ impl EmfPlusState {
                         join: *join,
                         miter_limit: *miter_limit,
                         alignment: *alignment,
+                        start_cap: *start_cap,
+                        end_cap: *end_cap,
+                        dash_cap: *dash_cap,
                     },
                 ))
             }
@@ -9283,14 +9488,19 @@ impl EmfPlusState {
     /// miter-clipped) with its MiterLimit, a DashOffset
     /// (a multiple of the pen width like the dash runs;
     /// a positive offset shifts the first dash forward),
-    /// and PenAlignment (centre/inset/left/outset/right).
-    /// The remaining fields are accepted only at their
-    /// GDI+ defaults (identity transform, flat caps, flat
-    /// dashed-line cap); anything else — compound lines,
-    /// custom caps, an unknown join/alignment, a
-    /// non-positive miter limit, an odd custom pattern, a
-    /// non-solid embedded brush — returns `None`, stored
-    /// unsupported and failing cleanly if the pen is used.
+    /// PenAlignment (centre/inset/left/outset/right),
+    /// StartCap/EndCap (flat/square/round/triangle, plus
+    /// SquareAnchor, which MS-EMFPLUS sizes exactly like
+    /// Square) and DashedLineCap (flat/round/triangle).
+    /// The transform is accepted only at its GDI+ default
+    /// (identity); anything else — compound lines, custom
+    /// caps, the wider-than-the-line anchor caps
+    /// (round/diamond/arrow, whose size the spec leaves
+    /// at SHOULD), NoAnchor, an unknown cap/join/
+    /// alignment/dashed-line cap, a non-positive miter
+    /// limit, an odd custom pattern, a non-solid embedded
+    /// brush — returns `None`, stored unsupported and
+    /// failing cleanly if the pen is used.
     fn pen_object(&self, data: &[u8]) -> Option<EmfPlusObject> {
         let flags = rd_u32(data, 8)?;
         let unit = rd_u32(data, 12)?;
@@ -9322,12 +9532,17 @@ impl EmfPlusState {
                 return None;
             }
         }
-        // StartCap / EndCap: LineCapType Flat (0) only.
-        if dword(data, &mut off, flags & 0x02 != 0)?.is_some_and(|v| v != 0)
-            || dword(data, &mut off, flags & 0x04 != 0)?.is_some_and(|v| v != 0)
-        {
-            return None;
-        }
+        // StartCap / EndCap: LineCapType Flat/Square/
+        // Round/Triangle (0..3) and SquareAnchor (0x11,
+        // stored as Square — same centre and size).
+        let cap = |value: Option<u32>| match value {
+            None | Some(0) => Some(0),
+            Some(1) | Some(0x11) => Some(1),
+            Some(v @ (2 | 3)) => Some(v),
+            _ => None,
+        };
+        let start_cap = cap(dword(data, &mut off, flags & 0x02 != 0)?)?;
+        let end_cap = cap(dword(data, &mut off, flags & 0x04 != 0)?)?;
         // Join: LineJoinType Miter/Bevel/Round/
         // MiterClipped (0..3), default Miter.
         let join = dword(data, &mut off, flags & 0x08 != 0)?.unwrap_or(0);
@@ -9351,10 +9566,12 @@ impl EmfPlusState {
         if style.is_some_and(|v| v > 5) {
             return None;
         }
-        // DashedLineCapType: Flat (0) only.
-        if dword(data, &mut off, flags & 0x40 != 0)?.is_some_and(|v| v != 0) {
-            return None;
-        }
+        // DashedLineCapType: Flat/Round/Triangle (0/2/3).
+        let dash_cap = match dword(data, &mut off, flags & 0x40 != 0)? {
+            None | Some(0) => 0,
+            Some(v @ (2 | 3)) => v,
+            _ => return None,
+        };
         // DashOffset: distance from the start of the line
         // to the start of the first space, in pen-width
         // multiples like the dash runs (the unit is not
@@ -9419,6 +9636,9 @@ impl EmfPlusState {
             join,
             miter_limit,
             alignment,
+            start_cap,
+            end_cap,
+            dash_cap,
         })
     }
 
@@ -14186,7 +14406,7 @@ mod tests {
     /// being multiples of the pen width (space = width, dot
     /// = width, dash = 2*width) and gaps leaving the
     /// background untouched. Default-valued cap/join/miter
-    /// optional fields are walked over; a non-flat
+    /// optional fields are walked over; an unknown
     /// DashedLineCap or an odd custom pattern stays
     /// unsupported and fails cleanly if used (AC27).
     /// DashOffset/join/alignment have their own fixture.
@@ -14301,9 +14521,9 @@ mod tests {
             row(0x3E, 1.0, &optional, 0xFFC8_0000),
             Some(pattern(red, &[2, 1]))
         );
-        // Unsupported optional data fails cleanly: a round
-        // DashedLineCap, an odd custom pattern.
-        assert_eq!(row(0x60, 1.0, &dwords(&[1, 2]), 0xFFC8_0000), None);
+        // Unsupported optional data fails cleanly: an
+        // unknown DashedLineCap, an odd custom pattern.
+        assert_eq!(row(0x60, 1.0, &dwords(&[1, 1]), 0xFFC8_0000), None);
         let mut optional = dwords(&[5, 3]);
         optional.extend_from_slice(&floats(&[2.0, 1.0, 1.0]));
         assert_eq!(row(0x120, 1.0, &optional, 0xFFC8_0000), None);
@@ -14316,7 +14536,7 @@ mod tests {
     /// the outer corner of a polyline vertex (a Miter join
     /// past its MiterLimit bevels), and PenAlignment
     /// Inset/Outset/Left/Right offsets the stroke by half
-    /// the pen width. Caps, dash caps, a non-identity pen
+    /// the pen width. Anchor caps, a non-identity pen
     /// transform, compound lines and custom caps stay
     /// unsupported and fail cleanly if used (AC27).
     #[test]
@@ -14489,7 +14709,7 @@ mod tests {
         // Malformed / unsupported optional data fails
         // cleanly: unknown Join or PenAlignment, a
         // non-positive MiterLimit, an infinite DashOffset,
-        // a square StartCap, a round DashedLineCap, a
+        // an anchor StartCap, an unknown DashedLineCap, a
         // non-identity pen transform.
         assert!(draw(0x08, 1.0, &dwords(&[4]), &east).is_none());
         assert!(draw(0x200, 1.0, &dwords(&[5]), &east).is_none());
@@ -14498,9 +14718,213 @@ mod tests {
         let mut optional = dwords(&[1]);
         optional.extend_from_slice(&floats(&[f32::INFINITY]));
         assert!(draw(0xA0, 1.0, &optional, &east).is_none());
-        assert!(draw(0x02, 1.0, &dwords(&[1]), &east).is_none());
-        assert!(draw(0x60, 1.0, &dwords(&[1, 2]), &east).is_none());
+        assert!(draw(0x02, 1.0, &dwords(&[0x12]), &east).is_none());
+        assert!(draw(0x60, 1.0, &dwords(&[1, 1]), &east).is_none());
         assert!(draw(0x01, 1.0, &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]), &east).is_none());
+    }
+
+    /// EMF+ pen caps (ENG-4): StartCap/EndCap
+    /// Flat/Square/Round/Triangle (plus SquareAnchor,
+    /// sized like Square) shape the ends of an open line
+    /// — flat ends at the last point, square extends half
+    /// the width, round is the disc of diameter the
+    /// width, triangle the isosceles triangle of base the
+    /// width — and a Round/Triangle DashedLineCap paints
+    /// that shape into the gap at both ends of each dash.
+    /// The wider anchor caps, NoAnchor, Custom and unknown
+    /// cap values stay unsupported and fail cleanly if
+    /// used, as do caps on an arc outline and a
+    /// dashed-line cap on a curved outline (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_caps() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+                                                              // Red pen object 0 (flags/width/optional data),
+                                                              // Clear, then one draw record, on a 16x12 canvas.
+        let draw = |flags: u32, width: f32, optional: &[u8], record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[width]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        let lines = |points: &[(f32, f32)]| {
+            let mut data = dwords(&[points.len() as u32]);
+            for (x, y) in points {
+                data.extend_from_slice(&floats(&[*x, *y]));
+            }
+            plus(0x400D, 0, &data)
+        };
+        // Width-5 eastbound line (4,6)-(12,6): body rows
+        // 4..8. StartCap+EndCap flags 0x06.
+        let east = lines(&[(4.0, 6.0), (12.0, 6.0)]);
+        let capped = |start: u32, end: u32| draw(0x06, 5.0, &dwords(&[start, end]), &east).unwrap();
+        // Flat: nothing past either endpoint.
+        let img = capped(0, 0);
+        assert_eq!(
+            (
+                px(&img, 3, 6),
+                px(&img, 4, 6),
+                px(&img, 12, 4),
+                px(&img, 13, 6)
+            ),
+            (green, red, red, green)
+        );
+        // Square: half the width past each endpoint, the
+        // body's rows only.
+        let img = capped(1, 1);
+        assert_eq!(
+            (
+                px(&img, 2, 4),
+                px(&img, 1, 6),
+                px(&img, 14, 8),
+                px(&img, 15, 6),
+                px(&img, 14, 3)
+            ),
+            (red, green, red, green, green)
+        );
+        // SquareAnchor start, Flat end.
+        let img = capped(0x11, 0);
+        assert_eq!((px(&img, 2, 6), px(&img, 13, 6)), (red, green));
+        // Round: disc of diameter the width at each end.
+        let img = capped(2, 2);
+        assert_eq!(
+            (
+                px(&img, 2, 5),
+                px(&img, 2, 4),
+                px(&img, 3, 4),
+                px(&img, 14, 6),
+                px(&img, 14, 4),
+                px(&img, 13, 4)
+            ),
+            (red, green, red, red, green, red)
+        );
+        // Triangle: base the width at the endpoint, apex
+        // half the width past it.
+        let img = capped(3, 3);
+        assert_eq!(
+            (
+                px(&img, 2, 6),
+                px(&img, 2, 5),
+                px(&img, 3, 5),
+                px(&img, 3, 4),
+                px(&img, 14, 6),
+                px(&img, 14, 5),
+                px(&img, 13, 5),
+                px(&img, 13, 4)
+            ),
+            (red, green, red, green, red, green, red, green)
+        );
+        // DashedLineCap on a custom {1, 1} pattern at
+        // width 5 (5 on, 5 gap), line (1,6)-(15,6): the
+        // first gap spans x 6..10. Flags LineStyle |
+        // DashedLineCap | DashedLineData = 0x160.
+        let dashed = |dash_cap: u32| {
+            let mut optional = dwords(&[5, dash_cap, 2]);
+            optional.extend_from_slice(&floats(&[1.0, 1.0]));
+            draw(0x160, 5.0, &optional, &lines(&[(1.0, 6.0), (15.0, 6.0)])).unwrap()
+        };
+        // Flat dash cap: the gap stays green.
+        let img = dashed(0);
+        assert_eq!(
+            (px(&img, 5, 6), px(&img, 6, 6), px(&img, 11, 6)),
+            (red, green, red)
+        );
+        // Round: semicircles reach two pixels into the
+        // gap on the centre row, one at the outer rows.
+        let img = dashed(2);
+        assert_eq!(
+            (
+                px(&img, 7, 4),
+                px(&img, 8, 6),
+                px(&img, 8, 4),
+                px(&img, 9, 6),
+                px(&img, 10, 4)
+            ),
+            (red, red, green, red, red)
+        );
+        // Triangle: points reach the gap centre only on
+        // the centre row.
+        let img = dashed(3);
+        assert_eq!(
+            (
+                px(&img, 7, 5),
+                px(&img, 7, 4),
+                px(&img, 8, 6),
+                px(&img, 8, 5),
+                px(&img, 9, 6)
+            ),
+            (red, green, red, green, red)
+        );
+        // Unsupported caps fail cleanly: NoAnchor, the
+        // wider anchors, Custom, an unknown value, an
+        // unknown DashedLineCap.
+        for cap in [0x10, 0x12, 0x13, 0x14, 0xFF, 4] {
+            assert!(
+                draw(0x02, 5.0, &dwords(&[cap]), &east).is_none(),
+                "cap {cap:#x}"
+            );
+        }
+        assert!(draw(0x04, 5.0, &dwords(&[0x12]), &east).is_none());
+        assert!(draw(0x40, 5.0, &dwords(&[1]), &east).is_none());
+        assert!(draw(0x40, 5.0, &dwords(&[4]), &east).is_none());
+        // A square cap on a DrawArc outline and a round
+        // dashed-line cap on a dashed DrawEllipse are not
+        // reproduced.
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 8.0]));
+        assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &arc).is_none());
+        assert!(draw(0x06, 2.0, &dwords(&[0, 0]), &arc).is_some());
+        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 8.0, 8.0]));
+        let mut optional = dwords(&[5, 2, 2]);
+        optional.extend_from_slice(&floats(&[1.0, 1.0]));
+        assert!(draw(0x160, 2.0, &optional, &ellipse).is_none());
     }
 
     /// EMF+ linear gradient brush (ENG-4): BrushType 4 with
