@@ -1799,6 +1799,25 @@ enum MetafileBrush {
         fore: [u8; 3],
         back: [u8; 3],
     },
+    /// EMF+ texture brush (BrushType 2), resolved into
+    /// device space at fill time: the image coordinates of
+    /// a device pixel centre are `u = u[0]*px + u[1]*py +
+    /// u[2]` and `v` likewise (the inverse of the composed
+    /// world/page and brush transforms), sampled nearest
+    /// (floor) after the WrapMode (0 Tile, 1 TileFlipX,
+    /// 2 TileFlipY, 3 TileFlipXY, 4 Clamp to the edge
+    /// pixel) is applied per axis. `pixels` is row-major
+    /// RGBA; alpha composites source-over unless `copy`
+    /// (CompositingMode SourceCopy overwrites).
+    Texture {
+        pixels: Arc<Vec<u8>>,
+        width: i64,
+        height: i64,
+        u: [f64; 3],
+        v: [f64; 3],
+        wrap: u32,
+        copy: bool,
+    },
     Null,
     Unsupported,
 }
@@ -2065,6 +2084,43 @@ fn brush_pixel(
         }
         MetafileBrush::HatchPlus { style, fore, back } => {
             Some((hatch_plus_pixel(*style, *fore, *back, org, x, y), 255))
+        }
+        MetafileBrush::Texture {
+            pixels,
+            width,
+            height,
+            u,
+            v,
+            wrap,
+            copy,
+        } => {
+            let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+            let axis = |value: f64, size: i64, flip: bool| -> Option<usize> {
+                if !value.is_finite() {
+                    return None;
+                }
+                let index = value.floor() as i64;
+                Some(match wrap {
+                    4 => index.clamp(0, size - 1) as usize,
+                    _ if flip => {
+                        let period = 2 * size;
+                        let m = index.rem_euclid(period);
+                        if m < size {
+                            m as usize
+                        } else {
+                            (period - 1 - m) as usize
+                        }
+                    }
+                    _ => index.rem_euclid(size) as usize,
+                })
+            };
+            let sx = axis(u[0] * px + u[1] * py + u[2], *width, wrap & 1 != 0)?;
+            let sy = axis(v[0] * px + v[1] * py + v[2], *height, wrap & 2 != 0)?;
+            let i = (sy * *width as usize + sx) * 4;
+            Some((
+                [*pixels.get(i)?, *pixels.get(i + 1)?, *pixels.get(i + 2)?],
+                if *copy { 255 } else { *pixels.get(i + 3)? },
+            ))
         }
         MetafileBrush::Null | MetafileBrush::Unsupported => None,
     }
@@ -5386,6 +5442,7 @@ fn rasterize_metafile_shape(
             | MetafileBrush::Pattern { .. }
             | MetafileBrush::LinearGradient { .. }
             | MetafileBrush::HatchPlus { .. }
+            | MetafileBrush::Texture { .. }
     );
     let fill_at = |x: i64, y: i64| {
         brush_pixel(
@@ -6441,7 +6498,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// a nested world transform and clip inside the outer
 /// ones, sharing the Save stack), and the inert
 /// property records. Anything
-/// else — text, images, texture/path-gradient
+/// else — text, images, path-gradient
 /// brushes, non-default optional pen data (caps, join,
 /// transform, alignment, compound/custom caps, non-zero
 /// dash offset), alpha in a hatch/gradient colour or
@@ -6494,6 +6551,13 @@ enum EmfPlusBrush {
         stops: Arc<Vec<(f64, [u8; 3])>>,
         blend: Option<Arc<Vec<(f64, f64)>>>,
         gamma: bool,
+    },
+    Texture {
+        wrap: u32,
+        transform: Option<[f64; 6]>,
+        pixels: Arc<Vec<u8>>,
+        width: i64,
+        height: i64,
     },
 }
 
@@ -6831,6 +6895,40 @@ impl EmfPlusState {
                     stops: stops.clone(),
                     blend: blend.clone(),
                     gamma: *gamma,
+                })
+            }
+            Some(EmfPlusObject::Brush(EmfPlusBrush::Texture {
+                wrap,
+                transform,
+                pixels,
+                width,
+                height,
+            })) => {
+                // As the gradient: the brush transform maps
+                // image coordinates into world space, inside
+                // the fill's world/page transform; a device
+                // point samples the image at M^-1 (p - d).
+                let m = match transform {
+                    Some(t) => Self::compose(m, *t),
+                    None => m,
+                };
+                let det = m[0] * m[3] - m[1] * m[2];
+                if det == 0.0 || !det.is_finite() {
+                    return None;
+                }
+                let u = [m[3] / det, -m[2] / det, (-m[3] * m[4] + m[2] * m[5]) / det];
+                let v = [-m[1] / det, m[0] / det, (m[1] * m[4] - m[0] * m[5]) / det];
+                if !u.iter().chain(v.iter()).all(|value| value.is_finite()) {
+                    return None;
+                }
+                Some(MetafileBrush::Texture {
+                    pixels: pixels.clone(),
+                    width: *width,
+                    height: *height,
+                    u,
+                    v,
+                    wrap: *wrap,
+                    copy,
                 })
             }
             _ => None,
@@ -7660,6 +7758,110 @@ impl EmfPlusState {
         })
     }
 
+    /// EmfPlusTextureBrushData after the version and
+    /// BrushType (2) dwords: BrushDataFlags, WrapMode, then
+    /// EmfPlusTextureBrushOptionalData — the transform
+    /// matrix when BrushDataTransform (0x02) is set, then
+    /// the EmfPlusImage (version, ImageDataType, data).
+    /// Only an uncompressed bitmap image
+    /// (ImageDataTypeBitmap, BitmapDataTypePixel) in
+    /// PixelFormat32bppARGB / 32bppRGB / 24bppRGB with a
+    /// positive multiple-of-four stride is reproduced,
+    /// stored row-major RGBA (32bppRGB/24bppRGB opaque).
+    /// A metafile or compressed image, another pixel
+    /// format (indexed/palette, premultiplied, 16/48/64bpp),
+    /// a negative stride, an unknown flag or WrapMode, a
+    /// singular transform, hostile dimensions, or pixel
+    /// data short of / longer than the stride rows (bar
+    /// alignment padding) returns `None`, stored
+    /// unsupported and failing cleanly if the brush is used.
+    fn texture_brush(data: &[u8]) -> Option<EmfPlusBrush> {
+        let flags = rd_u32(data, 8)?;
+        if flags & !0x02 != 0 {
+            return None;
+        }
+        let wrap = rd_u32(data, 12)?;
+        if wrap > 4 {
+            return None;
+        }
+        let mut off = 16usize;
+        let transform = if flags & 0x02 != 0 {
+            let mut matrix = [0.0f64; 6];
+            for (i, value) in matrix.iter_mut().enumerate() {
+                *value = emf_plus_f32(data, off + i * 4)?;
+            }
+            off += 24;
+            let det = matrix[0] * matrix[3] - matrix[1] * matrix[2];
+            if det == 0.0 || !det.is_finite() {
+                return None;
+            }
+            Some(matrix)
+        } else {
+            None
+        };
+        // EmfPlusImage: version, Type (1 = bitmap), then the
+        // EmfPlusBitmap: Width, Height, Stride, PixelFormat,
+        // Type (0 = pixel data), BitmapData.
+        rd_u32(data, off)?;
+        if rd_u32(data, off + 4)? != 1 {
+            return None;
+        }
+        let width = rd_i32(data, off + 8)? as i64;
+        let height = rd_i32(data, off + 12)? as i64;
+        let stride = rd_i32(data, off + 16)? as i64;
+        let format = rd_u32(data, off + 20)?;
+        if rd_u32(data, off + 24)? != 0 {
+            return None;
+        }
+        let bytes_per_pixel: i64 = match format {
+            0x0026_200A | 0x0002_2009 => 4, // 32bppARGB / 32bppRGB
+            0x0002_1808 => 3,               // 24bppRGB
+            _ => return None,
+        };
+        if width <= 0
+            || height <= 0
+            || width.checked_mul(height)? > LENIENT_BMP_MAX_PIXELS
+            || stride % 4 != 0
+            || stride < width.checked_mul(bytes_per_pixel)?
+        {
+            return None;
+        }
+        let pixels_at = off + 28;
+        let row_bytes = (width * bytes_per_pixel) as usize;
+        let needed = (stride as usize)
+            .checked_mul(height as usize - 1)?
+            .checked_add(row_bytes)?;
+        let available = data.len().checked_sub(pixels_at)?;
+        if available < needed || available > (stride as usize) * height as usize + 3 {
+            return None;
+        }
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        for row in 0..height as usize {
+            let src = pixels_at + row * stride as usize;
+            for col in 0..width as usize {
+                let at = src + col * bytes_per_pixel as usize;
+                let out = (row * width as usize + col) * 4;
+                // Stored BGR(A); 32bppRGB's fourth byte is
+                // unused, so only 32bppARGB carries alpha.
+                pixels[out] = *data.get(at + 2)?;
+                pixels[out + 1] = *data.get(at + 1)?;
+                pixels[out + 2] = *data.get(at)?;
+                pixels[out + 3] = if format == 0x0026_200A {
+                    *data.get(at + 3)?
+                } else {
+                    255
+                };
+            }
+        }
+        Some(EmfPlusBrush::Texture {
+            wrap,
+            transform,
+            pixels: Arc::new(pixels),
+            width,
+            height,
+        })
+    }
+
     /// EmfPlusHatchBrushData after the version and
     /// BrushType dwords: HatchStyle, ForeColor, BackColor.
     /// Unlike the gradient/texture forms it has no
@@ -7817,13 +8019,16 @@ impl EmfPlusState {
         rd_u32(data, 0)?;
         Some(match object_type {
             // EmfPlusBrush: version, BrushType, BrushData.
-            // Solid (0), hatch (1) and linear gradient (4)
-            // are reproduced (linear gradient including
-            // its optional data); texture/path-gradient
-            // brushes stay unsupported.
+            // Solid (0), hatch (1), texture (2) and linear
+            // gradient (4) are reproduced (gradient and
+            // texture including their optional data);
+            // path-gradient brushes stay unsupported.
             1 => match rd_u32(data, 4)? {
                 0 => EmfPlusObject::Brush(EmfPlusBrush::Solid(emf_plus_argb(rd_u32(data, 8)?))),
                 1 => Self::hatch_brush(data)
+                    .map(EmfPlusObject::Brush)
+                    .unwrap_or(EmfPlusObject::Unsupported),
+                2 => Self::texture_brush(data)
                     .map(EmfPlusObject::Brush)
                     .unwrap_or(EmfPlusObject::Unsupported),
                 4 => Self::linear_gradient_brush(data)
@@ -12957,6 +13162,171 @@ mod tests {
             stream.extend_from_slice(&bad);
             stream.extend_from_slice(&fill([0.0, 0.0, 4.0, 1.0]));
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ texture brush (ENG-4): BrushType 2
+    /// (EmfPlusTextureBrushData — BrushDataFlags, WrapMode,
+    /// optional transform matrix, then an EmfPlusImage)
+    /// rasterizes an uncompressed bitmap image
+    /// (ImageDataTypeBitmap / BitmapDataTypePixel) in
+    /// 32bppARGB, 32bppRGB or 24bppRGB, tiled/mirrored/
+    /// clamped per WrapMode in image coordinates (the
+    /// composed world and brush transforms inverted, pixel
+    /// centres sampled nearest), alpha compositing
+    /// source-over. A compressed or metafile image, another
+    /// pixel format, a negative stride, an unknown flag or
+    /// WrapMode, a singular transform, or truncated pixel
+    /// data stays unsupported and fails cleanly if used
+    /// (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_texture_brush() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Texture brush object 0 over a 2x2 image: version,
+        // BrushType 2, BrushDataFlags, WrapMode, the optional
+        // transform, EmfPlusImage (version, Type), then
+        // EmfPlusBitmap (Width, Height, Stride, PixelFormat,
+        // Type) and the pixel bytes.
+        #[allow(clippy::too_many_arguments)]
+        let texture = |wrap: u32,
+                       flags: u32,
+                       transform: Option<[f32; 6]>,
+                       image_type: u32,
+                       format: u32,
+                       bitmap_type: u32,
+                       stride: i32,
+                       pixels: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 2, flags, wrap]);
+            if let Some(matrix) = transform {
+                data.extend_from_slice(&floats(&matrix));
+            }
+            data.extend_from_slice(&dwords(&[0xDBC0_1002, image_type]));
+            data.extend_from_slice(&dwords(&[2, 2, stride as u32, format, bitmap_type]));
+            data.extend_from_slice(pixels);
+            plus(0x4008, 0x0100, &data)
+        };
+        // 2x2 32bppARGB (stored BGRA): red, green / blue,
+        // half-alpha white.
+        let argb = dwords(&[0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0x80FF_FFFF]);
+        let good = |wrap: u32, transform: Option<[f32; 6]>| {
+            texture(
+                wrap,
+                if transform.is_some() { 0x02 } else { 0 },
+                transform,
+                1,
+                0x0026_200A,
+                0,
+                8,
+                &argb,
+            )
+        };
+        let fill = |rect: [f32; 4]| {
+            let mut data = dwords(&[0, 1]);
+            data.extend_from_slice(&floats(&rect));
+            plus(0x400A, 0, &data)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, blue, half) = ([255, 0, 0], [0, 255, 0], [0, 0, 255], [128, 128, 128]);
+        // Black ground (solid brush object 0), then the
+        // texture redefined into object 0 over the 4x3 canvas.
+        let scene = |brush: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0100,
+                &dwords(&[0xDBC0_1002, 0, 0xFF00_0000]),
+            ));
+            stream.extend_from_slice(&fill([0.0, 0.0, 4.0, 3.0]));
+            stream.extend_from_slice(brush);
+            stream.extend_from_slice(&fill([0.0, 0.0, 4.0, 3.0]));
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let row = |img: &Rgb24Image, y: usize| {
+            [px(img, 0, y), px(img, 1, y), px(img, 2, y), px(img, 3, y)]
+        };
+        // Tile: repeats every 2 pixels on both axes; the
+        // half-alpha white blends over the black ground.
+        let img = scene(&good(0, None)).unwrap();
+        assert_eq!(row(&img, 0), [red, green, red, green]);
+        assert_eq!(row(&img, 1), [blue, half, blue, half]);
+        assert_eq!(row(&img, 2), [red, green, red, green]);
+        // TileFlipX mirrors columns, TileFlipY rows,
+        // TileFlipXY both; Clamp extends the edge pixels.
+        let img = scene(&good(1, None)).unwrap();
+        assert_eq!(row(&img, 0), [red, green, green, red]);
+        assert_eq!(row(&img, 2), [red, green, green, red]);
+        let img = scene(&good(2, None)).unwrap();
+        assert_eq!(row(&img, 2), [blue, half, blue, half]);
+        let img = scene(&good(3, None)).unwrap();
+        assert_eq!(row(&img, 2), [blue, half, half, blue]);
+        let img = scene(&good(4, None)).unwrap();
+        assert_eq!(row(&img, 0), [red, green, green, green]);
+        assert_eq!(row(&img, 2), [blue, half, half, half]);
+        // Brush transform: translate x by 1 shifts the tile;
+        // scale x by 2 stretches each image column over two
+        // device pixels.
+        let img = scene(&good(0, Some([1.0, 0.0, 0.0, 1.0, 1.0, 0.0]))).unwrap();
+        assert_eq!(row(&img, 0), [green, red, green, red]);
+        let img = scene(&good(0, Some([2.0, 0.0, 0.0, 1.0, 0.0, 0.0]))).unwrap();
+        assert_eq!(row(&img, 0), [red, red, green, green]);
+        // 24bppRGB (BGR rows padded to stride 8) and
+        // 32bppRGB (fourth byte unused, opaque even at 0).
+        let bgr = [0, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0];
+        let img = scene(&texture(0, 0, None, 1, 0x0002_1808, 0, 8, &bgr)).unwrap();
+        assert_eq!(row(&img, 0), [red, green, red, green]);
+        assert_eq!(row(&img, 1), [blue, green, blue, green]);
+        let rgb = dwords(&[0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0x00FF_FFFF]);
+        let img = scene(&texture(0, 0, None, 1, 0x0002_2009, 0, 8, &rgb)).unwrap();
+        assert_eq!(row(&img, 1), [blue, [255, 255, 255], blue, [255, 255, 255]]);
+        // Unsupported forms fail cleanly when used.
+        for bad in [
+            texture(5, 0, None, 1, 0x0026_200A, 0, 8, &argb), // WrapMode
+            texture(0, 0x04, None, 1, 0x0026_200A, 0, 8, &argb), // flag
+            texture(0, 0, None, 2, 0x0026_200A, 0, 8, &argb), // metafile image
+            texture(0, 0, None, 1, 0x0026_200A, 1, 8, &argb), // compressed
+            texture(0, 0, None, 1, 0x0003_0101, 0, 8, &argb), // 1bpp indexed
+            texture(0, 0, None, 1, 0x000E_200B, 0, 8, &argb), // premultiplied
+            texture(0, 0, None, 1, 0x0026_200A, 0, -8, &argb), // negative stride
+            texture(0, 0, None, 1, 0x0026_200A, 0, 8, &argb[..8]), // truncated
+            good(0, Some([0.0; 6])),                          // singular transform
+        ] {
+            assert!(scene(&bad).is_none());
         }
     }
 
