@@ -6550,7 +6550,39 @@ impl MetafileMapping {
 /// least one complete drawing operation is tolerated, matching
 /// the lenient BMP/PNG paths.
 fn decode_metafile_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
+    let _depth = metafile_depth_guard()?;
     decode_emf_to_rgb24(encoded).or_else(|| decode_wmf_to_rgb24(encoded))
+}
+
+/// Concurrent metafile decode frames on this thread. An
+/// EMF+ metafile image embeds a whole metafile, which may
+/// itself embed one, so decoding recurses; the cap keeps a
+/// crafted nesting from exhausting the stack (each level
+/// also carries a byte-size cap in `emf_plus_metafile_image`).
+/// Eight frames allow seven nested metafile images below
+/// the outermost metafile.
+const MAX_METAFILE_DEPTH: usize = 8;
+
+thread_local! {
+    static METAFILE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct MetafileDepthGuard;
+
+impl Drop for MetafileDepthGuard {
+    fn drop(&mut self) {
+        METAFILE_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+fn metafile_depth_guard() -> Option<MetafileDepthGuard> {
+    METAFILE_DEPTH.with(|depth| {
+        if depth.get() >= MAX_METAFILE_DEPTH {
+            return None;
+        }
+        depth.set(depth.get() + 1);
+        Some(MetafileDepthGuard)
+    })
 }
 
 /// Opaque rectangles of an EMF text record that draws no
@@ -6730,7 +6762,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// a nested world transform and clip inside the outer
 /// ones, sharing the Save stack), and the inert
 /// property records. Anything
-/// else — text, metafile images or image attributes,
+/// else — text, image attributes,
 /// path-gradient brushes outside that subset (tiling
 /// WrapMode, differing surrounding colours, centre
 /// outside the boundary), non-default optional pen data
@@ -6760,8 +6792,9 @@ enum EmfPlusObject {
     },
     Region(EmfPlusRegionNode),
     /// EmfPlusImage holding a bitmap (uncompressed or
-    /// compressed; the texture-brush subset), row-major
-    /// RGBA.
+    /// compressed) or a metafile rasterized through the
+    /// metafile decoder (the texture-brush subset),
+    /// row-major RGBA.
     Image {
         pixels: Arc<Vec<u8>>,
         width: i64,
@@ -8226,8 +8259,8 @@ impl EmfPlusState {
     /// the EmfPlusImage (version, ImageDataType, data).
     /// The image is an EmfPlusImage as `emf_plus_image`
     /// reproduces it (uncompressed 32bppARGB / 32bppRGB /
-    /// 24bppRGB, or compressed), stored row-major RGBA.
-    /// A metafile image, another pixel
+    /// 24bppRGB, compressed, or a metafile image), stored
+    /// row-major RGBA. Another pixel
     /// format (indexed/palette, premultiplied, 16/48/64bpp),
     /// a negative stride, an unknown flag or WrapMode, a
     /// singular transform, hostile dimensions, or pixel
@@ -8268,10 +8301,13 @@ impl EmfPlusState {
         })
     }
 
-    /// EmfPlusImage at `off`: version, Type (1 = bitmap),
-    /// then the EmfPlusBitmap (Width, Height, Stride,
-    /// PixelFormat, Type, BitmapData), stored row-major
-    /// RGBA. An uncompressed bitmap (BitmapDataTypePixel)
+    /// EmfPlusImage at `off`: version, Type (1 = bitmap,
+    /// 2 = metafile), then the EmfPlusBitmap (Width, Height,
+    /// Stride, PixelFormat, Type, BitmapData) or the
+    /// EmfPlusMetafileData, stored row-major RGBA. A
+    /// metafile image rasterizes through
+    /// `emf_plus_metafile_image`. An uncompressed bitmap
+    /// (BitmapDataTypePixel)
     /// is reproduced in PixelFormat32bppARGB / 32bppRGB /
     /// 24bppRGB with a positive multiple-of-four stride
     /// (32bppRGB/24bppRGB opaque). A compressed bitmap
@@ -8281,8 +8317,8 @@ impl EmfPlusState {
     /// PNG/GIF/JPEG (incl. EXIF)/TIFF, BMP accepted as
     /// GDI+ records it too — with alpha preserved (first
     /// frame/page); a truncated PNG/BMP falls back to the
-    /// lenient decoders (opaque, missing rows black). A
-    /// metafile image, an unknown BitmapDataType, another
+    /// lenient decoders (opaque, missing rows black). An
+    /// unknown image Type or BitmapDataType, another
     /// pixel format (indexed/palette, premultiplied,
     /// 16/48/64bpp), a negative stride, hostile
     /// dimensions, undecodable compressed bytes, or pixel
@@ -8290,8 +8326,10 @@ impl EmfPlusState {
     /// alignment padding) returns `None`.
     fn emf_plus_image(data: &[u8], off: usize) -> Option<(Arc<Vec<u8>>, i64, i64)> {
         rd_u32(data, off)?;
-        if rd_u32(data, off + 4)? != 1 {
-            return None;
+        match rd_u32(data, off + 4)? {
+            1 => {}
+            2 => return Self::emf_plus_metafile_image(data.get(off + 8..)?),
+            _ => return None,
         }
         match rd_u32(data, off + 24)? {
             0 => {}
@@ -8384,6 +8422,46 @@ impl EmfPlusState {
             }
         }
         let img = decode_png_lenient(bytes).or_else(|| decode_bmp_lenient(bytes))?;
+        let (width, height) = (img.width as i64, img.height as i64);
+        if width <= 0 || height <= 0 || width * height > LENIENT_BMP_MAX_PIXELS {
+            return None;
+        }
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        for (dst, src) in pixels.chunks_exact_mut(4).zip(img.rgb24.chunks_exact(3)) {
+            dst[..3].copy_from_slice(src);
+            dst[3] = 255;
+        }
+        Some((Arc::new(pixels), width, height))
+    }
+
+    /// EmfPlusMetafileData (MS-EMFPLUS 2.2.2) to row-major
+    /// RGBA: MetafileDataType (1 = WMF, 2 = placeable WMF,
+    /// 3 = EMF, 4 = EMF+ only, 5 = EMF+ dual; 2.1.1.20),
+    /// MetafileDataSize, then that many bytes of embedded
+    /// metafile, rasterized by the same decoder as a
+    /// top-level metafile (dispatch is by the declared
+    /// type, so bytes of the other family fail cleanly).
+    /// The size must account for the object data bar
+    /// alignment padding and stay under a byte cap, and
+    /// the shared depth guard bounds nesting; the raster
+    /// is opaque, like every metafile decode here.
+    fn emf_plus_metafile_image(data: &[u8]) -> Option<(Arc<Vec<u8>>, i64, i64)> {
+        const MAX_METAFILE_IMAGE_BYTES: usize = 1 << 26;
+        let mtype = rd_u32(data, 0)?;
+        let size = rd_u32(data, 4)? as usize;
+        if size == 0 || size > MAX_METAFILE_IMAGE_BYTES {
+            return None;
+        }
+        let bytes = data.get(8..8usize.checked_add(size)?)?;
+        if data.len() - 8 - size > 3 {
+            return None; // trailing bytes past padding
+        }
+        let _depth = metafile_depth_guard()?;
+        let img = match mtype {
+            1 | 2 => decode_wmf_to_rgb24(bytes)?,
+            3..=5 => decode_emf_to_rgb24(bytes)?,
+            _ => return None,
+        };
         let (width, height) = (img.width as i64, img.height as i64);
         if width <= 0 || height <= 0 || width * height > LENIENT_BMP_MAX_PIXELS {
             return None;
@@ -8869,10 +8947,10 @@ impl EmfPlusState {
                 }
                 EmfPlusObject::Region(node)
             }
-            // EmfPlusImage: the bitmap subset (uncompressed
-            // or compressed) shared with the texture brush;
-            // a metafile image stays unsupported and fails
-            // cleanly if drawn.
+            // EmfPlusImage: the bitmap (uncompressed or
+            // compressed) or metafile subset shared with
+            // the texture brush; anything outside it stays
+            // unsupported and fails cleanly if drawn.
             5 => match Self::emf_plus_image(data, 0) {
                 Some((pixels, width, height)) => EmfPlusObject::Image {
                     pixels,
@@ -14048,12 +14126,13 @@ mod tests {
     /// (EmfPlusTextureBrushData — BrushDataFlags, WrapMode,
     /// optional transform matrix, then an EmfPlusImage)
     /// rasterizes a bitmap image (uncompressed
-    /// 32bppARGB, 32bppRGB or 24bppRGB, or compressed —
-    /// its own fixture below), tiled/mirrored/clamped per
+    /// 32bppARGB, 32bppRGB or 24bppRGB, compressed, or a
+    /// metafile image — their own fixtures below),
+    /// tiled/mirrored/clamped per
     /// WrapMode in image coordinates (the composed world
     /// and brush transforms inverted, pixel centres
     /// sampled nearest), alpha compositing source-over.
-    /// A metafile image, another
+    /// A malformed metafile image, another
     /// pixel format, a negative stride, an unknown flag or
     /// WrapMode, a singular transform, or truncated pixel
     /// data stays unsupported and fails cleanly if used
@@ -14197,7 +14276,7 @@ mod tests {
         for bad in [
             texture(5, 0, None, 1, 0x0026_200A, 0, 8, &argb), // WrapMode
             texture(0, 0x04, None, 1, 0x0026_200A, 0, 8, &argb), // flag
-            texture(0, 0, None, 2, 0x0026_200A, 0, 8, &argb), // metafile image
+            texture(0, 0, None, 2, 0x0026_200A, 0, 8, &argb), // metafile image, malformed size
             texture(0, 0, None, 1, 0x0026_200A, 1, 8, &argb), // compressed, undecodable
             texture(0, 0, None, 1, 0x0003_0101, 0, 8, &argb), // 1bpp indexed
             texture(0, 0, None, 1, 0x000E_200B, 0, 8, &argb), // premultiplied
@@ -14473,8 +14552,8 @@ mod tests {
     /// three-point parallelogram (float, compressed, or
     /// relative points), sampled nearest at pixel centres
     /// under the world transform and clip, alpha
-    /// source-over (SourceCopy overwrites). A metafile
-    /// image, another pixel format, a negative
+    /// source-over (SourceCopy overwrites). A malformed
+    /// metafile image, another pixel format, a negative
     /// stride, truncated pixels, a real ImageAttributes
     /// object, a non-pixel SrcUnit, an effect, a
     /// non-nearest interpolation mode, or a SrcRect
@@ -14614,10 +14693,10 @@ mod tests {
         // Unsupported forms fail cleanly.
         let full = draw(0, 2, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]);
         for bad_image in [
-            image(2, 0x0026_200A, 0, 8, &argb),      // metafile image
-            image(1, 0x0026_200A, 1, 8, &argb),      // compressed, undecodable
-            image(1, 0x0003_0101, 0, 8, &argb),      // 1bpp indexed
-            image(1, 0x0026_200A, 0, -8, &argb),     // negative stride
+            image(2, 0x0026_200A, 0, 8, &argb), // metafile image, malformed size
+            image(1, 0x0026_200A, 1, 8, &argb), // compressed, undecodable
+            image(1, 0x0003_0101, 0, 8, &argb), // 1bpp indexed
+            image(1, 0x0026_200A, 0, -8, &argb), // negative stride
             image(1, 0x0026_200A, 0, 8, &argb[..8]), // truncated
         ] {
             let mut stream = header.clone();
@@ -14654,7 +14733,7 @@ mod tests {
     /// per MS-EMFPLUS, BMP accepted as GDI+ records it too)
     /// decoded with alpha preserved, for DrawImage /
     /// DrawImagePoints and the texture brush alike. A
-    /// metafile image type, an unknown BitmapDataType, or
+    /// malformed metafile image, an unknown BitmapDataType, or
     /// bytes that are no decodable compressed image fails
     /// cleanly (AC27).
     #[test]
@@ -14778,7 +14857,7 @@ mod tests {
         assert_eq!(row(&img, 1), [blue, [128, 128, 128], blue, [128, 128, 128]]);
         // Unsupported forms fail cleanly when drawn.
         for bad in [
-            image(2, 1, png),             // metafile image type
+            image(2, 1, png),             // metafile image, unknown MetafileDataType
             image(1, 2, png),             // unknown BitmapDataType
             image(1, 1, b"not an image"), // undecodable bytes
             image(1, 1, &png[..40]),      // header, no pixels
@@ -14786,6 +14865,178 @@ mod tests {
         ] {
             assert!(scene(&bad, &draw([0.0, 0.0, 2.0, 2.0])).is_none());
         }
+    }
+
+    /// EMF+ metafile image (ENG-4): EmfPlusImage with
+    /// ImageDataTypeMetafile (2) holds an
+    /// EmfPlusMetafileData (MetafileDataType, MetafileDataSize,
+    /// MetafileData) per MS-EMFPLUS 2.1.1.15/2.1.1.20/2.2.2;
+    /// the embedded WMF (1), placeable WMF (2), EMF (3) or
+    /// EMF+ only/dual (4/5) bytes rasterize through the same
+    /// metafile decoder (opaque), for DrawImage /
+    /// DrawImagePoints and the texture brush alike. An
+    /// unknown MetafileDataType, a size that does not match
+    /// the object data (bar alignment padding), bytes that do
+    /// not match the declared type, undecodable bytes, or
+    /// nesting past the depth cap fails cleanly (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_metafile_image() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            while v.len() % 4 != 0 {
+                v.push(0);
+            }
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            while v.len() % 4 != 0 {
+                v.push(0);
+            }
+            let mut rec = 70u32.to_le_bytes().to_vec();
+            rec.extend_from_slice(&v);
+            rec
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Inner metafiles: a 4x3 EMF whose only drawing is a
+        // 2x1 DIB at (1,1), and a 2x1 placeable WMF (the bare
+        // WMF is the same bytes without the placeable header).
+        let inner_emf = wrap_emf(&emf_stretch_dibits(&dib_2x1()));
+        let inner_wmf_placeable = wrap_wmf(&wmf_stretch_dib(&dib_2x1(), 2, 1));
+        let inner_wmf = inner_wmf_placeable[22..].to_vec();
+        // Image object 0 holding a metafile image with an
+        // explicit declared size (for the malformed cases).
+        let image_sized = |mtype: u32, size: u32, bytes: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 2, mtype, size]);
+            data.extend_from_slice(bytes);
+            plus(0x4008, 0x0500, &data)
+        };
+        let image = |mtype: u32, bytes: &[u8]| image_sized(mtype, bytes.len() as u32, bytes);
+        let draw = |src: [f32; 4], dest: [f32; 4]| {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&src));
+            data.extend_from_slice(&floats(&dest));
+            plus(0x401A, 0, &data)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let row = |img: &Rgb24Image, y: usize| {
+            [px(img, 0, y), px(img, 1, y), px(img, 2, y), px(img, 3, y)]
+        };
+        let (a, b, black) = ([10, 20, 30], [200, 100, 50], [0, 0, 0]);
+        let scene = |object: &[u8], extra: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFF00_0000])));
+            stream.extend_from_slice(object);
+            stream.extend_from_slice(extra);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // EMF metafile image at natural size (types 3/4/5 all
+        // carry an EMF container), pixel-exact.
+        for mtype in [3, 4, 5] {
+            let img = scene(
+                &image(mtype, &inner_emf),
+                &draw([0.0, 0.0, 4.0, 3.0], [0.0, 0.0, 4.0, 3.0]),
+            )
+            .unwrap();
+            assert_eq!(row(&img, 0), [black; 4]);
+            assert_eq!(row(&img, 1), [black, a, b, black]);
+            assert_eq!(row(&img, 2), [black; 4]);
+        }
+        // Placeable and bare WMF metafile images, scaled x2.
+        for (mtype, bytes) in [(2, &inner_wmf_placeable), (1, &inner_wmf)] {
+            let img = scene(
+                &image(mtype, bytes),
+                &draw([0.0, 0.0, 2.0, 1.0], [0.0, 0.0, 4.0, 2.0]),
+            )
+            .unwrap();
+            assert_eq!(row(&img, 0), [a, a, b, b]);
+            assert_eq!(row(&img, 1), [a, a, b, b]);
+            assert_eq!(row(&img, 2), [black; 4]);
+        }
+        // DrawImagePoints with the EMF metafile image.
+        let mut data = dwords(&[0, 2]);
+        data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+        data.extend_from_slice(&dwords(&[3]));
+        data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 0.0, 3.0]));
+        let img = scene(&image(3, &inner_emf), &plus(0x401B, 0, &data)).unwrap();
+        assert_eq!(row(&img, 1), [black, a, b, black]);
+        // Texture brush (object 0) over the placeable WMF
+        // tiles it.
+        let mut brush_data = dwords(&[0xDBC0_1002, 2, 0, 0]);
+        brush_data.extend_from_slice(&dwords(&[
+            0xDBC0_1002,
+            2,
+            2,
+            inner_wmf_placeable.len() as u32,
+        ]));
+        brush_data.extend_from_slice(&inner_wmf_placeable);
+        let mut fill_data = dwords(&[0, 1]);
+        fill_data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+        let img = scene(
+            &plus(0x4008, 0x0100, &brush_data),
+            &plus(0x400A, 0, &fill_data),
+        )
+        .unwrap();
+        assert_eq!(row(&img, 0), [a, b, a, b]);
+        assert_eq!(row(&img, 2), [a, b, a, b]);
+        // Malformed forms fail cleanly when drawn.
+        for bad in [
+            image(0, &inner_emf),           // unknown MetafileDataType
+            image(6, &inner_emf),           // unknown MetafileDataType
+            image(3, &inner_wmf_placeable), // type/content mismatch
+            image(1, &inner_emf),           // type/content mismatch
+            image(3, b"not a metafile"),    // undecodable bytes
+            image(3, b""),                  // empty data
+            image_sized(3, inner_emf.len() as u32 + 4, &inner_emf), // size past data
+            image_sized(3, 8, &inner_emf),  // size short of data
+        ] {
+            assert!(scene(&bad, &draw([0.0, 0.0, 2.0, 1.0], [0.0, 0.0, 2.0, 1.0])).is_none());
+        }
+        // Nesting: each level is an EMF+ scene drawing the
+        // previous level as a metafile image. Seven nested
+        // images rasterize; the eighth exceeds the depth cap
+        // and fails cleanly instead of recursing unboundedly.
+        let wrap_level = |inner: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&image(3, inner));
+            stream.extend_from_slice(&draw([0.0, 0.0, 4.0, 3.0], [0.0, 0.0, 4.0, 3.0]));
+            wrap_emf(&comment(&stream))
+        };
+        let mut level = inner_emf.clone();
+        for _ in 0..7 {
+            level = wrap_level(&level);
+        }
+        let img = decode_to_rgb24(&level).unwrap();
+        assert_eq!(row(&img, 1), [black, a, b, black]);
+        let level = wrap_level(&level);
+        assert!(decode_to_rgb24(&level).is_none());
     }
 
     /// EMF+ path objects (ENG-4): EmfPlusPath (float,
