@@ -431,10 +431,70 @@ struct MetafileBlit {
     img: Rgb24Image,
     src: (i64, i64, i64, i64),  // x, y, w, h
     dest: (i64, i64, i64, i64), // x, y, w, h
+    op: MetafileOp,
 }
 
-/// SRCCOPY ternary raster operation — the only ROP reproduced.
+/// How one metafile blit combines with the canvas.
+#[derive(Clone, Copy)]
+enum MetafileOp {
+    /// Pattern-free ternary raster operation (see
+    /// [`metafile_rop_supported`]).
+    Rop(u32),
+    /// EMR_ALPHABLEND with a constant alpha (AC_SRC_OVER, no
+    /// per-pixel alpha).
+    Alpha(u8),
+    /// EMR_TRANSPARENTBLT: source pixels equal to this RGB color
+    /// leave the canvas untouched.
+    Transparent([u8; 3]),
+}
+
+/// SRCCOPY ternary raster operation.
 const ROP_SRCCOPY: u32 = 0x00CC_0020;
+
+/// Ternary ROPs whose result does not depend on the brush pattern
+/// (MS-WMF TernaryRasterOperation): SRCCOPY, SRCPAINT, SRCAND,
+/// SRCINVERT, SRCERASE, NOTSRCCOPY, NOTSRCERASE, MERGEPAINT,
+/// DSTINVERT, BLACKNESS, WHITENESS. Pattern-dependent ops
+/// (MERGECOPY, PATCOPY, PATINVERT, PATPAINT) need the current
+/// brush, which this subset does not track, and stay rejected.
+fn metafile_rop_supported(rop: u32) -> bool {
+    matches!(
+        rop,
+        0x00CC_0020
+            | 0x00EE_0086
+            | 0x0088_00C6
+            | 0x0066_0046
+            | 0x0044_0328
+            | 0x0033_0008
+            | 0x0011_00A6
+            | 0x00BB_0226
+            | 0x0055_0009
+            | 0x0000_0042
+            | 0x00FF_0062
+    )
+}
+
+/// Whether a supported ROP reads the source bitmap at all
+/// (DSTINVERT / BLACKNESS / WHITENESS do not, so their records may
+/// carry no DIB).
+fn metafile_rop_needs_source(rop: u32) -> bool {
+    !matches!(rop, 0x0055_0009 | 0x0000_0042 | 0x00FF_0062)
+}
+
+/// Apply a pattern-free ternary ROP per channel. The high byte is
+/// the truth table: bit `(P<<2)|(S<<1)|D` is the result bit for
+/// pattern/source/dest bits P/S/D; pattern-free ops have equal
+/// low/high nibbles, so P=0 rows decide every bit.
+fn apply_metafile_rop(rop: u32, src: u8, dest: u8) -> u8 {
+    let table = (rop >> 16) as u8;
+    let mut out = 0u8;
+    for bit in 0..8 {
+        let s = (src >> bit) & 1;
+        let d = (dest >> bit) & 1;
+        out |= ((table >> ((s << 1) | d)) & 1) << bit;
+    }
+    out
+}
 
 fn rd_u16(b: &[u8], off: usize) -> Option<u16> {
     b.get(off..off + 2)
@@ -536,6 +596,24 @@ fn decode_emf_dib(
     decode_bmp_lenient_dib(&dib)
 }
 
+/// Dummy source for ROPs that never read it (DSTINVERT /
+/// BLACKNESS / WHITENESS records may carry no DIB at all).
+fn metafile_dummy_img() -> Rgb24Image {
+    Rgb24Image {
+        width: 1,
+        height: 1,
+        rgb24: vec![0, 0, 0],
+    }
+}
+
+/// Whether the DIB header in `bmi` is top-down (negative height;
+/// core headers are always bottom-up). SetDIBitsToDevice source
+/// coordinates are measured from the DIB origin, so this decides
+/// how ySrc maps to image rows.
+fn dib_is_top_down(bmi: &[u8]) -> bool {
+    rd_u32(bmi, 0).is_some_and(|h| h >= 40) && rd_i32(bmi, 8).is_some_and(|h| h < 0)
+}
+
 /// Composite extracted blits onto a black canvas. `canvas` is
 /// (x, y, w, h) in destination coordinates (EMF header bounds);
 /// without it the canvas is the union of the destination rects.
@@ -589,19 +667,44 @@ fn composite_metafile_blits(
         let dy0 = b.dest.1.max(cy);
         let dx1 = (b.dest.0 + b.dest.2).min(cx + cw);
         let dy1 = (b.dest.1 + b.dest.3).min(cy + ch);
+        // Source-free ROPs (DSTINVERT/BLACKNESS/WHITENESS) may
+        // carry a dummy 1x1 image; their source pixel is never read.
+        let no_source = matches!(b.op, MetafileOp::Rop(rop) if !metafile_rop_needs_source(rop));
         for dy in dy0..dy1 {
             let sy = b.src.1 + (((dy - b.dest.1) * 2 + 1) * b.src.3).div_euclid(2 * b.dest.3);
-            if sy < 0 || sy >= b.img.height as i64 {
+            if !no_source && (sy < 0 || sy >= b.img.height as i64) {
                 continue;
             }
             for dx in dx0..dx1 {
                 let sx = b.src.0 + (((dx - b.dest.0) * 2 + 1) * b.src.2).div_euclid(2 * b.dest.2);
-                if sx < 0 || sx >= b.img.width as i64 {
+                if !no_source && (sx < 0 || sx >= b.img.width as i64) {
                     continue;
                 }
-                let s = ((sy * b.img.width as i64 + sx) * 3) as usize;
+                let s = ((sy.clamp(0, b.img.height as i64 - 1) * b.img.width as i64
+                    + sx.clamp(0, b.img.width as i64 - 1))
+                    * 3) as usize;
                 let d = (((dy - cy) * cw + (dx - cx)) * 3) as usize;
-                rgb24[d..d + 3].copy_from_slice(&b.img.rgb24[s..s + 3]);
+                let src_px = [b.img.rgb24[s], b.img.rgb24[s + 1], b.img.rgb24[s + 2]];
+                match b.op {
+                    MetafileOp::Rop(rop) => {
+                        for c in 0..3 {
+                            rgb24[d + c] = apply_metafile_rop(rop, src_px[c], rgb24[d + c]);
+                        }
+                    }
+                    MetafileOp::Alpha(a) => {
+                        let a = a as u32;
+                        for c in 0..3 {
+                            rgb24[d + c] =
+                                ((src_px[c] as u32 * a + rgb24[d + c] as u32 * (255 - a) + 127)
+                                    / 255) as u8;
+                        }
+                    }
+                    MetafileOp::Transparent(key) => {
+                        if src_px != key {
+                            rgb24[d..d + 3].copy_from_slice(&src_px);
+                        }
+                    }
+                }
             }
         }
     }
@@ -639,17 +742,20 @@ impl MetafileMapping {
     }
 }
 
-/// WMF/EMF metafile whose only drawing operations are SRCCOPY
-/// blits of embedded DIBs (the common "bitmap wrapped in a
-/// metafile" shape GDI+ `Image.FromStream` rasterizes): extract
-/// and composite those DIBs. Pure-vector or mixed metafiles need a
-/// real GDI renderer and stay a decode failure rather than
-/// returning a partial image (AC27 residual). State/object records
-/// that cannot draw are skipped; any other drawing, clipping,
-/// escape, EMF+, non-SRCCOPY, palette-index, or scaled-mapping
-/// record also fails the decode. A malformed/truncated tail after
-/// at least one complete blit is tolerated, matching the lenient
-/// BMP/PNG paths.
+/// WMF/EMF metafile whose only drawing operations are blits of
+/// embedded DIBs (the common "bitmap wrapped in a metafile" shape
+/// GDI+ `Image.FromStream` rasterizes): extract and composite
+/// those DIBs. Reproduced: pattern-free ternary ROPs,
+/// constant-alpha EMR_ALPHABLEND, EMR_TRANSPARENTBLT, and
+/// full-scan SetDIBitsToDevice records. Pure-vector or mixed
+/// metafiles need a real GDI renderer and stay a decode failure
+/// rather than returning a partial image (AC27 residual).
+/// State/object records that cannot draw are skipped; any other
+/// drawing, clipping, escape, EMF+, pattern-ROP, per-pixel-alpha,
+/// palette-index, partial-scanline, or scaled-mapping record also
+/// fails the decode. A malformed/truncated tail after at least
+/// one complete blit is tolerated, matching the lenient BMP/PNG
+/// paths.
 fn decode_metafile_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     decode_emf_to_rgb24(encoded).or_else(|| decode_wmf_to_rgb24(encoded))
 }
@@ -738,15 +844,49 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     return None;
                 }
             }
-            // EMR_BITBLT (76) / EMR_STRETCHBLT (77): shared layout,
-            // stretch adds cxSrc/cySrc at the end.
-            76 | 77 => {
-                if rec.len() < if kind == 76 { 100 } else { 108 } {
+            // EMR_BITBLT (76) / EMR_STRETCHBLT (77) /
+            // EMR_ALPHABLEND (114) / EMR_TRANSPARENTBLT (116):
+            // shared layout; BITBLT omits cxSrc/cySrc at the end,
+            // and the field at offset 40 is the ROP, the
+            // BLENDFUNCTION, or crTransparent respectively.
+            76 | 77 | 114 | 116 => {
+                if rec.len() < if kind == 76 { 100 } else { 108 } || rd_u32(rec, 80)? != 0 {
                     return None;
                 }
-                if rd_u32(rec, 40)? != ROP_SRCCOPY || rd_u32(rec, 80)? != 0 {
-                    return None;
-                }
+                let field40 = rd_u32(rec, 40)?;
+                let op = match kind {
+                    76 | 77 => {
+                        if !metafile_rop_supported(field40) {
+                            return None;
+                        }
+                        MetafileOp::Rop(field40)
+                    }
+                    114 => {
+                        // BLENDFUNCTION bytes: BlendOp (AC_SRC_OVER
+                        // = 0), BlendFlags (0), SourceConstantAlpha,
+                        // AlphaFormat. Per-pixel alpha
+                        // (AC_SRC_ALPHA = 1) needs the source alpha
+                        // channel this RGB24 path drops: rejected.
+                        let b = field40.to_le_bytes();
+                        if b[0] != 0 || b[1] != 0 || b[3] != 0 {
+                            return None;
+                        }
+                        MetafileOp::Alpha(b[2])
+                    }
+                    _ => {
+                        // crTransparent COLORREF 0x00BBGGRR; the
+                        // high byte carries palette flags GDI would
+                        // resolve against a palette we do not track.
+                        if field40 >> 24 != 0 {
+                            return None;
+                        }
+                        MetafileOp::Transparent([
+                            field40 as u8,
+                            (field40 >> 8) as u8,
+                            (field40 >> 16) as u8,
+                        ])
+                    }
+                };
                 // xformSrc must be identity.
                 let m: Vec<f32> = (0..6)
                     .map(|i| rd_u32(rec, 52 + i * 4).map(f32::from_bits))
@@ -754,13 +894,6 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if m != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
                     return None;
                 }
-                let img = decode_emf_dib(
-                    rec,
-                    rd_u32(rec, 84)?,
-                    rd_u32(rec, 88)?,
-                    rd_u32(rec, 92)?,
-                    rd_u32(rec, 96)?,
-                )?;
                 let (ox, oy) = mapping.dest_offset()?;
                 let dest = (
                     rd_i32(rec, 24)? as i64 + ox,
@@ -783,13 +916,43 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_i32(rec, 104)? as i64,
                     )
                 };
-                blits.push(MetafileBlit { img, src, dest });
-            }
-            // EMR_STRETCHDIBITS (81)
-            81 => {
-                if rec.len() < 80 || rd_u32(rec, 68)? != ROP_SRCCOPY || rd_u32(rec, 64)? != 0 {
+                // MS-EMF requires positive dest/src sizes for
+                // AlphaBlend/TransparentBlt (no mirroring).
+                if matches!(kind, 114 | 116)
+                    && (dest.2 <= 0 || dest.3 <= 0 || src.2 <= 0 || src.3 <= 0)
+                {
                     return None;
                 }
+                let img = match decode_emf_dib(
+                    rec,
+                    rd_u32(rec, 84)?,
+                    rd_u32(rec, 88)?,
+                    rd_u32(rec, 92)?,
+                    rd_u32(rec, 96)?,
+                ) {
+                    Some(img) => img,
+                    None if matches!(op, MetafileOp::Rop(rop) if !metafile_rop_needs_source(rop)) => {
+                        metafile_dummy_img()
+                    }
+                    None => return None,
+                };
+                blits.push(MetafileBlit { img, src, dest, op });
+            }
+            // EMR_SETDIBITSTODEVICE (80): xDest, yDest, xSrc, ySrc,
+            // cxSrc, cySrc, off/cb Bmi, off/cb Bits, UsageSrc,
+            // iStartScan, cScans. Only the full-scan form is
+            // reproduced; a partial scanline band's bits buffer
+            // holds just that band and would misplace rows.
+            80 => {
+                if rec.len() < 76 || rd_u32(rec, 64)? != 0 || rd_u32(rec, 68)? != 0 {
+                    return None;
+                }
+                let (cx, cy) = (rd_i32(rec, 40)? as i64, rd_i32(rec, 44)? as i64);
+                if cx <= 0 || cy <= 0 {
+                    return None;
+                }
+                let bmi_off = rd_u32(rec, 48)? as usize;
+                let top_down = rec.get(bmi_off..).is_some_and(dib_is_top_down);
                 let img = decode_emf_dib(
                     rec,
                     rd_u32(rec, 48)?,
@@ -797,6 +960,49 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     rd_u32(rec, 56)?,
                     rd_u32(rec, 60)?,
                 )?;
+                if (rd_u32(rec, 72)? as i64) < img.height as i64 {
+                    return None; // partial scanline band
+                }
+                let (ox, oy) = mapping.dest_offset()?;
+                // ySrc is measured from the DIB origin: lower-left
+                // for bottom-up, upper-left for top-down.
+                let src_y = if top_down {
+                    rd_i32(rec, 36)? as i64
+                } else {
+                    img.height as i64 - rd_i32(rec, 36)? as i64 - cy
+                };
+                blits.push(MetafileBlit {
+                    img,
+                    src: (rd_i32(rec, 32)? as i64, src_y, cx, cy),
+                    dest: (
+                        rd_i32(rec, 24)? as i64 + ox,
+                        rd_i32(rec, 28)? as i64 + oy,
+                        cx,
+                        cy,
+                    ),
+                    op: MetafileOp::Rop(ROP_SRCCOPY),
+                });
+            }
+            // EMR_STRETCHDIBITS (81)
+            81 => {
+                if rec.len() < 80 || rd_u32(rec, 64)? != 0 {
+                    return None;
+                }
+                let rop = rd_u32(rec, 68)?;
+                if !metafile_rop_supported(rop) {
+                    return None;
+                }
+                let img = match decode_emf_dib(
+                    rec,
+                    rd_u32(rec, 48)?,
+                    rd_u32(rec, 52)?,
+                    rd_u32(rec, 56)?,
+                    rd_u32(rec, 60)?,
+                ) {
+                    Some(img) => img,
+                    None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
+                    None => return None,
+                };
                 let (ox, oy) = mapping.dest_offset()?;
                 blits.push(MetafileBlit {
                     img,
@@ -812,6 +1018,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_i32(rec, 72)? as i64,
                         rd_i32(rec, 76)? as i64,
                     ),
+                    op: MetafileOp::Rop(rop),
                 });
             }
             // Any other record draws, clips, or escapes in ways
@@ -898,44 +1105,101 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // META_STRETCHDIB: rop, usage, srcH, srcW, ySrc, xSrc,
             // destH, destW, yDest, xDest, DIB.
             0x0F43 => {
-                if rec.len() < 28 || rd_u32(rec, 6)? != ROP_SRCCOPY || rd_u16(rec, 10)? != 0 {
+                if rec.len() < 28 || rd_u16(rec, 10)? != 0 {
                     return None;
                 }
-                let img = decode_metafile_dib(&rec[28..])?;
+                let rop = rd_u32(rec, 6)?;
+                if !metafile_rop_supported(rop) {
+                    return None;
+                }
+                let img = match decode_metafile_dib(&rec[28..]) {
+                    Some(img) => img,
+                    None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
+                    None => return None,
+                };
                 let (ox, oy) = mapping.dest_offset()?;
                 blits.push(MetafileBlit {
                     img,
                     src: (p(6)?, p(5)?, p(4)?, p(3)?),
                     dest: (p(10)? + ox, p(9)? + oy, p(8)?, p(7)?),
+                    op: MetafileOp::Rop(rop),
                 });
             }
             // META_DIBSTRETCHBLT: rop, srcH, srcW, ySrc, xSrc,
             // destH, destW, yDest, xDest, DIB (RGB colors implied).
             0x0B41 => {
-                if rec.len() < 26 || rd_u32(rec, 6)? != ROP_SRCCOPY {
+                if rec.len() < 26 {
                     return None;
                 }
-                let img = decode_metafile_dib(&rec[26..])?;
+                let rop = rd_u32(rec, 6)?;
+                if !metafile_rop_supported(rop) {
+                    return None;
+                }
+                let img = match decode_metafile_dib(&rec[26..]) {
+                    Some(img) => img,
+                    None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
+                    None => return None,
+                };
                 let (ox, oy) = mapping.dest_offset()?;
                 blits.push(MetafileBlit {
                     img,
                     src: (p(5)?, p(4)?, p(3)?, p(2)?),
                     dest: (p(9)? + ox, p(8)? + oy, p(7)?, p(6)?),
+                    op: MetafileOp::Rop(rop),
                 });
             }
             // META_DIBBITBLT: rop, ySrc, xSrc, height, width,
-            // yDest, xDest, DIB. The no-DIB form (pattern/device
-            // source) is not reproduced.
+            // yDest, xDest, DIB. The no-DIB form is reproduced
+            // only for source-free ROPs (DSTINVERT etc.); a
+            // pattern/device source is not.
             0x0940 => {
-                if rec.len() <= 22 || rd_u32(rec, 6)? != ROP_SRCCOPY {
+                if rec.len() < 22 {
                     return None;
                 }
-                let img = decode_metafile_dib(&rec[22..])?;
+                let rop = rd_u32(rec, 6)?;
+                if !metafile_rop_supported(rop) {
+                    return None;
+                }
+                let img = match decode_metafile_dib(&rec[22..]) {
+                    Some(img) => img,
+                    None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
+                    None => return None,
+                };
                 let (ox, oy) = mapping.dest_offset()?;
                 blits.push(MetafileBlit {
                     img,
                     src: (p(3)?, p(2)?, p(5)?, p(4)?),
                     dest: (p(7)? + ox, p(6)? + oy, p(5)?, p(4)?),
+                    op: MetafileOp::Rop(rop),
+                });
+            }
+            // META_SETDIBTODEV: usage, numscans, startscan, srcY,
+            // srcX, extY, extX, destY, destX, DIB (reverse API
+            // order). Full-scan form only, as with EMF.
+            0x0D33 => {
+                if rec.len() < 24 || p(0)? != 0 || p(2)? != 0 {
+                    return None;
+                }
+                let (cx, cy) = (p(6)?, p(5)?);
+                if cx <= 0 || cy <= 0 {
+                    return None;
+                }
+                let top_down = dib_is_top_down(&rec[24..]);
+                let img = decode_metafile_dib(&rec[24..])?;
+                if p(1)? < img.height as i64 {
+                    return None; // partial scanline band
+                }
+                let (ox, oy) = mapping.dest_offset()?;
+                let src_y = if top_down {
+                    p(3)?
+                } else {
+                    img.height as i64 - p(3)? - cy
+                };
+                blits.push(MetafileBlit {
+                    img,
+                    src: (p(4)?, src_y, cx, cy),
+                    dest: (p(8)? + ox, p(7)? + oy, cx, cy),
+                    op: MetafileOp::Rop(ROP_SRCCOPY),
                 });
             }
             // Any other record draws, clips, or escapes in ways
@@ -2333,10 +2597,10 @@ mod tests {
         let mut mixed = wmf_stretch_dib(&dib_2x1(), 2, 1);
         mixed.extend_from_slice(&rect);
         assert!(decode_to_rgb24(&wrap_wmf(&mixed)).is_none());
-        // Non-SRCCOPY raster op and palette-index colors are not
-        // reproduced either.
+        // Pattern-dependent raster ops need the current brush,
+        // which this subset does not track: still rejected.
         let mut p = Vec::new();
-        p.extend_from_slice(&0x0055_0009u32.to_le_bytes()); // DSTINVERT
+        p.extend_from_slice(&0x00C0_00CAu32.to_le_bytes()); // MERGECOPY (S & P)
         p.extend_from_slice(&0u16.to_le_bytes());
         for n in [1i16, 2, 0, 0, 1, 2, 0, 0] {
             p.extend_from_slice(&n.to_le_bytes());
@@ -2487,6 +2751,136 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap_emf(&rec)).unwrap();
         assert_eq!((decoded.width, decoded.height), (4, 3));
         assert_eq!(decoded.rgb24[15..21], [10, 20, 30, 200, 100, 50]);
+    }
+
+    /// META_STRETCHDIB with an arbitrary ROP over the 2x1 DIB.
+    fn wmf_stretch_dib_rop(rop: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&rop.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes()); // DIB_RGB_COLORS
+        for n in [1i16, 2, 0, 0, 1, 2, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&dib_2x1());
+        wmf_record(0x0F43, &p)
+    }
+
+    /// Pattern-free ternary ROPs composite over the canvas like
+    /// GDI: DSTINVERT inverts the black canvas, NOTSRCCOPY inverts
+    /// the source, SRCPAINT ORs a second blit over the first.
+    #[test]
+    fn decode_to_rgb24_metafile_rop_compositing() {
+        let decoded = decode_to_rgb24(&wrap_wmf(&wmf_stretch_dib_rop(0x0055_0009))).unwrap();
+        assert_eq!(decoded.rgb24, vec![255; 6]); // DSTINVERT over black
+        let decoded = decode_to_rgb24(&wrap_wmf(&wmf_stretch_dib_rop(0x0033_0008))).unwrap();
+        assert_eq!(decoded.rgb24, vec![245, 235, 225, 55, 155, 205]); // NOTSRCCOPY
+        let mut two = wmf_stretch_dib(&dib_2x1(), 2, 1);
+        two.extend_from_slice(&wmf_stretch_dib_rop(0x00EE_0086)); // SRCPAINT
+        let decoded = decode_to_rgb24(&wrap_wmf(&two)).unwrap();
+        assert_eq!(decoded.rgb24, vec![10, 20, 30, 200, 100, 50]); // S | S == S
+        let decoded = decode_to_rgb24(&wrap_wmf(&wmf_stretch_dib_rop(0x00FF_0062))).unwrap();
+        assert_eq!(decoded.rgb24, vec![255; 6]); // WHITENESS
+    }
+
+    /// 108-byte EMF bitmap record (EMR_STRETCHBLT layout) with the
+    /// given type and field at offset 40 (ROP / BLENDFUNCTION /
+    /// crTransparent), blitting `dib` src (0,0,2,1) to dest (1,1,2,1).
+    fn emf_blit108(kind: u32, field40: u32, dib: &[u8]) -> Vec<u8> {
+        let (bmi, bits) = dib.split_at(40);
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&kind.to_le_bytes());
+        rec.extend_from_slice(&((108 + dib.len()) as u32).to_le_bytes());
+        for n in [1i32, 1, 2, 1, 1, 1, 2, 1] {
+            rec.extend_from_slice(&n.to_le_bytes()); // bounds + dest
+        }
+        rec.extend_from_slice(&field40.to_le_bytes());
+        for n in [0i32, 0] {
+            rec.extend_from_slice(&n.to_le_bytes()); // xSrc, ySrc
+        }
+        for f in [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0] {
+            rec.extend_from_slice(&f.to_le_bytes()); // xformSrc identity
+        }
+        rec.extend_from_slice(&0u32.to_le_bytes()); // crBkColorSrc
+        rec.extend_from_slice(&0u32.to_le_bytes()); // DIB_RGB_COLORS
+        rec.extend_from_slice(&108u32.to_le_bytes()); // offBmiSrc
+        rec.extend_from_slice(&(bmi.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&148u32.to_le_bytes()); // offBitsSrc
+        rec.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+        for n in [2i32, 1] {
+            rec.extend_from_slice(&n.to_le_bytes()); // cxSrc, cySrc
+        }
+        assert_eq!(rec.len(), 108);
+        rec.extend_from_slice(bmi);
+        rec.extend_from_slice(bits);
+        rec
+    }
+
+    /// EMR_ALPHABLEND (114) with constant alpha and
+    /// EMR_TRANSPARENTBLT (116) with a transparent color composite
+    /// over the black canvas; per-pixel alpha (AC_SRC_ALPHA) is not
+    /// reproduced and stays a failure.
+    #[test]
+    fn decode_to_rgb24_emf_alphablend_and_transparentblt() {
+        // BLENDFUNCTION: BlendOp=AC_SRC_OVER, flags 0, SCA=128, fmt 0.
+        let blend = u32::from_le_bytes([0, 0, 128, 0]);
+        let decoded = decode_to_rgb24(&wrap_emf(&emf_blit108(114, blend, &dib_2x1()))).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        // (10*128 + 0*127 + 127) / 255 = 5, (200*128+127)/255 = 100...
+        assert_eq!(decoded.rgb24[15..21], [5, 10, 15, 100, 50, 25]);
+        // AC_SRC_ALPHA per-pixel alpha: rejected, not approximated.
+        let blend = u32::from_le_bytes([0, 0, 255, 1]);
+        assert!(decode_to_rgb24(&wrap_emf(&emf_blit108(114, blend, &dib_2x1()))).is_none());
+        // crTransparent = RGB(10,20,30) as COLORREF 0x00BBGGRR:
+        // first pixel skipped (stays black), second copied.
+        let decoded =
+            decode_to_rgb24(&wrap_emf(&emf_blit108(116, 0x001E_140A, &dib_2x1()))).unwrap();
+        assert_eq!(decoded.rgb24[15..21], [0, 0, 0, 200, 100, 50]);
+    }
+
+    /// EMR_SETDIBITSTODEVICE (80) and WMF META_SETDIBTODEV (0x0D33)
+    /// full-scan forms copy the DIB; a partial scanline band is
+    /// rejected rather than misplaced.
+    #[test]
+    fn decode_to_rgb24_setdibits_to_device() {
+        let dib = dib_2x1();
+        let (bmi, bits) = dib.split_at(40);
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&80u32.to_le_bytes()); // EMR_SETDIBITSTODEVICE
+        rec.extend_from_slice(&((76 + dib.len()) as u32).to_le_bytes());
+        for n in [1i32, 1, 2, 1] {
+            rec.extend_from_slice(&n.to_le_bytes()); // bounds
+        }
+        for n in [1i32, 1, 0, 0, 2, 1] {
+            rec.extend_from_slice(&n.to_le_bytes()); // xDest,yDest,xSrc,ySrc,cxSrc,cySrc
+        }
+        rec.extend_from_slice(&76u32.to_le_bytes()); // offBmiSrc
+        rec.extend_from_slice(&(bmi.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&116u32.to_le_bytes()); // offBitsSrc
+        rec.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&0u32.to_le_bytes()); // DIB_RGB_COLORS
+        rec.extend_from_slice(&0u32.to_le_bytes()); // iStartScan
+        rec.extend_from_slice(&1u32.to_le_bytes()); // cScans
+        assert_eq!(rec.len(), 76);
+        rec.extend_from_slice(bmi);
+        rec.extend_from_slice(bits);
+        let decoded = decode_to_rgb24(&wrap_emf(&rec)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        assert_eq!(decoded.rgb24[15..21], [10, 20, 30, 200, 100, 50]);
+        // Partial band (cScans=0): rejected.
+        let mut band = rec.clone();
+        band[72..76].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_to_rgb24(&wrap_emf(&band)).is_none());
+
+        // META_SETDIBTODEV params (reverse API order): usage,
+        // numscans, startscan, srcY, srcX, extY, extX, destY, destX.
+        let mut p = Vec::new();
+        for n in [0i16, 1, 0, 0, 0, 1, 2, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&dib);
+        let decoded = decode_to_rgb24(&wrap_wmf(&wmf_record(0x0D33, &p))).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.rgb24, vec![10, 20, 30, 200, 100, 50]);
     }
 
     #[test]
