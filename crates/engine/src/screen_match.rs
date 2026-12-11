@@ -6508,16 +6508,34 @@ fn rasterize_metafile_shape(
                 }
             }
             if let Some(paint) = pen {
-                // PenAlignment, a non-miter join, non-flat
-                // line caps and a round/triangle dashed-line
-                // cap are not reproduced on an arc/pie/chord
-                // outline.
+                // PenAlignment, a non-miter join and a
+                // round/triangle dashed-line cap are not
+                // reproduced on an arc/pie/chord outline.
+                // Non-flat line caps (MS-EMFPLUS
+                // LineCapType: square centred on the last
+                // point with the line width, round disc of
+                // diameter the width, triangle of base the
+                // width) are reproduced on a circular open
+                // arc: the cap shape extends along the
+                // tangent past each endpoint of the ring's
+                // centreline, as on a straight figure. Caps
+                // on a non-circular arc (the flat cut is
+                // then not the radial plane the ring is
+                // clipped by), on a pie/chord (a closed
+                // outline), on a full sweep, or with a
+                // connecting line stay unsupported.
+                let caps = paint.style.start_cap != 0 || paint.style.end_cap != 0;
                 if paint.style.alignment != 0
                     || !paint.style.compound.is_empty()
                     || paint.style.join != 0
-                    || paint.style.start_cap != 0
-                    || paint.style.end_cap != 0
                     || (!paint.dash.is_empty() && paint.style.dash_cap != 0)
+                    || (caps
+                        && (arc.kind != MetafileArcKind::Arc
+                            || arc.connect.is_some()
+                            || arc.sweep == 0.0
+                            || arc.sweep.abs() >= std::f64::consts::TAU
+                            || (r - l) != (b - t)
+                            || paint.width >= r - l))
                 {
                     return None;
                 }
@@ -6580,6 +6598,91 @@ fn rasterize_metafile_shape(
                             cv.segment(end_px, start_px, &paint, false, &mut phase);
                         }
                         MetafileArcKind::Arc => {}
+                    }
+                }
+                // Line-cap extensions of a circular open
+                // arc (see the subset check above): each
+                // cap is centred on the centreline endpoint
+                // (the ring's mid-radius point, the same
+                // endpoint the straight-figure caps use)
+                // and extends along the outward tangent —
+                // against travel at the start, with travel
+                // at the end. A cap whose dash run is off
+                // at that end paints nothing, as on a
+                // straight figure.
+                if caps {
+                    let (cx, cy, rx, ry) = arc.centre_radii();
+                    let mid = rx - width as f64 / 2.0;
+                    let lo = -(width / 2);
+                    let ends = [
+                        (arc.start, paint.style.start_cap, true, 0.0),
+                        (
+                            arc.start + arc.sweep,
+                            paint.style.end_cap,
+                            false,
+                            EllipseArcLength::new(rx, ry).traversed(arc.start, arc.sweep),
+                        ),
+                    ];
+                    for (angle, cap, start, at) in ends {
+                        if cap == 0
+                            || !(paint.dash.is_empty()
+                                || dash_on(
+                                    paint.dash,
+                                    at - paint.style.dash_offset as f64
+                                        - if at > 0.0 { 0.5 } else { 0.0 },
+                                ))
+                        {
+                            continue;
+                        }
+                        // Tangent of travel: the derivative
+                        // of the parametric point, flipped
+                        // for a counterclockwise sweep.
+                        // Components are snapped to the axes
+                        // so sin/cos epsilon at a cardinal
+                        // angle cannot push a cap pixel past
+                        // the shape boundary.
+                        let snap = |v: f64| {
+                            if v.abs() < 1e-12 {
+                                0.0
+                            } else if v.abs() > 1.0 - 1e-12 {
+                                v.signum()
+                            } else {
+                                v
+                            }
+                        };
+                        let tangent = (snap(-angle.sin()), snap(angle.cos()));
+                        let travel = if arc.sweep >= 0.0 {
+                            tangent
+                        } else {
+                            (-tangent.0, -tangent.1)
+                        };
+                        let outward = if start {
+                            (-travel.0, -travel.1)
+                        } else {
+                            travel
+                        };
+                        let cut = MetafileCapCut {
+                            endpoint: (
+                                (cx + mid * angle.cos()).round() as i64,
+                                (cy + mid * angle.sin()).round() as i64,
+                            ),
+                            outward,
+                            start,
+                            cap,
+                            half: width as f64 / 2.0,
+                            lo: lo as f64,
+                            hi: (lo + width - 1) as f64,
+                        };
+                        let reach = cut.half.ceil() as i64 + 1;
+                        for y in cut.endpoint.1 - reach..=cut.endpoint.1 + reach {
+                            for x in cut.endpoint.0 - reach..=cut.endpoint.0 + reach {
+                                let (dx, dy) =
+                                    ((x - cut.endpoint.0) as f64, (y - cut.endpoint.1) as f64);
+                                if cut.contains(dx, dy) {
+                                    cv.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -7518,8 +7621,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// outside the boundary), anchor/custom pen caps, a
 /// anisotropic/sheared pen transform, compound lines on a
 /// curved outline or with a non-centre alignment, caps on
-/// an arc outline or dashed-line caps on a curved
-/// outline, the reserved
+/// a non-circular arc outline or dashed-line caps on a
+/// curved outline, the reserved
 /// MultiFormat records (0x4005..0x4007) —
 /// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
@@ -15027,8 +15130,10 @@ mod tests {
     /// that shape into the gap at both ends of each dash.
     /// The wider anchor caps, NoAnchor, Custom and unknown
     /// cap values stay unsupported and fail cleanly if
-    /// used, as do caps on an arc outline and a
-    /// dashed-line cap on a curved outline (AC27).
+    /// used, as do caps on a non-circular arc outline
+    /// and a dashed-line cap on a curved outline (AC27;
+    /// caps on a circular arc are covered by
+    /// `decode_to_rgb24_metafile_emf_plus_pen_arc_caps`).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_caps() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -15209,16 +15314,159 @@ mod tests {
         assert!(draw(0x04, 5.0, &dwords(&[0x12]), &east).is_none());
         assert!(draw(0x40, 5.0, &dwords(&[1]), &east).is_none());
         assert!(draw(0x40, 5.0, &dwords(&[4]), &east).is_none());
-        // A square cap on a DrawArc outline and a round
-        // dashed-line cap on a dashed DrawEllipse are not
-        // reproduced.
-        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 8.0]));
+        // A square cap on a non-circular DrawArc outline
+        // and a round dashed-line cap on a dashed
+        // DrawEllipse are not reproduced.
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
         assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &arc).is_none());
         assert!(draw(0x06, 2.0, &dwords(&[0, 0]), &arc).is_some());
         let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 8.0, 8.0]));
         let mut optional = dwords(&[5, 2, 2]);
         optional.extend_from_slice(&floats(&[1.0, 1.0]));
         assert!(draw(0x160, 2.0, &optional, &ellipse).is_none());
+    }
+
+    /// EMF+ pen caps on a circular arc (ENG-4): a
+    /// DrawArc under a square/round/triangle StartCap /
+    /// EndCap paints the LineCapType shape past each
+    /// centreline endpoint along the tangent, a cap
+    /// whose dash run is off at that end paints nothing,
+    /// and caps outside the subset — a non-circular arc,
+    /// a pie outline, a full sweep — fail cleanly (AC27).
+    /// Before this, every capped arc decoded to `None`.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_arc_caps() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        // Red pen object 0 on a 16x12 canvas, as in the
+        // straight-figure cap test.
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+        let draw = |flags: u32, width: f32, optional: &[u8], record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[width]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        // Circular arc (2,2,8,8), start 0 sweep 180: the
+        // lower half, centreline endpoints (9,6) at width
+        // 2 and (3,6), both tangents pointing north
+        // outward, so both caps extend into row 5.
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 8.0]));
+        let capped = |cap: u32, width: f32| draw(0x06, width, &dwords(&[cap, cap]), &arc).unwrap();
+        // Flat: the ring ends at the diameter row.
+        let img = capped(0, 2.0);
+        assert_eq!(
+            (px(&img, 2, 5), px(&img, 9, 6), px(&img, 10, 5)),
+            (green, red, green)
+        );
+        // Square width 2: half the width north of each
+        // endpoint, spanning the ring's columns only.
+        let img = capped(1, 2.0);
+        assert_eq!(
+            (
+                px(&img, 2, 5),
+                px(&img, 3, 5),
+                px(&img, 9, 5),
+                px(&img, 10, 5),
+                px(&img, 1, 5),
+                px(&img, 11, 5),
+                px(&img, 2, 4),
+                px(&img, 10, 4)
+            ),
+            (red, red, red, red, green, green, green, green)
+        );
+        // Round width 4: the disc of diameter 4 at the
+        // start endpoint (8,6) reaches (10,5) but not
+        // row 4; the end disc mirrors it at (4,6).
+        let img = capped(2, 4.0);
+        assert_eq!(
+            (
+                px(&img, 10, 5),
+                px(&img, 8, 4),
+                px(&img, 2, 5),
+                px(&img, 4, 4)
+            ),
+            (red, green, red, green)
+        );
+        // Triangle width 4: base the width at the
+        // endpoint, so (10,5) and (2,5) stay green while
+        // the centre columns paint.
+        let img = capped(3, 4.0);
+        assert_eq!(
+            (
+                px(&img, 8, 5),
+                px(&img, 9, 5),
+                px(&img, 10, 5),
+                px(&img, 3, 5),
+                px(&img, 2, 5)
+            ),
+            (red, red, green, red, green)
+        );
+        // Dashed square caps, custom {2, 2} at width 2
+        // (4 on, 4 gap; the half circumference at radius
+        // 4 is ~12.57, so the end falls in a gap): the
+        // start cap paints, the end cap does not. Flags
+        // StartCap | EndCap | LineStyle | DashedLineData.
+        let mut optional = dwords(&[1, 1, 5, 2]);
+        optional.extend_from_slice(&floats(&[2.0, 2.0]));
+        let img = draw(0x126, 2.0, &optional, &arc).unwrap();
+        assert_eq!((px(&img, 10, 5), px(&img, 2, 5)), (red, green));
+        // Outside the subset, capped outlines fail
+        // cleanly: a non-circular arc, a DrawPie, and a
+        // full-sweep arc.
+        let ellipse_arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
+        assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &ellipse_arc).is_none());
+        let pie = plus(0x4011, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 8.0]));
+        assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &pie).is_none());
+        let full = plus(0x4012, 0, &floats(&[0.0, 360.0, 2.0, 2.0, 8.0, 8.0]));
+        assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &full).is_none());
     }
 
     /// EMF+ compound line (ENG-4): EmfPlusCompoundLineData
