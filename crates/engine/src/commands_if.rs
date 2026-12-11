@@ -13,7 +13,7 @@ use std::path::Path;
 
 use crate::command::{escape_text, like, CommandContext, CommandKind, MacroCommand};
 use crate::commands::flow::skip_to_else_or_endif;
-use crate::dotnet_regex::{compile_user_regex, UserRegex};
+use crate::dotnet_regex::{compile_user_regex, fancy_is_match, UserRegex};
 use crate::primitives::{ClipboardCompareType, Rect};
 use crate::screen_match::{
     capture_with_cursor_park_located, decode_needle_cached, find_pixel, get_bitmap_as_base64,
@@ -357,16 +357,18 @@ impl IfWindowInFocusCommand {
         if self.treat_as_regex {
             // C# `new Regex(name, IgnoreCase).IsMatch(title)` — unanchored,
             // case-insensitive search. A pattern using .NET-only syntax
-            // (lookaround, backrefs, …) is valid C# but the `regex` crate
-            // cannot evaluate it: treat it as no-match (AC20) instead of
-            // the old silent `false` on one path and panic-into-TRUE-branch
-            // on the playback path — a condition that cannot be evaluated
-            // must never execute its gated body. Only reached from the
-            // edit dialog's btnTest (`eval_condition` returns bool and
+            // (conditionals, balancing groups, `\G`) is valid C# but
+            // neither engine can evaluate it: treat it as no-match (AC20)
+            // instead of the old silent `false` on one path and
+            // panic-into-TRUE-branch on the playback path — a condition
+            // that cannot be evaluated must never execute its gated body.
+            // Only reached from the edit dialog's btnTest (`eval_condition`
+            // returns bool and
             // can't express the C# throw); playback's `process` keeps the
             // panic for patterns invalid in .NET too.
             return match compile_user_regex(&self.window_name, true) {
                 UserRegex::Ready(re) => re.is_match(&title),
+                UserRegex::Fancy(re) => fancy_is_match(&re, &title),
                 UserRegex::UnsupportedDotNet(what) => {
                     eprintln!(
                         "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
@@ -401,6 +403,7 @@ impl IfWindowInFocusCommand {
         if self.treat_as_regex {
             return match compile_user_regex(&self.window_name, true) {
                 UserRegex::Ready(re) => Some(re.is_match(&title)),
+                UserRegex::Fancy(re) => Some(fancy_is_match(&re, &title)),
                 UserRegex::UnsupportedDotNet(what) => {
                     eprintln!(
                         "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
@@ -428,14 +431,18 @@ impl MacroCommand for IfWindowInFocusCommand {
             // The regex is only built when a non-empty title exists, like
             // `EvaluateCondition`'s early `IsNullOrEmpty` return.
             // EXCEPTION (AC20): a pattern using .NET-only syntax
-            // (lookaround, backrefs, …) is VALID C# — the original
-            // evaluates it — so panicking would take the TRUE branch for a
-            // condition that was never evaluated. Those patterns take the
-            // false branch instead (jump to ELSE/ENDIF), with a log line.
+            // (conditionals, balancing groups, `\G`) is VALID C# — the
+            // original evaluates it — so panicking would take the TRUE
+            // branch for a condition that was never evaluated. Those
+            // patterns take the false branch instead (jump to ELSE/ENDIF),
+            // with a log line.
             if let Some(title) = ctx.host.foreground_window_title() {
                 if !title.is_empty() {
                     match compile_user_regex(&self.window_name, true) {
                         UserRegex::Ready(re) => return if_process(re.is_match(&title), ctx),
+                        UserRegex::Fancy(re) => {
+                            return if_process(fancy_is_match(&re, &title), ctx)
+                        }
                         UserRegex::UnsupportedDotNet(what) => {
                             eprintln!(
                                 "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
@@ -1977,10 +1984,11 @@ mod tests {
     }
 
     #[test]
-    fn if_window_in_focus_dotnet_only_pattern_takes_false_branch() {
-        // DOC-4/AC20: a lookahead is valid .NET but the `regex` crate
-        // cannot compile it. Playback must take the FALSE branch (jump to
-        // the ELSE at index 1) — never panic into the engine's
+    fn if_window_in_focus_nonmatching_lookahead_takes_false_branch() {
+        // DOC-4/AC20: a lookahead is valid .NET and `fancy-regex`
+        // evaluates it now — "Notepad" has no 'x', so the pattern simply
+        // does not match and playback takes the FALSE branch (jump to the
+        // ELSE at index 1). It must never panic into the engine's
         // catch_unwind, which would continue inside the IF body (the TRUE
         // branch) for a condition that was never evaluated.
         let commands = if_layout();
@@ -2012,6 +2020,41 @@ mod tests {
             &settings,
         );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+    }
+
+    #[test]
+    fn if_window_in_focus_lookahead_matches() {
+        // DOC-4/AC20: a lookahead that DOES match the title takes the TRUE
+        // branch — `fancy-regex` evaluates `not(?=epad)` against
+        // "Notepad" for real (case-insensitive, like the C# call site).
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let host = MockHost {
+            fg_title: Some("Notepad".into()),
+            ..Default::default()
+        };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
+        let settings = Settings::default();
+        let mut c = IfWindowInFocusCommand {
+            window_name: "not(?=epad)".into(),
+            treat_as_regex: true,
+        };
+        assert_eq!(c.eval_condition_checked(&host), Some(true));
+        assert!(c.eval_condition(&host));
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        // True branch: continue to the next command (None).
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
     }
 
     #[test]

@@ -873,6 +873,9 @@ fn window_title_matches(title: &str, candidate: &str, treat_as_regex: bool) -> b
         // also yield no match on this backend, like the C# catch.
         return match crate::dotnet_regex::compile_user_regex(title, true) {
             crate::dotnet_regex::UserRegex::Ready(re) => re.is_match(candidate),
+            crate::dotnet_regex::UserRegex::Fancy(re) => {
+                crate::dotnet_regex::fancy_is_match(&re, candidate)
+            }
             _ => false,
         };
     }

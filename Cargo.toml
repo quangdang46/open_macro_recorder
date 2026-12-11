@@ -14,6 +14,13 @@ anyhow = "1"
 rand = "0.9"
 chrono = "0.4"
 regex = "1"
+# .NET regex evaluation (internal notes AC20 / DOC-4): lookahead/lookbehind,
+# backreferences and atomic groups need a backtracking engine — the
+# `regex` crate cannot evaluate them. fancy-regex 0.16 (verified against
+# its sources + a probe binary: named groups, \k<name>/\k'name', lookaround,
+# atomic groups all evaluate; conditionals with a lookaround condition do
+# NOT parse in 0.16, so those stay in the unsupported set).
+fancy-regex = "0.16"
 base64 = "0.22"
 # Licensing: DSA-512 signature verification (KeyGen port) — pure-Rust,
 # safe-code bignum + the SHA-1 .NET DSA signs with.

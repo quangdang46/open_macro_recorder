@@ -391,17 +391,24 @@ pub fn dib_getdibits_fully_read(lines_returned: i32, height: i32) -> bool {
 pub struct TitleMatcher {
     pattern: String,
     regex: Option<Regex>,
+    /// A pattern using lookaround/backrefs/atomic groups, compiled with
+    /// the `fancy-regex` backtracking engine (AC20 / DOC-4). `None` for
+    /// plain patterns (those live in `regex`) and for patterns neither
+    /// engine can evaluate (those set `unsupported_dotnet` instead).
+    fancy: Option<fancy_regex::Regex>,
     /// `Regex.IsMatch` threw `ArgumentException` on the first non-empty
     /// titled window — the C# enum callback has no catch, so an invalid
     /// pattern surfaces as a command error, not a wildcard fallback.
     /// Read by the enum callback in `backends/windows/window.rs`.
     pub invalid_regex: bool,
-    /// The pattern uses .NET-only regex syntax (lookaround, backrefs, …)
-    /// that is valid C# but the `regex` crate cannot compile (AC20). NOT
-    /// an error: it matches nothing and never panics — unlike
+    /// The pattern uses .NET-only regex syntax (conditionals, balancing
+    /// groups, `\G`) that is valid C# but neither engine can evaluate
+    /// (AC20). NOT an error: it matches nothing and never panics — unlike
     /// `invalid_regex`, which is reserved for patterns invalid in .NET
     /// too. `find_window_by_title` therefore returns `None` (the command
     /// no-ops) instead of erroring on a pattern the original evaluates.
+    /// (Lookaround/backrefs/atomic groups are NOT in this set any more:
+    /// `fancy-regex` evaluates them via the `fancy` field.)
     pub unsupported_dotnet: bool,
 }
 
@@ -421,6 +428,9 @@ impl TitleMatcher {
         if let Some(re) = &self.regex {
             return re.is_match(title);
         }
+        if let Some(re) = &self.fancy {
+            return crate::dotnet_regex::fancy_is_match(re, title);
+        }
         // Case-insensitive full-match, then Ext.Like wildcard.
         fold_case_simple(title) == fold_case_simple(&self.pattern) || like(title, &self.pattern)
     }
@@ -434,11 +444,17 @@ pub fn build_matcher(title: &str, treat_as_regex: bool) -> TitleMatcher {
     } else {
         None
     };
+    let fancy = if treat_as_regex {
+        build_case_insensitive_fancy_regex(title)
+    } else {
+        None
+    };
     TitleMatcher {
-        invalid_regex: treat_as_regex && regex.is_none() && !unsupported,
+        invalid_regex: treat_as_regex && regex.is_none() && fancy.is_none() && !unsupported,
         unsupported_dotnet: unsupported,
         pattern: title.to_string(),
         regex,
+        fancy,
     }
 }
 
@@ -446,10 +462,22 @@ pub fn build_matcher(title: &str, treat_as_regex: bool) -> TitleMatcher {
 /// (the C# `catch { match = false }`). .NET-only syntax (AC20) also yields
 /// `None` — callers that need the distinction use [`build_matcher`], whose
 /// `unsupported_dotnet` flag separates "valid C#, unevaluatable here" from
-/// "invalid in .NET too".
+/// "invalid in .NET too". Patterns needing the backtracking engine yield
+/// `None` here and live in [`build_case_insensitive_fancy_regex`] instead.
 pub fn build_case_insensitive_regex(pattern: &str) -> Option<Regex> {
     match crate::dotnet_regex::compile_user_regex(pattern, true) {
         crate::dotnet_regex::UserRegex::Ready(re) => Some(re),
+        _ => None,
+    }
+}
+
+/// `fancy-regex` twin of [`build_case_insensitive_regex`]: `Some` for
+/// patterns using lookaround/backrefs/atomic groups, `None` otherwise
+/// (plain patterns live in the `regex` crate; unevaluatable/invalid ones
+/// are `None` here too — [`build_matcher`] tells them apart).
+pub fn build_case_insensitive_fancy_regex(pattern: &str) -> Option<fancy_regex::Regex> {
+    match crate::dotnet_regex::compile_user_regex(pattern, true) {
+        crate::dotnet_regex::UserRegex::Fancy(re) => Some(re),
         _ => None,
     }
 }
@@ -740,16 +768,31 @@ mod tests {
     }
 
     #[test]
-    fn title_matcher_dotnet_only_syntax_matches_nothing_without_flagging() {
-        // DOC-4/AC20: a lookahead is valid .NET but the `regex` crate
-        // cannot compile it. The matcher must report no match WITHOUT
-        // setting `invalid_regex` — that flag is reserved for patterns
-        // invalid in .NET too (the enum proc panics on it), and a
-        // .NET-valid pattern must never take that path.
-        let m = build_matcher("(?=x)notepad", true);
+    fn title_matcher_lookahead_evaluates() {
+        // DOC-4/AC20: a lookahead is valid .NET and `fancy-regex`
+        // evaluates it now — no `unsupported_dotnet`, no `invalid_regex`,
+        // and the gated text decides the match.
+        let m = build_matcher("notepad(?= - x)", true);
+        assert!(!m.unsupported_dotnet);
+        assert!(!m.invalid_regex);
+        assert!(m.regex.is_none());
+        assert!(m.fancy.is_some());
+        assert!(m.is_match("Notepad - x"));
+        assert!(!m.is_match("Notepad - y"));
+    }
+
+    #[test]
+    fn title_matcher_still_unsupported_syntax_matches_nothing_without_flagging() {
+        // A balancing group is valid .NET but neither engine evaluates
+        // it. The matcher must report no match WITHOUT setting
+        // `invalid_regex` — that flag is reserved for patterns invalid
+        // in .NET too (the enum proc panics on it), and a .NET-valid
+        // pattern must never take that path.
+        let m = build_matcher("(?<a-b>x)notepad", true);
         assert!(m.unsupported_dotnet);
         assert!(!m.invalid_regex);
         assert!(m.regex.is_none());
+        assert!(m.fancy.is_none());
         assert!(!m.is_match("notepad"));
         assert!(!m.is_match("xnotepad"));
     }

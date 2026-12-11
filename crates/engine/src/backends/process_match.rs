@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 
 use crate::command::{fold_case_simple, like};
-use crate::dotnet_regex::{compile_user_regex, UserRegex};
+use crate::dotnet_regex::{compile_user_regex, fancy_is_match, UserRegex};
 use crate::primitives::{culture_ends_with, utf16_units_prefix_len};
 
 /// `FindProcessByName`'s `ToLower().EndsWith(".exe")` + `Substring` — ONE
@@ -67,13 +67,15 @@ pub(crate) fn process_name_matches(
         // -> the engine's catch_unwind shows "Error executing command
         // ..." and continues (see `dotnet_format_exception`, the
         // IF ITERATION `% 0` panic).
-        // EXCEPTION (AC20): a pattern using .NET-only syntax (lookaround,
-        // backrefs, …) is VALID C# — the original evaluates it — so
+        // EXCEPTION (AC20): a pattern using .NET-only syntax
+        // (conditionals, balancing groups, `\G`) is VALID C# — the
+        // original evaluates it — so
         // panicking would take the TRUE branch for a condition that was
         // never evaluated. Those patterns report no match instead, with a
         // log line; only patterns invalid in .NET too keep the panic.
         match compile_user_regex(stripped.as_ref(), false) {
             UserRegex::Ready(re) => names.iter().any(|n| re.is_match(n)),
+            UserRegex::Fancy(re) => names.iter().any(|n| fancy_is_match(&re, n)),
             UserRegex::UnsupportedDotNet(what) => {
                 eprintln!(
                     "openrecorder: IF PROCESS EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
@@ -114,6 +116,7 @@ pub(crate) fn process_name_matches_checked(
         // Invalid-in-both patterns stay `None` (the C# ctor throw).
         return match compile_user_regex(stripped.as_ref(), false) {
             UserRegex::Ready(re) => Some(names.iter().any(|n| re.is_match(n))),
+            UserRegex::Fancy(re) => Some(names.iter().any(|n| fancy_is_match(&re, n))),
             UserRegex::UnsupportedDotNet(what) => {
                 eprintln!(
                     "openrecorder: IF PROCESS EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
@@ -184,20 +187,35 @@ mod tests {
 
     #[test]
     fn dotnet_only_pattern_reports_no_match_instead_of_panicking() {
-        // DOC-4/AC20: a lookahead is valid .NET but the `regex` crate
-        // cannot compile it. It must report no match — never panic into
-        // the engine's catch_unwind, which would continue inside the IF
-        // body (the TRUE branch) for a condition that was never
+        // DOC-4/AC20: a pattern neither engine can evaluate (balancing
+        // group here) is valid .NET but must report no match — never panic
+        // into the engine's catch_unwind, which would continue inside the
+        // IF body (the TRUE branch) for a condition that was never
         // evaluated. The checked variant agrees with Some(false).
+        assert!(!process_name_matches(&names(), "(?<a-b>x)chrome", true));
+        assert_eq!(
+            process_name_matches_checked(&names(), "(?<a-b>x)chrome", true),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn dotnet_lookaround_and_backref_patterns_evaluate() {
+        // DOC-4/AC20: lookahead/backrefs are valid .NET and `fancy-regex`
+        // evaluates them now — a non-matching title is false, a matching
+        // one is true (not a blanket false for every .NET-only pattern).
         assert!(!process_name_matches(&names(), "(?=x)chrome", true));
         assert!(!process_name_matches(&names(), "(\\w)\\1", true));
         assert_eq!(
             process_name_matches_checked(&names(), "(?=x)chrome", true),
             Some(false)
         );
+        // "bookkeeper" has doubled letters, so the backref matches.
+        let doubled = vec!["bookkeeper".to_string()];
+        assert!(process_name_matches(&doubled, "(\\w)\\1", true));
         assert_eq!(
-            process_name_matches_checked(&names(), "(\\w)\\1", true),
-            Some(false)
+            process_name_matches_checked(&doubled, "(\\w)\\1", true),
+            Some(true)
         );
     }
 
