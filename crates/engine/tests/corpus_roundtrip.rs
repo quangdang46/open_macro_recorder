@@ -1,24 +1,124 @@
 //! Integration tests: the whole `.mcr` fixture corpus
 //! (`tests/fixtures/mcr/*.mcr`, see `MANIFEST.md`) round-trips through the
 //! serializer — `parse -> serialize -> re-parse` preserves every command's
-//! `(command_name, describe, to_line)` signature, and serialization reaches
-//! a fixpoint. Intentional, documented normalizations (delay-prefix folding,
-//! the compiled-EXE trailer, lossy `to_line`s) are asserted per fixture
-//! below rather than duplicated from `mcr_write`'s unit tests.
+//! `(command_name, describe, to_line, dialog_fields)` signature, and
+//! serialization reaches a fixpoint. Intentional, documented normalizations
+//! (delay-prefix folding, the compiled-EXE trailer, lossy `to_line`s) are
+//! asserted per fixture below rather than duplicated from `mcr_write`'s
+//! unit tests.
+//!
+//! The fourth signature element is the command's `edit_dialog_fields()`
+//! (ENG-11): `describe()`/`to_line()` alone are blind to hidden flags —
+//! e.g. `IF PROCESS EXISTS`'s `TreatAsRegex` is dropped by `to_line()`
+//! (w2 F3, C#-faithful) and omitted by `describe()`, so the old
+//! three-element signature could not see save→load flip it. The dialog
+//! fields are the plain-data snapshot of every editable flag, so they
+//! make that loss — and any future one — visible to this test.
 
-use openrecorder_engine::command::SharedCommand;
+use openrecorder_engine::command::{EditDialogFields, SharedCommand};
 use openrecorder_engine::mcr::{self, ParseError};
 use openrecorder_engine::mcr_write::{serialize_commands, serialize_commands_with_delay_prefixes};
 
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/mcr");
 
-/// `(command_name, describe, to_line)` per command — the observable
-/// identity of a parsed command list.
-fn signature(cmds: &[SharedCommand]) -> Vec<(String, Vec<String>, String)> {
+/// `(command_name, describe, to_line, dialog_fields)` per command — the
+/// observable identity of a parsed command list. The dialog-fields
+/// element is the `edit_dialog_fields()` snapshot (ENG-11): it carries
+/// the hidden flags `describe()`/`to_line()` don't show.
+fn signature(cmds: &[SharedCommand]) -> Vec<(String, Vec<String>, String, String)> {
     cmds.iter()
         .map(|c| {
             let c = c.lock().unwrap();
-            (c.command_name().to_string(), c.describe(), c.to_line())
+            (
+                c.command_name().to_string(),
+                c.describe(),
+                c.to_line(),
+                dialog_fingerprint(c.edit_dialog_fields()),
+            )
+        })
+        .collect()
+}
+
+/// Compact rendering of a command's `edit_dialog_fields()` for the
+/// round-trip signature. Image payloads are summarized by byte length:
+/// the bytes themselves are already covered by `to_line` (base64), and a
+/// decimal byte-list dump would drown any mismatch message.
+fn dialog_fingerprint(fields: Option<EditDialogFields>) -> String {
+    match fields {
+        Some(EditDialogFields::FindImage(f)) => format!(
+            "FindImage(len={:?}, fg={}, sim={}, region={:?})",
+            f.image_bytes.as_ref().map(Vec::len),
+            f.foreground_window_only,
+            f.similarity,
+            f.search_region
+        ),
+        Some(EditDialogFields::IfImage(f)) => format!(
+            "IfImage(len={:?}, pos={}, sim={}, not_found={}, region={:?})",
+            f.image_bytes.as_ref().map(Vec::len),
+            f.position_mouse_to_img,
+            f.similarity,
+            f.not_found,
+            f.search_region
+        ),
+        other => format!("{other:?}"),
+    }
+}
+
+/// `(process_name, treat_as_regex)` of an `IF PROCESS EXISTS` command,
+/// via its dialog fields.
+fn process_name_fields(cmd: &SharedCommand) -> (String, bool) {
+    match cmd.lock().unwrap().edit_dialog_fields() {
+        Some(EditDialogFields::ProcessName(f)) => (f.process_name, f.treat_as_regex),
+        other => panic!("expected ProcessName dialog fields, got {other:?}"),
+    }
+}
+
+/// `(pause_ms, randomize, randomize_ms)` of a `DELAY` command, via its
+/// dialog fields.
+fn delay_fields(cmd: &SharedCommand) -> (i32, bool, i32) {
+    match cmd.lock().unwrap().edit_dialog_fields() {
+        Some(EditDialogFields::Delay(f)) => (
+            f.pause_in_milliseconds,
+            f.randomize,
+            f.randomize_milliseconds,
+        ),
+        other => panic!("expected Delay dialog fields, got {other:?}"),
+    }
+}
+
+/// Indices of commands whose stored state is dropped by `to_line()` in a
+/// documented C#-faithful way, so the extended signature differs there
+/// after save→load. Two shapes (both behaviorally inert — the dropped
+/// value is never consumed while its gate is off):
+/// * `IF PROCESS EXISTS` with `TreatAsRegex` set (w2 F3): `to_line()`
+///   drops the flag entirely; save→load flips regex matching.
+/// * `DELAY` with `Randomize=false` and `RandomizeMilliseconds != 0`
+///   (w8-mcr-bytes diff taxonomy): `to_line()` omits the `: 0 : <ms>`
+///   tail; the parser still reads it (`array.Length > 2`), so a
+///   hand-written `DELAY : 5 : 0 : 999` loads 999 and saves `DELAY : 5`.
+///   `process()` passes `randomize ? rand_ms : 0`, so the dropped value
+///   never affects playback.
+/// They are excluded from the strict comparison below and asserted
+/// separately (same payload, only the dormant value cleared) instead of
+/// being silently invisible.
+fn dormant_loss_indices(cmds: &[SharedCommand]) -> Vec<usize> {
+    cmds.iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let c = c.lock().unwrap();
+            match c.edit_dialog_fields() {
+                Some(EditDialogFields::ProcessName(f))
+                    if c.command_name() == "IF PROCESS EXISTS" && f.treat_as_regex =>
+                {
+                    Some(i)
+                }
+                Some(EditDialogFields::Delay(f))
+                    if !f.randomize && f.randomize_milliseconds != 0 =>
+                {
+                    Some(i)
+                }
+                _ => None,
+            }
         })
         .collect()
 }
@@ -167,11 +267,20 @@ fn every_fixture_round_trips_through_both_serializers() {
         }
         let cmds = parse_fixture(&name);
         assert!(!cmds.is_empty(), "{name} produced no commands");
-        let unstable = if NON_IDEMPOTENT_FIXTURES.contains(&name.as_str()) {
+        let mut unstable = if NON_IDEMPOTENT_FIXTURES.contains(&name.as_str()) {
             unstable_payload_indices(&cmds)
         } else {
             Vec::new()
         };
+        // w2 F3 + DELAY dormant-tail loss: `IF PROCESS EXISTS : <name> : 1`
+        // loses its regex flag on save, and `DELAY : 5 : 0 : 999` loses
+        // its randomize tail (both C#-faithful) — the extended signature
+        // now sees them, so those indices join the unstable set and are
+        // pinned below.
+        let dormant_loss = dormant_loss_indices(&cmds);
+        unstable.extend(dormant_loss.iter().copied());
+        unstable.sort_unstable();
+        unstable.dedup();
 
         for (variant, serialized) in [
             ("plain", serialize_commands(&cmds)),
@@ -224,6 +333,51 @@ fn every_fixture_round_trips_through_both_serializers() {
                     expected, actual,
                     "{name} ({variant}) round-trip changed stable commands\n{serialized}"
                 );
+                // Dormant-loss pin: every excluded dormant-loss index
+                // round-trips to the same payload with ONLY the dormant
+                // value cleared — anything else differing there would be
+                // a new, unpinned loss.
+                for &i in &dormant_loss {
+                    let name = cmds[i].lock().unwrap().command_name();
+                    match name {
+                        "IF PROCESS EXISTS" => {
+                            let (orig_name, orig_regex) = process_name_fields(&cmds[i]);
+                            let (new_name, new_regex) = process_name_fields(&reparsed[i]);
+                            assert!(
+                                orig_regex,
+                                "{name} ({variant}) dormant-loss index {i} had no regex flag set"
+                            );
+                            assert_eq!(
+                                orig_name, new_name,
+                                "{name} ({variant}) dormant-loss index {i} changed the process name"
+                            );
+                            assert!(
+                                !new_regex,
+                                "{name} ({variant}) dormant-loss index {i} kept its regex flag"
+                            );
+                        }
+                        "DELAY" => {
+                            let (orig_ms, orig_rand, orig_rand_ms) = delay_fields(&cmds[i]);
+                            let (new_ms, new_rand, new_rand_ms) = delay_fields(&reparsed[i]);
+                            assert!(
+                                !orig_rand && orig_rand_ms != 0,
+                                "{name} ({variant}) dormant-loss index {i} was not a dormant delay"
+                            );
+                            assert_eq!(
+                                (orig_ms, orig_rand),
+                                (new_ms, new_rand),
+                                "{name} ({variant}) dormant-loss index {i} changed ms/randomize"
+                            );
+                            assert_eq!(
+                                new_rand_ms, 0,
+                                "{name} ({variant}) dormant-loss index {i} kept its randomize tail"
+                            );
+                        }
+                        other => panic!(
+                            "{name} ({variant}) dormant-loss index {i} is an unexpected command: {other}"
+                        ),
+                    }
+                }
                 let reserialized = match variant {
                     "plain" => serialize_commands(&reparsed),
                     _ => serialize_commands_with_delay_prefixes(&reparsed),

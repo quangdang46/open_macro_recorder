@@ -58,6 +58,17 @@ fn plain_text(cmd: &SharedCommand) -> String {
     }
 }
 
+fn delay_fields(cmd: &SharedCommand) -> (i32, bool, i32) {
+    match cmd.lock().unwrap().edit_dialog_fields() {
+        Some(EditDialogFields::Delay(f)) => (
+            f.pause_in_milliseconds,
+            f.randomize,
+            f.randomize_milliseconds,
+        ),
+        other => panic!("expected Delay dialog fields, got {other:?}"),
+    }
+}
+
 /// w2 F3: `IF PROCESS EXISTS` parses `TreatAsRegex` (field 2) but
 /// `to_line()` drops it — save→load silently flips regex matching, and
 /// `describe()` omits the flag so the corpus signature cannot see it.
@@ -126,4 +137,34 @@ fn trailing_separator_stripped_on_reload_like_csharp() {
     let serialized = serialize_commands(std::slice::from_ref(&cmd));
     let reloaded = parse_one(serialized.trim_end());
     assert_eq!(plain_text(&reloaded), "foo");
+}
+
+/// ENG-11: `DELAY` with `Randomize=false` parses `RandomizeMilliseconds`
+/// (`array[3]`, unguarded when `array.Length > 2`) but `to_line()` omits
+/// the `: 0 : <ms>` tail — the original's `ToString` does the same
+/// (w8-mcr-bytes diff taxonomy: "`DELAY : N : 0 : 0` -> `DELAY : N`").
+/// The dropped value is behaviorally inert: `process()` passes
+/// `randomize ? rand_ms : 0` to `pause()`, so playback is identical.
+/// Found by extending the corpus round-trip signature with the dialog
+/// fields (ENG-11) — the old `(name, describe, to_line)` signature was
+/// blind to it, since `describe()` shows only the pause ms.
+#[test]
+fn delay_dormant_randomize_tail_dropped_on_save_like_csharp() {
+    let cmd = parse_one("DELAY : 5 : 0 : 999");
+    assert_eq!(delay_fields(&cmd), (5, false, 999));
+    // `describe()` shows only the pause ms — the old corpus signature
+    // could not see the dormant tail at all.
+    assert_eq!(
+        cmd.lock().unwrap().describe(),
+        vec!["DELAY".to_string(), "5".to_string()]
+    );
+    assert_eq!(cmd.lock().unwrap().to_line(), "DELAY : 5");
+    let reloaded = roundtrip("DELAY : 5 : 0 : 999");
+    assert_eq!(delay_fields(&reloaded), (5, false, 0));
+    // The randomizing form keeps its tail — only the dormant one drops.
+    let cmd = parse_one("DELAY : 5 : 1 : 999");
+    assert_eq!(delay_fields(&cmd), (5, true, 999));
+    assert_eq!(cmd.lock().unwrap().to_line(), "DELAY : 5 : 1 : 999");
+    let reloaded = roundtrip("DELAY : 5 : 1 : 999");
+    assert_eq!(delay_fields(&reloaded), (5, true, 999));
 }
