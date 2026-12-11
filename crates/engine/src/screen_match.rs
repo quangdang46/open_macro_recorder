@@ -2280,8 +2280,9 @@ struct MetafileDc {
     /// beveled, in WIDENPATH's outline.
     miter_limit: f64,
     cur: (i64, i64),
-    /// Brush origin the hatch pattern tiles from (EMF
-    /// EMR_SETBRUSHORGEX; WMF has no such record).
+    /// Brush origin the hatch pattern tiles from, in logical
+    /// units (EMF EMR_SETBRUSHORGEX, WMF META_SETBRUSHORG);
+    /// saved/restored with the DC.
     brush_org: (i64, i64),
     /// A bitmap is selected: drawing would go somewhere other
     /// than the canvas.
@@ -6769,7 +6770,12 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             0x001E => state.save_dc(),
             0x0127 => state.restore_dc(p(0)?)?,
             // META_SETBKMODE / SETROP2 / SETPOLYFILLMODE /
-            // SETBKCOLOR / SETTEXTCOLOR
+            // SETBKCOLOR / SETTEXTCOLOR / SETBRUSHORG (params
+            // y, x; logical units like EMR_SETBRUSHORGEX, so
+            // hatch/pattern phase converts with the mapping at
+            // draw time and anchors to device coordinates, not
+            // shape bounds)
+            0x0207 => state.dc.brush_org = (p(1)?, p(0)?),
             0x0102 => state.dc.bk_mode = rd_u16(rec, 6)? as u32,
             0x0104 => state.dc.rop2 = rd_u16(rec, 6)? as u32,
             0x0106 => state.dc.polyfill = rd_u16(rec, 6)? as u32,
@@ -10051,6 +10057,61 @@ mod tests {
         let mut transparent = wmf_record(0x0102, &1u16.to_le_bytes());
         transparent.extend_from_slice(&recs);
         assert!(decode_to_rgb24(&wrap_wmf(&transparent)).is_none());
+
+        // WMF META_SETBRUSHORG (0x0207, params y, x) shifts the
+        // hatch phase like EMR_SETBRUSHORGEX: origin y = 3 puts
+        // the HS_HORIZONTAL line at y == 7 instead of y == 4.
+        // The origin is DC state, so SAVEDC/RESTOREDC restores
+        // it (set 3, save, set 0, restore -> still 3).
+        let set_org = |y: i16, x: i16| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&y.to_le_bytes());
+            p.extend_from_slice(&x.to_le_bytes());
+            wmf_record(0x0207, &p)
+        };
+        let mut recs = set_org(3, 0);
+        recs.extend_from_slice(&hatched_rect(2));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        for y in 0..8 {
+            let px = &decoded.rgb24[y * 24..y * 24 + 3];
+            assert_eq!(px, if y == 7 { red } else { green }, "row {y}");
+        }
+        let mut recs = set_org(3, 0);
+        recs.extend_from_slice(&wmf_record(0x001E, &[])); // SAVEDC
+        recs.extend_from_slice(&set_org(0, 0));
+        recs.extend_from_slice(&wmf_record(0x0127, &(-1i16).to_le_bytes())); // RESTOREDC
+        recs.extend_from_slice(&hatched_rect(2));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        for y in 0..8 {
+            let px = &decoded.rgb24[y * 24..y * 24 + 3];
+            assert_eq!(px, if y == 7 { red } else { green }, "restored row {y}");
+        }
+
+        // Phase anchors to device coordinates, not shape
+        // bounds: the same hatched RECTANGLE moved to
+        // (0,3)-(8,11) keeps its line at device y == 4, not at
+        // shape-relative row 4 (device y == 7). Rows above the
+        // shape stay black on the expanded placeable canvas.
+        let mut recs = hatched_rect(2);
+        recs.truncate(recs.len() - 14); // drop the RECTANGLE record
+        let mut p = Vec::new();
+        for n in [11i16, 8, 3, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x041B, &p));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (8, 11));
+        for y in 0..11 {
+            let px = &decoded.rgb24[y * 24..y * 24 + 3];
+            let want = if y < 3 {
+                black
+            } else if y == 4 {
+                red
+            } else {
+                green
+            };
+            assert_eq!(px, want, "offset row {y}");
+        }
     }
 
     /// Pattern brushes tile from the brush origin: WMF
