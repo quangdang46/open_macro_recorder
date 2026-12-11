@@ -616,6 +616,18 @@ export component MenuDropPanel inherits Rectangle {
     // the body's right edge (WinForms ToolStripDropDown behaviour). This
     // panel's absolute x is `root.x` (direct child of MenuDropOverlay).
     in property <length> vp-w: 100000px;
+    // Full content height (visible rows only, EXCLUDING the 1px top and
+    // bottom border) — the caller passes the hand-computed literal (same
+    // numbers as the panel `height`, minus 2px) because a `for` loop
+    // can't auto-size a Flickable's content (slint#407). When the panel
+    // is clamped to the window (DOC-14b) the Flickable scrolls this
+    // content; when it fits, content-h == flick height and nothing
+    // scrolls.
+    in property <length> content-h: 100px;
+    // Content-space y of the open-sub row, written by the row itself
+    // when `open-sub` lands on it — the hoisted submenu panels anchor
+    // here; `+ flick.content-y` tracks scrolling (see below).
+    in-out property <length> sub-anchor-y: 0px;
 
     // Switching the open mid/recent row closes its leaf popup — same as
     // WinForms, where only one popup path stays open.
@@ -632,182 +644,242 @@ export component MenuDropPanel inherits Rectangle {
 
     callback item-activated(string, int);
 
-    vl := VerticalLayout {
-        width: 100%;
-        height: 100%;
-        spacing: 0px;
+    // DOC-14(b): the tall Edit (656px) / Insert (692px) dropdowns clip
+    // at the window bottom — the overlay clamps this panel's height to
+    // the window (height - 56px) and the rows scroll inside a Flickable
+    // (WinForms ToolStripDropDown shows scroll buttons when it doesn't
+    // fit the screen; an in-window Flickable is the Slint equivalent).
+    // The Flickable is inset 1px so scrolled rows never paint over the
+    // border (the border stays visible, like WinForms); rows are 2px
+    // narrower than before, which matches the WinForms inner width.
+    // NOTE: Flickable clips its children to its own rect (Slint 1.18
+    // Flickable::clips_children is unconditionally true), so the
+    // submenu popups CANNOT stay nested in the rows — they would be cut
+    // at the panel's right edge. They are hoisted below as direct panel
+    // children, anchored to `sub-anchor-y`.
+    flick := Flickable {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        content-width: parent.width - 2px;
+        content-height: root.content-h;
 
-        for item[i] in root.items : row := Rectangle {
-            visible: item.visible;
-            height: item.sep ? 6px : 30px;
+        vl := VerticalLayout {
             width: 100%;
+            height: root.content-h;
+            spacing: 0px;
 
-            if item.sep : Rectangle {
-                // WinForms dropdown separators are inset under the
-                // check/image gutter (~x32 from the popup edge, reference
-                // File-menu pixels), not nearly full-width.
-                x: 32px;
-                y: (parent.height - 1px) / 2;
-                // Reference File-menu pixels: the rule runs to ~2px of the
-                // inner right edge (only the left gutter is inset).
-                width: parent.width - 36px;
-                height: 1px;
-                background: #a0a0a0;
-            }
-            if item.sep : TouchArea {
+            for item[i] in root.items : row := Rectangle {
+                visible: item.visible;
+                height: item.sep ? 6px : 30px;
                 width: 100%;
-                height: 100%;
-            }
 
-            if !item.sep : r := Rectangle {
-                width: 100%;
-                height: 100%;
-                property <bool> has-popup: item.children.length > 0 || item.recent;
-                // Single-selection rule: hover writes `key-sel` on
-                // enter, so `has-hover` is not an OR term (see
-                // MenuLeafPanel). The open-sub term keeps the submenu/
-                // Recent owner lit while its popup is open.
-                property <bool> lit: item.enabled
-                    && ((has-popup && root.open-sub == i)
-                        || root.key-sel == i);
-                background: lit ? #316ac5 : transparent;
-
-                Image {
-                    x: 5px;
-                    y: (parent.height - 24px) / 2;
-                    width: 24px;
-                    height: 24px;
-                    source: item.icon;
-                    // WinForms ToolStripMenuItem greys disabled item
-                    // images (GrayText #6d6d6d, same as the label);
-                    // `colorize` draws the source as an alpha mask in
-                    // that colour. Transparent = no colorization.
-                    colorize: item.enabled ? transparent : #6d6d6d;
+                if item.sep : Rectangle {
+                    // WinForms dropdown separators are inset under the
+                    // check/image gutter (~x32 from the popup edge, reference
+                    // File-menu pixels), not nearly full-width.
+                    x: 32px;
+                    y: (parent.height - 1px) / 2;
+                    // Reference File-menu pixels: the rule runs to ~2px of the
+                    // inner right edge (only the left gutter is inset).
+                    width: parent.width - 36px;
+                    height: 1px;
+                    background: #a0a0a0;
                 }
-                if item.checked : Text {
-                    x: 8px;
-                    y: (parent.height - 12px) / 2;
-                    text: "✓";
-                    color: lit ? #ffffff : (item.enabled ? #000000 : #6d6d6d);
-                    font-size: 11px;
-                }
-                Text {
-                    x: 43px;
-                    y: (parent.height - 12px) / 2;
-                    width: parent.width - 43px - 14px
-                        - (item.shortcut != "" ? 100px : 0px)
-                        - (has-popup ? 16px : 0px);
-                    text: item.label;
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
-                    font-size: 11px;
-                    overflow: elide;
-                }
-                if item.shortcut != "" : Text {
-                    x: parent.width - 33px - self.width;
-                    y: (parent.height - 12px) / 2;
-                    text: item.shortcut;
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
-                    font-size: 11px;
-                }
-                if has-popup : Text {
-                    x: parent.width - 14px;
-                    y: (parent.height - 9px) / 2;
-                    text: "►";
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
-                    font-size: 8px;
-                }
-
-                // AutoToolTip: explicit ToolTipText else the item text —
-                // submenu parents show it too (WinForms ToolStripItem).
-                if item.label != "" : Tooltip {
-                    text: @markdown("\{item.tip != "" ? item.tip : item.label}");
-                }
-
-                ta := TouchArea {
+                if item.sep : TouchArea {
                     width: 100%;
                     height: 100%;
-                    // No `enabled: item.enabled` — a DISABLED row must
-                    // still consume the click as a no-op (WinForms keeps
-                    // the dropdown open; an unconsumed press would hit
-                    // the outside-catcher and dismiss the whole menu —
-                    // same swallow as separators).
-                    clicked => {
-                        if (item.enabled) {
-                            if (has-popup) {
+                }
+
+                // DOC-14(b) scroll-into-view (WinForms EnsureVisible,
+                // minimum scroll — same idiom as command_list.slint): when
+                // keyboard nav (or hover) selects this row, scroll the
+                // Flickable just enough to reveal it. `self.y`/`self.height`
+                // are the row's content-space geometry inside the
+                // VerticalLayout; the visible content window is [-content-y,
+                // -content-y + flick.height]. No-op when the content fits
+                // (content-y stays 0 and every row is in view).
+                property <bool> is-key-sel: root.key-sel == i;
+                changed is-key-sel => {
+                    if (is-key-sel) {
+                        if (self.y < -flick.content-y) {
+                            flick.content-y = -self.y;
+                        } else if (self.y + self.height > -flick.content-y + flick.height) {
+                            flick.content-y = -(self.y + self.height - flick.height);
+                        }
+                    }
+                }
+                // DOC-14(b) submenu anchor: the hoisted submenu panels
+                // (below) can't read this row's layout y from outside the
+                // `for`, so the row publishes it when `open-sub` lands on
+                // it — mouse hover, click, or keyboard Right all flow
+                // through `open-sub`, so every open path is covered.
+                property <bool> is-open-sub: root.open-sub == i;
+                changed is-open-sub => {
+                    if (is-open-sub) {
+                        root.sub-anchor-y = self.y;
+                    }
+                }
+
+                if !item.sep : r := Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    property <bool> has-popup: item.children.length > 0 || item.recent;
+                    // Single-selection rule: hover writes `key-sel` on
+                    // enter, so `has-hover` is not an OR term (see
+                    // MenuLeafPanel). The open-sub term keeps the submenu/
+                    // Recent owner lit while its popup is open.
+                    property <bool> lit: item.enabled
+                        && ((has-popup && root.open-sub == i)
+                            || root.key-sel == i);
+                    background: lit ? #316ac5 : transparent;
+
+                    Image {
+                        x: 5px;
+                        y: (parent.height - 24px) / 2;
+                        width: 24px;
+                        height: 24px;
+                        source: item.icon;
+                        // WinForms ToolStripMenuItem greys disabled item
+                        // images (GrayText #6d6d6d, same as the label);
+                        // `colorize` draws the source as an alpha mask in
+                        // that colour. Transparent = no colorization.
+                        colorize: item.enabled ? transparent : #6d6d6d;
+                    }
+                    if item.checked : Text {
+                        x: 8px;
+                        y: (parent.height - 12px) / 2;
+                        text: "✓";
+                        color: lit ? #ffffff : (item.enabled ? #000000 : #6d6d6d);
+                        font-size: 11px;
+                    }
+                    Text {
+                        x: 43px;
+                        y: (parent.height - 12px) / 2;
+                        width: parent.width - 43px - 14px
+                            - (item.shortcut != "" ? 100px : 0px)
+                            - (has-popup ? 16px : 0px);
+                        text: item.label;
+                        color: lit ? #ffffff
+                            : (item.enabled ? #000000 : #6d6d6d);
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                    if item.shortcut != "" : Text {
+                        x: parent.width - 33px - self.width;
+                        y: (parent.height - 12px) / 2;
+                        text: item.shortcut;
+                        color: lit ? #ffffff
+                            : (item.enabled ? #000000 : #6d6d6d);
+                        font-size: 11px;
+                    }
+                    if has-popup : Text {
+                        x: parent.width - 14px;
+                        y: (parent.height - 9px) / 2;
+                        text: "►";
+                        color: lit ? #ffffff
+                            : (item.enabled ? #000000 : #6d6d6d);
+                        font-size: 8px;
+                    }
+
+                    // AutoToolTip: explicit ToolTipText else the item text —
+                    // submenu parents show it too (WinForms ToolStripItem).
+                    if item.label != "" : Tooltip {
+                        text: @markdown("\{item.tip != "" ? item.tip : item.label}");
+                    }
+
+                    ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        // No `enabled: item.enabled` — a DISABLED row must
+                        // still consume the click as a no-op (WinForms keeps
+                        // the dropdown open; an unconsumed press would hit
+                        // the outside-catcher and dismiss the whole menu —
+                        // same swallow as separators).
+                        clicked => {
+                            if (item.enabled) {
+                                if (has-popup) {
+                                    let was = root.open-sub;
+                                    root.open-sub = root.open-sub == i ? -1 : i;
+                                    if (root.open-sub != was) {
+                                        root.sel-mid = -1;
+                                        root.sel-leaf = -1;
+                                    }
+                                } else if (item.action != "") {
+                                    root.item-activated(item.action, item.kind);
+                                }
+                            }
+                        }
+                        // WinForms opens submenus on hover AND selects the
+                        // row under the pointer — sync the popup index and
+                        // the shared sel state so Enter/Right act on the
+                        // hovered row, not a stale keyboard highlight. Only
+                        // `true` transitions act — moving into the popup
+                        // sets has-hover false on the row and must not
+                        // close it. `sel-mid`/`sel-leaf` reset only when the
+                        // popup actually switched — the (re)opened sub1
+                        // dropdown has no selection yet (mouse-open
+                        // convention, same as the `popup-state-changed`
+                        // resets in main_window). Disabled rows are never
+                        // selected.
+                        changed has-hover => {
+                            if (ta.has-hover && item.enabled) {
                                 let was = root.open-sub;
-                                root.open-sub = root.open-sub == i ? -1 : i;
+                                root.open-sub = has-popup ? i : -1;
+                                root.key-sel = i;
                                 if (root.open-sub != was) {
                                     root.sel-mid = -1;
                                     root.sel-leaf = -1;
                                 }
-                            } else if (item.action != "") {
-                                root.item-activated(item.action, item.kind);
-                            }
-                        }
-                    }
-                    // WinForms opens submenus on hover AND selects the
-                    // row under the pointer — sync the popup index and
-                    // the shared sel state so Enter/Right act on the
-                    // hovered row, not a stale keyboard highlight. Only
-                    // `true` transitions act — moving into the popup
-                    // sets has-hover false on the row and must not
-                    // close it. `sel-mid`/`sel-leaf` reset only when the
-                    // popup actually switched — the (re)opened sub1
-                    // dropdown has no selection yet (mouse-open
-                    // convention, same as the `popup-state-changed`
-                    // resets in main_window). Disabled rows are never
-                    // selected.
-                    changed has-hover => {
-                        if (ta.has-hover && item.enabled) {
-                            let was = root.open-sub;
-                            root.open-sub = has-popup ? i : -1;
-                            root.key-sel = i;
-                            if (root.open-sub != was) {
-                                root.sel-mid = -1;
-                                root.sel-leaf = -1;
                             }
                         }
                     }
                 }
-            }
 
-            // Submenu popup — child of the row so it anchors to the row's
-            // right edge; declared last so it paints on top. Flips to the
-            // dropdown's left when it would overflow the body's right
-            // edge (WinForms ToolStripDropDown behaviour).
-            if !item.sep && item.children.length > 0 && root.open-sub == i
-                : MenuMidPanel {
-                property <bool> flip: root.x + root.width - 1px
-                    + item.sub-w * 1px > root.vp-w;
-                x: flip ? 1px - item.sub-w * 1px : root.width - 1px;
-                y: 0px;
-                width: item.sub-w * 1px;
-                height: item.sub-h * 1px;
-                items: item.children;
-                abs-left: root.x + (flip ? 1px - item.sub-w * 1px : root.width - 1px);
-                vp-w: root.vp-w;
-                open-sub <=> root.open-sub2;
-                key-sel <=> root.sel-mid;
-                sel-leaf <=> root.sel-leaf;
-                item-activated(a, k) => { root.item-activated(a, k); }
-            }
-            // File > Recent — dynamic paths, concrete panel. Same
-            // right-edge flip as the submenu popups.
-            if item.recent && root.open-sub == i : MenuRecentPanel {
-                property <bool> flip: root.x + root.width - 1px + root.recent-width
-                    > root.vp-w;
-                x: flip ? 1px - root.recent-width : root.width - 1px;
-                y: 0px;
-                width: root.recent-width;
-                height: root.recent-files.length * 30px + 38px;
-                files: root.recent-files;
-                key-sel <=> root.sel-mid;
-                item-activated(a, k) => { root.item-activated(a, k); }
             }
         }
+    }
+
+    // Submenu popups — HOISTED out of the rows (DOC-14b, see the
+    // Flickable note above): as direct children of the panel they paint
+    // over the overlay instead of being clipped at the panel's right
+    // edge. They anchor to the owner row's VISIBLE position — the 1px
+    // Flickable inset + `sub-anchor-y` (content-space row y) +
+    // `flick.content-y` (<= 0 while scrolled) — so they track the row
+    // under wheel/drag scrolling. The y clamps inside the panel:
+    // WinForms fits dropdowns on screen, so a tall submenu whose owner
+    // sits near the bottom opens upward instead of running past the
+    // window edge. `root.items[root.open-sub]` is safe: `&&`
+    // short-circuits, and Slint returns a default struct for an
+    // out-of-range model index.
+    if root.open-sub >= 0 && !root.items[root.open-sub].sep && root.items[root.open-sub].children.length > 0 : MenuMidPanel {
+        property <bool> flip: root.x + root.width - 1px
+            + root.items[root.open-sub].sub-w * 1px > root.vp-w;
+        x: flip ? 1px - root.items[root.open-sub].sub-w * 1px : root.width - 1px;
+        y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, root.height - 1px - root.items[root.open-sub].sub-h * 1px));
+        width: root.items[root.open-sub].sub-w * 1px;
+        height: root.items[root.open-sub].sub-h * 1px;
+        items: root.items[root.open-sub].children;
+        abs-left: root.x + (flip ? 1px - root.items[root.open-sub].sub-w * 1px : root.width - 1px);
+        vp-w: root.vp-w;
+        open-sub <=> root.open-sub2;
+        key-sel <=> root.sel-mid;
+        sel-leaf <=> root.sel-leaf;
+        item-activated(a, k) => { root.item-activated(a, k); }
+    }
+    // File > Recent — dynamic paths, concrete panel. Same right-edge
+    // flip and bottom clamp as the submenu popups.
+    if root.open-sub >= 0 && root.items[root.open-sub].recent : MenuRecentPanel {
+        property <bool> flip: root.x + root.width - 1px + root.recent-width
+            > root.vp-w;
+        x: flip ? 1px - root.recent-width : root.width - 1px;
+        y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, root.height - 1px - (root.recent-files.length * 30px + 38px)));
+        width: root.recent-width;
+        height: root.recent-files.length * 30px + 38px;
+        files: root.recent-files;
+        key-sel <=> root.sel-mid;
+        item-activated(a, k) => { root.item-activated(a, k); }
     }
 }
 
@@ -1065,7 +1137,11 @@ export component MenuDropOverlay inherits Rectangle {
         x: root.menu-x;
         y: 0px;
         width: 277px;
-        height: 224px;   // 7 items * 30 + 2 separators * 6 + 2 border
+        // DOC-14(b): clamp to the window — the overlay starts at y=56
+        // (caption + strip), so the panel may be at most (window height
+        // - 56px) tall; the Flickable inside scrolls the rest.
+        height: min(224px, root.height - 56px);
+        content-h: 222px;   // 7 items * 30 + 2 separators * 6
         recent-files: root.recent-files;
         recent-width: root.recent-width;
         items: root.items-file;
@@ -1087,7 +1163,8 @@ export component MenuDropOverlay inherits Rectangle {
         x: root.menu-x;
         y: 0px;
         width: 418px;
-        height: 656px;   // 20 items * 30 + 9 separators * 6 + 2 border
+        height: min(656px, root.height - 56px);   // DOC-14(b) clamp
+        content-h: 654px;   // 20 items * 30 + 9 separators * 6
         recent-files: [];
         items: root.items-edit;
         open-sub <=> root.open-sub;
@@ -1108,7 +1185,8 @@ export component MenuDropOverlay inherits Rectangle {
         x: root.menu-x;
         y: 0px;
         width: 293px;
-        height: 62px;    // 2 items * 30 + 2 border
+        height: min(62px, root.height - 56px);   // DOC-14(b) clamp
+        content-h: 60px;    // 2 items * 30
         recent-files: [];
         items: root.items-view;
         open-sub <=> root.open-sub;
@@ -1132,7 +1210,8 @@ export component MenuDropOverlay inherits Rectangle {
         x: root.menu-x;
         y: 0px;
         width: 403px;
-        height: 692px;   // 22 items * 30 + 5 separators * 6 + 2 border
+        height: min(692px, root.height - 56px);   // DOC-14(b) clamp
+        content-h: 690px;   // 22 items * 30 + 5 separators * 6
         recent-files: [];
         items: root.items-insert;
         open-sub <=> root.open-sub;
@@ -1153,7 +1232,8 @@ export component MenuDropOverlay inherits Rectangle {
         x: root.menu-x;
         y: 0px;
         width: 210px;
-        height: 128px;   // 4 items * 30 + 1 separator * 6 + 2 border
+        height: min(128px, root.height - 56px);   // DOC-14(b) clamp
+        content-h: 126px;   // 4 items * 30 + 1 separator * 6
         recent-files: [];
         items: root.items-actions;
         open-sub <=> root.open-sub;
@@ -1176,7 +1256,8 @@ export component MenuDropOverlay inherits Rectangle {
         width: 296px;
         // 4 items * 30 + 3 separators * 6 + 2 border = 140 with "Restart as
         // administrator" shown; hidden once running elevated -> 110.
-        height: 110px + (root.is-admin ? 0px : 30px);
+        height: min(110px + (root.is-admin ? 0px : 30px), root.height - 56px);   // DOC-14(b) clamp
+        content-h: 108px + (root.is-admin ? 0px : 30px);
         recent-files: [];
         items: root.items-tools;
         open-sub <=> root.open-sub;
@@ -1199,7 +1280,8 @@ export component MenuDropOverlay inherits Rectangle {
         width: 253px;
         // 5 items * 30 + 1 separator * 6 + 2 border = 158 with "Register..."
         // shown; hidden once licensed -> 128.
-        height: 128px + (root.is-licensed ? 0px : 30px);
+        height: min(128px + (root.is-licensed ? 0px : 30px), root.height - 56px);   // DOC-14(b) clamp
+        content-h: 126px + (root.is-licensed ? 0px : 30px);
         recent-files: [];
         items: root.items-help;
         open-sub <=> root.open-sub;
