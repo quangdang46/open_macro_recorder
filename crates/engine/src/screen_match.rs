@@ -5838,6 +5838,28 @@ fn ellipse_contains(l: i64, t: i64, r: i64, b: i64, x: i64, y: i64) -> bool {
     dx * dx + dy * dy <= 1.0
 }
 
+/// Inner radii of the ellipse/arc ring under an
+/// anisotropic EMF+ pen tip: the inner ellipse shrinks
+/// by the tip's support thickness on each axis,
+/// `|tip^T (1,0)|` at the sides and `|tip^T (0,1)|` at
+/// top/bottom (the tip matrix already carries the
+/// nominal width, as in `segment`), reducing to the
+/// plain `radii - width` ring for a circular tip. A tip
+/// at least a radius thick on either axis leaves no
+/// positive inner ellipse and is not reproduced.
+fn tip_ring_inner_radii(tip: [f64; 4], rx: f64, ry: f64) -> Option<(f64, f64)> {
+    let inner = (rx - tip[0].hypot(tip[2]), ry - tip[1].hypot(tip[3]));
+    (inner.0 > 0.0 && inner.1 > 0.0).then_some(inner)
+}
+
+/// Pixel-centre inclusion for an ellipse given by centre
+/// and radii (the anisotropic-tip ring's inner ellipse).
+fn ellipse_contains_radii(centre: (f64, f64), radii: (f64, f64), x: i64, y: i64) -> bool {
+    let dx = (x as f64 + 0.5 - centre.0) / radii.0;
+    let dy = (y as f64 + 0.5 - centre.1) / radii.1;
+    dx * dx + dy * dy <= 1.0
+}
+
 /// Pixel-centre inclusion for a rounded rect with corner
 /// ellipse (cx, cy).
 fn roundrect_contains(l: i64, t: i64, r: i64, b: i64, cx: i64, cy: i64, x: i64, y: i64) -> bool {
@@ -6533,11 +6555,29 @@ fn rasterize_metafile_shape(
                 // diameter wide, or a dashed-line cap
                 // under Outset alignment, still fails
                 // cleanly.
-                if paint.style.tip.is_some() {
-                    // An anisotropic tip on a curved outline
-                    // is not reproduced (AC27).
-                    return None;
-                }
+                // An anisotropic tip (flat caps, centre
+                // alignment, solid — the pen-creation
+                // subset) shrinks the inner ellipse by
+                // its support thickness on each axis (see
+                // `tip_ring_inner_radii`); combined with
+                // dash/compound or a non-centre alignment
+                // it is not reproduced.
+                let tip_inner = match paint.style.tip {
+                    Some(tip) => {
+                        if paint.style.alignment != 0
+                            || !paint.dash.is_empty()
+                            || !paint.style.compound.is_empty()
+                        {
+                            return None;
+                        }
+                        Some(tip_ring_inner_radii(
+                            tip,
+                            (r - l) as f64 / 2.0,
+                            (b - t) as f64 / 2.0,
+                        )?)
+                    }
+                    None => None,
+                };
                 let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
                 if (dash_cap_on && (width >= (r - l).min(b - t) || paint.style.alignment == 3))
                     || (!paint.style.compound.is_empty() && width >= (r - l).min(b - t))
@@ -6555,7 +6595,15 @@ fn rasterize_metafile_shape(
                 for y in (t - pad).max(cv.cy)..(b + pad).min(cv.cy + cv.ch) {
                     for x in (l - pad).max(cv.cx)..(r + pad).min(cv.cx + cv.cw) {
                         if ellipse_contains(outer.0, outer.1, outer.2, outer.3, x, y)
-                            && !ellipse_contains(inner.0, inner.1, inner.2, inner.3, x, y)
+                            && !match tip_inner {
+                                Some(radii) => ellipse_contains_radii(
+                                    ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0),
+                                    radii,
+                                    x,
+                                    y,
+                                ),
+                                None => ellipse_contains(inner.0, inner.1, inner.2, inner.3, x, y),
+                            }
                         {
                             let compound_on = paint.style.compound.is_empty() || {
                                 compound_on(
@@ -6835,7 +6883,8 @@ fn rasterize_metafile_shape(
                 // extension paints only the line stripes.
                 let caps = paint.style.start_cap != 0 || paint.style.end_cap != 0;
                 let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
-                if paint.style.tip.is_some()
+                if (paint.style.tip.is_some()
+                    && (caps || dash_cap_on || !paint.style.compound.is_empty()))
                     || paint.style.alignment != 0
                     || (!paint.style.compound.is_empty() && paint.width >= (r - l).min(b - t))
                     || paint.style.join != 0
@@ -6848,6 +6897,20 @@ fn rasterize_metafile_shape(
                     return None;
                 }
                 let width = paint.width;
+                // An anisotropic tip shrinks the ring's
+                // inner ellipse by its support thickness
+                // on each axis, as on the ellipse ring
+                // (see `tip_ring_inner_radii`); the
+                // closing/connecting segments stroke at
+                // their own support width in `segment`.
+                let tip_inner = match paint.style.tip {
+                    Some(tip) => Some(tip_ring_inner_radii(
+                        tip,
+                        (r - l) as f64 / 2.0,
+                        (b - t) as f64 / 2.0,
+                    )?),
+                    None => None,
+                };
                 let start_px = arc.endpoint_px(arc.start);
                 let end_px = arc.endpoint_px(arc.start + arc.sweep);
                 // One dash phase for the whole figure: an
@@ -6867,7 +6930,22 @@ fn rasterize_metafile_shape(
                 for y in (t - pad).max(cv.cy)..(b + pad).min(cv.cy + cv.ch) {
                     for x in (l - pad).max(cv.cx)..(r + pad).min(cv.cx + cv.cw) {
                         if ellipse_contains(l, t, r, b, x, y)
-                            && !ellipse_contains(l + width, t + width, r - width, b - width, x, y)
+                            && !match tip_inner {
+                                Some(radii) => ellipse_contains_radii(
+                                    ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0),
+                                    radii,
+                                    x,
+                                    y,
+                                ),
+                                None => ellipse_contains(
+                                    l + width,
+                                    t + width,
+                                    r - width,
+                                    b - width,
+                                    x,
+                                    y,
+                                ),
+                            }
                             && arc.angle_in_sweep(arc.pixel_angle(x, y))
                         {
                             let compound_on = paint.style.compound.is_empty() || {
@@ -7968,8 +8046,11 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// figures; a similarity pen transform scaling the
 /// effective width and an anisotropic/sheared one
 /// stroking straight figures at the elliptical tip's
-/// support width (flat caps, centre alignment, solid,
-/// miter join), custom caps only at GDI+ defaults),
+/// support width and the ellipse/arc/pie ring
+/// with its inner ellipse shrunk by the tip's axis
+/// support thicknesses (flat caps, centre alignment,
+/// solid, miter join), custom caps only at GDI+
+/// defaults),
 /// path, region
 /// and bitmap image objects, uncompressed or compressed
 /// (64-slot object table, continued objects reassembled),
@@ -8000,7 +8081,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// WrapMode, differing surrounding colours, centre
 /// outside the boundary), anchor/custom pen caps, an
 /// anisotropic/sheared pen transform outside the
-/// straight-figure subset, compound lines on a
+/// straight/circular-outline subset, compound lines on a
 /// curved outline at least the smaller diameter wide or
 /// with a non-centre alignment, caps on a
 /// connecting-line arc outline or under a pen at least
@@ -10161,7 +10242,8 @@ impl EmfPlusState {
     /// translation ignored, as Pen.Transform defines the
     /// pen tip), scaling the effective width, and for an
     /// anisotropic/sheared matrix (a truly elliptical
-    /// tip) on straight figures only, each segment
+    /// tip) on straight figures and the circular
+    /// outline (ellipse/arc/pie), each segment
     /// stroking at the tip's support width perpendicular
     /// to it — flat caps, centre alignment, no dash or
     /// compound line, miter join (their width-relative
@@ -10640,12 +10722,10 @@ impl EmfPlusState {
                         let rect = Self::rects(flags, body.get(4..)?, 1)?[0];
                         draws.push(self.shape(Self::rect_geom(m, rect, true)?, Some(brush), None));
                     } else {
+                        // An anisotropic tip is reproduced
+                        // on the ellipse ring (see
+                        // `tip_ring_inner_radii`).
                         let pen = self.pen(flags, m)?;
-                        if pen.3.tip.is_some() {
-                            // An anisotropic tip on a curved
-                            // figure is not reproduced (AC27).
-                            return None;
-                        }
                         let rect = Self::rects(flags, body, 1)?[0];
                         draws.push(self.shape(Self::rect_geom(m, rect, true)?, None, Some(pen)));
                     }
@@ -10678,12 +10758,12 @@ impl EmfPlusState {
                         if flags & !0x40FF != 0 || body.len() != 8 + rect_size {
                             return None;
                         }
+                        // An anisotropic tip is reproduced
+                        // on the arc/pie ring (see
+                        // `tip_ring_inner_radii`); the
+                        // pie closing segments stroke
+                        // at their support width.
                         let pen = self.pen(flags, m)?;
-                        if pen.3.tip.is_some() {
-                            // An anisotropic tip on a curved
-                            // figure is not reproduced (AC27).
-                            return None;
-                        }
                         let rect = Self::rects(flags, body.get(8..)?, 1)?[0];
                         let geom = Self::arc_geom(
                             m,
@@ -17385,11 +17465,12 @@ mod tests {
     /// (rounded, at least 1) under the rasterizer's square
     /// stamp. The subset is flat caps, centre alignment,
     /// no dash/compound, miter join within its limit,
-    /// straight figures only (DrawLines/DrawRects/line-only
-    /// DrawPath), and a uniform positive world scale (the
+    /// straight figures (DrawLines/DrawRects/line-only
+    /// DrawPath; ellipse/arc/pie have the fixture
+    /// below), and a uniform positive world scale (the
     /// scalar commutes with the tip matrix, so the
     /// composition order cannot matter); anything else —
-    /// curved figures, dash/caps/compound/alignment/join
+    /// other curved figures, dash/caps/compound/alignment/join
     /// combinations, a rotated/anisotropic world transform,
     /// a singular or huge matrix, the zero-width hairline —
     /// fails cleanly if used (AC27).
@@ -17632,10 +17713,9 @@ mod tests {
             ),
         )
         .is_none());
-        // Outside the subset, clean failure: curved figures
-        // (ellipse, arc, closed curve, beziers).
-        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
-        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
+        // Outside the subset, clean failure: the other
+        // curved figures (closed curve, beziers; ellipse
+        // and arc have their own fixture below).
         let mut closed_curve = dwords(&[3]);
         // Tension first, then count, then points.
         let mut cc = floats(&[0.5]);
@@ -17648,12 +17728,7 @@ mod tests {
         for (x, y) in [(2.0, 6.0), (5.0, 1.0), (11.0, 11.0), (14.0, 6.0)] {
             beziers.extend_from_slice(&floats(&[x, y]));
         }
-        for record in [
-            ellipse,
-            arc,
-            plus(0x4017, 0, &closed_curve),
-            plus(0x4019, 0, &beziers),
-        ] {
+        for record in [plus(0x4017, 0, &closed_curve), plus(0x4019, 0, &beziers)] {
             assert!(draw(0x01, 2.0, &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]), &record).is_none());
         }
         // Dash, square caps, compound, non-centre alignment
@@ -17701,6 +17776,180 @@ mod tests {
             );
         }
         assert!(draw(0x01, 0.0, &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]), &east).is_none());
+    }
+
+    /// EMF+ pen transform, anisotropic circular outline
+    /// (ENG-4): Pen.Transform defines an elliptical tip
+    /// obtained by applying the matrix to the default
+    /// circular tip, translation ignored (Microsoft Learn
+    /// Pen.Transform; MS-EMFPLUS EmfPlusPenOptionalData
+    /// TransformMatrix). On DrawEllipse/DrawArc/DrawPie/
+    /// DrawPie the ring keeps the rasterizer's
+    /// shrunk-ellipse model, with the inner ellipse shrunk
+    /// by the tip's support thickness on each axis —
+    /// `|tip^T (1,0)|` at the sides, `|tip^T (0,1)|` at
+    /// top/bottom — reducing to the plain ring for a
+    /// circular tip; the exact GDI+ offset-curve edge
+    /// between the cardinal points is a residual (DOC-20),
+    /// as for the compound ring. The subset is the
+    /// straight-figure one (flat caps, centre alignment,
+    /// solid, miter join, uniform positive world scale)
+    /// plus positive inner radii; a tip at least a radius
+    /// thick on either axis, and the other curved figures
+    /// (closed curve/curve/beziers/bezier path), still
+    /// fail cleanly (AC27). Pie closing segments
+    /// stroke through `segment` at their support width.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic_ellipse_arc() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+        let draw = |width: f32, matrix: [f32; 6], record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, 0x01, 0]);
+            pen_data.extend_from_slice(&floats(&[width]));
+            pen_data.extend_from_slice(&floats(&matrix));
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        // Ellipse rect (2,2,10,8): centre (7,6), radii
+        // (5,4). diag(2,1) at width 2: side thickness 4,
+        // top/bottom thickness 2, inner radii (1,2) — the
+        // side ring reaches x=8 on the centre row, the
+        // top ring only rows 2..3, and (7,6) stays a hole.
+        // The translation portion is ignored.
+        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
+        for matrix in [
+            [2.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0, 1.0, 100.0, -50.0],
+        ] {
+            let img = draw(2.0, matrix, &ellipse).unwrap();
+            assert_eq!(
+                (
+                    px(&img, 7, 6),
+                    px(&img, 8, 6),
+                    px(&img, 11, 6),
+                    px(&img, 12, 6),
+                    px(&img, 7, 2),
+                    px(&img, 7, 3),
+                    px(&img, 7, 4),
+                    px(&img, 7, 7),
+                    px(&img, 7, 8),
+                ),
+                (green, red, red, green, red, red, green, green, red),
+                "{matrix:?}"
+            );
+        }
+        // diag(1,2) swaps the thicknesses on a taller
+        // ellipse rect (2,1,10,10), radii (5,5): side
+        // thickness 2, top/bottom 4, inner radii (3,1).
+        let tall = plus(0x400F, 0, &floats(&[2.0, 1.0, 10.0, 10.0]));
+        let img = draw(2.0, [1.0, 0.0, 0.0, 2.0, 0.0, 0.0], &tall).unwrap();
+        assert_eq!(
+            (
+                px(&img, 9, 6),
+                px(&img, 10, 6),
+                px(&img, 7, 4),
+                px(&img, 7, 5),
+                px(&img, 7, 6),
+            ),
+            (green, red, red, green, green)
+        );
+        // Shear m21 = 1 at width 2: side thickness
+        // 2*sqrt(2), top/bottom 2, inner radii
+        // (5 - 2*sqrt(2), 2) — x=9 paints on the centre
+        // row, x=8 is inside the hole.
+        let img = draw(2.0, [1.0, 0.0, 1.0, 1.0, 0.0, 0.0], &ellipse).unwrap();
+        assert_eq!(
+            (
+                px(&img, 8, 6),
+                px(&img, 9, 6),
+                px(&img, 7, 3),
+                px(&img, 7, 4)
+            ),
+            (green, red, red, green)
+        );
+        // DrawArc 0..180 (clockwise, the lower half) takes
+        // the same ring restricted to the sweep.
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
+        let img = draw(2.0, [2.0, 0.0, 0.0, 1.0, 0.0, 0.0], &arc).unwrap();
+        assert_eq!(
+            (
+                px(&img, 7, 2),
+                px(&img, 7, 8),
+                px(&img, 8, 6),
+                px(&img, 7, 6),
+            ),
+            (green, red, red, green)
+        );
+        // DrawPie 0..180: the arc ring plus the closing
+        // diameter through the centre, stroked as a
+        // horizontal segment at support width 2 (rows
+        // 5..6), so the centre paints but (7,4) does not.
+        let pie = plus(0x4011, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
+        let img = draw(2.0, [2.0, 0.0, 0.0, 1.0, 0.0, 0.0], &pie).unwrap();
+        assert_eq!(
+            (
+                px(&img, 7, 2),
+                px(&img, 7, 4),
+                px(&img, 7, 5),
+                px(&img, 7, 6),
+                px(&img, 7, 8),
+            ),
+            (green, green, red, red, red)
+        );
+        // A tip at least a radius thick on either axis
+        // (side thickness 6 >= rx 5, top thickness 8 >=
+        // ry 4) fails cleanly, as do the other curved
+        // figures under an anisotropic tip.
+        assert!(draw(2.0, [3.0, 0.0, 0.0, 1.0, 0.0, 0.0], &ellipse).is_none());
+        assert!(draw(2.0, [1.0, 0.0, 0.0, 4.0, 0.0, 0.0], &ellipse).is_none());
+        assert!(draw(2.0, [3.0, 0.0, 0.0, 1.0, 0.0, 0.0], &arc).is_none());
     }
 
     /// EMF+ linear gradient brush (ENG-4): BrushType 4 with
