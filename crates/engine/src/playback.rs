@@ -1868,6 +1868,17 @@ impl PlaybackEngine {
     pub fn is_paused(&self) -> bool {
         self.shared.is_paused.load(Ordering::SeqCst)
     }
+    /// C# `PlaybackForm.PausePlayWaitForUser` disables `tbtnPlayPause`
+    /// for the whole wait (`PlaybackForm.cs:434`) — the compiled-runner
+    /// strip reads this to mirror the enable through its
+    /// `PlaybackEvent`s (its button stays clickable; the engine-side
+    /// `pause()` guard already drops clicks, this is the visible state).
+    /// Set before the `"Waiting for user..."` `StatusChanged` emit and
+    /// cleared before the resume emit, so a strip draining events in
+    /// order sees the matching flag for each status.
+    pub fn waiting_for_user(&self) -> bool {
+        self.shared.waiting_for_user.load(Ordering::SeqCst)
+    }
     /// Whether the playback worker thread is currently alive.
     pub fn worker_alive(&self) -> bool {
         self.shared.worker_alive()

@@ -65,6 +65,13 @@ fn hermetic_env<'a>(cmd: &'a mut Command, tmp: &Path) -> &'a mut Command {
         .env("OPENRECORDER_RUN_SKIP_PERMISSIONS", "1")
 }
 
+/// The compiled exe is a ~375MB copy of the debug runner and the
+/// compile-then-run tests write it into the 512MB /tmp tmpfs — hold this
+/// lock for the whole test so two of them never compile concurrently
+/// (the second compile would fail with ENOSPC instead of testing
+/// anything).
+static COMPILE_EXE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Non-Windows only: on Windows `hide_play_wnd` seeds from the real
 /// settings.json via `config_dir()`'s Known Folder API (env redirection
 /// can't intercept it) plus the HKCU registry fallback, so a real
@@ -74,6 +81,7 @@ fn hermetic_env<'a>(cmd: &'a mut Command, tmp: &Path) -> &'a mut Command {
 #[cfg(not(windows))]
 #[test]
 fn compile_then_run_compiled_exe() {
+    let _exe_lock = COMPILE_EXE_LOCK.lock().unwrap();
     let dir = target_dir();
     let compile = dir.join(if cfg!(windows) {
         "openrecorder-compile.exe"
@@ -160,6 +168,60 @@ fn compile_then_run_compiled_exe() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("No embedded macro"));
 
     std::fs::remove_dir_all(&tmp).ok();
+}
+
+/// UI-4 finding 2: a compiled exe with `hideplaybox=1` must still run
+/// to completion headless — the strip is created hidden (not skipped)
+/// and the Slint event loop must degrade gracefully where no display
+/// exists (loop error → post-loop `Finished` wait), never hang or
+/// crash. Same compile/run shape as `compile_then_run_compiled_exe`,
+/// only the trailer flag differs.
+#[cfg(not(windows))]
+#[test]
+fn compile_then_run_compiled_exe_hideplaybox() {
+    let _exe_lock = COMPILE_EXE_LOCK.lock().unwrap();
+    let dir = target_dir();
+    let compile = dir.join("openrecorder-compile");
+    let runner = dir.join("openrecorder-run");
+    assert!(compile.is_file(), "missing {}", compile.display());
+    assert!(runner.is_file(), "missing {}", runner.display());
+
+    let tmp = std::env::temp_dir().join(format!("or_compile_hide_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let _guard = TempDirGuard(tmp.clone());
+    let mcr = tmp.join("macro.mcr");
+    let exe = tmp.join("macro.exe");
+    std::fs::write(&mcr, "DELAY : 20\nCOMMENT : hidden strip e2e\nDELAY : 20\n").unwrap();
+
+    let out = run_with_timeout(
+        hermetic_env(
+            Command::new(&compile)
+                .arg(&mcr)
+                .arg("-o")
+                .arg(&exe)
+                .arg("--runner")
+                .arg(&runner)
+                .arg("--hideplaybox"),
+            &tmp,
+        ),
+        30,
+    );
+    assert!(
+        out.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let exe_bytes = std::fs::read(&exe).unwrap();
+    let runner_bytes = std::fs::read(&runner).unwrap();
+    assert!(String::from_utf8_lossy(&exe_bytes[runner_bytes.len()..]).contains("hideplaybox=1"));
+
+    // Self-extract mode, no display: must exit 0 like the visible run.
+    let out = run_with_timeout(hermetic_env(&mut Command::new(&exe), &tmp), 30);
+    assert!(
+        out.status.success(),
+        "hideplaybox exe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// `MainForm.CompileToEXE` shows the trial reminder BEFORE touching the

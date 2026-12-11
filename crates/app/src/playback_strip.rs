@@ -20,10 +20,14 @@
 //!
 //! Headless safety: the whole UI is opt-in at runtime —
 //! [`PlaybackStripUi::maybe_new`] returns `None` when
-//! `OPENRECORDER_RUN_NO_UI` is set, when `hideplaybox=1`, or when Slint
-//! cannot create/show the window; the caller then falls back to the
-//! previous blocking `rx.recv()` path. Tests inject `HeadlessHost` through
-//! `play_payload_with`, which never engages the strip.
+//! `OPENRECORDER_RUN_NO_UI` is set or when Slint cannot create/show the
+//! window; the caller then falls back to the previous blocking `rx.recv()`
+//! path. `hideplaybox=1` does NOT return `None`: C# always runs
+//! `Application.Run(PlaybackForm)` and only keeps the form `Visible =
+//! false` — the strip is created hidden and pops back on pause/stop
+//! (`PlaybackForm.cs:299,344`), so this port creates it hidden and syncs
+//! its visibility from `StripState::visible` on every tick. Tests inject
+//! `HeadlessHost` through `play_payload_with`, which never engages the strip.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -146,13 +150,24 @@ struct StripState {
     pause_enabled: bool,
     abort_enabled: bool,
     exit_enabled: bool,
+    /// `PlaybackForm.Visible` — C# `PausePlayback` forces it `true`,
+    /// `ResumePlayback` forces `!HidePlayWnd`, `StopPlayback` forces
+    /// `true` (`PlaybackForm.cs:299,344,360`); the tick syncs the Slint
+    /// window from this on every pass.
+    visible: bool,
+    /// `Settings.HidePlayWnd` (`hideplaybox=1`) — the resume arm of the
+    /// visibility rule above.
+    hide_play_wnd: bool,
 }
 
 impl StripState {
     /// `PlaybackForm_Load` + `StartPlayback` initial state: play status
     /// text (embeds the configured hotkeys), count "-", all buttons in
-    /// their start enables (exit disabled while playing).
+    /// their start enables (exit disabled while playing). The form
+    /// starts hidden when `hideplaybox=1` (`PlaybackForm.Visible =
+    /// !HidePlayWnd` at ctor).
     fn started(engine: &PlaybackEngine) -> Self {
+        let hide_play_wnd = engine.settings().hide_play_wnd;
         Self {
             status_text: engine.play_status(),
             progress_value: 0,
@@ -163,6 +178,8 @@ impl StripState {
             pause_enabled: true,
             abort_enabled: true,
             exit_enabled: false,
+            visible: !hide_play_wnd,
+            hide_play_wnd,
         }
     }
 
@@ -202,9 +219,25 @@ impl StripState {
                 } else if !was_finished {
                     self.pause_verb = self.pause_verb.resume_pressed();
                 }
+                // C# `PausePlayWaitForUser` disables `tbtnPlayPause` for
+                // the whole wait (`PlaybackForm.cs:434`) — the engine
+                // emits the `"Waiting for user..."` status with the
+                // `waiting_for_user` shadow already set (and clears it
+                // before the resume status), so the strip mirrors the
+                // enable from the flag, not the text. The engine-side
+                // `pause()` guard already drops clicks mid-wait; this is
+                // the visible state (UI-4 finding 1).
+                self.pause_enabled = !engine.waiting_for_user();
                 // C# PausePlayback forces Visible=true, ResumePlayback
-                // forces Visible=!HidePlayWnd — the strip only exists
-                // when !hideplaybox, so no visibility push is needed.
+                // forces Visible=!HidePlayWnd (`PlaybackForm.cs:344,360`)
+                // — the hideplaybox pause-reveal (UI-4 finding 2): the
+                // strip exists hidden while `hideplaybox=1` and pops
+                // back on pause.
+                self.visible = if engine.is_paused() {
+                    true
+                } else {
+                    !self.hide_play_wnd
+                };
             }
             PlaybackEvent::Finished { .. } => {
                 self.abort_enabled = false;
@@ -213,6 +246,11 @@ impl StripState {
                 self.finished = true;
                 self.pause_verb = self.pause_verb.stopped();
                 self.exit_enabled = true;
+                // C# StopPlayback forces Visible=true
+                // (`PlaybackForm.cs:299`) — mirrors the recorder strip;
+                // the tick quits the loop on Finished right after, so
+                // the compiled runner closes instead of painting this.
+                self.visible = true;
             }
         }
     }
@@ -473,17 +511,21 @@ impl PlaybackStripUi {
     /// Runtime gate + component bring-up. Returns `None` — caller falls
     /// back to headless playback — when:
     /// - `OPENRECORDER_RUN_NO_UI` is set,
-    /// - `Settings.HidePlayWnd` (`hideplaybox=1`) — C# keeps the form
-    ///   `Visible = false` for the whole playback; never showing it is
-    ///   the identical observable behaviour,
     /// - Slint cannot create or show the window (headless session, no
     ///   display server, backend init failure).
+    /// `Settings.HidePlayWnd` (`hideplaybox=1`) does NOT return `None`:
+    /// C# runs `Application.Run(PlaybackForm)` unconditionally and only
+    /// keeps the form `Visible = false` — the strip is created but not
+    /// shown, and the tick shows it on pause (`PlaybackForm.cs:344`).
+    /// Chrome install + `show()` are skipped while hidden: no window
+    /// handle exists yet, so the tick re-installs chrome on the first
+    /// hidden→shown transition.
     pub(crate) fn maybe_new(
         engine: &Arc<PlaybackEngine>,
         settings: &Settings,
         screen_w: i32,
     ) -> Option<Self> {
-        if std::env::var_os(NO_UI_ENV).is_some() || settings.hide_play_wnd {
+        if std::env::var_os(NO_UI_ENV).is_some() {
             return None;
         }
         let strip = PlaybackStrip::new().ok()?;
@@ -546,10 +588,12 @@ impl PlaybackStripUi {
         // `set_position` before the winit window exists is dropped — the
         // origin is stored and re-applied every tick (launcher pattern).
         apply_origin(&strip, origin);
-        install_strip_chrome(strip.as_weak());
+        if !settings.hide_play_wnd {
+            install_strip_chrome(strip.as_weak());
 
-        if strip.show().is_err() {
-            return None;
+            if strip.show().is_err() {
+                return None;
+            }
         }
         Some(Self {
             strip,
@@ -576,6 +620,9 @@ impl PlaybackStripUi {
     ) {
         let weak = self.strip.as_weak();
         let state = Rc::new(RefCell::new(StripState::started(engine.as_ref())));
+        // Last visibility pushed to the window — the hideplaybox strip
+        // starts hidden and only (re-)shows on a state transition.
+        let visible = Rc::new(std::cell::Cell::new(state.borrow().visible));
         let origin = Rc::new(std::cell::Cell::new(self.origin));
         let pause_tip_suffix = self.pause_tip_suffix.clone();
         let engine_for_tick = Arc::clone(engine);
@@ -586,6 +633,7 @@ impl PlaybackStripUi {
 
         let tick_events = Arc::clone(&events);
         let tick_state = Rc::clone(&state);
+        let tick_visible = Rc::clone(&visible);
         let tick_weak = weak.clone();
         let tick_engine = Arc::clone(&engine_for_tick);
         let tick_tip = pause_tip_suffix.clone();
@@ -644,6 +692,22 @@ impl PlaybackStripUi {
                 // Re-apply the ctor origin every tick while shown (the
                 // winit window may only exist after the first iteration).
                 apply_origin(&strip, tick_origin.get());
+                // Visibility sync — the hideplaybox pause-reveal: the
+                // window only exists hidden while `hideplaybox=1`, and
+                // pops back when the state says visible. Chrome is
+                // (re-)installed on the first show: no window handle
+                // existed while hidden, so the `maybe_new` install never
+                // ran for this window.
+                let vis = s.visible;
+                if vis != tick_visible.get() {
+                    tick_visible.set(vis);
+                    if vis {
+                        let _ = strip.show();
+                        install_strip_chrome(tick_weak.clone());
+                    } else {
+                        let _ = strip.hide();
+                    }
+                }
             }));
         });
 
@@ -816,24 +880,219 @@ mod tests {
         );
         assert_eq!(st.pause_verb, PauseVerb::Pause);
 
-        st.apply_event(&PlaybackEvent::Finished { last_cmd_played: 9 }, engine.as_ref());
+        st.apply_event(
+            &PlaybackEvent::Finished { last_cmd_played: 9 },
+            engine.as_ref(),
+        );
         assert!(st.finished);
         assert_eq!(st.status_text, "Stopped.");
         assert!(!st.abort_enabled && st.exit_enabled);
         assert_eq!(st.pause_verb, PauseVerb::Play);
     }
 
+    /// RAII env-var guard (same idiom as the engine's `EnvVar` in
+    /// `commands/input.rs`): records the prior value and restores it
+    /// (or removes the var) on drop, so a failed assert can't leak
+    /// `set_var` state into the rest of the test binary.
+    struct EnvVar(&'static str, Option<String>);
+
+    impl EnvVar {
+        fn set(name: &'static str, value: &str) -> Self {
+            let prev = std::env::var(name).ok();
+            std::env::set_var(name, value);
+            EnvVar(name, prev)
+        }
+    }
+
+    impl Drop for EnvVar {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    fn wait_for(mut cond: impl FnMut() -> bool, timeout_ms: u64) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        while std::time::Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        cond()
+    }
+
     #[test]
-    fn maybe_new_returns_none_when_hideplaybox() {
-        // `hideplaybox=1` -> `Settings.HidePlayWnd` -> the form stays
-        // `Visible = false` for the whole playback in C#; `maybe_new`
-        // returns before touching Slint, so this is safe headless.
+    fn strip_state_wait_for_user_disables_pause_button() {
+        // UI-4 finding 1: C# `PausePlayWaitForUser` disables
+        // `tbtnPlayPause` and shows "Waiting for user..."; the resume
+        // restores both. The engine emits those transitions as
+        // `StatusChanged` events — replay the real event stream through
+        // `StripState` and assert the button enable follows the wait.
+        let engine = engine();
+        let wait: eng::SharedCommand = std::sync::Arc::new(std::sync::Mutex::new(
+            eng::commands_wait::WaitForUserCommand {
+                wait_for_anything: true,
+                key: 88,
+                modifiers: eng::HotkeyModifiers::ALT | eng::HotkeyModifiers::CONTROL,
+                pause_in_milliseconds: 0,
+            },
+        ));
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events2 = std::sync::Arc::clone(&events);
+        engine.add_event_handler(move |e| events2.lock().unwrap().push(e));
+        engine.load_commands(vec![wait]);
+        engine.start();
+        // HeadlessHost can't watch for input, so the wait only ends on
+        // stop — but it must engage first (the wait flag is set before
+        // the status emit, so this is deterministic).
+        assert!(
+            wait_for(|| engine.waiting_for_user(), 3000),
+            "WAIT FOR USER never engaged"
+        );
+        let mut st = StripState::started(engine.as_ref());
+        assert!(st.pause_enabled);
+        // Stage 1 — still waiting: apply the events so far WHILE the
+        // engine is in the wait, so `waiting_for_user()` reads true for
+        // the wait status. (Replaying the same event after the wait
+        // ended would read the cleared flag — the live tick never does
+        // that: it drains in order and pushes once per pass, so the
+        // last event's flag always matches.)
+        let evs = events.lock().unwrap().clone();
+        let waiting_pos = evs
+            .iter()
+            .position(
+                |e| matches!(e, PlaybackEvent::StatusChanged(t) if t == "Waiting for user..."),
+            )
+            .expect("missing 'Waiting for user...' status");
+        for e in &evs[..=waiting_pos] {
+            st.apply_event(e, engine.as_ref());
+        }
+        assert_eq!(st.status_text, "Waiting for user...");
+        assert!(
+            !st.pause_enabled,
+            "pause must be disabled during WAIT FOR USER"
+        );
+        // Stage 2 — the wait has ended: stop, then apply the rest. The
+        // resume status re-enables the button and the run finishes stopped.
+        engine.stop();
+        // Poll for the Finished EVENT, not just the engine flag: the
+        // flag flips at the top of `finish()` while the event is only
+        // emitted in `finish_tail()`, so polling the flag alone can
+        // snapshot the stream before the event lands (flake).
+        assert!(
+            wait_for(
+                || events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| matches!(e, PlaybackEvent::Finished { .. })),
+                5000
+            ),
+            "no Finished event after stop"
+        );
+        let evs = events.lock().unwrap().clone();
+        for e in &evs[waiting_pos + 1..] {
+            st.apply_event(e, engine.as_ref());
+        }
+        assert!(
+            st.pause_enabled,
+            "pause must be re-enabled after WAIT FOR USER"
+        );
+        assert!(st.finished);
+        assert_eq!(st.status_text, "Stopped.");
+        assert!(st.exit_enabled && st.pause_enabled);
+        assert_eq!(st.pause_verb, PauseVerb::Play);
+    }
+
+    #[test]
+    fn strip_state_visibility_follows_pause_and_hideplaybox() {
+        // UI-4 finding 2: C# `PausePlayback` forces `Visible = true`
+        // even with `hideplaybox=1`; `ResumePlayback` re-hides
+        // (`Visible = !HidePlayWnd`). Drive a real pause/resume and
+        // replay the emitted statuses through the state.
         let engine = engine();
         let mut settings = Settings::default();
         settings.hide_play_wnd = true;
+        engine.set_settings(settings);
+        let delay = eng::mcr::parse_commands("DELAY : 60000\n").unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events2 = std::sync::Arc::clone(&events);
+        engine.add_event_handler(move |e| events2.lock().unwrap().push(e));
+        engine.load_commands(delay);
+        let mut st = StripState::started(engine.as_ref());
+        assert!(!st.visible, "hideplaybox strip starts hidden");
+        engine.start();
         assert!(
-            PlaybackStripUi::maybe_new(&engine, &settings, 1920).is_none(),
-            "hideplaybox=1 must suppress the strip"
+            wait_for(|| !events.lock().unwrap().is_empty(), 3000),
+            "no events from started playback"
+        );
+        engine.pause_resume();
+        assert!(wait_for(|| engine.is_paused(), 3000), "pause never engaged");
+        // Stage pause — apply the events so far WHILE paused, so the
+        // pause status reads `is_paused() == true` (same staged-read
+        // rationale as the WAIT FOR USER test above).
+        let mut applied: usize;
+        {
+            let evs = events.lock().unwrap().clone();
+            for e in &evs {
+                st.apply_event(e, engine.as_ref());
+            }
+            applied = evs.len();
+        }
+        assert!(st.visible, "pause must pop the hideplaybox strip back");
+        engine.pause_resume();
+        assert!(
+            wait_for(|| !engine.is_paused(), 3000),
+            "resume never engaged"
+        );
+        // Stage resume — apply only the new events while unpaused.
+        {
+            let evs = events.lock().unwrap().clone();
+            for e in &evs[applied..] {
+                st.apply_event(e, engine.as_ref());
+            }
+            applied = evs.len();
+        }
+        assert!(!st.visible, "resume must re-hide the hideplaybox strip");
+        engine.stop();
+        // Poll for the Finished EVENT, not just the engine flag (see
+        // the WAIT FOR USER test above — the flag flips before the
+        // event is emitted).
+        assert!(
+            wait_for(
+                || events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| matches!(e, PlaybackEvent::Finished { .. })),
+                5000
+            ),
+            "no Finished event after stop"
+        );
+        {
+            let evs = events.lock().unwrap().clone();
+            for e in &evs[applied..] {
+                st.apply_event(e, engine.as_ref());
+            }
+        }
+        assert!(st.finished);
+        assert!(st.visible, "finish re-shows the strip (StopPlayback)");
+    }
+
+    #[test]
+    fn maybe_new_returns_none_when_no_ui_env() {
+        // `OPENRECORDER_RUN_NO_UI` forces the headless path without
+        // touching Slint — deterministic on any machine, display or not.
+        // (Only this test reads the variable, and the `EnvVar` guard
+        // restores it even on failure.)
+        let _guard = EnvVar::set(NO_UI_ENV, "1");
+        let engine = engine();
+        assert!(
+            PlaybackStripUi::maybe_new(&engine, &Settings::default(), 1920).is_none(),
+            "OPENRECORDER_RUN_NO_UI must suppress the strip"
         );
     }
 }

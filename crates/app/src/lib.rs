@@ -843,9 +843,10 @@ fn play_payload_impl(
 
     // `extp_etl` `Program.cs`: `playbackForm.AutoCloseAfterPlayback =
     // true` then `Application.Run(playbackForm)` — the PlaybackForm
-    // strip shows during playback unless `hideplaybox=1`
+    // strip shows during playback; with `hideplaybox=1`
     // (`Settings.HidePlayWnd`; `apply_compiled_exe_trailer` already wrote
-    // it into `settings`). `maybe_new` also returns `None` on
+    // it into `settings`) it is created hidden and pops back on pause
+    // (`PlaybackForm.cs:344`). `maybe_new` returns `None` only on
     // `OPENRECORDER_RUN_NO_UI` or when no UI can be created, and the
     // `ui` flag keeps `play_payload_with` (tests) headless.
     let strip = if ui {
@@ -869,8 +870,9 @@ fn play_payload_impl(
             );
         }
         None => {
-            // `hideplaybox=1` suppresses the strip but NOT the prompts —
-            // the C# PlaybackForm stays `Visible=false` while its
+            // No strip (`OPENRECORDER_RUN_NO_UI`, or Slint could not
+            // create/show a window) — but NOT the prompts: the C#
+            // PlaybackForm stays `Visible=false` while its
             // `TopMostMessageBox`/`PromptForm` dialogs still appear, so
             // run a prompt-only event loop (same `OPENRECORDER_RUN_NO_UI`
             // escape hatch applies). When UI is off entirely the channel
