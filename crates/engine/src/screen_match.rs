@@ -1773,31 +1773,35 @@ enum MetafileBrush {
     /// pair) or, when `blend` is present, through its
     /// (position, factor) table to a factor of the ending
     /// colour between `start` and `end`; `gamma`
-    /// interpolates channels in gamma space. Colours are
-    /// opaque; alpha gradient brushes stay unsupported.
+    /// interpolates colour channels in gamma space (alpha
+    /// linearly). Alpha composites source-over unless
+    /// `copy` (CompositingMode SourceCopy overwrites).
     LinearGradient {
         s: [f64; 3],
         r: [f64; 3],
         w2: f64,
         h2: f64,
         wrap: u32,
-        start: [u8; 3],
-        end: [u8; 3],
-        stops: Arc<Vec<(f64, [u8; 3])>>,
+        start: ([u8; 3], u8),
+        end: ([u8; 3], u8),
+        stops: Arc<Vec<(f64, ([u8; 3], u8))>>,
         blend: Option<Arc<Vec<(f64, f64)>>>,
         gamma: bool,
+        copy: bool,
     },
     /// EMF+ hatch brush (BrushType 1): an 8x8 GDI+ pattern
     /// (HatchStyle 0..=52) in device space, fore colour on
     /// the pattern bits and back colour elsewhere, anchored
     /// at the rendering origin (the shape's brush origin).
     /// The diagonal styles anti-alias (see
-    /// [`hatch_plus_pixel`]). Colours are opaque; alpha
-    /// hatch brushes stay unsupported.
+    /// [`hatch_plus_pixel`], which blends fore/back RGBA
+    /// by the anti-alias weight). Alpha composites
+    /// source-over unless `copy` (SourceCopy overwrites).
     HatchPlus {
         style: u32,
-        fore: [u8; 3],
-        back: [u8; 3],
+        fore: ([u8; 3], u8),
+        back: ([u8; 3], u8),
+        copy: bool,
     },
     /// EMF+ texture brush (BrushType 2), resolved into
     /// device space at fill time: the image coordinates of
@@ -1944,12 +1948,12 @@ const HATCH_PLUS_PATTERNS: [[u8; 8]; 53] = [
 /// as Wine's palette does (white/black give 191 and 21).
 fn hatch_plus_pixel(
     style: u32,
-    fore: [u8; 3],
-    back: [u8; 3],
+    fore: ([u8; 3], u8),
+    back: ([u8; 3], u8),
     org: (i64, i64),
     x: i64,
     y: i64,
-) -> [u8; 3] {
+) -> ([u8; 3], u8) {
     let data = &HATCH_PLUS_PATTERNS[style as usize];
     let hy = ((7 - (y - org.1)).rem_euclid(8)) as usize;
     let row = (0x10101u32 * data[hy] as u32) >> (org.0.rem_euclid(8) as u32);
@@ -1967,9 +1971,12 @@ fn hatch_plus_pixel(
     } else {
         0
     };
-    std::array::from_fn(|i| {
-        ((back[i] as u32 * (256 - weight) + fore[i] as u32 * weight) / 256) as u8
-    })
+    (
+        std::array::from_fn(|i| {
+            ((back.0[i] as u32 * (256 - weight) + fore.0[i] as u32 * weight) / 256) as u8
+        }),
+        ((back.1 as u32 * (256 - weight) + fore.1 as u32 * weight) / 256) as u8,
+    )
 }
 
 /// Whether the 8x8 GDI hatch pattern is foreground at device
@@ -2054,6 +2061,7 @@ fn brush_pixel(
             stops,
             blend,
             gamma,
+            copy,
         } => {
             // Sample at the pixel centre, as the shape
             // rasterizer's fill rule does.
@@ -2098,38 +2106,50 @@ fn brush_pixel(
                 }
                 prev.1
             };
-            let lerp = |a: [u8; 3], b: [u8; 3], u: f64| -> [u8; 3] {
-                std::array::from_fn(|i| {
+            let lerp = |a: ([u8; 3], u8), b: ([u8; 3], u8), u: f64| -> ([u8; 3], u8) {
+                let rgb = std::array::from_fn(|i| {
                     let v = if *gamma {
-                        let ga = (a[i] as f64 / 255.0).powf(2.2);
-                        let gb = (b[i] as f64 / 255.0).powf(2.2);
+                        let ga = (a.0[i] as f64 / 255.0).powf(2.2);
+                        let gb = (b.0[i] as f64 / 255.0).powf(2.2);
                         (ga + (gb - ga) * u).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0
                     } else {
-                        a[i] as f64 + (b[i] as f64 - a[i] as f64) * u
+                        a.0[i] as f64 + (b.0[i] as f64 - a.0[i] as f64) * u
                     };
                     v.round().clamp(0.0, 255.0) as u8
-                })
+                });
+                let alpha = (a.1 as f64 + (b.1 as f64 - a.1 as f64) * u)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                (rgb, if *copy { 255 } else { alpha })
             };
             if let Some(blend) = blend {
                 // The factor is the percentage of the
                 // ending colour (SetBlend semantics).
-                return Some((lerp(*start, *end, segment(blend)), 255));
+                return Some(lerp(*start, *end, segment(blend)));
             }
             let mut prev = stops[0];
             for &next in &stops[1..] {
                 if t <= next.0 {
                     if next.0 <= prev.0 {
-                        return Some((next.1, 255));
+                        let (rgb, alpha) = next.1;
+                        return Some((rgb, if *copy { 255 } else { alpha }));
                     }
                     let u = ((t - prev.0) / (next.0 - prev.0)).clamp(0.0, 1.0);
-                    return Some((lerp(prev.1, next.1, u), 255));
+                    return Some(lerp(prev.1, next.1, u));
                 }
                 prev = next;
             }
-            Some((prev.1, 255))
+            let (rgb, alpha) = prev.1;
+            Some((rgb, if *copy { 255 } else { alpha }))
         }
-        MetafileBrush::HatchPlus { style, fore, back } => {
-            Some((hatch_plus_pixel(*style, *fore, *back, org, x, y), 255))
+        MetafileBrush::HatchPlus {
+            style,
+            fore,
+            back,
+            copy,
+        } => {
+            let (rgb, alpha) = hatch_plus_pixel(*style, *fore, *back, org, x, y);
+            Some((rgb, if *copy { 255 } else { alpha }))
         }
         MetafileBrush::Texture {
             pixels,
@@ -6689,8 +6709,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// colour, centre inside the boundary) brush, solid
 /// and dashed pen (LineStyle / custom dash pattern, other
 /// optional pen data only at GDI+ defaults), path, region
-/// and uncompressed-bitmap image objects (64-slot object
-/// table, continued objects reassembled), Clear, FillRects /
+/// and bitmap image objects, uncompressed or compressed
+/// (64-slot object table, continued objects reassembled),
+/// Clear, FillRects /
 /// DrawRects / FillEllipse / DrawEllipse / DrawLines /
 /// FillPolygon / FillPie / DrawPie / DrawArc / FillRegion /
 /// FillPath /
@@ -6698,26 +6719,24 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// DrawClosedCurve / DrawCurve / DrawBeziers (cardinal
 /// splines flattened through their Bezier form) /
 /// DrawImage / DrawImagePoints (nearest sampling, no
-/// ImageAttributes or effect), solid
-/// brush/pen colours at any alpha composited source-over
-/// onto the opaque canvas (CompositingMode SourceCopy
-/// overwrites instead; hatch/gradient colours and Clear
-/// stay opaque-only), world/page transforms, rect, path and
+/// ImageAttributes or effect), brush/pen colours at any
+/// alpha composited source-over onto the opaque canvas
+/// (CompositingMode SourceCopy overwrites instead; Clear
+/// writes its RGB outright, alpha untracked),
+/// world/page transforms, rect, path and
 /// region clipping
 /// (every CombineMode), Save/Restore, graphics containers
 /// (BeginContainer/BeginContainerNoParams/EndContainer:
 /// a nested world transform and clip inside the outer
 /// ones, sharing the Save stack), and the inert
 /// property records. Anything
-/// else — text, compressed/metafile images or image
-/// attributes, path-gradient brushes outside that
-/// subset (tiling WrapMode, differing surrounding
-/// colours, centre outside the boundary),
-/// non-default optional pen data (caps, join,
-/// transform, alignment, compound/custom caps, non-zero
-/// dash offset), alpha in a hatch/linear-gradient
-/// colour or
-/// Clear, multi-format sections — fails the decode cleanly rather
+/// else — text, metafile images or image attributes,
+/// path-gradient brushes outside that subset (tiling
+/// WrapMode, differing surrounding colours, centre
+/// outside the boundary), non-default optional pen data
+/// (caps, join, transform, alignment, compound/custom
+/// caps, non-zero dash offset), multi-format sections —
+/// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
 /// and pixel-offset modes are accepted but not reproduced:
 /// edges take the same pixel-centre rule as the GDI subset.
@@ -6740,8 +6759,9 @@ enum EmfPlusObject {
         winding: bool,
     },
     Region(EmfPlusRegionNode),
-    /// EmfPlusImage holding an uncompressed bitmap (the
-    /// texture-brush subset), row-major RGBA.
+    /// EmfPlusImage holding a bitmap (uncompressed or
+    /// compressed; the texture-brush subset), row-major
+    /// RGBA.
     Image {
         pixels: Arc<Vec<u8>>,
         width: i64,
@@ -6761,19 +6781,19 @@ enum EmfPlusBrush {
     Solid(([u8; 3], u8)),
     Hatch {
         style: u32,
-        fore: [u8; 3],
-        back: [u8; 3],
+        fore: ([u8; 3], u8),
+        back: ([u8; 3], u8),
     },
     LinearGradient {
         wrap: u32,
         rect: (f64, f64, f64, f64),
-        start: [u8; 3],
-        end: [u8; 3],
+        start: ([u8; 3], u8),
+        end: ([u8; 3], u8),
         /// Brush transform (BrushDataTransform): maps
         /// brush-local coordinates into world space, so it
         /// composes inside the fill's world transform.
         transform: Option<[f64; 6]>,
-        stops: Arc<Vec<(f64, [u8; 3])>>,
+        stops: Arc<Vec<(f64, ([u8; 3], u8))>>,
         blend: Option<Arc<Vec<(f64, f64)>>>,
         gamma: bool,
     },
@@ -6900,14 +6920,6 @@ fn emf_plus_argb(value: u32) -> ([u8; 3], u8) {
         [(value >> 16) as u8, (value >> 8) as u8, value as u8],
         (value >> 24) as u8,
     )
-}
-
-/// ARGB colour for the opaque-only consumers (hatch and
-/// linear-gradient brushes, Clear): an alpha below 255
-/// stays unsupported and fails cleanly if used.
-fn emf_plus_argb_opaque(value: u32) -> Option<[u8; 3]> {
-    let (color, alpha) = emf_plus_argb(value);
-    (alpha == 0xFF).then_some(color)
 }
 
 fn emf_plus_f32(b: &[u8], off: usize) -> Option<f64> {
@@ -7084,6 +7096,7 @@ impl EmfPlusState {
                     style: *style,
                     fore: *fore,
                     back: *back,
+                    copy,
                 })
             }
             Some(EmfPlusObject::Brush(EmfPlusBrush::LinearGradient {
@@ -7142,6 +7155,7 @@ impl EmfPlusState {
                     stops: stops.clone(),
                     blend: blend.clone(),
                     gamma: *gamma,
+                    copy,
                 })
             }
             Some(EmfPlusObject::Brush(EmfPlusBrush::Texture {
@@ -7288,7 +7302,7 @@ impl EmfPlusState {
     /// the destination RectData (compressed with C) or
     /// Count + three parallelogram PointData (C/P forms).
     /// The image object id is the low flag byte. Only the
-    /// uncompressed-bitmap image subset, a SrcRect inside
+    /// bitmap image subset, a SrcRect inside
     /// the image (UnitPixel, either orientation), no real
     /// ImageAttributes object named, no effect (E flag),
     /// and nearest (or unset) interpolation are
@@ -8108,8 +8122,8 @@ impl EmfPlusState {
     /// WrapMode, a degenerate rect, a singular transform,
     /// a malformed table (count outside 2..=1024,
     /// positions not spanning 0..=1 non-decreasing,
-    /// factors outside 0..=1), trailing optional bytes, or
-    /// an alpha colour returns `None`, stored unsupported
+    /// factors outside 0..=1), or trailing optional bytes
+    /// returns `None`, stored unsupported
     /// and failing cleanly if the brush is used.
     fn linear_gradient_brush(data: &[u8]) -> Option<EmfPlusBrush> {
         let flags = rd_u32(data, 8)?;
@@ -8133,8 +8147,8 @@ impl EmfPlusState {
         // requires; they must still be present.
         rd_u32(data, 40)?;
         rd_u32(data, 44)?;
-        let start = emf_plus_argb_opaque(rd_u32(data, 32)?)?;
-        let end = emf_plus_argb_opaque(rd_u32(data, 36)?)?;
+        let start = emf_plus_argb(rd_u32(data, 32)?);
+        let end = emf_plus_argb(rd_u32(data, 36)?);
         let mut off = 48usize;
         let transform = if flags & 0x02 != 0 {
             let mut matrix = [0.0f64; 6];
@@ -8174,7 +8188,7 @@ impl EmfPlusState {
             if flags & 0x04 != 0 {
                 let mut preset = Vec::with_capacity(count);
                 for (i, &position) in positions.iter().enumerate() {
-                    preset.push((position, emf_plus_argb_opaque(rd_u32(data, off + i * 4)?)?));
+                    preset.push((position, emf_plus_argb(rd_u32(data, off + i * 4)?)));
                 }
                 stops = preset;
             } else {
@@ -8210,12 +8224,10 @@ impl EmfPlusState {
     /// EmfPlusTextureBrushOptionalData — the transform
     /// matrix when BrushDataTransform (0x02) is set, then
     /// the EmfPlusImage (version, ImageDataType, data).
-    /// Only an uncompressed bitmap image
-    /// (ImageDataTypeBitmap, BitmapDataTypePixel) in
-    /// PixelFormat32bppARGB / 32bppRGB / 24bppRGB with a
-    /// positive multiple-of-four stride is reproduced,
-    /// stored row-major RGBA (32bppRGB/24bppRGB opaque).
-    /// A metafile or compressed image, another pixel
+    /// The image is an EmfPlusImage as `emf_plus_image`
+    /// reproduces it (uncompressed 32bppARGB / 32bppRGB /
+    /// 24bppRGB, or compressed), stored row-major RGBA.
+    /// A metafile image, another pixel
     /// format (indexed/palette, premultiplied, 16/48/64bpp),
     /// a negative stride, an unknown flag or WrapMode, a
     /// singular transform, hostile dimensions, or pixel
@@ -8258,14 +8270,22 @@ impl EmfPlusState {
 
     /// EmfPlusImage at `off`: version, Type (1 = bitmap),
     /// then the EmfPlusBitmap (Width, Height, Stride,
-    /// PixelFormat, Type, BitmapData). Only an
-    /// uncompressed bitmap (BitmapDataTypePixel) in
-    /// PixelFormat32bppARGB / 32bppRGB / 24bppRGB with a
-    /// positive multiple-of-four stride is reproduced,
-    /// stored row-major RGBA (32bppRGB/24bppRGB opaque).
-    /// A metafile or compressed image, another pixel
-    /// format (indexed/palette, premultiplied, 16/48/64bpp),
-    /// a negative stride, hostile dimensions, or pixel
+    /// PixelFormat, Type, BitmapData), stored row-major
+    /// RGBA. An uncompressed bitmap (BitmapDataTypePixel)
+    /// is reproduced in PixelFormat32bppARGB / 32bppRGB /
+    /// 24bppRGB with a positive multiple-of-four stride
+    /// (32bppRGB/24bppRGB opaque). A compressed bitmap
+    /// (BitmapDataTypeCompressed) ignores Width/Height/
+    /// Stride/PixelFormat (undefined per MS-EMFPLUS) and
+    /// decodes the raw EmfPlusCompressedImage bytes —
+    /// PNG/GIF/JPEG (incl. EXIF)/TIFF, BMP accepted as
+    /// GDI+ records it too — with alpha preserved (first
+    /// frame/page); a truncated PNG/BMP falls back to the
+    /// lenient decoders (opaque, missing rows black). A
+    /// metafile image, an unknown BitmapDataType, another
+    /// pixel format (indexed/palette, premultiplied,
+    /// 16/48/64bpp), a negative stride, hostile
+    /// dimensions, undecodable compressed bytes, or pixel
     /// data short of / longer than the stride rows (bar
     /// alignment padding) returns `None`.
     fn emf_plus_image(data: &[u8], off: usize) -> Option<(Arc<Vec<u8>>, i64, i64)> {
@@ -8273,13 +8293,15 @@ impl EmfPlusState {
         if rd_u32(data, off + 4)? != 1 {
             return None;
         }
+        match rd_u32(data, off + 24)? {
+            0 => {}
+            1 => return Self::emf_plus_compressed_image(data.get(off + 28..)?),
+            _ => return None,
+        }
         let width = rd_i32(data, off + 8)? as i64;
         let height = rd_i32(data, off + 12)? as i64;
         let stride = rd_i32(data, off + 16)? as i64;
         let format = rd_u32(data, off + 20)?;
-        if rd_u32(data, off + 24)? != 0 {
-            return None;
-        }
         let bytes_per_pixel: i64 = match format {
             0x0026_200A | 0x0002_2009 => 4, // 32bppARGB / 32bppRGB
             0x0002_1808 => 3,               // 24bppRGB
@@ -8319,6 +8341,57 @@ impl EmfPlusState {
                     255
                 };
             }
+        }
+        Some((Arc::new(pixels), width, height))
+    }
+
+    /// EmfPlusCompressedImage bytes to row-major RGBA:
+    /// only the compressed formats MS-EMFPLUS names (PNG,
+    /// GIF, JPEG/EXIF, TIFF) plus BMP, identified by magic
+    /// so metafile or other bytes never reach a decoder.
+    /// Dimensions are checked against the pixel cap before
+    /// decoding, so a hostile header cannot force a huge
+    /// allocation. A strict decode keeps alpha; a
+    /// truncated PNG/BMP the strict decoder rejects falls
+    /// back to the lenient row decoders as opaque.
+    fn emf_plus_compressed_image(bytes: &[u8]) -> Option<(Arc<Vec<u8>>, i64, i64)> {
+        let format = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            ImageFormat::Png
+        } else if bytes.starts_with(&[0xFF, 0xD8]) {
+            ImageFormat::Jpeg
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            ImageFormat::Gif
+        } else if bytes.starts_with(b"BM") {
+            ImageFormat::Bmp
+        } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+            ImageFormat::Tiff
+        } else {
+            return None;
+        };
+        let reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+        if let Ok((width, height)) = reader.into_dimensions() {
+            if width == 0 || height == 0 || width as i64 * height as i64 > LENIENT_BMP_MAX_PIXELS {
+                return None;
+            }
+            let reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+            if let Ok(img) = reader.decode() {
+                let rgba = img.to_rgba8();
+                let (width, height) = (rgba.width() as i64, rgba.height() as i64);
+                if width > 0 && height > 0 && width * height <= LENIENT_BMP_MAX_PIXELS {
+                    return Some((Arc::new(rgba.into_raw()), width, height));
+                }
+                return None;
+            }
+        }
+        let img = decode_png_lenient(bytes).or_else(|| decode_bmp_lenient(bytes))?;
+        let (width, height) = (img.width as i64, img.height as i64);
+        if width <= 0 || height <= 0 || width * height > LENIENT_BMP_MAX_PIXELS {
+            return None;
+        }
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        for (dst, src) in pixels.chunks_exact_mut(4).zip(img.rgb24.chunks_exact(3)) {
+            dst[..3].copy_from_slice(src);
+            dst[3] = 255;
         }
         Some((Arc::new(pixels), width, height))
     }
@@ -8601,11 +8674,12 @@ impl EmfPlusState {
     }
 
     /// EmfPlusHatchBrushData after the version and
-    /// BrushType dwords: HatchStyle, ForeColor, BackColor.
-    /// Unlike the gradient/texture forms it has no
-    /// BrushDataFlags or optional data. An unknown
-    /// HatchStyle (past SolidDiamond, 52), an alpha colour,
-    /// or a truncated object returns `None`, stored
+    /// BrushType dwords: HatchStyle, ForeColor, BackColor
+    /// (alpha composited source-over). Unlike the
+    /// gradient/texture forms it has no BrushDataFlags or
+    /// optional data. An unknown HatchStyle (past
+    /// SolidDiamond, 52) or a truncated object returns
+    /// `None`, stored
     /// unsupported and failing cleanly if the brush is used.
     fn hatch_brush(data: &[u8]) -> Option<EmfPlusBrush> {
         let style = rd_u32(data, 8)?;
@@ -8614,8 +8688,8 @@ impl EmfPlusState {
         }
         Some(EmfPlusBrush::Hatch {
             style,
-            fore: emf_plus_argb_opaque(rd_u32(data, 12)?)?,
-            back: emf_plus_argb_opaque(rd_u32(data, 16)?)?,
+            fore: emf_plus_argb(rd_u32(data, 12)?),
+            back: emf_plus_argb(rd_u32(data, 16)?),
         })
     }
 
@@ -8795,9 +8869,9 @@ impl EmfPlusState {
                 }
                 EmfPlusObject::Region(node)
             }
-            // EmfPlusImage: the uncompressed-bitmap subset
-            // shared with the texture brush; a compressed
-            // or metafile image stays unsupported and fails
+            // EmfPlusImage: the bitmap subset (uncompressed
+            // or compressed) shared with the texture brush;
+            // a metafile image stays unsupported and fails
             // cleanly if drawn.
             5 => match Self::emf_plus_image(data, 0) {
                 Some((pixels, width, height)) => EmfPlusObject::Image {
@@ -8896,9 +8970,15 @@ impl EmfPlusState {
                         self.objects[id] = Some(object);
                     }
                 }
-                // EmfPlusClear: fill the whole canvas.
+                // EmfPlusClear: fill the whole canvas,
+                // ignoring clip/transform/compositing mode.
+                // Clear sets every pixel to the ARGB colour;
+                // the raster here is opaque, so the RGB is
+                // written outright and the alpha is not
+                // tracked (a later source-over draw blends
+                // against the cleared RGB).
                 0x4009 => {
-                    let color = emf_plus_argb_opaque(rd_u32(body, 0)?)?;
+                    let (color, _alpha) = emf_plus_argb(rd_u32(body, 0)?);
                     let (cx, cy, cw, ch) = self.canvas;
                     let mut draw = self.shape(
                         MetafileGeom::Rect(cx, cy, cx + cw, cy + ch),
@@ -13234,8 +13314,9 @@ mod tests {
     /// wide alpha pen blends each covered pixel once
     /// despite overlapping stamps, and
     /// CompositingMode SourceCopy overwrites instead.
-    /// Alpha in Clear or a hatch colour stays unsupported
-    /// and fails cleanly (AC27).
+    /// Hatch and linear-gradient alpha composite the same
+    /// way; Clear writes its RGB outright (alpha untracked
+    /// on the opaque raster).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_alpha() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -13324,21 +13405,53 @@ mod tests {
         // SourceCopy wrote black, then SourceOver alpha
         // white blended over it: 128, not white.
         assert_eq!(px(3, 0), [128, 128, 128]);
-        // Outside the subset: alpha Clear and an alpha hatch
-        // colour fail cleanly instead of drawing wrong.
-        for bad in [plus(0x4009, 0, &dwords(&[0x80FF_FFFF])), {
-            let mut s = plus(
-                0x4008,
-                0x0100,
-                &dwords(&[0xDBC0_1002, 1, 0, 0x8000_0000, 0xFFFF_FFFF]),
-            );
-            s.extend_from_slice(&fill(None, [0, 0, 1, 1]));
-            s
-        }] {
-            let mut stream = header.clone();
-            stream.extend_from_slice(&bad);
-            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
-        }
+        // Alpha hatch: Horizontal fore alpha-128 black on
+        // opaque white back, over a white Clear — the fore
+        // row blends to 127, the back row stays white.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])));
+        stream.extend_from_slice(&plus(
+            0x4008,
+            0x0100,
+            &dwords(&[0xDBC0_1002, 1, 0, 0x8000_0000, 0xFFFF_FFFF]),
+        ));
+        stream.extend_from_slice(&fill(None, [0, 0, 2, 2]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        let px = |x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        assert_eq!(px(0, 0), [127, 127, 127]);
+        assert_eq!(px(0, 1), [255, 255, 255]);
+        // Alpha linear gradient: alpha-128 black to
+        // alpha-128 white, Clamp over x 0.5..3.5, on white.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])));
+        let mut data = dwords(&[0xDBC0_1002, 4, 0, 4]);
+        data.extend_from_slice(&floats(&[0.5, 0.0, 3.0, 0.0]));
+        data.extend_from_slice(&dwords(&[0x8000_0000, 0x80FF_FFFF, 0, 0]));
+        stream.extend_from_slice(&plus(0x4008, 0x0100, &data));
+        stream.extend_from_slice(&fill(None, [0, 0, 4, 1]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        let px = |x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        assert_eq!(
+            [px(0, 0), px(1, 0), px(2, 0), px(3, 0)],
+            [
+                [127, 127, 127],
+                [170, 170, 170],
+                [212, 212, 212],
+                [255, 255, 255]
+            ]
+        );
+        // Alpha Clear overwrites the RGB outright.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])));
+        stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0x80FF_0000])));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(&img.rgb24[..3], &[255, 0, 0]);
     }
 
     /// EMF+ dashed pen (ENG-4): PenData optional data with a
@@ -13483,8 +13596,8 @@ mod tests {
     /// sampled at pixel centres and interpolated per channel
     /// rounded to nearest, under the world transform
     /// (optional data has its own fixture below). A
-    /// preset-colours flag without its table, an alpha
-    /// colour, an unknown wrap mode, a degenerate rect,
+    /// preset-colours flag without its table, an unknown
+    /// wrap mode, a degenerate rect,
     /// or a path gradient brush stays unsupported and
     /// fails cleanly if used (AC27).
     #[test]
@@ -13641,11 +13754,10 @@ mod tests {
         assert_eq!(px(&img, 1, 0), gray(32)); // t = 1/8
         assert_eq!(px(&img, 2, 0), gray(96)); // t = 3/8
                                               // Unsupported gradient forms fail cleanly when used:
-                                              // optional-data flags, alpha, unknown wrap mode,
+                                              // optional-data flags, unknown wrap mode,
                                               // degenerate rect, and a path gradient (BrushType 3).
         for bad in [
             gradient(4, 4, [0.5, 0.0, 3.0, 0.0], 0xFF00_0000, 0xFFFF_FFFF),
-            gradient(0, 4, [0.5, 0.0, 3.0, 0.0], 0x8000_0000, 0xFFFF_FFFF),
             gradient(0, 5, [0.5, 0.0, 3.0, 0.0], 0xFF00_0000, 0xFFFF_FFFF),
             gradient(0, 4, [0.5, 0.0, 0.0, 0.0], 0xFF00_0000, 0xFFFF_FFFF),
             plus(0x4008, 0x0100, &dwords(&[0xDBC0_1002, 3, 0, 4, 0, 0, 0, 0])),
@@ -13756,9 +13868,6 @@ mod tests {
         assert_eq!(row(&gradient(0x02 | 0x04 | 0x80, &both)), [0, 0, 212, 212]);
         // Unsupported / malformed optional data fails
         // cleanly when the brush is used.
-        let mut alpha_preset = dwords(&[2]);
-        alpha_preset.extend_from_slice(&floats(&[0.0, 1.0]));
-        alpha_preset.extend_from_slice(&dwords(&[0x8000_0000, 0xFFFF_FFFF]));
         let mut unsorted = dwords(&[3]);
         unsorted.extend_from_slice(&floats(&[0.0, 1.0, 0.5]));
         unsorted.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0xFF00_0000]));
@@ -13767,7 +13876,6 @@ mod tests {
             gradient(0x08 | 0x10, &blend),               // H + V blend
             gradient(0x20, &[]),                         // unknown flag
             gradient(0x04, &preset[..preset.len() - 4]), // truncated
-            gradient(0x04, &alpha_preset),               // alpha preset colour
             gradient(0x04, &unsorted),                   // positions unsorted
             gradient(0x02, &floats(&[0.0; 6])),          // singular transform
             gradient(0x80, &dwords(&[0])),               // trailing data
@@ -13788,9 +13896,10 @@ mod tests {
     /// The diagonal styles (Forward/BackwardDiagonal,
     /// DiagonalCross) anti-alias: on-line pixels blend
     /// sqrt(2)-1/2 toward the fore colour, neighbours 1/4.
-    /// An unknown HatchStyle, an alpha fore/back colour, or
-    /// a truncated brush stays unsupported and fails
-    /// cleanly if used (AC27).
+    /// Fore/back alpha composites source-over (alpha
+    /// fixture). An unknown HatchStyle or a truncated
+    /// brush stays unsupported and fails cleanly if used
+    /// (AC27).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_hatch_brush() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -13923,11 +14032,9 @@ mod tests {
             [gray(255), gray(0), gray(0), gray(255)]
         );
         // Unsupported hatch forms fail cleanly when used:
-        // unknown style, alpha fore, alpha back, truncated.
+        // unknown style, truncated.
         for bad in [
             hatch(53, 0xFF00_0000, 0xFFFF_FFFF),
-            hatch(0, 0x8000_0000, 0xFFFF_FFFF),
-            hatch(0, 0xFF00_0000, 0x80FF_FFFF),
             plus(0x4008, 0x0100, &dwords(&[0xDBC0_1002, 1, 0, 0xFF00_0000])),
         ] {
             let mut stream = header.clone();
@@ -13940,13 +14047,13 @@ mod tests {
     /// EMF+ texture brush (ENG-4): BrushType 2
     /// (EmfPlusTextureBrushData — BrushDataFlags, WrapMode,
     /// optional transform matrix, then an EmfPlusImage)
-    /// rasterizes an uncompressed bitmap image
-    /// (ImageDataTypeBitmap / BitmapDataTypePixel) in
-    /// 32bppARGB, 32bppRGB or 24bppRGB, tiled/mirrored/
-    /// clamped per WrapMode in image coordinates (the
-    /// composed world and brush transforms inverted, pixel
-    /// centres sampled nearest), alpha compositing
-    /// source-over. A compressed or metafile image, another
+    /// rasterizes a bitmap image (uncompressed
+    /// 32bppARGB, 32bppRGB or 24bppRGB, or compressed —
+    /// its own fixture below), tiled/mirrored/clamped per
+    /// WrapMode in image coordinates (the composed world
+    /// and brush transforms inverted, pixel centres
+    /// sampled nearest), alpha compositing source-over.
+    /// A metafile image, another
     /// pixel format, a negative stride, an unknown flag or
     /// WrapMode, a singular transform, or truncated pixel
     /// data stays unsupported and fails cleanly if used
@@ -14091,7 +14198,7 @@ mod tests {
             texture(5, 0, None, 1, 0x0026_200A, 0, 8, &argb), // WrapMode
             texture(0, 0x04, None, 1, 0x0026_200A, 0, 8, &argb), // flag
             texture(0, 0, None, 2, 0x0026_200A, 0, 8, &argb), // metafile image
-            texture(0, 0, None, 1, 0x0026_200A, 1, 8, &argb), // compressed
+            texture(0, 0, None, 1, 0x0026_200A, 1, 8, &argb), // compressed, undecodable
             texture(0, 0, None, 1, 0x0003_0101, 0, 8, &argb), // 1bpp indexed
             texture(0, 0, None, 1, 0x000E_200B, 0, 8, &argb), // premultiplied
             texture(0, 0, None, 1, 0x0026_200A, 0, -8, &argb), // negative stride
@@ -14357,16 +14464,17 @@ mod tests {
     }
 
     /// EMF+ DrawImage / DrawImagePoints (ENG-4): an
-    /// EmfPlusImage object (ObjectTypeImage) holding an
-    /// uncompressed bitmap (the texture-brush subset:
-    /// 32bppARGB / 32bppRGB / 24bppRGB, positive stride)
+    /// EmfPlusImage object (ObjectTypeImage) holding a
+    /// bitmap (the texture-brush subset: uncompressed
+    /// 32bppARGB / 32bppRGB / 24bppRGB, positive stride,
+    /// or compressed — its own fixture below)
     /// drawn scaled from SrcRect (UnitPixel) into the
     /// destination rect (float or compressed) or the
     /// three-point parallelogram (float, compressed, or
     /// relative points), sampled nearest at pixel centres
     /// under the world transform and clip, alpha
-    /// source-over (SourceCopy overwrites). A compressed
-    /// or metafile image, another pixel format, a negative
+    /// source-over (SourceCopy overwrites). A metafile
+    /// image, another pixel format, a negative
     /// stride, truncated pixels, a real ImageAttributes
     /// object, a non-pixel SrcUnit, an effect, a
     /// non-nearest interpolation mode, or a SrcRect
@@ -14507,7 +14615,7 @@ mod tests {
         let full = draw(0, 2, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]);
         for bad_image in [
             image(2, 0x0026_200A, 0, 8, &argb),      // metafile image
-            image(1, 0x0026_200A, 1, 8, &argb),      // compressed
+            image(1, 0x0026_200A, 1, 8, &argb),      // compressed, undecodable
             image(1, 0x0003_0101, 0, 8, &argb),      // 1bpp indexed
             image(1, 0x0026_200A, 0, -8, &argb),     // negative stride
             image(1, 0x0026_200A, 0, 8, &argb[..8]), // truncated
@@ -14537,6 +14645,147 @@ mod tests {
         let mut extra = plus(0x4021, 3, &[]);
         extra.extend_from_slice(&full);
         assert!(scene(&extra).is_none());
+    }
+
+    /// EMF+ compressed image (ENG-4): EmfPlusBitmap with
+    /// BitmapDataTypeCompressed (1) — Width/Height/Stride/
+    /// PixelFormat undefined and ignored, BitmapData the raw
+    /// EmfPlusCompressedImage bytes (PNG/GIF/JPEG/TIFF/EXIF
+    /// per MS-EMFPLUS, BMP accepted as GDI+ records it too)
+    /// decoded with alpha preserved, for DrawImage /
+    /// DrawImagePoints and the texture brush alike. A
+    /// metafile image type, an unknown BitmapDataType, or
+    /// bytes that are no decodable compressed image fails
+    /// cleanly (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_compressed_image() {
+        // Records are 4-byte aligned; DataSize excludes the
+        // padding (compressed bytes need not align).
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            while v.len() % 4 != 0 {
+                v.push(0);
+            }
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // 2x2 images, red/green over blue/white; the PNG's
+        // white is half-alpha, the GIF's transparent, the
+        // BMP/TIFF opaque.
+        let png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2,
+            8, 6, 0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 25, 73, 68, 65, 84, 120, 156, 5, 193, 1, 13,
+            0, 0, 8, 192, 32, 220, 44, 110, 242, 11, 34, 105, 71, 226, 30, 63, 128, 6, 129, 53,
+            180, 86, 21, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let gif: &[u8] = &[
+            71, 73, 70, 56, 57, 97, 2, 0, 2, 0, 129, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255,
+            255, 255, 33, 249, 4, 1, 0, 0, 3, 0, 44, 0, 0, 0, 0, 2, 0, 2, 0, 0, 8, 7, 0, 1, 4, 16,
+            48, 32, 32, 0, 59,
+        ];
+        let bmp: &[u8] = &[
+            66, 77, 70, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1,
+            0, 24, 0, 0, 0, 0, 0, 16, 0, 0, 0, 196, 14, 0, 0, 196, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 255, 0, 0, 255, 255, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0,
+        ];
+        // Image object 0, compressed: the undefined
+        // Width/Height/Stride/PixelFormat carry junk.
+        let image = |image_type: u32, bitmap_type: u32, bytes: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, image_type]);
+            data.extend_from_slice(&dwords(&[0xFFFF_FFFF, 0, 0x1234_5678, 0, bitmap_type]));
+            data.extend_from_slice(bytes);
+            plus(0x4008, 0x0500, &data)
+        };
+        let draw = |dest: [f32; 4]| {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&floats(&dest));
+            plus(0x401A, 0, &data)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let row = |img: &Rgb24Image, y: usize| {
+            [px(img, 0, y), px(img, 1, y), px(img, 2, y), px(img, 3, y)]
+        };
+        let (red, green, blue, black) = ([255, 0, 0], [0, 255, 0], [0, 0, 255], [0, 0, 0]);
+        let scene = |object: &[u8], extra: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFF00_0000])));
+            stream.extend_from_slice(object);
+            stream.extend_from_slice(extra);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // PNG at natural size: half-alpha white over black.
+        let img = scene(&image(1, 1, png), &draw([0.0, 0.0, 2.0, 2.0])).unwrap();
+        assert_eq!(row(&img, 0), [red, green, black, black]);
+        assert_eq!(row(&img, 1), [blue, [128, 128, 128], black, black]);
+        // GIF transparent pixel leaves the black clear; BMP
+        // white is opaque. DrawImagePoints with the PNG.
+        let img = scene(&image(1, 1, gif), &draw([0.0, 0.0, 2.0, 2.0])).unwrap();
+        assert_eq!(row(&img, 1), [blue, black, black, black]);
+        let img = scene(&image(1, 1, bmp), &draw([0.0, 0.0, 2.0, 2.0])).unwrap();
+        assert_eq!(row(&img, 1), [blue, [255, 255, 255], black, black]);
+        let mut data = dwords(&[0, 2]);
+        data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+        data.extend_from_slice(&dwords(&[3]));
+        data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 0.0, 0.0, 2.0]));
+        let img = scene(&image(1, 1, png), &plus(0x401B, 0, &data)).unwrap();
+        assert_eq!(row(&img, 1), [blue, [128, 128, 128], black, black]);
+        // Texture brush (object 0) over the PNG tiles it.
+        let mut brush_data = dwords(&[0xDBC0_1002, 2, 0, 0]);
+        brush_data.extend_from_slice(&dwords(&[0xDBC0_1002, 1]));
+        brush_data.extend_from_slice(&dwords(&[0, 0, 0, 0, 1]));
+        brush_data.extend_from_slice(png);
+        let mut fill_data = dwords(&[0, 1]);
+        fill_data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+        let img = scene(
+            &plus(0x4008, 0x0100, &brush_data),
+            &plus(0x400A, 0, &fill_data),
+        )
+        .unwrap();
+        assert_eq!(row(&img, 0), [red, green, red, green]);
+        assert_eq!(row(&img, 1), [blue, [128, 128, 128], blue, [128, 128, 128]]);
+        // Unsupported forms fail cleanly when drawn.
+        for bad in [
+            image(2, 1, png),             // metafile image type
+            image(1, 2, png),             // unknown BitmapDataType
+            image(1, 1, b"not an image"), // undecodable bytes
+            image(1, 1, &png[..40]),      // header, no pixels
+            image(1, 1, b""),             // empty data
+        ] {
+            assert!(scene(&bad, &draw([0.0, 0.0, 2.0, 2.0])).is_none());
+        }
     }
 
     /// EMF+ path objects (ENG-4): EmfPlusPath (float,
