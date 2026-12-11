@@ -1729,12 +1729,13 @@ struct MetafilePenWiden {
 /// LineCapType start/end caps (0 flat, 1 square, 2
 /// round, 3 triangle; SquareAnchor is stored as square,
 /// the shape MS-EMFPLUS gives it), and the
-/// DashedLineCapType (0 flat, 2 round, 3 triangle). An
+/// DashedLineCapType (0 flat, 2 round, 3 triangle), and
+/// the compound-line fractions. An
 /// EMF+ pen without the optional fields carries the
 /// GDI+ defaults (miter join, limit 10, flat caps); a
 /// GDI pen carries an infinite limit, so its joins and
 /// caps never cut.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct MetafilePenStyle {
     dash_offset: i64,
     join: u32,
@@ -1743,6 +1744,13 @@ struct MetafilePenStyle {
     start_cap: u32,
     end_cap: u32,
     dash_cap: u32,
+    /// Compound-line fractions across the pen width
+    /// (EmfPlusCompoundLineData: alternating line/space
+    /// starting points, the final value ending the last
+    /// line; empty for a plain pen). Fraction 0 is the
+    /// left of the direction of travel (the spec does not
+    /// state the orientation; DOC-20).
+    compound: Arc<[f64]>,
 }
 
 impl Default for MetafilePenStyle {
@@ -1755,6 +1763,7 @@ impl Default for MetafilePenStyle {
             start_cap: 0,
             end_cap: 0,
             dash_cap: 0,
+            compound: Arc::default(),
         }
     }
 }
@@ -2589,6 +2598,16 @@ fn wmf_pattern_brush(rec: &[u8]) -> MetafileBrush {
 /// Whether a dashed pen is in an "on" run at `distance` device
 /// pixels from the start of the figure. `dash` alternates
 /// on/off run lengths starting with on; empty means solid.
+/// Whether a compound line paints at `fraction` across
+/// the pen width: inside a line stripe
+/// `[compound[2k], compound[2k + 1])`, the final stripe
+/// also including its end at 1.0.
+fn compound_on(compound: &[f64], fraction: f64) -> bool {
+    compound.chunks_exact(2).any(|stripe| {
+        fraction >= stripe[0] && (fraction < stripe[1] || (stripe[1] == 1.0 && fraction == 1.0))
+    })
+}
+
 fn dash_on(dash: &[i64], distance: f64) -> bool {
     if dash.is_empty() {
         return true;
@@ -3982,7 +4001,7 @@ impl MetafileState {
                     width: device_width,
                     dash,
                     widen: *widen,
-                    style: *style,
+                    style: style.clone(),
                 }
             }
             other => other.clone(),
@@ -4715,9 +4734,9 @@ impl MetafileDraw {
             }
             Self::Shape(s) => {
                 let (width, aligned) = match s.pen {
-                    MetafilePen::Solid { width, style, .. } => {
-                        (width.min(0x10000), style.alignment != 0)
-                    }
+                    MetafilePen::Solid {
+                        width, ref style, ..
+                    } => (width.min(0x10000), style.alignment != 0),
                     _ => (0, false),
                 };
                 // Pen stamp extent around a drawn pixel:
@@ -4822,7 +4841,7 @@ fn apply_rop2(rop2: u32, pen: u8, dest: u8) -> u8 {
 
 /// Pen paint snapshot for rasterizing one shape: colour/width/
 /// dash plus the bk state filling dash gaps and the ROP2.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct MetafilePenPaint<'a> {
     color: [u8; 3],
     alpha: u8,
@@ -4897,6 +4916,9 @@ impl MetafileJoinCut {
 struct MetafileCapCut {
     endpoint: (i64, i64),
     outward: (f64, f64),
+    /// True at the figure's start (outward is against the
+    /// direction of travel), for compound fractions.
+    start: bool,
     cap: u32,
     half: f64,
     lo: f64,
@@ -4912,7 +4934,14 @@ impl MetafileCapCut {
         if s <= 0.0 {
             return false;
         }
-        let t = -dx * self.outward.1 + dy * self.outward.0;
+        // Perpendicular offset measured to the right of
+        // travel (the outward axis flips at the start), so
+        // the cap spans the stamp's `lo..=hi` rows at both
+        // ends even for an even pen width.
+        let mut t = -dx * self.outward.1 + dy * self.outward.0;
+        if self.start {
+            t = -t;
+        }
         if t < self.lo || t > self.hi {
             return false;
         }
@@ -5054,7 +5083,7 @@ impl MetafileCanvas<'_> {
         &mut self,
         a: (i64, i64),
         b: (i64, i64),
-        paint: MetafilePenPaint<'_>,
+        paint: &MetafilePenPaint<'_>,
         include_end: bool,
         phase: &mut f64,
     ) {
@@ -5067,11 +5096,17 @@ impl MetafileCanvas<'_> {
         let start_phase = *phase;
         *phase += seg_len;
         let stamp_at = |cv: &mut Self, x: i64, y: i64, distance: f64| {
-            if paint.dash.is_empty() {
+            if paint.dash.is_empty() && paint.style.compound.is_empty() {
                 cv.stamp(x, y, width, color, paint.alpha, rop2);
                 return;
             }
             if seg_len == 0.0 {
+                // A degenerate segment has no direction to
+                // measure compound fractions across; its
+                // stamp paints nothing under a compound pen.
+                if !paint.style.compound.is_empty() {
+                    return;
+                }
                 if dash_on(paint.dash, distance - paint.style.dash_offset as f64) {
                     cv.stamp(x, y, width, color, paint.alpha, rop2);
                 } else if paint.bk_mode == 2 {
@@ -5100,6 +5135,23 @@ impl MetafileCanvas<'_> {
                     // dash boundary. `t` is the pixel's
                     // perpendicular offset from the stamp
                     // centre, as for the line caps.
+                    // Compound line: the pixel paints only
+                    // inside a line stripe, by its centre's
+                    // fraction across the pen width from the
+                    // left of travel (`t` as for the dash
+                    // cap below).
+                    let compound_on = paint.style.compound.is_empty() || {
+                        // Signed distance of the pixel centre
+                        // from the centreline, positive to the
+                        // right of travel, so fraction 0 is
+                        // the left edge and a reversed line
+                        // mirrors its stripes.
+                        let t = -((sx - x) as f64 + 0.5) * uy + ((sy - y) as f64 + 0.5) * ux;
+                        compound_on(
+                            &paint.style.compound,
+                            (t + width as f64 / 2.0) / width as f64,
+                        )
+                    };
                     let dash_cap = paint.style.dash_cap != 0 && {
                         let period: i64 = paint.dash.iter().sum();
                         let mut pos = at.rem_euclid(period as f64);
@@ -5132,9 +5184,9 @@ impl MetafileCanvas<'_> {
                             None => false,
                         }
                     };
-                    if dash_on(paint.dash, at) || dash_cap {
+                    if compound_on && (dash_on(paint.dash, at) || dash_cap) {
                         cv.plot_alpha(sx, sy, color, paint.alpha, rop2);
-                    } else if paint.bk_mode == 2 {
+                    } else if paint.bk_mode == 2 && !paint.dash.is_empty() {
                         cv.plot(sx, sy, paint.bk_color, rop2);
                     }
                 }
@@ -5190,7 +5242,7 @@ impl MetafileCanvas<'_> {
         }
     }
 
-    fn polyline(&mut self, points: &[(i64, i64)], closed: bool, paint: MetafilePenPaint) {
+    fn polyline(&mut self, points: &[(i64, i64)], closed: bool, paint: &MetafilePenPaint) {
         if points.len() < 2 {
             return;
         }
@@ -5389,14 +5441,22 @@ impl MetafileCanvas<'_> {
                     first.map(|u| (-u.0, -u.1)),
                     paint.style.start_cap,
                     0.0,
+                    true,
                 ),
-                (*points.last().unwrap(), last, paint.style.end_cap, total),
+                (
+                    *points.last().unwrap(),
+                    last,
+                    paint.style.end_cap,
+                    total,
+                    false,
+                ),
             ];
-            for (endpoint, outward, cap, at) in ends {
+            for (endpoint, outward, cap, at, start) in ends {
                 let Some(outward) = outward else { continue };
                 let cut = MetafileCapCut {
                     endpoint,
                     outward,
+                    start,
                     cap,
                     half: paint.width as f64 / 2.0,
                     lo: lo as f64,
@@ -5426,7 +5486,24 @@ impl MetafileCanvas<'_> {
             let reach = cut.half.ceil() as i64 + 1;
             for y in cut.endpoint.1 - reach..=cut.endpoint.1 + reach {
                 for x in cut.endpoint.0 - reach..=cut.endpoint.0 + reach {
-                    if cut.contains((x - cut.endpoint.0) as f64, (y - cut.endpoint.1) as f64) {
+                    let (dx, dy) = ((x - cut.endpoint.0) as f64, (y - cut.endpoint.1) as f64);
+                    // The cap extension paints only the
+                    // compound line stripes, fraction from
+                    // the left of travel as in `segment`
+                    // (the outward axis flips at the start).
+                    let compound_on = paint.style.compound.is_empty() || {
+                        let travel = if cut.start {
+                            (-cut.outward.0, -cut.outward.1)
+                        } else {
+                            cut.outward
+                        };
+                        let t = -(dx + 0.5) * travel.1 + (dy + 0.5) * travel.0;
+                        compound_on(
+                            &paint.style.compound,
+                            (t + paint.width as f64 / 2.0) / paint.width as f64,
+                        )
+                    };
+                    if compound_on && cut.contains(dx, dy) {
                         self.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
                     }
                 }
@@ -5444,7 +5521,7 @@ impl MetafileCanvas<'_> {
     /// its centre's parametric angle, so a wide pen's dash ends
     /// are cut across the ring (perpendicular to the curve),
     /// not square-stamp shaped.
-    fn dash_plot(&mut self, x: i64, y: i64, paint: MetafilePenPaint<'_>, distance: f64) {
+    fn dash_plot(&mut self, x: i64, y: i64, paint: &MetafilePenPaint<'_>, distance: f64) {
         if dash_on(paint.dash, distance - paint.style.dash_offset as f64) {
             self.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
         } else if paint.bk_mode == 2 {
@@ -6168,7 +6245,7 @@ fn rasterize_metafile_shape(
             alpha: *alpha,
             width: *width,
             dash,
-            style: *style,
+            style: style.clone(),
             bk_color: shape.bk_color,
             bk_mode: shape.bk_mode,
             rop2: shape.rop2,
@@ -6195,7 +6272,7 @@ fn rasterize_metafile_shape(
                     cv.polyline(
                         &[(l, t), (r - 1, t), (r - 1, b - 1), (l, b - 1)],
                         true,
-                        paint,
+                        &paint,
                     );
                 }
             }
@@ -6227,7 +6304,9 @@ fn rasterize_metafile_shape(
                 // `flatten_ellipse` records the figure. A
                 // round/triangle dashed-line cap on the
                 // curved outline is not reproduced.
-                if !paint.dash.is_empty() && paint.style.dash_cap != 0 {
+                if (!paint.dash.is_empty() && paint.style.dash_cap != 0)
+                    || !paint.style.compound.is_empty()
+                {
                     return None;
                 }
                 let (outer, inner) = match paint.style.alignment {
@@ -6251,7 +6330,7 @@ fn rasterize_metafile_shape(
                                         .atan2((x as f64 + 0.5 - cx) / ((r - l) as f64 / 2.0));
                                     let distance = arc_len
                                         .traversed(0.0, theta.rem_euclid(std::f64::consts::TAU));
-                                    cv.dash_plot(x, y, paint, distance);
+                                    cv.dash_plot(x, y, &paint, distance);
                                 }
                             }
                         }
@@ -6284,7 +6363,9 @@ fn rasterize_metafile_shape(
                 // `roundrect_dash_distance`). A
                 // round/triangle dashed-line cap on the
                 // curved outline is not reproduced.
-                if !paint.dash.is_empty() && paint.style.dash_cap != 0 {
+                if (!paint.dash.is_empty() && paint.style.dash_cap != 0)
+                    || !paint.style.compound.is_empty()
+                {
                     return None;
                 }
                 let (outer, inner) = match paint.style.alignment {
@@ -6323,7 +6404,7 @@ fn rasterize_metafile_shape(
                                 Some(corner) => {
                                     let distance =
                                         roundrect_dash_distance(corner, l, t, r, b, *cx, *cy, x, y);
-                                    cv.dash_plot(x, y, paint, distance);
+                                    cv.dash_plot(x, y, &paint, distance);
                                 }
                             }
                         }
@@ -6351,7 +6432,7 @@ fn rasterize_metafile_shape(
             }
             if let Some(paint) = pen {
                 for poly in polys {
-                    cv.polyline(poly, true, paint);
+                    cv.polyline(poly, true, &paint);
                 }
             }
         }
@@ -6378,14 +6459,14 @@ fn rasterize_metafile_shape(
             }
             if let Some(paint) = pen {
                 for figure in figures {
-                    cv.polyline(&figure.points, figure.closed, paint);
+                    cv.polyline(&figure.points, figure.closed, &paint);
                 }
             }
         }
         MetafileGeom::Lines(lines) => {
             if let Some(paint) = pen {
                 for line in lines {
-                    cv.polyline(line, false, paint);
+                    cv.polyline(line, false, &paint);
                 }
             }
         }
@@ -6432,6 +6513,7 @@ fn rasterize_metafile_shape(
                 // cap are not reproduced on an arc/pie/chord
                 // outline.
                 if paint.style.alignment != 0
+                    || !paint.style.compound.is_empty()
                     || paint.style.join != 0
                     || paint.style.start_cap != 0
                     || paint.style.end_cap != 0
@@ -6449,7 +6531,7 @@ fn rasterize_metafile_shape(
                 // length from the start radial along the sweep.
                 let mut phase = 0.0;
                 if let Some(from) = arc.connect {
-                    cv.segment(from, start_px, paint, false, &mut phase);
+                    cv.segment(from, start_px, &paint, false, &mut phase);
                 }
                 let arc_len = (!paint.dash.is_empty())
                     .then(|| EllipseArcLength::new((r - l) as f64 / 2.0, (b - t) as f64 / 2.0));
@@ -6472,7 +6554,7 @@ fn rasterize_metafile_shape(
                                         -((arc.start - theta).rem_euclid(std::f64::consts::TAU))
                                     };
                                     let distance = phase + arc_len.traversed(arc.start, delta);
-                                    cv.dash_plot(x, y, paint, distance);
+                                    cv.dash_plot(x, y, &paint, distance);
                                 }
                             }
                         }
@@ -6491,11 +6573,11 @@ fn rasterize_metafile_shape(
                         MetafileArcKind::Pie => {
                             let (cx, cy, _, _) = arc.centre_radii();
                             let centre_px = (cx.floor() as i64, cy.floor() as i64);
-                            cv.segment(end_px, centre_px, paint, false, &mut phase);
-                            cv.segment(centre_px, start_px, paint, false, &mut phase);
+                            cv.segment(end_px, centre_px, &paint, false, &mut phase);
+                            cv.segment(centre_px, start_px, &paint, false, &mut phase);
                         }
                         MetafileArcKind::Chord => {
-                            cv.segment(end_px, start_px, paint, false, &mut phase);
+                            cv.segment(end_px, start_px, &paint, false, &mut phase);
                         }
                         MetafileArcKind::Arc => {}
                     }
@@ -7401,8 +7483,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// and dashed pen (LineStyle / custom dash pattern, dash
 /// offset, join/miter limit, pen alignment, flat/square/
 /// round/triangle line caps and flat/round/triangle
-/// dashed-line caps on straight figures; pen transform
-/// and compound/custom caps only at GDI+ defaults),
+/// dashed-line caps and compound lines on straight
+/// figures; pen transform and custom caps only at
+/// GDI+ defaults),
 /// path, region
 /// and bitmap image objects, uncompressed or compressed
 /// (64-slot object table, continued objects reassembled),
@@ -7432,7 +7515,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// path-gradient brushes outside that subset (tiling
 /// WrapMode, differing surrounding colours, centre
 /// outside the boundary), anchor/custom pen caps, a
-/// non-identity pen transform, compound lines, caps on
+/// non-identity pen transform, compound lines on a
+/// curved outline or with a non-centre alignment, caps on
 /// an arc outline or dashed-line caps on a curved
 /// outline, the reserved
 /// MultiFormat records (0x4005..0x4007) —
@@ -7461,6 +7545,8 @@ enum EmfPlusObject {
         start_cap: u32,
         end_cap: u32,
         dash_cap: u32,
+        /// Compound-line fractions (empty for a plain pen).
+        compound: Arc<[f64]>,
     },
     Path {
         points: Vec<(f64, f64)>,
@@ -7990,6 +8076,7 @@ impl EmfPlusState {
                 start_cap,
                 end_cap,
                 dash_cap,
+                compound,
             }) => {
                 let scale = if *unit == 0 {
                     (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
@@ -8039,6 +8126,7 @@ impl EmfPlusState {
                         start_cap: *start_cap,
                         end_cap: *end_cap,
                         dash_cap: *dash_cap,
+                        compound: compound.clone(),
                     },
                 ))
             }
@@ -9543,9 +9631,14 @@ impl EmfPlusState {
     /// PenAlignment (centre/inset/left/outset/right),
     /// StartCap/EndCap (flat/square/round/triangle, plus
     /// SquareAnchor, which MS-EMFPLUS sizes exactly like
-    /// Square) and DashedLineCap (flat/round/triangle).
+    /// Square), DashedLineCap (flat/round/triangle) and a
+    /// compound line (EmfPlusCompoundLineData: an even
+    /// count of strictly increasing fractions in 0..=1,
+    /// alternating line/space starting points with the
+    /// final value ending the last line; centre alignment
+    /// only — GDI+ forbids combining it with Inset).
     /// The transform is accepted only at its GDI+ default
-    /// (identity); anything else — compound lines, custom
+    /// (identity); anything else — custom
     /// caps, the wider-than-the-line anchor caps
     /// (round/diamond/arrow, whose size the spec leaves
     /// at SHOULD), NoAnchor, an unknown cap/join/
@@ -9558,7 +9651,7 @@ impl EmfPlusState {
         let unit = rd_u32(data, 12)?;
         let width = emf_plus_f32(data, 16)?;
         if flags & !0x1FFF != 0
-            || flags & 0x1C00 != 0 // compound / custom caps
+            || flags & 0x1800 != 0 // custom caps
             || !(0.0..=1.0e6).contains(&width)
             || emf_plus_unit_scale(unit, self.dpi.0).is_none()
         {
@@ -9665,6 +9758,32 @@ impl EmfPlusState {
         if alignment > 4 {
             return None;
         }
+        let compound: Arc<[f64]> = if flags & 0x400 != 0 {
+            // EmfPlusCompoundLineData: count, then that many
+            // fractions in increasing order within 0..=1.
+            if alignment != 0 {
+                return None;
+            }
+            let count = rd_u32(data, off)? as usize;
+            off += 4;
+            if !(2..=1024).contains(&count) || count % 2 != 0 {
+                return None;
+            }
+            let mut fractions = Vec::with_capacity(count);
+            for i in 0..count {
+                let fraction = emf_plus_f32(data, off + i * 4)?;
+                if !(0.0..=1.0).contains(&fraction)
+                    || fractions.last().is_some_and(|last| fraction <= *last)
+                {
+                    return None;
+                }
+                fractions.push(fraction);
+            }
+            off += count * 4;
+            Arc::from(fractions)
+        } else {
+            Arc::default()
+        };
         let dash: Arc<[f64]> = match (style, custom) {
             (Some(0..=4), Some(_)) => return None,
             (_, Some(pattern)) => Arc::from(pattern),
@@ -9691,6 +9810,7 @@ impl EmfPlusState {
             start_cap,
             end_cap,
             dash_cap,
+            compound,
         })
     }
 
@@ -15073,6 +15193,176 @@ mod tests {
         let mut optional = dwords(&[5, 2, 2]);
         optional.extend_from_slice(&floats(&[1.0, 1.0]));
         assert!(draw(0x160, 2.0, &optional, &ellipse).is_none());
+    }
+
+    /// EMF+ compound line (ENG-4): EmfPlusCompoundLineData
+    /// fractions across the pen width paint parallel line
+    /// stripes separated by spaces on straight figures
+    /// (fraction 0 at the left of travel), including under
+    /// a dash pattern and inside a square cap extension.
+    /// A compound pen on a curved outline, with a
+    /// non-centre alignment, or with malformed fractions
+    /// (odd count, out of 0..=1, not increasing) fails
+    /// cleanly if used (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_compound() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+        let draw = |flags: u32, width: f32, optional: &[u8], record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[width]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        let lines = |points: &[(f32, f32)]| {
+            let mut data = dwords(&[points.len() as u32]);
+            for (x, y) in points {
+                data.extend_from_slice(&floats(&[*x, *y]));
+            }
+            plus(0x400D, 0, &data)
+        };
+        let compound = |fractions: &[f32]| {
+            let mut optional = dwords(&[fractions.len() as u32]);
+            optional.extend_from_slice(&floats(fractions));
+            optional
+        };
+        // Width-8 eastbound line (2,6)-(14,6), body rows
+        // 2..9 at fractions .0625.. .9375: {0, .25, .75, 1}
+        // paints the outer two rows on each side only.
+        let east = lines(&[(2.0, 6.0), (14.0, 6.0)]);
+        let img = draw(0x400, 8.0, &compound(&[0.0, 0.25, 0.75, 1.0]), &east).unwrap();
+        let column: Vec<_> = (0..12).map(|y| px(&img, 8, y)).collect();
+        let expected: Vec<_> = (0..12)
+            .map(|y| {
+                if (2..4).contains(&y) || (8..10).contains(&y) {
+                    red
+                } else {
+                    green
+                }
+            })
+            .collect();
+        assert_eq!(column, expected);
+        // Asymmetric {0, .5, .75, 1}: the wide stripe is
+        // on the left of travel (north eastbound), and a
+        // westbound line mirrors it to the south.
+        let img = draw(0x400, 8.0, &compound(&[0.0, 0.5, 0.75, 1.0]), &east).unwrap();
+        assert_eq!(
+            (px(&img, 8, 5), px(&img, 8, 6), px(&img, 8, 8)),
+            (red, green, red)
+        );
+        let west = lines(&[(14.0, 6.0), (2.0, 6.0)]);
+        let img = draw(0x400, 8.0, &compound(&[0.0, 0.5, 0.75, 1.0]), &west).unwrap();
+        assert_eq!(
+            (px(&img, 8, 3), px(&img, 8, 5), px(&img, 8, 6)),
+            (red, green, red)
+        );
+        // A stripe that starts mid-width {0.25, 0.75}
+        // paints only the middle rows.
+        let img = draw(0x400, 8.0, &compound(&[0.25, 0.75]), &east).unwrap();
+        assert_eq!(
+            (
+                px(&img, 8, 3),
+                px(&img, 8, 4),
+                px(&img, 8, 7),
+                px(&img, 8, 8)
+            ),
+            (green, red, red, green)
+        );
+        // Compound under a dash pattern (LineStyle Dash,
+        // width 2: 4 on, 2 gap; flags 0x420) and inside a
+        // square cap extension (StartCap/EndCap Square,
+        // flags 0x406): the space rows stay green there too.
+        let mut optional = dwords(&[1]);
+        optional.extend_from_slice(&compound(&[0.0, 0.5]));
+        let img = draw(0x420, 2.0, &optional, &lines(&[(0.0, 6.0), (16.0, 6.0)])).unwrap();
+        assert_eq!(
+            (px(&img, 1, 5), px(&img, 1, 6), px(&img, 5, 5)),
+            (red, green, green)
+        );
+        let mut optional = dwords(&[1, 1]);
+        optional.extend_from_slice(&compound(&[0.0, 0.25, 0.75, 1.0]));
+        let img = draw(0x406, 8.0, &optional, &east).unwrap();
+        assert_eq!(
+            (
+                px(&img, 0, 2),
+                px(&img, 0, 5),
+                px(&img, 15, 9),
+                px(&img, 15, 6)
+            ),
+            (red, green, red, green)
+        );
+        // Malformed / unsupported compound data fails
+        // cleanly: odd or zero count, a fraction outside
+        // 0..=1, equal or decreasing fractions, a
+        // non-centre alignment, a curved outline.
+        for fractions in [
+            &[0.0f32][..],
+            &[0.0, 0.5, 1.0][..],
+            &[-0.1, 0.5][..],
+            &[0.5, 1.1][..],
+            &[0.25, 0.25][..],
+            &[0.75, 0.25][..],
+        ] {
+            assert!(
+                draw(0x400, 8.0, &compound(fractions), &east).is_none(),
+                "{fractions:?}"
+            );
+        }
+        let mut optional = dwords(&[1]); // PenAlignment Inset
+        optional.extend_from_slice(&compound(&[0.0, 0.25, 0.75, 1.0]));
+        assert!(draw(0x600, 8.0, &optional, &east).is_none());
+        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 8.0, 8.0]));
+        assert!(draw(0x400, 2.0, &compound(&[0.0, 0.5]), &ellipse).is_none());
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 8.0]));
+        assert!(draw(0x400, 2.0, &compound(&[0.0, 0.5]), &arc).is_none());
     }
 
     /// EMF+ linear gradient brush (ENG-4): BrushType 4 with
