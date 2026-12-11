@@ -18,18 +18,33 @@
 //!
 //! The fix has three layers:
 //! 1. **Translate** the .NET spellings with exact Rust equivalents:
-//!    `(?'name'…)` / `(?<name>…)` → `(?P<name>…)`, and `(?#…)` comments are
-//!    stripped (they carry no semantics). Translated patterns compile and
-//!    match exactly as .NET would.
-//! 2. **Evaluate** lookahead/lookbehind, backreferences (`\1`, `\k<name>`)
-//!    and atomic groups for real with the `fancy-regex` backtracking engine
-//!    (DOC-4, 2026-12-11): those are valid .NET and now match instead of
-//!    taking the false branch. A `fancy-regex` match error (the engine's
-//!    1,000,000-step backtrack limit — .NET has none) logs and reports
-//!    no-match rather than hanging or panicking.
-//! 3. **Detect** the constructs neither engine can evaluate — conditionals
-//!    (`(?(…)…|…)`; `fancy-regex` 0.16 rejects .NET's lookaround-condition
-//!    spelling), balancing groups (`(?<a-b>…)`) and `\G` — and report them
+//!    `(?'name'…)` / `(?<name>…)` → `(?P<name>…)`, `(?#…)` comments are
+//!    stripped (they carry no semantics), and `\p{Is…}` / `\P{Is…}`
+//!    Unicode block names expand to the block's code-point ranges
+//!    ([`unicode_blocks`], Unicode 15.1.0) — inside a character class the
+//!    ranges splice in directly, outside it they become a class of their
+//!    own. Translated patterns compile and match exactly as .NET would
+//!    (modulo the surrogate cut-out: see `unicode_blocks`).
+//! 2. **Evaluate** lookahead/lookbehind, backreferences (`\1`, `\k<name>`),
+//!    atomic groups and conditionals for real with the `fancy-regex`
+//!    backtracking engine (DOC-4, 2026-12-11): those are valid .NET and now
+//!    match instead of taking the false branch. A `fancy-regex` match error
+//!    (the engine's 1,000,000-step backtrack limit — .NET has none) logs
+//!    and reports no-match rather than hanging or panicking. Group-number
+//!    and group-name conditionals (`(?(1)…|…)`, `(?(<name>)…|…)`,
+//!    `(?(name)…|…)` — the bare-name spelling is rewritten to the angle
+//!    form) are `fancy-regex`-native. Lookaround conditions
+//!    (`(?(?=…)…|…)`, `(?(?<=…)…|…)`, and their negated forms) are
+//!    rewritten as `(?:P(?:yes)|N(?:no))` where `P` is the lookaround as
+//!    written and `N` its negation, so the else branch is only reached
+//!    when the assertion is false and a failing yes-branch never falls
+//!    through to the no-branch — exactly .NET's conditional semantics.
+//!    The rewrite is only applied when the condition's assertion holds no
+//!    capturing group or backreference (duplicating it would renumber
+//!    groups); anything else stays unsupported.
+//! 3. **Detect** the constructs neither engine can evaluate — balancing
+//!    groups (`(?<a-b>…)`), `\G`, lookaround conditions whose assertion
+//!    captures, and other unparseable conditional forms — and report them
 //!    as [`UserRegex::UnsupportedDotNet`] instead of letting them reach
 //!    `Regex::new`. Callers treat that as condition-false (jump to
 //!    ELSE/ENDIF) and log the reason — deterministic and safe, never the
@@ -37,10 +52,13 @@
 //!    keep the established panic path (C# throws `ArgumentException`; see
 //!    ENG-9), so the two cases stay distinguishable.
 //!
-//! Still open: `\p{Is…}` .NET block names — those still fail compilation
-//! today and take the invalid-pattern path (a known misclassification for
-//! a valid-.NET pattern; needs a block-name table, not a new engine).
+//! Still open: balancing groups (they are stack manipulation, not a
+//! regular-language construct — no translation exists) and `\G` (there is
+//! no "attempt-start" anchor in either Rust engine; `\A` is not
+//! equivalent, because .NET retries the match at later positions where
+//! `\G` still succeeds on an empty prefix).
 
+use crate::unicode_blocks::{block_ranges, normalise_block_name};
 use regex::{Regex, RegexBuilder};
 
 /// Result of translating a user-supplied .NET regex pattern for the `regex`
@@ -51,8 +69,8 @@ pub enum TranslatedPattern {
     Ready(String),
     /// The pattern, translated where needed, ready for
     /// `fancy_regex::RegexBuilder` — it uses lookahead/lookbehind,
-    /// backreferences and/or atomic groups, which only the backtracking
-    /// engine evaluates.
+    /// backreferences, atomic groups and/or conditionals, which only the
+    /// backtracking engine evaluates.
     Fancy(String),
     /// The pattern uses .NET-only syntax neither engine can evaluate.
     /// The `&'static str` names the construct for the log line.
@@ -81,16 +99,23 @@ pub enum UserRegex {
 /// * `(?'name'…)` and `(?<name>…)` (valid .NET group names: ASCII letter or
 ///   `_` first, then ASCII letters/digits/`_`) become `(?P<name>…)`.
 /// * `(?#…)` comments are stripped (they end at the first `)`).
+/// * `\p{Is…}` / `\P{Is…}` Unicode block names expand to the block's
+///   ranges (see [`translate_unicode_block`]); an unknown block name is
+///   left untouched so compilation fails, exactly as .NET throws for it.
 /// * Lookahead/lookbehind, backreferences (`\1`, `\k<name>`, `\k'name'`)
 ///   and atomic groups route to [`TranslatedPattern::Fancy`] — the
 ///   `fancy-regex` engine evaluates them for real (verified against its
 ///   0.16 sources + a probe binary).
-/// * Conditionals, balancing groups and `\G` return
+/// * Conditionals route to [`TranslatedPattern::Fancy`] too, translated
+///   where `fancy-regex` needs a different spelling: group-number and
+///   group-name conditions are native to it (a bare `(?(name)…)` is
+///   rewritten to `(?(<name>)…)`), and lookaround conditions are
+///   rewritten as `(?:P(?:yes)|N(?:no))` (see [`translate_conditional`]).
+///   A conditional whose lookaround condition captures, or whose form
+///   neither engine parses, returns [`TranslatedPattern::UnsupportedDotNet`].
+/// * Balancing groups and `\G` return
 ///   [`TranslatedPattern::UnsupportedDotNet`] — the caller must not compile
-///   the pattern at all. (Conditionals stay out even though `fancy-regex`
-///   documents them: 0.16 rejects .NET's lookaround-condition spelling
-///   `(?(?=…)…|…)` at parse time, so routing them would turn a valid-.NET
-///   pattern into a spurious compile failure.)
+///   the pattern at all.
 /// * Everything else is passed through unchanged, including `(?P<name>…)`,
 ///   inline flags and character classes. Escaped parentheses and anything
 ///   inside `[...]` is never mistaken for group syntax.
@@ -113,6 +138,19 @@ pub fn translate_dotnet_pattern(pattern: &str) -> TranslatedPattern {
         let c = chars[i];
         if c == '\\' && i + 1 < chars.len() {
             let n = chars[i + 1];
+            // .NET Unicode block names: `\p{Is…}` / `\P{Is…}`. Expanded
+            // here (both inside and outside character classes); an
+            // unknown block name is left untouched so compilation fails,
+            // exactly as .NET throws `ArgumentException` for it.
+            if (n == 'p' || n == 'P') && i + 2 < chars.len() && chars[i + 2] == '{' {
+                if let Some((expansion, end)) =
+                    translate_unicode_block(&chars, i, in_class, n == 'P')
+                {
+                    out.push_str(&expansion);
+                    i = end;
+                    continue;
+                }
+            }
             if !in_class {
                 match n {
                     // Numbered / named backreferences: `fancy-regex`
@@ -204,10 +242,24 @@ pub fn translate_dotnet_pattern(pattern: &str) -> TranslatedPattern {
                             }
                         }
                         '(' => {
-                            // Conditional: stays unsupported — `fancy-regex`
-                            // 0.16 rejects .NET's lookaround-condition
-                            // spelling `(?(?=…)…|…)` at parse time.
-                            return TranslatedPattern::UnsupportedDotNet("conditional");
+                            // Conditional — see `translate_conditional`.
+                            match translate_conditional(&chars, i) {
+                                Conditional::Translated { replacement, end } => {
+                                    needs_fancy = true;
+                                    out.push_str(&replacement);
+                                    i = end;
+                                }
+                                Conditional::PassThrough { end } => {
+                                    needs_fancy = true;
+                                    out.push('(');
+                                    out.push('?');
+                                    out.push('(');
+                                    i = end;
+                                }
+                                Conditional::Unsupported(what) => {
+                                    return TranslatedPattern::UnsupportedDotNet(what);
+                                }
+                            }
                         }
                         '>' => {
                             // Atomic group: `fancy-regex` evaluates it.
@@ -338,11 +390,415 @@ fn valid_group_name(name: &str) -> bool {
     it.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Render ranges as regex character-class items: `\u{370}-\u{3FF}\u{1F00}`.
+fn format_ranges(ranges: &[(u32, u32)]) -> String {
+    let mut out = String::new();
+    for &(lo, hi) in ranges {
+        if lo == hi {
+            out.push_str(&format!("\\u{{{lo:X}}}"));
+        } else {
+            out.push_str(&format!("\\u{{{lo:X}}}-\\u{{{hi:X}}}"));
+        }
+    }
+    out
+}
+
+/// Complement of `ranges` over the scalar-value domain
+/// `U+0000..=U+D7FF` plus `U+E000..=U+10FFFF` (surrogates excluded — a
+/// Rust `&str` can never hold one, and the `regex` crate rejects them in
+/// classes). `ranges` must be sorted and non-overlapping (true for the
+/// block table in [`crate::unicode_blocks`]).
+fn complement_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    const SEGMENTS: [(u32, u32); 2] = [(0, 0xD7FF), (0xE000, 0x10FFFF)];
+    let mut out = Vec::new();
+    for (seg_lo, seg_hi) in SEGMENTS {
+        let mut next = seg_lo;
+        for &(lo, hi) in ranges {
+            if hi < seg_lo || lo > seg_hi {
+                continue;
+            }
+            let lo = lo.max(seg_lo);
+            let hi = hi.min(seg_hi);
+            if lo > next {
+                out.push((next, lo - 1));
+            }
+            next = next.max(hi + 1);
+        }
+        if next <= seg_hi {
+            out.push((next, seg_hi));
+        }
+    }
+    out
+}
+
+/// Expand `\p{Is…}` / `\P{Is…}` starting at `chars[start] == '\\'`.
+/// Returns the replacement text and the index just past the closing `}`,
+/// or `None` when the escape is not a known block name (the caller then
+/// leaves it untouched, so compilation fails exactly as .NET throws
+/// `ArgumentException` for an unknown block name).
+///
+/// Outside a character class the expansion is a class of its own
+/// (`[…]` / `[^…]`); inside one the ranges splice in directly, and a
+/// negated block splices its complement over the scalar-value domain.
+/// A block with no matchable code points (the surrogate-only blocks)
+/// expands to a never-matching class (nested, inside a class).
+fn translate_unicode_block(
+    chars: &[char],
+    start: usize,
+    in_class: bool,
+    negated: bool,
+) -> Option<(String, usize)> {
+    let mut j = start + 3;
+    while j < chars.len() && chars[j] != '}' {
+        j += 1;
+    }
+    if j >= chars.len() {
+        return None;
+    }
+    let name: String = chars[start + 3..j].iter().collect();
+    let prefix = name.get(..2)?;
+    if !prefix.eq_ignore_ascii_case("is") {
+        return None;
+    }
+    let block = name.get(2..)?;
+    let ranges = block_ranges(&normalise_block_name(block))?;
+    let ranges_text = format_ranges(ranges);
+    // The full scalar-value domain (surrogates excluded — the `regex`
+    // crate rejects ranges spanning them), used for empty / negated
+    // expansions.
+    let all_scalars = format_ranges(&complement_ranges(&[]));
+    let expansion = if in_class {
+        if negated {
+            format_ranges(&complement_ranges(ranges))
+        } else if ranges.is_empty() {
+            // Never-matching nested class: splicing nothing would leave
+            // a class made only of empty expansions as the invalid `[]`.
+            format!("[^{all_scalars}]")
+        } else {
+            ranges_text
+        }
+    } else if negated {
+        if ranges.is_empty() {
+            format!("[{all_scalars}]")
+        } else {
+            format!("[^{ranges_text}]")
+        }
+    } else if ranges.is_empty() {
+        // A block with no matchable code points (surrogate-only blocks):
+        // a class matching nothing.
+        format!("[^{all_scalars}]")
+    } else {
+        format!("[{ranges_text}]")
+    };
+    Some((expansion, j + 1))
+}
+
+/// Index just past the end of the character class starting at `open`
+/// (`chars[open] == '['`), or `chars.len()` when it never closes.
+/// Handles the `]`-right-after-`[` / `[^` literal rule and escapes
+/// inside the class.
+fn skip_class(chars: &[char], open: usize) -> usize {
+    let mut i = open + 1;
+    if i < chars.len() && chars[i] == '^' {
+        i += 1;
+    }
+    // A `]` in first position is a literal.
+    if i < chars.len() && chars[i] == ']' {
+        i += 1;
+    }
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            ']' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+/// Index just past the `)` matching the `(` at `open`, or `None` when the
+/// group never closes. Escapes, character classes and `(?#…)` comments
+/// are skipped so a `)` inside one of them never counts.
+fn find_group_end(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            i += 2;
+            continue;
+        }
+        if c == '[' {
+            i = skip_class(chars, i);
+            continue;
+        }
+        if c == '(' && i + 2 < chars.len() && chars[i + 1] == '?' && chars[i + 2] == '#' {
+            match chars[i + 3..].iter().position(|&x| x == ')') {
+                Some(rel) => {
+                    i += 3 + rel + 1;
+                    continue;
+                }
+                None => return None,
+            }
+        }
+        if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Offset of the first `|` at depth 0 within `chars[from..to]`, or `None`.
+/// Escapes, character classes and `(?#…)` comments are skipped.
+fn find_top_level_pipe(chars: &[char], from: usize, to: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = from;
+    while i < to {
+        let c = chars[i];
+        if c == '\\' {
+            i += 2;
+            continue;
+        }
+        if c == '[' {
+            i = skip_class(chars, i).min(to);
+            continue;
+        }
+        if c == '(' && i + 2 < chars.len() && chars[i + 1] == '?' && chars[i + 2] == '#' {
+            match chars[i + 3..].iter().position(|&x| x == ')') {
+                Some(rel) => {
+                    i += 3 + rel + 1;
+                    continue;
+                }
+                None => return None,
+            }
+        }
+        if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth = depth.saturating_sub(1);
+        } else if c == '|' && depth == 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// True when the inside of a lookaround condition (the chars between the
+/// lookaround opener and its closing paren) holds a capturing group
+/// (`(…)`, `(?<name>…)`, `(?'name'…)`, `(?P<name>…)`), a backreference,
+/// or a nested conditional. Those must stay unsupported: the conditional
+/// rewrite duplicates the assertion, which would renumber the captures.
+fn lookaround_condition_has_captures(inner: &[char]) -> bool {
+    let mut i = 0;
+    while i < inner.len() {
+        let c = inner[i];
+        if c == '\\' {
+            if i + 1 < inner.len() {
+                let n = inner[i + 1];
+                if ('1'..='9').contains(&n) {
+                    return true;
+                }
+                if n == 'k' && i + 2 < inner.len() && (inner[i + 2] == '<' || inner[i + 2] == '\'')
+                {
+                    return true;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if c == '[' {
+            i = skip_class(inner, i);
+            continue;
+        }
+        if c == '(' {
+            if i + 1 < inner.len() && inner[i + 1] == '?' {
+                if i + 2 >= inner.len() {
+                    i += 1;
+                    continue;
+                }
+                match inner[i + 2] {
+                    // Lookahead / lookbehind / atomic / non-capturing /
+                    // flags: no capture.
+                    '=' | '!' | '>' | ':' | 'i' | 'm' | 's' | 'x' | 'n' | '-' => {}
+                    // `(?<name>…)` (capturing) or `(?<a-b>…)` (balancing);
+                    // `(?<=` / `(?<!` are lookbehinds.
+                    '<' => {
+                        if i + 3 < inner.len() && (inner[i + 3] == '=' || inner[i + 3] == '!') {
+                            // Lookbehind — no capture.
+                        } else {
+                            return true;
+                        }
+                    }
+                    // `(?'name'…)` capturing; `(?(` nested conditional.
+                    '\'' | '(' => return true,
+                    // `(?P<name>…)` capturing; `(?P=name)` a backref.
+                    'P' => return true,
+                    _ => {}
+                }
+            } else {
+                // Plain `(…)` capturing group.
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Translate a fragment (a conditional branch, or a lookaround
+/// condition's inside) as a standalone pattern. `Ok` is the translated
+/// text (plain or fancy — the caller is fancy either way); `Err` names
+/// the unsupported construct, which poisons the whole conditional.
+fn translate_fragment(text: &str) -> Result<String, &'static str> {
+    match translate_dotnet_pattern(text) {
+        TranslatedPattern::Ready(t) | TranslatedPattern::Fancy(t) => Ok(t),
+        TranslatedPattern::UnsupportedDotNet(what) => Err(what),
+    }
+}
+
+enum Conditional {
+    /// Emit `replacement` and resume the main scan at `end`.
+    Translated { replacement: String, end: usize },
+    /// Emit `(?(` verbatim, resume the main scan at `end`, and route
+    /// the pattern to `fancy-regex` (group-number / group-name
+    /// conditionals are native to it).
+    PassThrough { end: usize },
+    /// Valid .NET syntax neither engine can evaluate.
+    Unsupported(&'static str),
+}
+
+/// Translate a conditional starting at `chars[start] == '('`
+/// (`chars[start..] == "(?(" …`).
+///
+/// * `(?(1)…|…)`, `(?(<name>)…|…)`, `(?('name')…|…)` pass through
+///   verbatim: `fancy-regex` 0.16 parses group-reference conditions
+///   natively. A bare `(?(name)…)` is rewritten to the angle form.
+/// * Lookaround conditions `(?(?=X)Y|Z)` (and `(?!…)`, `(?<=…)`,
+///   `(?<!…)`) are rewritten as `(?:P(?:Y)|N(?:Z))`, where `P` is the
+///   lookaround as written and `N` its negation. `fancy-regex` 0.16
+///   parses a conditional's condition greedily (`parse_re` swallows the
+///   branches), so the .NET spelling is rejected there; the rewrite
+///   keeps .NET's semantics exactly — the else branch is only reached
+///   when the assertion is false, and a failing yes-branch never falls
+///   through to the no-branch (the negated lookahead `N` fails when `P`
+///   succeeded). The rewrite is only used when the assertion holds no
+///   capturing group or backreference, because duplicating it would
+///   renumber the captures.
+/// * Anything else (a condition the parser cannot split, a capturing
+///   assertion, a non-lookaround general expression) stays
+///   [`Conditional::Unsupported`], except an unterminated conditional,
+///   which passes through so the engine rejects it as invalid — .NET
+///   throws for it too.
+fn translate_conditional(chars: &[char], start: usize) -> Conditional {
+    let k = start + 3;
+    if k >= chars.len() {
+        return Conditional::PassThrough { end: k };
+    }
+    match chars[k] {
+        // Group-number condition: native to fancy-regex.
+        '0'..='9' | '+' | '-' => Conditional::PassThrough { end: k },
+        // Named condition, both fancy-regex spellings: native.
+        '<' | '\'' => Conditional::PassThrough { end: k },
+        '?' => {
+            // Lookaround condition? The lookaround itself opens at
+            // `k - 1` — that `(` is the third character of the `(?(`.
+            let (negated, opener_len) =
+                if k + 1 < chars.len() && (chars[k + 1] == '=' || chars[k + 1] == '!') {
+                    (chars[k + 1] == '!', 3)
+                } else if k + 2 < chars.len()
+                    && chars[k + 1] == '<'
+                    && (chars[k + 2] == '=' || chars[k + 2] == '!')
+                {
+                    (chars[k + 2] == '!', 4)
+                } else {
+                    // A `?` that starts no lookaround (e.g. the invalid
+                    // `(?(?'name')…)` spelling, or a general-expression
+                    // condition): .NET has no such construct, so there is
+                    // nothing faithful to evaluate.
+                    return Conditional::Unsupported("conditional");
+                };
+            let Some(cond_end) = find_group_end(chars, k - 1) else {
+                // Unterminated: pass through so the engine rejects it
+                // as invalid, like .NET throws.
+                return Conditional::PassThrough { end: k };
+            };
+            let inner = &chars[k - 1 + opener_len..cond_end - 1];
+            if lookaround_condition_has_captures(inner) {
+                return Conditional::Unsupported("conditional with captures in lookaround");
+            }
+            let inner_text: String = inner.iter().collect();
+            let Ok(inner_t) = translate_fragment(&inner_text) else {
+                return Conditional::Unsupported("conditional");
+            };
+            let Some(cond_close) = find_group_end(chars, start) else {
+                return Conditional::PassThrough { end: k };
+            };
+            let body_end = cond_close - 1;
+            let (yes, no) = match find_top_level_pipe(chars, cond_end, body_end) {
+                Some(pipe) => (&chars[cond_end..pipe], &chars[pipe + 1..body_end]),
+                None => (&chars[cond_end..body_end], &chars[0..0]),
+            };
+            let yes_text: String = yes.iter().collect();
+            let no_text: String = no.iter().collect();
+            let Ok(yes_t) = translate_fragment(&yes_text) else {
+                return Conditional::Unsupported("conditional");
+            };
+            let Ok(no_t) = translate_fragment(&no_text) else {
+                return Conditional::Unsupported("conditional");
+            };
+            let (positive, negative) = if opener_len == 3 {
+                if negated {
+                    ("(?!".to_string(), "(?=".to_string())
+                } else {
+                    ("(?=".to_string(), "(?!".to_string())
+                }
+            } else if negated {
+                ("(?<!".to_string(), "(?<=".to_string())
+            } else {
+                ("(?<=".to_string(), "(?<!".to_string())
+            };
+            Conditional::Translated {
+                replacement: format!(
+                    "(?:{positive}{inner_t})(?:{yes_t})|{negative}{inner_t})(?:{no_t}))"
+                ),
+                end: cond_close,
+            }
+        }
+        _ => {
+            // Bare group name: `(?(name)…|…)` → `(?(<name>)…|…)`.
+            let mut j = k;
+            while j < chars.len() && chars[j] != ')' {
+                j += 1;
+            }
+            if j >= chars.len() {
+                return Conditional::PassThrough { end: k };
+            }
+            let name: String = chars[k..j].iter().collect();
+            if valid_group_name(&name) {
+                Conditional::Translated {
+                    replacement: format!("(?(<{name}>)"),
+                    end: j + 1,
+                }
+            } else {
+                Conditional::Unsupported("conditional")
+            }
+        }
+    }
+}
+
 /// `Some(what)` when the pattern uses .NET-only syntax neither engine
-/// can evaluate (conditionals, balancing groups, `\G`); `None` otherwise
-/// (the pattern may still be invalid in both engines — that is
-/// [`UserRegex::Invalid`]'s job, not this one's). Lookaround, backrefs
-/// and atomic groups are NOT reported here: `fancy-regex` evaluates them.
+/// can evaluate (balancing groups, `\G`, unevaluatable conditionals);
+/// `None` otherwise (the pattern may still be invalid in both engines —
+/// that is [`UserRegex::Invalid`]'s job, not this one's). Lookaround,
+/// backrefs, atomic groups and evaluatable conditionals are NOT reported
+/// here: `fancy-regex` evaluates them.
 pub fn unsupported_dotnet_syntax(pattern: &str) -> Option<&'static str> {
     match translate_dotnet_pattern(pattern) {
         TranslatedPattern::UnsupportedDotNet(what) => Some(what),
@@ -369,7 +825,8 @@ pub fn fancy_is_match(re: &fancy_regex::Regex, text: &str) -> bool {
 /// Compile a user-supplied .NET pattern the way the IF commands do:
 /// translate .NET-only spellings first, then build (case-insensitively when
 /// asked, matching the C# `RegexOptions.IgnoreCase` call sites). Patterns
-/// using lookaround/backrefs/atomic groups are built with `fancy-regex`.
+/// using lookaround/backrefs/atomic groups/conditionals are built with
+/// `fancy-regex`.
 pub fn compile_user_regex(pattern: &str, case_insensitive: bool) -> UserRegex {
     match translate_dotnet_pattern(pattern) {
         TranslatedPattern::UnsupportedDotNet(what) => UserRegex::UnsupportedDotNet(what),
@@ -467,11 +924,85 @@ mod tests {
     }
 
     #[test]
-    fn conditionals_balancing_and_contiguous_stay_unsupported() {
-        assert_eq!(unsupported("(?(1)a|b)"), "conditional");
-        assert_eq!(unsupported("(?(?=x)a|b)"), "conditional");
+    fn balancing_and_contiguous_stay_unsupported() {
         assert_eq!(unsupported("(?<a-b>x)"), "balancing group");
         assert_eq!(unsupported("\\Gabc"), "contiguous-match anchor (\\G)");
+        // A lookaround condition whose assertion captures cannot be
+        // rewritten without renumbering the captures.
+        assert_eq!(
+            unsupported("(?(?=(a))b|c)"),
+            "conditional with captures in lookaround"
+        );
+        // A general-expression condition is not a .NET construct.
+        assert_eq!(unsupported("(?(a|b)c|d)"), "conditional");
+    }
+
+    #[test]
+    fn conditionals_route_to_fancy() {
+        // Group-number / group-name conditions are fancy-regex-native.
+        assert_eq!(fancy("(?(1)a|b)"), "(?(1)a|b)");
+        assert_eq!(fancy("(?(<w>)a|b)"), "(?(<w>)a|b)");
+        assert_eq!(fancy("(?('w')a|b)"), "(?('w')a|b)");
+        // A bare group name is rewritten to the angle form.
+        assert_eq!(fancy("(?(w)a|b)"), "(?(<w>)a|b)");
+        // Lookaround conditions become the double-lookahead rewrite:
+        // the else branch is only reached when the assertion is false.
+        assert_eq!(fancy("(?(?=x)a|b)"), "(?:(?=x)(?:a)|(?!x)(?:b))");
+        assert_eq!(fancy("(?(?!x)a|b)"), "(?:(?!x)(?:a)|(?=x)(?:b))");
+        assert_eq!(fancy("(?(?<=x)a|b)"), "(?:(?<=x)(?:a)|(?<!x)(?:b))");
+        assert_eq!(fancy("(?(?<!x)a|b)"), "(?:(?<!x)(?:a)|(?<=x)(?:b))");
+        // No else branch: the no-branch is an empty group.
+        assert_eq!(fancy("(?(?=x)a)"), "(?:(?=x)(?:a)|(?!x)(?:))");
+        // Named groups inside a branch still translate.
+        assert_eq!(
+            fancy("(?(?=x)(?<w>a)|b)"),
+            "(?:(?=x)(?:(?P<w>a))|(?!x)(?:b))"
+        );
+    }
+
+    #[test]
+    fn unicode_block_names_expand_to_ranges() {
+        assert_eq!(ready("\\p{IsBasicLatin}"), "[\\u{0}-\\u{7F}]");
+        // "Greek and Coptic" is one block (U+0370–U+03FF); "Greek
+        // Extended" (U+1F00–U+1FFF) is a separate block.
+        assert_eq!(ready("\\p{IsGreekandCoptic}"), "[\\u{370}-\\u{3FF}]");
+        assert_eq!(ready("\\p{IsGreekExtended}"), "[\\u{1F00}-\\u{1FFF}]");
+        // Loose name matching: hyphens, case and underbars ignored.
+        assert_eq!(ready("\\p{IsLatin-1Supplement}"), "[\\u{80}-\\u{FF}]");
+        assert_eq!(ready("\\p{IsGREEK_AND_COPTIC}"), "[\\u{370}-\\u{3FF}]");
+        // Negated block: the class is negated.
+        assert_eq!(ready("\\P{IsBasicLatin}"), "[^\\u{0}-\\u{7F}]");
+        // Inside a character class the ranges splice in directly.
+        assert_eq!(ready("[\\p{IsBasicLatin}]"), "[\\u{0}-\\u{7F}]");
+        assert_eq!(ready("[\\p{IsBasicLatin}x]"), "[\\u{0}-\\u{7F}x]");
+        // A negated block inside a class splices its complement.
+        assert_eq!(
+            ready("[\\P{IsBasicLatin}]"),
+            "[\\u{80}-\\u{D7FF}\\u{E000}-\\u{10FFFF}]"
+        );
+        // Surrogate-only blocks have no matchable code points: outside a
+        // class they become a never-matching class, inside one a nested
+        // never-matching class (splicing nothing would leave a class
+        // made only of empty expansions as the invalid `[]`).
+        assert_eq!(
+            ready("\\p{IsHighSurrogates}"),
+            "[^\\u{0}-\\u{D7FF}\\u{E000}-\\u{10FFFF}]"
+        );
+        assert_eq!(
+            ready("[\\p{IsHighSurrogates}]"),
+            "[[^\\u{0}-\\u{D7FF}\\u{E000}-\\u{10FFFF}]]"
+        );
+        assert_eq!(
+            ready("\\P{IsHighSurrogates}"),
+            "[\\u{0}-\\u{D7FF}\\u{E000}-\\u{10FFFF}]"
+        );
+        // An unknown block name is left untouched, so compilation fails
+        // like .NET throws for it.
+        assert_eq!(ready("\\p{IsNoSuchBlock}"), "\\p{IsNoSuchBlock}");
+        // Non-block `\p{…}` (categories, scripts) pass through to the
+        // `regex` crate unchanged.
+        assert_eq!(ready("\\p{Lu}"), "\\p{Lu}");
+        assert_eq!(ready("\\p{Greek}"), "\\p{Greek}");
     }
 
     #[test]
@@ -537,11 +1068,7 @@ mod tests {
             compile_user_regex("a(?=b", true),
             UserRegex::Invalid(_)
         ));
-        // Conditionals / balancing / \G stay unsupported, not invalid.
-        assert!(matches!(
-            compile_user_regex("(?(1)a|b)", true),
-            UserRegex::UnsupportedDotNet("conditional")
-        ));
+        // Balancing groups / \G stay unsupported, not invalid.
         assert!(matches!(
             compile_user_regex("(?<a-b>x)", true),
             UserRegex::UnsupportedDotNet("balancing group")
@@ -549,6 +1076,22 @@ mod tests {
         assert!(matches!(
             compile_user_regex("\\Gabc", true),
             UserRegex::UnsupportedDotNet(_)
+        ));
+        // Conditionals are now real (fancy) matches, not "unsupported".
+        // (The group must be defined before the conditional: a
+        // conditional on an undefined group is invalid in .NET too, and
+        // `fancy-regex` rejects it the same way.)
+        assert!(matches!(
+            compile_user_regex("(a)?(?(1)b|c)", true),
+            UserRegex::Fancy(_)
+        ));
+        assert!(matches!(
+            compile_user_regex("(?(?=x)xa|b)", true),
+            UserRegex::Fancy(_)
+        ));
+        assert!(matches!(
+            compile_user_regex("(?(1)a|b)", true),
+            UserRegex::Invalid(_)
         ));
     }
 
@@ -592,6 +1135,82 @@ mod tests {
         // the `fancy-regex` docs' own example, and .NET agrees.
         assert!(!fancy_matches("^a(?>bc|b)c$", "abc"));
         assert!(fancy_matches("^a(?>bc|b)c$", "abcc"));
+    }
+
+    fn ready_matches(pattern: &str, text: &str) -> bool {
+        match compile_user_regex(pattern, true) {
+            UserRegex::Ready(re) => re.is_match(text),
+            other => panic!("{pattern:?} unexpectedly compiled as {}", describe(&other)),
+        }
+    }
+
+    #[test]
+    fn compile_user_regex_unicode_blocks_match() {
+        // Greek letters are in Greek and Coptic (U+0370–U+03FF); 'a' is
+        // Basic Latin, 'é' is Latin-1 Supplement.
+        assert!(ready_matches("\\p{IsGreekandCoptic}", "α"));
+        assert!(!ready_matches("\\p{IsGreekandCoptic}", "a"));
+        assert!(ready_matches("\\p{IsBasicLatin}", "a"));
+        assert!(!ready_matches("\\p{IsBasicLatin}", "é"));
+        assert!(ready_matches("\\p{IsLatin-1Supplement}", "é"));
+        assert!(!ready_matches("\\p{IsLatin-1Supplement}", "a"));
+        // Negated block.
+        assert!(ready_matches("\\P{IsBasicLatin}", "é"));
+        assert!(!ready_matches("\\P{IsBasicLatin}", "a"));
+        // Inside a character class.
+        assert!(ready_matches("[\\p{IsGreekandCoptic}]+", "αβγ"));
+        assert!(!ready_matches("[\\p{IsGreekandCoptic}]+", "abc"));
+        // Surrogate-only blocks never match anything (valid UTF-8 has
+        // no surrogates); their negation matches everything.
+        assert!(!ready_matches("\\p{IsHighSurrogates}", "a"));
+        assert!(ready_matches("\\P{IsHighSurrogates}", "a"));
+        assert!(!ready_matches("[\\p{IsHighSurrogates}]", "a"));
+        // An unknown block name is invalid in .NET too.
+        assert!(matches!(
+            compile_user_regex("\\p{IsNoSuchBlock}", true),
+            UserRegex::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn compile_user_regex_fancy_conditionals_match() {
+        // Positive-lookahead condition: the yes-branch runs at the same
+        // position the assertion checked, the no-branch only when the
+        // assertion is false. (The yes-branch must start where the
+        // lookahead saw its text: `(?(?=x)xa|b)` on "xa".)
+        assert!(fancy_matches("(?(?=x)xa|b)", "xa"));
+        assert!(fancy_matches("(?(?=x)xa|b)", "xb"));
+        assert!(!fancy_matches("(?(?=x)xa|b)", "xc"));
+        // Negative-lookahead condition.
+        assert!(fancy_matches("(?(?!x)a|xb)", "xb"));
+        assert!(!fancy_matches("(?(?!x)a|xb)", "yb"));
+        assert!(fancy_matches("(?(?!x)a|xb)", "xa"));
+        // Lookbehind condition.
+        assert!(fancy_matches("(?(?<=a)b|c)", "ab"));
+        assert!(fancy_matches("(?(?<=a)b|c)", "c"));
+        assert!(!fancy_matches("(?(?<=a)b|c)", "xb"));
+        // A failing yes-branch never falls through to the no-branch:
+        // at position 0 the assertion holds but "ab" fails on "ac",
+        // and no later start position can match either.
+        assert!(!fancy_matches("(?(?=a)ab|ac)", "ac"));
+        assert!(fancy_matches("(?(?=a)ab|ac)", "ab"));
+        // Group-number condition: the branch follows whether group 1
+        // participated.
+        assert!(fancy_matches("(a)?(?(1)b|c)", "ab"));
+        assert!(fancy_matches("(a)?(?(1)b|c)", "c"));
+        assert!(!fancy_matches("(a)?(?(1)b|c)", "a"));
+        assert!(!fancy_matches("(a)?(?(1)b|c)", "b"));
+        // Bare-name and angle-name conditions.
+        assert!(fancy_matches("(?<w>a)?(?(w)b|c)", "ab"));
+        assert!(fancy_matches("(?<w>a)?(?(w)b|c)", "c"));
+        assert!(fancy_matches("(?<w>a)?(?(<w>)b|c)", "ab"));
+        assert!(!fancy_matches("(?<w>a)?(?(w)b|c)", "a"));
+        // No else branch: a false condition matches empty. (The
+        // yes-branch runs at the same position the assertion checked,
+        // so it must start where the lookahead saw its text.)
+        assert!(fancy_matches("^x(?(?=y)yz)$", "x"));
+        assert!(fancy_matches("^x(?(?=y)yz)$", "xyz"));
+        assert!(!fancy_matches("^x(?(?=y)yz)$", "xz"));
     }
 
     fn describe(outcome: &UserRegex) -> &'static str {

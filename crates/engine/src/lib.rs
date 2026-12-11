@@ -19,6 +19,7 @@ pub mod screen_match;
 pub mod settings;
 pub mod settings_store;
 pub mod single_instance;
+mod unicode_blocks;
 
 pub use backends::{create_host, create_playback_host, HeadlessHost, MockHost, RecordedCall};
 #[cfg(target_os = "macos")]
