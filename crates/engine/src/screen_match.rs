@@ -198,7 +198,76 @@ fn decode_bmp_lenient(encoded: &[u8]) -> Option<Rgb24Image> {
 /// BITMAPINFOHEADER (or COREHEADER) — no `BM` file header. Used for
 /// bare DIBs extracted from ICO entries (height already halved) and,
 /// via [`decode_bmp_lenient`], for `BM` files.
+/// Palette argument for DIB decoding: `None` is DIB_RGB_COLORS
+/// (colour table holds RGB entries); `Some(palette)` is
+/// DIB_PAL_COLORS (colour table holds 16-bit indices into the
+/// selected logical palette, or the default palette when
+/// `palette` is `None`).
+type DibPal<'a> = Option<Option<&'a MetafilePalette>>;
+
+/// Logical palette entries: RGB plus the PALETTEENTRY flags
+/// byte (PC_RESERVED gates AnimatePalette).
+type MetafilePalette = Vec<([u8; 3], u8)>;
+
+/// Resolve a palette index against the selected palette, or
+/// the default palette's 20 static system colours when none is
+/// selected. An index the palette does not define fails rather
+/// than guessing a colour.
+fn resolve_palette_index(palette: Option<&MetafilePalette>, index: u16) -> Option<(u8, u8, u8)> {
+    if let Some(palette) = palette {
+        let (rgb, _) = palette.get(index as usize)?;
+        return Some((rgb[0], rgb[1], rgb[2]));
+    }
+    // Default palette static colours (indices 0..=9, 246..=255).
+    let rgb: [u8; 3] = match index {
+        0 => [0, 0, 0],
+        1 => [128, 0, 0],
+        2 => [0, 128, 0],
+        3 => [128, 128, 0],
+        4 => [0, 0, 128],
+        5 => [128, 0, 128],
+        6 => [0, 128, 128],
+        7 => [192, 192, 192],
+        8 => [192, 220, 192],
+        9 => [166, 202, 240],
+        246 => [255, 251, 240],
+        247 => [160, 160, 164],
+        248 => [128, 128, 128],
+        249 => [255, 0, 0],
+        250 => [0, 255, 0],
+        251 => [255, 255, 0],
+        252 => [0, 0, 255],
+        253 => [255, 0, 255],
+        254 => [0, 255, 255],
+        255 => [255, 255, 255],
+        _ => return None,
+    };
+    Some((rgb[0], rgb[1], rgb[2]))
+}
+
+/// Colour table of a DIB_PAL_COLORS DIB: `count` 16-bit palette
+/// indices resolved through `palette`. A truncated table reads
+/// index 0 for the missing entries, matching the lenient RGB
+/// palette path; an index the palette does not define fails.
+fn read_pal_palette(
+    dib: &[u8],
+    offset: usize,
+    count: usize,
+    palette: Option<&MetafilePalette>,
+) -> Option<Vec<(u8, u8, u8)>> {
+    (0..count)
+        .map(|i| {
+            let index = rd_u16(dib, offset + i * 2).unwrap_or(0);
+            resolve_palette_index(palette, index)
+        })
+        .collect()
+}
+
 fn decode_bmp_lenient_dib(dib: &[u8]) -> Option<Rgb24Image> {
+    decode_bmp_lenient_dib_pal(dib, None)
+}
+
+fn decode_bmp_lenient_dib_pal(dib: &[u8], pal: DibPal) -> Option<Rgb24Image> {
     if dib.len() < 4 {
         return None;
     }
@@ -215,8 +284,18 @@ fn decode_bmp_lenient_dib(dib: &[u8]) -> Option<Rgb24Image> {
         bpp = u16::from_le_bytes([dib[10], dib[11]]) as u32;
         compression = 0;
         let count = if bpp <= 8 { 1usize << bpp } else { 0 };
-        palette = read_palette(dib, 12, count, 3);
-        data_start = 12 + count * 3;
+        match pal {
+            // DIB_PAL_COLORS entries are 16-bit indices even
+            // under a core header.
+            Some(palette_sel) => {
+                palette = read_pal_palette(dib, 12, count, palette_sel)?;
+                data_start = 12 + count * 2;
+            }
+            None => {
+                palette = read_palette(dib, 12, count, 3);
+                data_start = 12 + count * 3;
+            }
+        }
     } else if matches!(header_size, 40 | 108 | 124) {
         if dib.len() < 40 {
             return None;
@@ -244,8 +323,17 @@ fn decode_bmp_lenient_dib(dib: &[u8]) -> Option<Rgb24Image> {
         } else {
             0
         };
-        palette = read_palette(dib, header_size as usize + masks_len, count, 4);
-        data_start = header_size as usize + masks_len + count * 4;
+        match pal {
+            Some(palette_sel) => {
+                palette =
+                    read_pal_palette(dib, header_size as usize + masks_len, count, palette_sel)?;
+                data_start = header_size as usize + masks_len + count * 2;
+            }
+            None => {
+                palette = read_palette(dib, header_size as usize + masks_len, count, 4);
+                data_start = header_size as usize + masks_len + count * 4;
+            }
+        }
     } else {
         return None;
     }
@@ -430,8 +518,18 @@ fn decode_png_lenient(encoded: &[u8]) -> Option<Rgb24Image> {
 struct MetafileBlit {
     img: Rgb24Image,
     src: (i64, i64, i64, i64),  // x, y, w, h
-    dest: (i64, i64, i64, i64), // x, y, w, h
+    dest: (i64, i64, i64, i64), // x, y, w, h (parallelogram bbox for PlgBlt)
     op: MetafileOp,
+    /// MaskBlt/PlgBlt mask bitmap; `org` is the mask pixel
+    /// aligned with the dest (MaskBlt) or source (PlgBlt)
+    /// rectangle origin.
+    mask: Option<MetafileMask>,
+    /// Per-pixel alpha plane (AC_SRC_ALPHA), same dimensions
+    /// as `img`, row-major top-down.
+    alpha: Option<Vec<u8>>,
+    /// PlgBlt dest parallelogram corners (upper-left,
+    /// upper-right, lower-left) in device coordinates.
+    plg: Option<[(i64, i64); 3]>,
     /// Current brush paint, the pattern pixel source for
     /// pattern-dependent ROPs (unused otherwise).
     pattern: MetafilePattern,
@@ -470,15 +568,41 @@ impl MetafilePattern {
     }
 }
 
+/// Monochrome mask bitmap of a MaskBlt/PlgBlt record: 0/1
+/// bits, row-major top-down.
+struct MetafileMask {
+    width: i64,
+    height: i64,
+    bits: Vec<u8>,
+    org: (i64, i64),
+}
+
+impl MetafileMask {
+    fn bit(&self, x: i64, y: i64) -> Option<bool> {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return None;
+        }
+        Some(self.bits[(y * self.width + x) as usize] != 0)
+    }
+}
+
 /// How one metafile blit combines with the canvas.
 #[derive(Clone, Copy)]
 enum MetafileOp {
-    /// Pattern-free ternary raster operation (see
+    /// Ternary raster operation (see
     /// [`metafile_rop_supported`]).
     Rop(u32),
+    /// MaskBlt ROP4: foreground truth table in bits 16..24
+    /// (mask bit 1), background in bits 24..32 (mask bit 0);
+    /// the low word is ignored, as in GDI.
+    Rop4(u32),
     /// EMR_ALPHABLEND with a constant alpha (AC_SRC_OVER, no
     /// per-pixel alpha).
     Alpha(u8),
+    /// EMR_ALPHABLEND with AC_SRC_ALPHA: premultiplied source
+    /// with a per-pixel alpha plane, scaled by this constant
+    /// alpha.
+    AlphaPerPixel(u8),
     /// EMR_TRANSPARENTBLT: source pixels equal to this RGB color
     /// leave the canvas untouched.
     Transparent([u8; 3]),
@@ -531,11 +655,48 @@ fn metafile_rop_needs_pattern(rop: u32) -> bool {
     matches!(rop, 0x00C0_00CA | 0x00F0_0021 | 0x005A_0049 | 0x00FB_0A09)
 }
 
-/// Apply a ternary ROP per channel. The high byte is the truth
-/// table: bit `(P<<2)|(S<<1)|D` is the result bit for
-/// pattern/source/dest bits P/S/D.
-fn apply_metafile_rop(rop: u32, pattern: u8, src: u8, dest: u8) -> u8 {
-    let table = (rop >> 16) as u8;
+/// Whether a ROP truth table is one of the supported set
+/// (the high byte of the supported ternary ROPs). MaskBlt
+/// ROP4 halves carry only truth tables, so they validate
+/// against this.
+fn metafile_rop_table_supported(table: u8) -> bool {
+    matches!(
+        table,
+        0xCC | 0xEE
+            | 0x88
+            | 0x66
+            | 0x44
+            | 0x33
+            | 0x11
+            | 0xBB
+            | 0x55
+            | 0x00
+            | 0xFF
+            | 0xC0
+            | 0xF0
+            | 0x5A
+            | 0xFB
+    )
+}
+
+/// Whether a ROP truth table's result depends on the source
+/// (bit `(P<<2)|(S<<1)|D` varies with S for some P, D).
+fn metafile_rop_table_needs_source(table: u8) -> bool {
+    (0..4).any(|pd| {
+        let p = (pd >> 1) & 1;
+        let d = pd & 1;
+        ((table >> ((p << 2) | d)) & 1) != ((table >> ((p << 2) | 2 | d)) & 1)
+    })
+}
+
+/// Whether a ROP truth table's result depends on the pattern.
+fn metafile_rop_table_needs_pattern(table: u8) -> bool {
+    (0..4).any(|sd| ((table >> sd) & 1) != ((table >> (4 | sd)) & 1))
+}
+
+/// Apply a ROP truth table per channel (see
+/// [`apply_metafile_rop`]).
+fn apply_metafile_rop_table(table: u8, pattern: u8, src: u8, dest: u8) -> u8 {
     let mut out = 0u8;
     for bit in 0..8 {
         let p = (pattern >> bit) & 1;
@@ -544,6 +705,13 @@ fn apply_metafile_rop(rop: u32, pattern: u8, src: u8, dest: u8) -> u8 {
         out |= ((table >> ((p << 2) | (s << 1) | d)) & 1) << bit;
     }
     out
+}
+
+/// Apply a ternary ROP per channel. The high byte is the truth
+/// table: bit `(P<<2)|(S<<1)|D` is the result bit for
+/// pattern/source/dest bits P/S/D.
+fn apply_metafile_rop(rop: u32, pattern: u8, src: u8, dest: u8) -> u8 {
+    apply_metafile_rop_table((rop >> 16) as u8, pattern, src, dest)
 }
 
 fn rd_u16(b: &[u8], off: usize) -> Option<u16> {
@@ -564,7 +732,7 @@ fn rd_i32(b: &[u8], off: usize) -> Option<i32> {
 /// Decode a bare DIB (BITMAPINFO + bits) extracted from a metafile
 /// record. `BI_JPEG`/`BI_PNG` compression (allowed in EMF bitmap
 /// records) carries a JPEG/PNG stream instead of pixels.
-fn decode_metafile_dib(dib: &[u8]) -> Option<Rgb24Image> {
+fn decode_metafile_dib(dib: &[u8], pal: DibPal) -> Option<Rgb24Image> {
     if dib.len() >= 40 {
         let header_size = rd_u32(dib, 0)? as usize;
         let compression = rd_u32(dib, 16)?;
@@ -576,7 +744,7 @@ fn decode_metafile_dib(dib: &[u8]) -> Option<Rgb24Image> {
             return None;
         }
     }
-    decode_bmp_lenient_dib(dib)
+    decode_bmp_lenient_dib_pal(dib, pal)
 }
 
 /// Byte length of BITMAPINFO (header + masks + palette) for the
@@ -584,12 +752,12 @@ fn decode_metafile_dib(dib: &[u8]) -> Option<Rgb24Image> {
 /// data-start computation. EMF records store BMI and bits as
 /// separate buffers, so the BMI is padded/truncated to this length
 /// before the bits are appended to rebuild a contiguous DIB.
-fn dib_info_len(bmi: &[u8]) -> Option<usize> {
+fn dib_info_len(bmi: &[u8], pal_colors: bool) -> Option<usize> {
     let header_size = rd_u32(bmi, 0)?;
     if header_size == 12 {
         let bpp = rd_u16(bmi, 10)? as u32;
         let count = if bpp <= 8 { 1usize << bpp } else { 0 };
-        Some(12 + count * 3)
+        Some(12 + count * if pal_colors { 2 } else { 3 })
     } else if matches!(header_size, 40 | 108 | 124) {
         if bmi.len() < 40 {
             return None;
@@ -611,7 +779,7 @@ fn dib_info_len(bmi: &[u8]) -> Option<usize> {
         } else {
             0
         };
-        Some(header_size as usize + masks_len + count * 4)
+        Some(header_size as usize + masks_len + count * if pal_colors { 2 } else { 4 })
     } else {
         None
     }
@@ -625,6 +793,7 @@ fn decode_emf_dib(
     cb_bmi: u32,
     off_bits: u32,
     cb_bits: u32,
+    pal: DibPal,
 ) -> Option<Rgb24Image> {
     if cb_bmi == 0 || cb_bits == 0 {
         return None; // no source bitmap (pattern-only ROP form)
@@ -638,12 +807,132 @@ fn decode_emf_dib(
         }
         return None;
     }
-    let info_len = dib_info_len(bmi)?;
+    let info_len = dib_info_len(bmi, pal.is_some())?;
     let mut dib = Vec::with_capacity(info_len + bits.len());
     dib.extend_from_slice(&bmi[..bmi.len().min(info_len)]);
     dib.resize(info_len, 0); // short palette reads black, as lenient BMP
     dib.extend_from_slice(bits);
-    decode_bmp_lenient_dib(&dib)
+    decode_bmp_lenient_dib_pal(&dib, pal)
+}
+
+/// Extract the mask bitmap of an EMR_MASKBLT / EMR_PLGBLT
+/// record. The outer `None` is a malformed record; the inner
+/// `None` is an absent mask (both buffers empty), which GDI
+/// treats as an all-ones mask. A present mask must be a 1bpp
+/// uncompressed DIB; its colour table is irrelevant (the bits
+/// are the mask), so DIB_PAL_COLORS usage is accepted as-is.
+fn decode_emf_mask(
+    record: &[u8],
+    usage: u32,
+    off_bmi: u32,
+    cb_bmi: u32,
+    off_bits: u32,
+    cb_bits: u32,
+    org: (i64, i64),
+) -> Option<Option<MetafileMask>> {
+    if cb_bmi == 0 && cb_bits == 0 {
+        return Some(None);
+    }
+    if usage > 1 || cb_bmi == 0 || cb_bits == 0 {
+        return None;
+    }
+    let bmi = record.get(off_bmi as usize..(off_bmi as usize).checked_add(cb_bmi as usize)?)?;
+    let bits = record.get(off_bits as usize..(off_bits as usize).checked_add(cb_bits as usize)?)?;
+    let (width, height, bottom_up) = match rd_u32(bmi, 0)? {
+        12 if rd_u16(bmi, 10)? == 1 => (rd_u16(bmi, 4)? as i64, rd_u16(bmi, 6)? as i64, true),
+        40 | 108 | 124 if rd_u16(bmi, 14)? == 1 && rd_u32(bmi, 16)? == 0 => {
+            let h = rd_i32(bmi, 8)? as i64;
+            (rd_i32(bmi, 4)? as i64, h.abs(), h > 0)
+        }
+        _ => return None,
+    };
+    if width <= 0 || height <= 0 || width * height > LENIENT_BMP_MAX_PIXELS {
+        return None;
+    }
+    let stride = ((width + 31) / 32 * 4) as usize;
+    // The mask bits must actually be present; zero-filling a
+    // truncated mask would invent background pixels.
+    if bits.len() < stride * (height as usize - 1) + (width as usize).div_ceil(8) {
+        return None;
+    }
+    let mut out = vec![0u8; (width * height) as usize];
+    for row in 0..height {
+        let src_row = if bottom_up { height - 1 - row } else { row } as usize;
+        let line = &bits[src_row * stride..];
+        for col in 0..width {
+            out[(row * width + col) as usize] = (line[col as usize / 8] >> (7 - col % 8)) & 1;
+        }
+    }
+    Some(Some(MetafileMask {
+        width,
+        height,
+        bits: out,
+        org,
+    }))
+}
+
+/// Per-pixel alpha plane of a 32bpp EMF source DIB
+/// (AC_SRC_ALPHA), row-major top-down, matching the RGB image
+/// [`decode_emf_dib`] returns for the same buffers. BI_RGB
+/// stores alpha in the fourth byte; BI_BITFIELDS takes it from
+/// the V4/V5 alpha mask (a 40-byte header has none, so the
+/// source is opaque). Rows past a truncated bits buffer read
+/// alpha 0, matching the lenient RGB path's black rows.
+fn decode_emf_dib_alpha(
+    record: &[u8],
+    off_bmi: u32,
+    cb_bmi: u32,
+    off_bits: u32,
+    cb_bits: u32,
+) -> Option<Vec<u8>> {
+    let bmi = record.get(off_bmi as usize..(off_bmi as usize).checked_add(cb_bmi as usize)?)?;
+    let bits = record.get(off_bits as usize..(off_bits as usize).checked_add(cb_bits as usize)?)?;
+    let header_size = rd_u32(bmi, 0)?;
+    if !matches!(header_size, 40 | 108 | 124) || rd_u16(bmi, 14)? != 32 {
+        return None; // AC_SRC_ALPHA requires a 32bpp source
+    }
+    let compression = rd_u32(bmi, 16)?;
+    if !matches!(compression, 0 | 3) {
+        return None;
+    }
+    let width = rd_i32(bmi, 4)? as i64;
+    let height_signed = rd_i32(bmi, 8)? as i64;
+    let height = height_signed.abs();
+    if width <= 0 || height <= 0 || width * height > LENIENT_BMP_MAX_PIXELS {
+        return None;
+    }
+    let alpha_mask = if compression == 3 && header_size >= 108 {
+        rd_u32(bmi, 52).unwrap_or(0)
+    } else if compression == 3 {
+        0
+    } else {
+        0xFF00_0000
+    };
+    let stride = (width * 4) as usize;
+    let mut alpha = vec![0u8; (width * height) as usize];
+    for row in 0..height {
+        let src_row = if height_signed < 0 {
+            row
+        } else {
+            height - 1 - row
+        } as usize;
+        let line = bits.get(src_row * stride..).unwrap_or(&[]);
+        for col in 0..width as usize {
+            let o = col * 4;
+            let v = u32::from_le_bytes([
+                line.get(o).copied().unwrap_or(0),
+                line.get(o + 1).copied().unwrap_or(0),
+                line.get(o + 2).copied().unwrap_or(0),
+                line.get(o + 3).copied().unwrap_or(0),
+            ]);
+            alpha[row as usize * width as usize + col] = if alpha_mask == 0 {
+                255
+            } else {
+                extract_channel(v, alpha_mask)
+            };
+        }
+    }
+    Some(alpha)
 }
 
 /// Dummy source for ROPs that never read it (DSTINVERT /
@@ -685,12 +974,18 @@ fn composite_metafile_draws(
                     return None;
                 }
                 if b.dest.2 < 0 {
+                    if let Some(mask) = &mut b.mask {
+                        mask.org.0 += b.dest.2;
+                    }
                     b.dest.0 += b.dest.2;
                     b.dest.2 = -b.dest.2;
                     b.src.0 += b.src.2;
                     b.src.2 = -b.src.2;
                 }
                 if b.dest.3 < 0 {
+                    if let Some(mask) = &mut b.mask {
+                        mask.org.1 += b.dest.3;
+                    }
                     b.dest.1 += b.dest.3;
                     b.dest.3 = -b.dest.3;
                     b.src.1 += b.src.3;
@@ -735,27 +1030,73 @@ fn composite_metafile_draws(
         let dx1 = (b.dest.0 + b.dest.2).min(cx + cw);
         let dy1 = (b.dest.1 + b.dest.3).min(cy + ch);
         // Source-free ROPs (DSTINVERT/BLACKNESS/WHITENESS/
-        // PATCOPY/PATINVERT) may carry a dummy 1x1 image; their
+        // PATCOPY/PATINVERT, or a ROP4 whose halves are both
+        // source-free) may carry a dummy 1x1 image; their
         // source pixel is never read.
-        let no_source = matches!(b.op, MetafileOp::Rop(rop) if !metafile_rop_needs_source(rop));
-        for dy in dy0..dy1 {
-            let sy = b.src.1 + (((dy - b.dest.1) * 2 + 1) * b.src.3).div_euclid(2 * b.dest.3);
-            if !no_source && (sy < 0 || sy >= b.img.height as i64) {
-                continue;
+        let no_source = match b.op {
+            MetafileOp::Rop(rop) => !metafile_rop_needs_source(rop),
+            MetafileOp::Rop4(rop4) => {
+                !metafile_rop_table_needs_source((rop4 >> 16) as u8)
+                    && !metafile_rop_table_needs_source((rop4 >> 24) as u8)
             }
+            _ => false,
+        };
+        for dy in dy0..dy1 {
             for dx in dx0..dx1 {
                 if let Some(clip) = &b.clip {
                     if !clip_contains(clip, dx, dy) {
                         continue;
                     }
                 }
-                let sx = b.src.0 + (((dx - b.dest.0) * 2 + 1) * b.src.2).div_euclid(2 * b.dest.2);
-                if !no_source && (sx < 0 || sx >= b.img.width as i64) {
+                // Source pixel and mask bit for this dest pixel.
+                // Rect blits scale the source rect onto the dest
+                // rect; PlgBlt inverse-maps the pixel centre
+                // through the parallelogram affine transform.
+                let (sx, sy, mask_bit) = if let Some([p0, p1, p2]) = b.plg {
+                    let (ax, ay) = ((p1.0 - p0.0) as f64, (p1.1 - p0.1) as f64);
+                    let (bx, by) = ((p2.0 - p0.0) as f64, (p2.1 - p0.1) as f64);
+                    let det = ax * by - ay * bx;
+                    if det == 0.0 {
+                        return None; // degenerate parallelogram
+                    }
+                    let (px, py) = (dx as f64 + 0.5 - p0.0 as f64, dy as f64 + 0.5 - p0.1 as f64);
+                    let u = (px * by - py * bx) / det;
+                    let v = (ax * py - ay * px) / det;
+                    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                        continue; // outside the parallelogram
+                    }
+                    let iu = (u * b.src.2 as f64).floor() as i64;
+                    let iv = (v * b.src.3 as f64).floor() as i64;
+                    let mask_bit = match &b.mask {
+                        Some(mask) => Some(mask.bit(mask.org.0 + iu, mask.org.1 + iv)?),
+                        None => None,
+                    };
+                    (b.src.0 + iu, b.src.1 + iv, mask_bit)
+                } else {
+                    let sx =
+                        b.src.0 + (((dx - b.dest.0) * 2 + 1) * b.src.2).div_euclid(2 * b.dest.2);
+                    let sy =
+                        b.src.1 + (((dy - b.dest.1) * 2 + 1) * b.src.3).div_euclid(2 * b.dest.3);
+                    let mask_bit = match &b.mask {
+                        Some(mask) => {
+                            Some(mask.bit(mask.org.0 + dx - b.dest.0, mask.org.1 + dy - b.dest.1)?)
+                        }
+                        None => None,
+                    };
+                    (sx, sy, mask_bit)
+                };
+                // PlgBlt mask bit 0 leaves the dest untouched.
+                if b.plg.is_some() && mask_bit == Some(false) {
                     continue;
                 }
-                let s = ((sy.clamp(0, b.img.height as i64 - 1) * b.img.width as i64
-                    + sx.clamp(0, b.img.width as i64 - 1))
-                    * 3) as usize;
+                if !no_source
+                    && (sx < 0 || sx >= b.img.width as i64 || sy < 0 || sy >= b.img.height as i64)
+                {
+                    continue;
+                }
+                let s_idx = (sy.clamp(0, b.img.height as i64 - 1) * b.img.width as i64
+                    + sx.clamp(0, b.img.width as i64 - 1)) as usize;
+                let s = s_idx * 3;
                 let d = (((dy - cy) * cw + (dx - cx)) * 3) as usize;
                 let src_px = [b.img.rgb24[s], b.img.rgb24[s + 1], b.img.rgb24[s + 2]];
                 match b.op {
@@ -766,12 +1107,42 @@ fn composite_metafile_draws(
                                 apply_metafile_rop(rop, pattern[c], src_px[c], rgb24[d + c]);
                         }
                     }
+                    MetafileOp::Rop4(rop4) => {
+                        // No mask bitmap: foreground everywhere.
+                        let table = if mask_bit == Some(false) {
+                            (rop4 >> 24) as u8
+                        } else {
+                            (rop4 >> 16) as u8
+                        };
+                        let pattern = b.pattern.pixel(dx, dy);
+                        for c in 0..3 {
+                            rgb24[d + c] = apply_metafile_rop_table(
+                                table,
+                                pattern[c],
+                                src_px[c],
+                                rgb24[d + c],
+                            );
+                        }
+                    }
                     MetafileOp::Alpha(a) => {
                         let a = a as u32;
                         for c in 0..3 {
                             rgb24[d + c] =
                                 ((src_px[c] as u32 * a + rgb24[d + c] as u32 * (255 - a) + 127)
                                     / 255) as u8;
+                        }
+                    }
+                    MetafileOp::AlphaPerPixel(sca) => {
+                        // Premultiplied source: colour already
+                        // scaled by its alpha; the constant alpha
+                        // scales colour and alpha alike.
+                        let alpha = b.alpha.as_ref().map_or(255, |plane| plane[s_idx]) as u32;
+                        let sca = sca as u32;
+                        let eff = (alpha * sca + 127) / 255;
+                        for c in 0..3 {
+                            let src_scaled = (src_px[c] as u32 * sca + 127) / 255;
+                            let dest_part = (rgb24[d + c] as u32 * (255 - eff) + 127) / 255;
+                            rgb24[d + c] = (src_scaled + dest_part).min(255) as u8;
                         }
                     }
                     MetafileOp::Transparent(key) => {
@@ -942,11 +1313,12 @@ fn mono_pattern_image(
 /// Pattern brush from an EMF EMR_CREATEMONOBRUSH (93) /
 /// EMR_CREATEDIBPATTERNBRUSHPT (94) record: ihBrush, iUsage,
 /// off/cb Bmi, off/cb Bits, then the BMI and bits buffers.
-/// DIB_PAL_COLORS (palette indices) and malformed DIBs stay
+/// DIB_PAL_COLORS resolves through the palette selected at
+/// creation time, as in GDI; malformed DIBs stay
 /// `Unsupported`, failing only if actually drawn with. The
 /// mono form reads the raw 1bpp bits (its colour table does
 /// not decide the paint; text/bk colours do).
-fn emf_pattern_brush(rec: &[u8], mono: bool) -> MetafileBrush {
+fn emf_pattern_brush(rec: &[u8], mono: bool, palette: Option<&MetafilePalette>) -> MetafileBrush {
     let unsupported = MetafileBrush::Unsupported;
     let (Some(usage), Some(off_bmi), Some(cb_bmi), Some(off_bits), Some(cb_bits)) = (
         rd_u32(rec, 12),
@@ -957,11 +1329,12 @@ fn emf_pattern_brush(rec: &[u8], mono: bool) -> MetafileBrush {
     ) else {
         return unsupported;
     };
-    if usage != 0 {
-        return unsupported; // DIB_PAL_COLORS
+    if usage > 1 {
+        return unsupported;
     }
     if !mono {
-        return match decode_emf_dib(rec, off_bmi, cb_bmi, off_bits, cb_bits) {
+        let pal = if usage == 1 { Some(palette) } else { None };
+        return match decode_emf_dib(rec, off_bmi, cb_bmi, off_bits, cb_bits, pal) {
             Some(img) => MetafileBrush::Pattern {
                 img: Arc::new(img),
                 mono: false,
@@ -1086,12 +1459,15 @@ fn dash_on(dash: &[i64], distance: f64) -> bool {
 enum MetafileObject {
     Pen(MetafilePen),
     Brush(MetafileBrush),
+    /// Logical palette (CREATEPALETTE), shared with the DC
+    /// when selected so entry updates apply to both.
+    Palette(Arc<MetafilePalette>),
     /// WMF region object: rect list in logical coordinates,
     /// converted with the mapping at use time (selecting it, or
     /// META_SELECTCLIPREGION, makes it the clip region).
     Region(MetafileClip),
-    /// Font/palette/colorspace: selecting it cannot change how
-    /// the reproduced records rasterize (text records fail).
+    /// Font/colorspace: selecting it cannot change how the
+    /// reproduced records rasterize (text records fail).
     Other,
     /// Bitmap, or a malformed region object: selecting it
     /// redirects drawing, which is not reproduced.
@@ -1100,18 +1476,42 @@ enum MetafileObject {
 
 /// COLORREF to RGB. The high byte is a flag: 0 = plain RGB,
 /// 2 = PALETTERGB (nearest palette colour; on a true-colour
-/// rasterizer that is the colour itself). 1 = palette index,
-/// which needs a palette we do not track.
-fn metafile_color(colorref: u32) -> Option<[u8; 3]> {
-    if matches!(colorref >> 24, 0 | 2) {
-        Some([
+/// rasterizer that is the colour itself). 1 = palette index
+/// into the selected palette (low word).
+fn metafile_color(colorref: u32, palette: Option<&MetafilePalette>) -> Option<[u8; 3]> {
+    match colorref >> 24 {
+        0 | 2 => Some([
             colorref as u8,
             (colorref >> 8) as u8,
             (colorref >> 16) as u8,
-        ])
-    } else {
-        None
+        ]),
+        // Palette index in the low word, resolved through the
+        // palette selected when the colour is recorded.
+        1 => resolve_palette_index(palette, colorref as u16).map(|(r, g, b)| [r, g, b]),
+        _ => None,
     }
+}
+
+/// Parse a LOGPALETTE (palVersion, palNumEntries, then
+/// PALETTEENTRY r/g/b/flags quads) at the start of `bytes`.
+fn parse_log_palette(bytes: &[u8]) -> Option<MetafilePalette> {
+    let count = rd_u16(bytes, 2)? as usize;
+    parse_palette_entries(bytes.get(4..)?, count)
+}
+
+/// Parse `count` PALETTEENTRY quads at the start of `bytes`.
+fn parse_palette_entries(bytes: &[u8], count: usize) -> Option<MetafilePalette> {
+    if bytes.len() < count.checked_mul(4)? {
+        return None;
+    }
+    Some(
+        (0..count)
+            .map(|i| {
+                let e = &bytes[i * 4..i * 4 + 4];
+                ([e[0], e[1], e[2]], e[3])
+            })
+            .collect(),
+    )
 }
 
 /// Build a tracked pen from a LOGPEN style/width/colour.
@@ -1121,7 +1521,13 @@ fn metafile_color(colorref: u32) -> Option<[u8; 3]> {
 /// wide geometric dashed pen (dash runs in logical units, brush
 /// fill) is not reproduced. The exact dash run lengths are the
 /// same class of residual as the ellipse edge rule (AC27).
-fn metafile_pen(style: u32, width: i64, colorref: u32, geometric: bool) -> MetafilePen {
+fn metafile_pen(
+    style: u32,
+    width: i64,
+    colorref: u32,
+    geometric: bool,
+    palette: Option<&MetafilePalette>,
+) -> MetafilePen {
     // Low nibble is the line style; end-cap/join bits do not
     // change the reproduced rasterization.
     let dash: &'static [i64] = match style & 0xF {
@@ -1135,7 +1541,7 @@ fn metafile_pen(style: u32, width: i64, colorref: u32, geometric: bool) -> Metaf
     match style & 0xF {
         // PS_SOLID, PS_INSIDEFRAME (solid; the frame placement
         // difference only matters for wide pens on closed shapes).
-        0 | 6 => match metafile_color(colorref) {
+        0 | 6 => match metafile_color(colorref, palette) {
             Some(color) => MetafilePen::Solid {
                 color,
                 width: width.max(1),
@@ -1143,7 +1549,7 @@ fn metafile_pen(style: u32, width: i64, colorref: u32, geometric: bool) -> Metaf
             },
             None => MetafilePen::Unsupported,
         },
-        1..=4 | 8 => match metafile_color(colorref) {
+        1..=4 | 8 => match metafile_color(colorref, palette) {
             Some(color) if width <= 1 => MetafilePen::Solid {
                 color,
                 width: 1,
@@ -1162,10 +1568,15 @@ fn metafile_pen(style: u32, width: i64, colorref: u32, geometric: bool) -> Metaf
     }
 }
 
-fn metafile_brush(style: u32, colorref: u32, hatch: u32) -> MetafileBrush {
+fn metafile_brush(
+    style: u32,
+    colorref: u32,
+    hatch: u32,
+    palette: Option<&MetafilePalette>,
+) -> MetafileBrush {
     match style {
         // BS_SOLID / BS_HATCHED (HS_* hatch 0..=5).
-        0 | 2 if style == 0 || hatch <= 5 => match metafile_color(colorref) {
+        0 | 2 if style == 0 || hatch <= 5 => match metafile_color(colorref, palette) {
             Some(color) if style == 0 => MetafileBrush::Solid { color },
             Some(color) => MetafileBrush::Hatched { color, hatch },
             None => MetafileBrush::Unsupported,
@@ -1331,6 +1742,9 @@ struct MetafileDc {
     /// Current clip region in device coordinates (see
     /// [`MetafileClip`]); saved/restored with the DC.
     clip: Option<MetafileClip>,
+    /// Selected logical palette; `None` is the default
+    /// palette. Saved/restored with the DC.
+    palette: Option<Arc<MetafilePalette>>,
 }
 
 impl Default for MetafileDc {
@@ -1354,6 +1768,7 @@ impl Default for MetafileDc {
             brush_org: (0, 0),
             blocked: false,
             clip: None,
+            palette: None,
         }
     }
 }
@@ -1415,6 +1830,7 @@ impl MetafileState {
                         .collect(),
                 );
             }
+            MetafileObject::Palette(palette) => self.dc.palette = Some(palette.clone()),
             MetafileObject::Other => {}
             MetafileObject::Unsupported => self.dc.blocked = true,
         }
@@ -1439,6 +1855,112 @@ impl MetafileState {
         }
     }
 
+    /// DIB colour-table interpretation for a blit usage value
+    /// against the currently selected palette; an unknown
+    /// usage fails.
+    fn dib_pal(&self, usage: u32) -> Option<DibPal<'_>> {
+        match usage {
+            0 => Some(None),
+            1 => Some(Some(self.dc.palette.as_deref())),
+            _ => None,
+        }
+    }
+
+    /// Select the palette object at `index` into the DC
+    /// (SELECTPALETTE); anything else in the slot fails.
+    fn select_palette(&mut self, index: usize) -> Option<()> {
+        match self.objects.get(index).and_then(|slot| slot.as_ref())? {
+            MetafileObject::Palette(palette) => {
+                self.dc.palette = Some(palette.clone());
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    /// Replace a palette's entries (SETPALETTEENTRIES /
+    /// ANIMATEPALETTE): `index` names the object (EMF), or
+    /// `None` targets the DC palette (WMF). Animate only
+    /// replaces entries flagged PC_RESERVED. The DC copy is
+    /// kept in sync when it shares the object.
+    fn set_palette_entries(
+        &mut self,
+        index: Option<usize>,
+        start: usize,
+        entries: MetafilePalette,
+        animate: bool,
+    ) -> Option<()> {
+        let current = match index {
+            Some(i) => match self.objects.get(i).and_then(|slot| slot.as_ref())? {
+                MetafileObject::Palette(palette) => palette.clone(),
+                _ => return None,
+            },
+            None => self
+                .dc
+                .palette
+                .clone()
+                .unwrap_or_else(|| Arc::new(Vec::new())),
+        };
+        let mut next = (*current).clone();
+        if start.checked_add(entries.len())? > next.len() {
+            return None;
+        }
+        for (i, entry) in entries.into_iter().enumerate() {
+            if !animate || next[start + i].1 & 1 != 0 {
+                next[start + i] = entry;
+            }
+        }
+        let next = Arc::new(next);
+        if let Some(i) = index {
+            self.objects[i] = Some(MetafileObject::Palette(next.clone()));
+        }
+        if index.is_none()
+            || self
+                .dc
+                .palette
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, &current))
+        {
+            self.dc.palette = Some(next);
+        }
+        Some(())
+    }
+
+    /// Resize a palette (RESIZEPALETTE), truncating or
+    /// extending with black entries.
+    fn resize_palette(&mut self, index: Option<usize>, count: usize) -> Option<()> {
+        if count > 0x10000 {
+            return None; // hostile palette size
+        }
+        let current = match index {
+            Some(i) => match self.objects.get(i).and_then(|slot| slot.as_ref())? {
+                MetafileObject::Palette(palette) => palette.clone(),
+                _ => return None,
+            },
+            None => self
+                .dc
+                .palette
+                .clone()
+                .unwrap_or_else(|| Arc::new(Vec::new())),
+        };
+        let mut next = (*current).clone();
+        next.resize(count, ([0, 0, 0], 0));
+        let next = Arc::new(next);
+        if let Some(i) = index {
+            self.objects[i] = Some(MetafileObject::Palette(next.clone()));
+        }
+        if index.is_none()
+            || self
+                .dc
+                .palette
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, &current))
+        {
+            self.dc.palette = Some(next);
+        }
+        Some(())
+    }
+
     /// EMF stock objects, selected with the 0x80000000 flag.
     /// DC_BRUSH/DC_PEN (17/18) are rejected: their colour is DC
     /// state set outside the records reproduced here.
@@ -1460,9 +1982,9 @@ impl MetafileState {
                 }
             }
             8 => self.dc.pen = MetafilePen::Null,
-            // Fonts and the default palette cannot affect the
-            // reproduced records.
-            9..=16 => {}
+            // Fonts cannot affect the reproduced records.
+            9..=14 | 16 => {}
+            15 => self.dc.palette = None, // DEFAULT_PALETTE
             _ => return None,
         }
         Some(())
@@ -3167,8 +3689,17 @@ impl MetafileMapping {
 /// `Image.FromStream` renders): embedded-DIB blits plus a GDI
 /// vector subset, composited in record order. Reproduced:
 /// ternary ROPs (pattern ROPs take the current solid/hatched/
-/// pattern brush paint), constant-alpha EMR_ALPHABLEND,
-/// EMR_TRANSPARENTBLT, full-scan SetDIBitsToDevice, solid/null/
+/// pattern brush paint), EMR_MASKBLT (ROP4 foreground/
+/// background selected by the mask bit; no mask is a plain
+/// foreground blit), EMR_PLGBLT (affine source-to-parallelogram
+/// map, mask bit 0 leaves the dest), EMR_ALPHABLEND (constant
+/// alpha and AC_SRC_ALPHA premultiplied per-pixel alpha),
+/// EMR_TRANSPARENTBLT, full-scan SetDIBitsToDevice,
+/// DIB_PAL_COLORS colour tables and palette-index COLORREFs
+/// resolved through the selected logical palette
+/// (CREATEPALETTE/SELECTPALETTE/SETPALETTEENTRIES/
+/// RESIZEPALETTE/ANIMATEPALETTE in both formats; the default
+/// palette's static colours when none is selected), solid/null/
 /// dashed-cosmetic pen and solid/null/hatched/pattern brush
 /// creation (mono patterns paint 0 bits with the text colour
 /// and 1 bits with the bk colour; colour patterns tile their
@@ -3187,10 +3718,9 @@ impl MetafileMapping {
 /// ellipse outlines, hatch phase, and dash run lengths are a
 /// residual. Anything else drawing — text (including text
 /// recorded into a path), EMR_WIDENPATH, escapes, EMF+,
-/// DIB_PAL_COLORS pattern brushes, user-style or wide
+/// user-style or wide
 /// geometric dashed pens, dashed pens on curved outlines,
-/// per-pixel-alpha,
-/// palette-index colours, partial-scanline bands, scaled
+/// partial-scanline bands, scaled
 /// mappings — fails the decode rather than returning a partial
 /// image (AC27 residual). A malformed/truncated tail after at
 /// least one complete drawing operation is tolerated, matching
@@ -3334,6 +3864,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     | 75
                     | 76
                     | 77
+                    | 78
+                    | 79
                     | 80
                     | 81
                     | 114
@@ -3347,17 +3879,52 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             14 => break,
             // State records that cannot draw on their own:
             // SETMAPPERFLAGS, SETSTRETCHBLTMODE, SETTEXTALIGN,
-            // SETCOLORADJUSTMENT, SELECTPALETTE,
-            // SETPALETTEENTRIES, RESIZEPALETTE, REALIZEPALETTE,
+            // SETCOLORADJUSTMENT, REALIZEPALETTE,
             // SETMITERLIMIT, SETICMMODE,
             // SETCOLORSPACE, DELETECOLORSPACE, SETICMPROFILEA/W,
             // SETTEXTJUSTIFICATION, COLORMATCHTOTARGETW.
-            16 | 21 | 22 | 23 | 48 | 50 | 51 | 52 | 58 | 98 | 100 | 101 | 112 | 113 | 119 | 120 => {
+            16 | 21 | 22 | 23 | 52 | 58 | 98 | 100 | 101 | 112 | 113 | 119 | 120 => {}
+            // EMR_CREATEPALETTE: ihPal, then a LOGPALETTE.
+            49 => {
+                let palette = parse_log_palette(rec.get(12..)?)?;
+                state.set(
+                    rd_u32(rec, 8)? as usize,
+                    MetafileObject::Palette(Arc::new(palette)),
+                )?;
+            }
+            // EMR_SELECTPALETTE: ihPal (stock flag selects the
+            // default palette).
+            48 => {
+                let index = rd_u32(rec, 8)?;
+                if index & 0x8000_0000 != 0 {
+                    if index & 0x7FFF_FFFF != 15 {
+                        return None;
+                    }
+                    state.dc.palette = None;
+                } else {
+                    state.select_palette(index as usize)?;
+                }
+            }
+            // EMR_SETPALETTEENTRIES: ihPal, iStart, cEntries,
+            // then PALETTEENTRY quads.
+            50 => {
+                let count = rd_u32(rec, 16)? as usize;
+                let entries = parse_palette_entries(rec.get(20..)?, count)?;
+                state.set_palette_entries(
+                    Some(rd_u32(rec, 8)? as usize),
+                    rd_u32(rec, 12)? as usize,
+                    entries,
+                    false,
+                )?;
+            }
+            // EMR_RESIZEPALETTE: ihPal, cEntries.
+            51 => {
+                state.resize_palette(Some(rd_u32(rec, 8)? as usize), rd_u32(rec, 12)? as usize)?;
             }
             // Object creation that cannot affect the reproduced
-            // records: CREATEPALETTE, EXTCREATEFONTINDIRECTW,
+            // records: EXTCREATEFONTINDIRECTW,
             // CREATECOLORSPACE, CREATECOLORSPACEW.
-            49 | 82 | 99 | 121 => {
+            82 | 99 | 121 => {
                 state.set(rd_u32(rec, 8)? as usize, MetafileObject::Other)?;
             }
             // EMR_CREATEMONOBRUSH / EMR_CREATEDIBPATTERNBRUSHPT:
@@ -3365,7 +3932,11 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             93 | 94 => {
                 state.set(
                     rd_u32(rec, 8)? as usize,
-                    MetafileObject::Brush(emf_pattern_brush(rec, kind == 93)),
+                    MetafileObject::Brush(emf_pattern_brush(
+                        rec,
+                        kind == 93,
+                        state.dc.palette.as_deref(),
+                    )),
                 )?;
             }
             // EMR_CREATEPEN: ihPen, style, width point, colour.
@@ -3377,6 +3948,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_i32(rec, 16)? as i64,
                         rd_u32(rec, 24)?,
                         false,
+                        state.dc.palette.as_deref(),
                     )),
                 )?;
             }
@@ -3394,6 +3966,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_i32(rec, 32)? as i64,
                         rd_u32(rec, 40)?,
                         style & 0x1_0000 != 0, // PS_GEOMETRIC
+                        state.dc.palette.as_deref(),
                     )
                 } else {
                     MetafilePen::Unsupported
@@ -3408,6 +3981,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_u32(rec, 12)?,
                         rd_u32(rec, 16)?,
                         rd_u32(rec, 20)?,
+                        state.dc.palette.as_deref(),
                     )),
                 )?;
             }
@@ -3434,12 +4008,12 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             19 => state.dc.polyfill = rd_u32(rec, 8)?,
             20 => state.dc.rop2 = rd_u32(rec, 8)?,
             24 => {
-                if let Some(color) = metafile_color(rd_u32(rec, 8)?) {
+                if let Some(color) = metafile_color(rd_u32(rec, 8)?, state.dc.palette.as_deref()) {
                     state.dc.text_color = color;
                 }
             }
             25 => {
-                if let Some(color) = metafile_color(rd_u32(rec, 8)?) {
+                if let Some(color) = metafile_color(rd_u32(rec, 8)?, state.dc.palette.as_deref()) {
                     state.dc.bk_color = color;
                 }
             }
@@ -3619,7 +4193,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }
             // EMR_SETPIXELV: point, colour.
             15 => {
-                let color = metafile_color(rd_u32(rec, 16)?)?;
+                let color = metafile_color(rd_u32(rec, 16)?, state.dc.palette.as_deref())?;
                 let offset = mapping.dest_offset()?;
                 draws.push(state.shape(
                     MetafileGeom::Pixel(rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64, color),
@@ -4036,9 +4610,10 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // and the field at offset 40 is the ROP, the
             // BLENDFUNCTION, or crTransparent respectively.
             76 | 77 | 114 | 116 => {
-                if rec.len() < if kind == 76 { 100 } else { 108 } || rd_u32(rec, 80)? != 0 {
+                if rec.len() < if kind == 76 { 100 } else { 108 } {
                     return None;
                 }
+                let pal = state.dib_pal(rd_u32(rec, 80)?)?;
                 let field40 = rd_u32(rec, 40)?;
                 let op = match kind {
                     76 | 77 => {
@@ -4050,27 +4625,26 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     114 => {
                         // BLENDFUNCTION bytes: BlendOp (AC_SRC_OVER
                         // = 0), BlendFlags (0), SourceConstantAlpha,
-                        // AlphaFormat. Per-pixel alpha
-                        // (AC_SRC_ALPHA = 1) needs the source alpha
-                        // channel this RGB24 path drops: rejected.
+                        // AlphaFormat (0 = constant alpha only,
+                        // AC_SRC_ALPHA = 1 = per-pixel alpha too).
                         let b = field40.to_le_bytes();
-                        if b[0] != 0 || b[1] != 0 || b[3] != 0 {
+                        if b[0] != 0 || b[1] != 0 || b[3] > 1 {
                             return None;
                         }
-                        MetafileOp::Alpha(b[2])
+                        if b[3] == 1 {
+                            MetafileOp::AlphaPerPixel(b[2])
+                        } else {
+                            MetafileOp::Alpha(b[2])
+                        }
                     }
                     _ => {
-                        // crTransparent COLORREF 0x00BBGGRR; the
-                        // high byte carries palette flags GDI would
-                        // resolve against a palette we do not track.
-                        if field40 >> 24 != 0 {
-                            return None;
-                        }
-                        MetafileOp::Transparent([
-                            field40 as u8,
-                            (field40 >> 8) as u8,
-                            (field40 >> 16) as u8,
-                        ])
+                        // crTransparent COLORREF, palette-index
+                        // form resolved through the selected
+                        // palette.
+                        MetafileOp::Transparent(metafile_color(
+                            field40,
+                            state.dc.palette.as_deref(),
+                        )?)
                     }
                 };
                 // xformSrc must be identity.
@@ -4115,12 +4689,28 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     rd_u32(rec, 88)?,
                     rd_u32(rec, 92)?,
                     rd_u32(rec, 96)?,
+                    pal,
                 ) {
                     Some(img) => img,
                     None if matches!(op, MetafileOp::Rop(rop) if !metafile_rop_needs_source(rop)) => {
                         metafile_dummy_img()
                     }
                     None => return None,
+                };
+                let alpha = if matches!(op, MetafileOp::AlphaPerPixel(_)) {
+                    let plane = decode_emf_dib_alpha(
+                        rec,
+                        rd_u32(rec, 84)?,
+                        rd_u32(rec, 88)?,
+                        rd_u32(rec, 92)?,
+                        rd_u32(rec, 96)?,
+                    )?;
+                    if plane.len() != img.width as usize * img.height as usize {
+                        return None;
+                    }
+                    Some(plane)
+                } else {
+                    None
                 };
                 let pattern = match op {
                     MetafileOp::Rop(rop) => state.pattern_for(rop, (ox, oy))?,
@@ -4131,6 +4721,163 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     src,
                     dest,
                     op,
+                    mask: None,
+                    alpha,
+                    plg: None,
+                    pattern,
+                    clip: state.effective_clip()?,
+                }));
+            }
+            // EMR_MASKBLT (78) / EMR_PLGBLT (79): source DIB plus
+            // an optional monochrome mask DIB. MaskBlt applies
+            // the ROP4 foreground where the mask bit is 1 and
+            // the background where it is 0 (no mask = foreground
+            // everywhere); PlgBlt affine-maps the source rect
+            // onto the dest parallelogram and mask bit 0 leaves
+            // the dest untouched.
+            78 | 79 => {
+                let fixed = if kind == 78 { 128 } else { 140 };
+                if rec.len() < fixed {
+                    return None;
+                }
+                // xformSrc must be identity (offset 52 MaskBlt,
+                // 64 PlgBlt).
+                let xform_off = if kind == 78 { 52 } else { 64 };
+                let m: Vec<f32> = (0..6)
+                    .map(|i| rd_u32(rec, xform_off + i * 4).map(f32::from_bits))
+                    .collect::<Option<_>>()?;
+                if m != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+                    return None;
+                }
+                let (ox, oy) = mapping.dest_offset()?;
+                let (op, src, dest, plg, cover) = if kind == 78 {
+                    let rop4 = rd_u32(rec, 40)?;
+                    let (fore, back) = ((rop4 >> 16) as u8, (rop4 >> 24) as u8);
+                    if !metafile_rop_table_supported(fore) || !metafile_rop_table_supported(back) {
+                        return None;
+                    }
+                    let dest = (
+                        rd_i32(rec, 24)? as i64 + ox,
+                        rd_i32(rec, 28)? as i64 + oy,
+                        rd_i32(rec, 32)? as i64,
+                        rd_i32(rec, 36)? as i64,
+                    );
+                    let src = (
+                        rd_i32(rec, 44)? as i64,
+                        rd_i32(rec, 48)? as i64,
+                        dest.2,
+                        dest.3,
+                    );
+                    (
+                        MetafileOp::Rop4(rop4),
+                        src,
+                        dest,
+                        None,
+                        (dest.2.abs(), dest.3.abs()),
+                    )
+                } else {
+                    let points = [
+                        (rd_i32(rec, 24)? as i64 + ox, rd_i32(rec, 28)? as i64 + oy),
+                        (rd_i32(rec, 32)? as i64 + ox, rd_i32(rec, 36)? as i64 + oy),
+                        (rd_i32(rec, 40)? as i64 + ox, rd_i32(rec, 44)? as i64 + oy),
+                    ];
+                    let src = (
+                        rd_i32(rec, 48)? as i64,
+                        rd_i32(rec, 52)? as i64,
+                        rd_i32(rec, 56)? as i64,
+                        rd_i32(rec, 60)? as i64,
+                    );
+                    if src.2 <= 0 || src.3 <= 0 {
+                        return None;
+                    }
+                    // Degenerate parallelogram: GDI fails the
+                    // blit, so the decode fails.
+                    let (ax, ay) = (points[1].0 - points[0].0, points[1].1 - points[0].1);
+                    let (bx, by) = (points[2].0 - points[0].0, points[2].1 - points[0].1);
+                    if ax * by - ay * bx == 0 {
+                        return None;
+                    }
+                    let p3 = (points[1].0 + bx, points[1].1 + by);
+                    let xs = [points[0].0, points[1].0, points[2].0, p3.0];
+                    let ys = [points[0].1, points[1].1, points[2].1, p3.1];
+                    let dest = (
+                        *xs.iter().min().unwrap(),
+                        *ys.iter().min().unwrap(),
+                        xs.iter().max().unwrap() - xs.iter().min().unwrap(),
+                        ys.iter().max().unwrap() - ys.iter().min().unwrap(),
+                    );
+                    (
+                        MetafileOp::Rop(ROP_SRCCOPY),
+                        src,
+                        dest,
+                        Some(points),
+                        (src.2, src.3),
+                    )
+                };
+                // Source/mask buffer fields (usage, off/cb Bmi,
+                // off/cb Bits, xMask, yMask, then mask buffers).
+                let base = if kind == 78 { 80 } else { 92 };
+                let pal = state.dib_pal(rd_u32(rec, base)?)?;
+                let img = match decode_emf_dib(
+                    rec,
+                    rd_u32(rec, base + 4)?,
+                    rd_u32(rec, base + 8)?,
+                    rd_u32(rec, base + 12)?,
+                    rd_u32(rec, base + 16)?,
+                    pal,
+                ) {
+                    Some(img) => img,
+                    None if matches!(op, MetafileOp::Rop4(rop4)
+                        if !metafile_rop_table_needs_source((rop4 >> 16) as u8)
+                            && !metafile_rop_table_needs_source((rop4 >> 24) as u8)) =>
+                    {
+                        metafile_dummy_img()
+                    }
+                    None => return None,
+                };
+                let mask = decode_emf_mask(
+                    rec,
+                    rd_u32(rec, base + 28)?,
+                    rd_u32(rec, base + 32)?,
+                    rd_u32(rec, base + 36)?,
+                    rd_u32(rec, base + 40)?,
+                    rd_u32(rec, base + 44)?,
+                    (
+                        rd_i32(rec, base + 20)? as i64,
+                        rd_i32(rec, base + 24)? as i64,
+                    ),
+                )?;
+                // GDI fails the blit when the mask rectangle does
+                // not cover the dest (MaskBlt) / source (PlgBlt)
+                // rectangle.
+                if let Some(mask) = &mask {
+                    if mask.org.0 < 0
+                        || mask.org.1 < 0
+                        || mask.org.0 + cover.0 > mask.width
+                        || mask.org.1 + cover.1 > mask.height
+                    {
+                        return None;
+                    }
+                }
+                let needs_pattern = matches!(op, MetafileOp::Rop4(rop4)
+                    if metafile_rop_table_needs_pattern((rop4 >> 16) as u8)
+                        || metafile_rop_table_needs_pattern((rop4 >> 24) as u8));
+                let pattern = state.pattern_for(
+                    if needs_pattern {
+                        0x00F0_0021
+                    } else {
+                        ROP_SRCCOPY
+                    },
+                    (ox, oy),
+                )?;
+                draws.push(MetafileDraw::Blit(MetafileBlit {
+                    img,
+                    src,
+                    dest,
+                    op,
+                    mask,
+                    alpha: None,
+                    plg,
                     pattern,
                     clip: state.effective_clip()?,
                 }));
@@ -4141,9 +4888,10 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // reproduced; a partial scanline band's bits buffer
             // holds just that band and would misplace rows.
             80 => {
-                if rec.len() < 76 || rd_u32(rec, 64)? != 0 || rd_u32(rec, 68)? != 0 {
+                if rec.len() < 76 || rd_u32(rec, 68)? != 0 {
                     return None;
                 }
+                let pal = state.dib_pal(rd_u32(rec, 64)?)?;
                 let (cx, cy) = (rd_i32(rec, 40)? as i64, rd_i32(rec, 44)? as i64);
                 if cx <= 0 || cy <= 0 {
                     return None;
@@ -4156,6 +4904,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     rd_u32(rec, 52)?,
                     rd_u32(rec, 56)?,
                     rd_u32(rec, 60)?,
+                    pal,
                 )?;
                 if (rd_u32(rec, 72)? as i64) < img.height as i64 {
                     return None; // partial scanline band
@@ -4178,15 +4927,19 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         cy,
                     ),
                     op: MetafileOp::Rop(ROP_SRCCOPY),
+                    mask: None,
+                    alpha: None,
+                    plg: None,
                     pattern: state.pattern_for(ROP_SRCCOPY, (ox, oy))?,
                     clip: state.effective_clip()?,
                 }));
             }
             // EMR_STRETCHDIBITS (81)
             81 => {
-                if rec.len() < 80 || rd_u32(rec, 64)? != 0 {
+                if rec.len() < 80 {
                     return None;
                 }
+                let pal = state.dib_pal(rd_u32(rec, 64)?)?;
                 let rop = rd_u32(rec, 68)?;
                 if !metafile_rop_supported(rop) {
                     return None;
@@ -4197,6 +4950,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     rd_u32(rec, 52)?,
                     rd_u32(rec, 56)?,
                     rd_u32(rec, 60)?,
+                    pal,
                 ) {
                     Some(img) => img,
                     None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
@@ -4218,6 +4972,9 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_i32(rec, 76)? as i64,
                     ),
                     op: MetafileOp::Rop(rop),
+                    mask: None,
+                    alpha: None,
+                    plg: None,
                     pattern: state.pattern_for(rop, (ox, oy))?,
                     clip: state.effective_clip()?,
                 }));
@@ -4320,24 +5077,51 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // META_EOF
             0x0000 => break,
             // State records that cannot draw on their own:
-            // SETPALETTEENTRIES, SETRELABS, SETSTRETCHBLTMODE,
-            // SETTEXTCHAREXTRA, SETTEXTALIGN, RESIZEPALETTE,
-            // SETTEXTJUSTIFICATION, SELECTPALETTE,
-            // REALIZEPALETTE, ANIMATEPALETTE.
-            0x0037 | 0x0105 | 0x0107 | 0x0108 | 0x012E | 0x0139 | 0x020A | 0x0234 | 0x0235
-            | 0x0436 => {}
+            // SETRELABS, SETSTRETCHBLTMODE, SETTEXTCHAREXTRA,
+            // SETTEXTALIGN, SETTEXTJUSTIFICATION,
+            // REALIZEPALETTE.
+            0x0035 | 0x0105 | 0x0107 | 0x0108 | 0x012E | 0x020A | 0x0235 => {}
+            // META_SELECTPALETTE: palette object index.
+            0x0234 => state.select_palette(rd_u16(rec, 6)? as usize)?,
+            // META_SETPALENTRIES / META_ANIMATEPALETTE: start,
+            // count, then PALETTEENTRY quads, applied to the DC
+            // palette (animate only PC_RESERVED entries).
+            0x0037 | 0x0436 => {
+                let count = rd_u16(rec, 8)? as usize;
+                let entries = parse_palette_entries(rec.get(10..)?, count)?;
+                state.set_palette_entries(
+                    None,
+                    rd_u16(rec, 6)? as usize,
+                    entries,
+                    function == 0x0436,
+                )?;
+            }
+            // META_RESIZEPALETTE: new entry count for the DC
+            // palette.
+            0x0139 => state.resize_palette(None, rd_u16(rec, 6)? as usize)?,
             // Object creation allocates the lowest free slot.
-            // CREATEPALETTE / CREATEFONTINDIRECT cannot affect
-            // the reproduced records; CREATEBITMAP /
-            // CREATEBITMAPINDIRECT select into a memory DC
-            // (blocked).
-            0x00F7 | 0x02FB => state.alloc(MetafileObject::Other),
+            // CREATEFONTINDIRECT cannot affect the reproduced
+            // records; CREATEBITMAP / CREATEBITMAPINDIRECT
+            // select into a memory DC (blocked).
+            0x00F7 => state.alloc(match rec.get(6..).and_then(parse_log_palette) {
+                Some(palette) => MetafileObject::Palette(Arc::new(palette)),
+                None => MetafileObject::Unsupported,
+            }),
+            0x02FB => state.alloc(MetafileObject::Other),
             0x02FD | 0x06FE => state.alloc(MetafileObject::Unsupported),
             // META_DIBCREATEPATTERNBRUSH: usage word, then a
-            // packed DIB. DIB_PAL_COLORS stays unsupported.
+            // packed DIB; DIB_PAL_COLORS resolves through the
+            // palette selected at creation time.
             0x0142 => state.alloc(MetafileObject::Brush(
                 match (rd_u16(rec, 6), rec.get(8..)) {
-                    (Some(0), Some(dib)) => match decode_metafile_dib(dib) {
+                    (Some(usage @ (0 | 1)), Some(dib)) => match decode_metafile_dib(
+                        dib,
+                        if usage == 1 {
+                            Some(state.dc.palette.as_deref())
+                        } else {
+                            None
+                        },
+                    ) {
                         Some(img) => MetafileBrush::Pattern {
                             img: Arc::new(img),
                             mono: false,
@@ -4355,12 +5139,14 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 p(1)?,
                 rd_u32(rec, 12)?,
                 false,
+                state.dc.palette.as_deref(),
             ))),
             // META_CREATEBRUSHINDIRECT: style, colour, hatch.
             0x02FC => state.alloc(MetafileObject::Brush(metafile_brush(
                 rd_u16(rec, 6)? as u32,
                 rd_u32(rec, 8)?,
                 rd_u16(rec, 12)? as u32,
+                state.dc.palette.as_deref(),
             ))),
             // META_CREATEREGION: scan-band Region Object.
             0x06FF => state.alloc(wmf_region_object(rec)),
@@ -4418,12 +5204,12 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             0x0104 => state.dc.rop2 = rd_u16(rec, 6)? as u32,
             0x0106 => state.dc.polyfill = rd_u16(rec, 6)? as u32,
             0x0201 => {
-                if let Some(color) = metafile_color(rd_u32(rec, 6)?) {
+                if let Some(color) = metafile_color(rd_u32(rec, 6)?, state.dc.palette.as_deref()) {
                     state.dc.bk_color = color;
                 }
             }
             0x0209 => {
-                if let Some(color) = metafile_color(rd_u32(rec, 6)?) {
+                if let Some(color) = metafile_color(rd_u32(rec, 6)?, state.dc.palette.as_deref()) {
                     state.dc.text_color = color;
                 }
             }
@@ -4456,7 +5242,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }
             // META_SETPIXEL: colour, y, x.
             0x041F => {
-                let color = metafile_color(rd_u32(rec, 6)?)?;
+                let color = metafile_color(rd_u32(rec, 6)?, state.dc.palette.as_deref())?;
                 let offset = mapping.dest_offset()?;
                 draws.push(state.shape(MetafileGeom::Pixel(p(3)?, p(2)?, color), offset)?);
             }
@@ -4557,6 +5343,9 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     src: (0, 0, 1, 1),
                     dest: (p(5)? + offset.0, p(4)? + offset.1, p(3)?, p(2)?),
                     op: MetafileOp::Rop(rop),
+                    mask: None,
+                    alpha: None,
+                    plg: None,
                     pattern: state.pattern_for(rop, offset)?,
                     clip: state.effective_clip()?,
                 }));
@@ -4589,14 +5378,15 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // META_STRETCHDIB: rop, usage, srcH, srcW, ySrc, xSrc,
             // destH, destW, yDest, xDest, DIB.
             0x0F43 => {
-                if rec.len() < 28 || rd_u16(rec, 10)? != 0 {
+                if rec.len() < 28 {
                     return None;
                 }
+                let pal = state.dib_pal(rd_u16(rec, 10)? as u32)?;
                 let rop = rd_u32(rec, 6)?;
                 if !metafile_rop_supported(rop) {
                     return None;
                 }
-                let img = match decode_metafile_dib(&rec[28..]) {
+                let img = match decode_metafile_dib(&rec[28..], pal) {
                     Some(img) => img,
                     None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
                     None => return None,
@@ -4607,6 +5397,9 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     src: (p(6)?, p(5)?, p(4)?, p(3)?),
                     dest: (p(10)? + ox, p(9)? + oy, p(8)?, p(7)?),
                     op: MetafileOp::Rop(rop),
+                    mask: None,
+                    alpha: None,
+                    plg: None,
                     pattern: state.pattern_for(rop, (ox, oy))?,
                     clip: state.effective_clip()?,
                 }));
@@ -4621,7 +5414,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if !metafile_rop_supported(rop) {
                     return None;
                 }
-                let img = match decode_metafile_dib(&rec[26..]) {
+                let img = match decode_metafile_dib(&rec[26..], None) {
                     Some(img) => img,
                     None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
                     None => return None,
@@ -4632,6 +5425,9 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     src: (p(5)?, p(4)?, p(3)?, p(2)?),
                     dest: (p(9)? + ox, p(8)? + oy, p(7)?, p(6)?),
                     op: MetafileOp::Rop(rop),
+                    mask: None,
+                    alpha: None,
+                    plg: None,
                     pattern: state.pattern_for(rop, (ox, oy))?,
                     clip: state.effective_clip()?,
                 }));
@@ -4648,7 +5444,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if !metafile_rop_supported(rop) {
                     return None;
                 }
-                let img = match decode_metafile_dib(&rec[22..]) {
+                let img = match decode_metafile_dib(&rec[22..], None) {
                     Some(img) => img,
                     None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
                     None => return None,
@@ -4659,6 +5455,9 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     src: (p(3)?, p(2)?, p(5)?, p(4)?),
                     dest: (p(7)? + ox, p(6)? + oy, p(5)?, p(4)?),
                     op: MetafileOp::Rop(rop),
+                    mask: None,
+                    alpha: None,
+                    plg: None,
                     pattern: state.pattern_for(rop, (ox, oy))?,
                     clip: state.effective_clip()?,
                 }));
@@ -4667,15 +5466,16 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // srcX, extY, extX, destY, destX, DIB (reverse API
             // order). Full-scan form only, as with EMF.
             0x0D33 => {
-                if rec.len() < 24 || p(0)? != 0 || p(2)? != 0 {
+                if rec.len() < 24 || p(2)? != 0 {
                     return None;
                 }
+                let pal = state.dib_pal(rd_u16(rec, 6)? as u32)?;
                 let (cx, cy) = (p(6)?, p(5)?);
                 if cx <= 0 || cy <= 0 {
                     return None;
                 }
                 let top_down = dib_is_top_down(&rec[24..]);
-                let img = decode_metafile_dib(&rec[24..])?;
+                let img = decode_metafile_dib(&rec[24..], pal)?;
                 if p(1)? < img.height as i64 {
                     return None; // partial scanline band
                 }
@@ -4690,6 +5490,9 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     src: (p(4)?, src_y, cx, cy),
                     dest: (p(8)? + ox, p(7)? + oy, cx, cy),
                     op: MetafileOp::Rop(ROP_SRCCOPY),
+                    mask: None,
+                    alpha: None,
+                    plg: None,
                     pattern: state.pattern_for(ROP_SRCCOPY, (ox, oy))?,
                     clip: state.effective_clip()?,
                 }));
@@ -6304,8 +7107,8 @@ mod tests {
 
     /// EMR_ALPHABLEND (114) with constant alpha and
     /// EMR_TRANSPARENTBLT (116) with a transparent color composite
-    /// over the black canvas; per-pixel alpha (AC_SRC_ALPHA) is not
-    /// reproduced and stays a failure.
+    /// over the black canvas; AC_SRC_ALPHA on a 24bpp source (no
+    /// alpha channel) stays a failure.
     #[test]
     fn decode_to_rgb24_emf_alphablend_and_transparentblt() {
         // BLENDFUNCTION: BlendOp=AC_SRC_OVER, flags 0, SCA=128, fmt 0.
@@ -6314,7 +7117,7 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (4, 3));
         // (10*128 + 0*127 + 127) / 255 = 5, (200*128+127)/255 = 100...
         assert_eq!(decoded.rgb24[15..21], [5, 10, 15, 100, 50, 25]);
-        // AC_SRC_ALPHA per-pixel alpha: rejected, not approximated.
+        // AC_SRC_ALPHA needs a 32bpp source; 24bpp is rejected.
         let blend = u32::from_le_bytes([0, 0, 255, 1]);
         assert!(decode_to_rgb24(&wrap_emf(&emf_blit108(114, blend, &dib_2x1()))).is_none());
         // crTransparent = RGB(10,20,30) as COLORREF 0x00BBGGRR:
@@ -6322,6 +7125,420 @@ mod tests {
         let decoded =
             decode_to_rgb24(&wrap_emf(&emf_blit108(116, 0x001E_140A, &dib_2x1()))).unwrap();
         assert_eq!(decoded.rgb24[15..21], [0, 0, 0, 200, 100, 50]);
+    }
+
+    /// Bare DIB (BITMAPINFOHEADER) of the given depth: `table`
+    /// is the colour table bytes, `rows` the raster rows in
+    /// top-down order (stored bottom-up, DWORD-padded).
+    fn dib_raw(
+        w: i32,
+        h: i32,
+        bpp: u16,
+        colors_used: u32,
+        table: &[u8],
+        rows: &[&[u8]],
+    ) -> Vec<u8> {
+        let stride = ((w as usize * bpp as usize + 31) / 32) * 4;
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes());
+        dib.extend_from_slice(&w.to_le_bytes());
+        dib.extend_from_slice(&h.to_le_bytes());
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&bpp.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib.extend_from_slice(&((stride * h as usize) as u32).to_le_bytes());
+        dib.extend_from_slice(&0i32.to_le_bytes());
+        dib.extend_from_slice(&0i32.to_le_bytes());
+        dib.extend_from_slice(&colors_used.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(table);
+        for row in rows.iter().rev() {
+            dib.extend_from_slice(row);
+            dib.resize(dib.len() + stride - row.len(), 0);
+        }
+        dib
+    }
+
+    /// 1bpp mask DIB from top-down rows of 0/1 bits.
+    fn mask_dib(rows: &[&[u8]]) -> Vec<u8> {
+        let w = rows[0].len() as i32;
+        let table = [0u8, 0, 0, 0, 255, 255, 255, 0];
+        let packed: Vec<Vec<u8>> = rows
+            .iter()
+            .map(|row| {
+                row.chunks(8)
+                    .map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | b) << (8 - c.len()))
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = packed.iter().map(|r| r.as_slice()).collect();
+        dib_raw(w, rows.len() as i32, 1, 2, &table, &refs)
+    }
+
+    /// EMR_MASKBLT (78) / EMR_PLGBLT (79) record builder. For
+    /// MaskBlt `dest` is (x, y, cx, cy) and `rop4` the ROP4; for
+    /// PlgBlt `points` are the parallelogram corners and the
+    /// source rect is (0, 0, src_w, src_h). `mask` is
+    /// (dib, xMask, yMask) or absent (no mask bitmap).
+    fn emf_mask_plg(
+        kind: u32,
+        rop4: u32,
+        dest: (i32, i32, i32, i32),
+        points: [(i32, i32); 3],
+        src: &[u8],
+        src_wh: (i32, i32),
+        mask: Option<(&[u8], i32, i32)>,
+    ) -> Vec<u8> {
+        let fixed = if kind == 78 { 128 } else { 140 };
+        let (src_bmi, src_bits) = src.split_at(40);
+        let mask_len = mask.map_or(0, |(d, _, _)| d.len());
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&kind.to_le_bytes());
+        rec.extend_from_slice(&((fixed + src.len() + mask_len) as u32).to_le_bytes());
+        for n in [0i32, 0, 3, 2] {
+            rec.extend_from_slice(&n.to_le_bytes()); // bounds
+        }
+        if kind == 78 {
+            for n in [dest.0, dest.1, dest.2, dest.3] {
+                rec.extend_from_slice(&n.to_le_bytes());
+            }
+            rec.extend_from_slice(&rop4.to_le_bytes());
+            for n in [0i32, 0] {
+                rec.extend_from_slice(&n.to_le_bytes()); // xSrc, ySrc
+            }
+        } else {
+            for (x, y) in points {
+                rec.extend_from_slice(&x.to_le_bytes());
+                rec.extend_from_slice(&y.to_le_bytes());
+            }
+            for n in [0i32, 0, src_wh.0, src_wh.1] {
+                rec.extend_from_slice(&n.to_le_bytes()); // xSrc,ySrc,cxSrc,cySrc
+            }
+        }
+        for f in [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0] {
+            rec.extend_from_slice(&f.to_le_bytes()); // xformSrc identity
+        }
+        rec.extend_from_slice(&0u32.to_le_bytes()); // crBkColorSrc
+        rec.extend_from_slice(&0u32.to_le_bytes()); // DIB_RGB_COLORS src
+        rec.extend_from_slice(&(fixed as u32).to_le_bytes()); // offBmiSrc
+        rec.extend_from_slice(&(src_bmi.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&((fixed + src_bmi.len()) as u32).to_le_bytes());
+        rec.extend_from_slice(&(src_bits.len() as u32).to_le_bytes());
+        let (mx, my) = mask.map_or((0, 0), |(_, x, y)| (x, y));
+        rec.extend_from_slice(&mx.to_le_bytes());
+        rec.extend_from_slice(&my.to_le_bytes());
+        rec.extend_from_slice(&0u32.to_le_bytes()); // DIB_RGB_COLORS mask
+        match mask {
+            Some((dib, _, _)) => {
+                let (bmi, bits) = dib.split_at(40 + 8); // header + 2-entry table
+                rec.extend_from_slice(&((fixed + src.len()) as u32).to_le_bytes());
+                rec.extend_from_slice(&(bmi.len() as u32).to_le_bytes());
+                rec.extend_from_slice(&((fixed + src.len() + bmi.len()) as u32).to_le_bytes());
+                rec.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+            }
+            None => rec.extend_from_slice(&[0u8; 16]),
+        }
+        assert_eq!(rec.len(), fixed);
+        rec.extend_from_slice(src);
+        if let Some((dib, _, _)) = mask {
+            rec.extend_from_slice(dib);
+        }
+        rec
+    }
+
+    /// EMR_MASKBLT: mask bit 1 applies the foreground ROP, bit 0
+    /// the background ROP (ROP4); no mask is a plain foreground
+    /// blit; a mask that does not cover the dest fails.
+    #[test]
+    fn decode_to_rgb24_emf_maskblt() {
+        // 4x1 24bpp source, distinct pixels.
+        let src = dib_raw(
+            4,
+            1,
+            24,
+            0,
+            &[],
+            &[&[30, 20, 10, 60, 50, 40, 90, 80, 70, 120, 110, 100]],
+        );
+        // MAKEROP4(SRCCOPY, DSTINVERT) = back table << 24 | fore.
+        let rop4 = 0x55CC_0020;
+        let mask = mask_dib(&[&[1, 0, 1, 0]]);
+        let rec = emf_mask_plg(
+            78,
+            rop4,
+            (0, 0, 4, 1),
+            [(0, 0); 3],
+            &src,
+            (4, 1),
+            Some((&mask, 0, 0)),
+        );
+        let decoded = decode_to_rgb24(&wrap_emf(&rec)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        // Foreground copies src, background inverts black canvas.
+        assert_eq!(
+            decoded.rgb24[..12],
+            [10, 20, 30, 255, 255, 255, 70, 80, 90, 255, 255, 255]
+        );
+        // Mask origin offset: 5-wide mask read from xMask=1.
+        let mask = mask_dib(&[&[0, 1, 0, 1, 0]]);
+        let rec = emf_mask_plg(
+            78,
+            rop4,
+            (0, 0, 4, 1),
+            [(0, 0); 3],
+            &src,
+            (4, 1),
+            Some((&mask, 1, 0)),
+        );
+        let decoded = decode_to_rgb24(&wrap_emf(&rec)).unwrap();
+        assert_eq!(
+            decoded.rgb24[..12],
+            [10, 20, 30, 255, 255, 255, 70, 80, 90, 255, 255, 255]
+        );
+        // No mask bitmap: plain foreground ROP everywhere.
+        let rec = emf_mask_plg(78, rop4, (0, 0, 4, 1), [(0, 0); 3], &src, (4, 1), None);
+        let decoded = decode_to_rgb24(&wrap_emf(&rec)).unwrap();
+        assert_eq!(
+            decoded.rgb24[..12],
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
+        );
+        // Pattern foreground (PATCOPY, default white brush) with
+        // BLACKNESS background.
+        let rop4 = 0x00F0_0021;
+        let mask = mask_dib(&[&[1, 0, 0, 1]]);
+        let rec = emf_mask_plg(
+            78,
+            rop4,
+            (0, 0, 4, 1),
+            [(0, 0); 3],
+            &src,
+            (4, 1),
+            Some((&mask, 0, 0)),
+        );
+        let decoded = decode_to_rgb24(&wrap_emf(&rec)).unwrap();
+        assert_eq!(
+            decoded.rgb24[..12],
+            [255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255]
+        );
+        // Mask too small to cover the dest rect: GDI fails the
+        // blit, so the decode fails rather than guessing.
+        let mask = mask_dib(&[&[1, 0]]);
+        let rec = emf_mask_plg(
+            78,
+            0x55CC_0020,
+            (0, 0, 4, 1),
+            [(0, 0); 3],
+            &src,
+            (4, 1),
+            Some((&mask, 0, 0)),
+        );
+        assert!(decode_to_rgb24(&wrap_emf(&rec)).is_none());
+        // Unsupported ROP table in either half: failure.
+        let mask = mask_dib(&[&[1, 0, 1, 0]]);
+        let rec = emf_mask_plg(
+            78,
+            0x0FCC_0020,
+            (0, 0, 4, 1),
+            [(0, 0); 3],
+            &src,
+            (4, 1),
+            Some((&mask, 0, 0)),
+        );
+        assert!(decode_to_rgb24(&wrap_emf(&rec)).is_none());
+    }
+
+    /// EMR_PLGBLT: affine map of the source rect onto the dest
+    /// parallelogram (nearest neighbour, pixel-centre sampling);
+    /// mask bit 0 leaves the dest untouched; a degenerate
+    /// parallelogram fails.
+    #[test]
+    fn decode_to_rgb24_emf_plgblt() {
+        // 2x2 source: A B / C D.
+        let src = dib_raw(
+            2,
+            2,
+            24,
+            0,
+            &[],
+            &[&[30, 20, 10, 60, 50, 40], &[90, 80, 70, 120, 110, 100]],
+        );
+        // Shear: upper-left (1,0), upper-right (3,0), lower-left (0,2).
+        let points = [(1, 0), (3, 0), (0, 2)];
+        let rec = emf_mask_plg(79, 0, (0, 0, 0, 0), points, &src, (2, 2), None);
+        let decoded = decode_to_rgb24(&wrap_emf(&rec)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let px = |x: usize, y: usize| &decoded.rgb24[(y * 4 + x) * 3..(y * 4 + x) * 3 + 3];
+        assert_eq!(px(0, 0), [0, 0, 0]);
+        assert_eq!(px(1, 0), [10, 20, 30]); // A
+        assert_eq!(px(2, 0), [40, 50, 60]); // B
+        assert_eq!(px(3, 0), [0, 0, 0]);
+        assert_eq!(px(0, 1), [70, 80, 90]); // C
+        assert_eq!(px(1, 1), [100, 110, 120]); // D
+        assert_eq!(px(2, 1), [0, 0, 0]);
+        assert_eq!(px(0, 2), [0, 0, 0]);
+        // Mask keeps A and D only.
+        let mask = mask_dib(&[&[1, 0], &[0, 1]]);
+        let rec = emf_mask_plg(
+            79,
+            0,
+            (0, 0, 0, 0),
+            points,
+            &src,
+            (2, 2),
+            Some((&mask, 0, 0)),
+        );
+        let decoded = decode_to_rgb24(&wrap_emf(&rec)).unwrap();
+        let px = |x: usize, y: usize| &decoded.rgb24[(y * 4 + x) * 3..(y * 4 + x) * 3 + 3];
+        assert_eq!(px(1, 0), [10, 20, 30]);
+        assert_eq!(px(2, 0), [0, 0, 0]);
+        assert_eq!(px(0, 1), [0, 0, 0]);
+        assert_eq!(px(1, 1), [100, 110, 120]);
+        // Degenerate parallelogram (zero area): failure.
+        let rec = emf_mask_plg(
+            79,
+            0,
+            (0, 0, 0, 0),
+            [(0, 0), (0, 0), (0, 2)],
+            &src,
+            (2, 2),
+            None,
+        );
+        assert!(decode_to_rgb24(&wrap_emf(&rec)).is_none());
+    }
+
+    /// EMR_ALPHABLEND with AC_SRC_ALPHA: premultiplied 32bpp
+    /// source blended per-pixel, scaled by the constant alpha.
+    #[test]
+    fn decode_to_rgb24_emf_alphablend_per_pixel() {
+        // BGRA premultiplied: (r100,g50,b25,a128), (0,0,0,0).
+        let src = dib_raw(2, 1, 32, 0, &[], &[&[25, 50, 100, 128, 0, 0, 0, 0]]);
+        let blend = u32::from_le_bytes([0, 0, 255, 1]); // SCA=255, AC_SRC_ALPHA
+        let decoded = decode_to_rgb24(&wrap_emf(&emf_blit108(114, blend, &src))).unwrap();
+        assert_eq!(decoded.rgb24[15..21], [100, 50, 25, 0, 0, 0]);
+        // SCA=128 over black: premultiplied colour scaled by
+        // 128/255 (100 -> 50, 50 -> 25, 25 -> 13).
+        let blend = u32::from_le_bytes([0, 0, 128, 1]);
+        let decoded = decode_to_rgb24(&wrap_emf(&emf_blit108(114, blend, &src))).unwrap();
+        assert_eq!(decoded.rgb24[15..21], [50, 25, 13, 0, 0, 0]);
+        // Non-premultiplied-looking data is still treated as
+        // premultiplied, as GDI does: alpha 64, red 200 over
+        // black stays 200 (not 200*64/255).
+        let src = dib_raw(2, 1, 32, 0, &[], &[&[0, 0, 200, 64, 0, 0, 0, 0]]);
+        let blend = u32::from_le_bytes([0, 0, 255, 1]);
+        let decoded = decode_to_rgb24(&wrap_emf(&emf_blit108(114, blend, &src))).unwrap();
+        assert_eq!(decoded.rgb24[15..18], [200, 0, 0]);
+        // Unknown AlphaFormat: failure.
+        let blend = u32::from_le_bytes([0, 0, 255, 2]);
+        assert!(decode_to_rgb24(&wrap_emf(&emf_blit108(114, blend, &src))).is_none());
+    }
+
+    /// DIB_PAL_COLORS: the DIB colour table holds 16-bit indices
+    /// into the palette selected with CREATEPALETTE +
+    /// SELECTPALETTE (EMF and WMF), resolved at blit time;
+    /// SETPALETTEENTRIES updates it; an out-of-range index fails.
+    #[test]
+    fn decode_to_rgb24_metafile_dib_pal_colors() {
+        // 8bpp 2x1, colour table = palette indices [1, 0],
+        // pixels [0, 1] -> palette[1], palette[0].
+        let mut table = Vec::new();
+        table.extend_from_slice(&1u16.to_le_bytes());
+        table.extend_from_slice(&0u16.to_le_bytes());
+        let dib = dib_raw(2, 1, 8, 2, &table, &[&[0, 1]]);
+        let entries: [[u8; 4]; 2] = [[10, 20, 30, 0], [200, 100, 50, 0]]; // R,G,B,flags
+
+        // EMF: CREATEPALETTE ih=1, SELECTPALETTE, STRETCHDIBITS
+        // with UsageSrc=DIB_PAL_COLORS.
+        let mut recs = Vec::new();
+        recs.extend_from_slice(&49u32.to_le_bytes()); // EMR_CREATEPALETTE
+        recs.extend_from_slice(&24u32.to_le_bytes());
+        recs.extend_from_slice(&1u32.to_le_bytes()); // ihPal
+        recs.extend_from_slice(&0x0300u16.to_le_bytes()); // palVersion
+        recs.extend_from_slice(&2u16.to_le_bytes()); // palNumEntries
+        for e in entries {
+            recs.extend_from_slice(&e);
+        }
+        recs.extend_from_slice(&48u32.to_le_bytes()); // EMR_SELECTPALETTE
+        recs.extend_from_slice(&12u32.to_le_bytes());
+        recs.extend_from_slice(&1u32.to_le_bytes()); // ihPal
+        let (bmi, bits) = dib.split_at(40 + 4);
+        let mut blit = Vec::new();
+        blit.extend_from_slice(&81u32.to_le_bytes()); // EMR_STRETCHDIBITS
+        blit.extend_from_slice(&((80 + dib.len()) as u32).to_le_bytes());
+        for n in [0i32, 0, 1, 0, 0, 0, 0, 0, 2, 1] {
+            blit.extend_from_slice(&n.to_le_bytes()); // bounds + dest/src
+        }
+        blit.extend_from_slice(&80u32.to_le_bytes()); // offBmiSrc
+        blit.extend_from_slice(&(bmi.len() as u32).to_le_bytes());
+        blit.extend_from_slice(&((80 + bmi.len()) as u32).to_le_bytes());
+        blit.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+        blit.extend_from_slice(&1u32.to_le_bytes()); // DIB_PAL_COLORS
+        blit.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+        for n in [2i32, 1] {
+            blit.extend_from_slice(&n.to_le_bytes()); // cxDest, cyDest
+        }
+        assert_eq!(blit.len(), 80);
+        blit.extend_from_slice(&dib);
+        let mut emf = recs.clone();
+        emf.extend_from_slice(&blit);
+        let decoded = decode_to_rgb24(&wrap_emf(&emf)).unwrap();
+        assert_eq!(decoded.rgb24[..6], [200, 100, 50, 10, 20, 30]);
+
+        // SETPALETTEENTRIES recolours entry 0 before the blit.
+        let mut emf = recs;
+        emf.extend_from_slice(&50u32.to_le_bytes()); // EMR_SETPALETTEENTRIES
+        emf.extend_from_slice(&24u32.to_le_bytes());
+        emf.extend_from_slice(&1u32.to_le_bytes()); // ihPal
+        emf.extend_from_slice(&0u32.to_le_bytes()); // iStart
+        emf.extend_from_slice(&1u32.to_le_bytes()); // cEntries
+        emf.extend_from_slice(&[1u8, 2, 3, 0]);
+        emf.extend_from_slice(&blit);
+        let decoded = decode_to_rgb24(&wrap_emf(&emf)).unwrap();
+        assert_eq!(decoded.rgb24[..6], [200, 100, 50, 1, 2, 3]);
+
+        // Out-of-range palette index: failure, not a wrong colour.
+        let mut bad_table = Vec::new();
+        bad_table.extend_from_slice(&7u16.to_le_bytes());
+        bad_table.extend_from_slice(&0u16.to_le_bytes());
+        let bad = dib_raw(2, 1, 8, 2, &bad_table, &[&[0, 1]]);
+        let mut blit_bad = blit.clone();
+        let at = blit_bad.len() - dib.len();
+        blit_bad[at..].copy_from_slice(&bad);
+        let mut emf = Vec::new();
+        emf.extend_from_slice(&49u32.to_le_bytes());
+        emf.extend_from_slice(&24u32.to_le_bytes());
+        emf.extend_from_slice(&1u32.to_le_bytes());
+        emf.extend_from_slice(&0x0300u16.to_le_bytes());
+        emf.extend_from_slice(&2u16.to_le_bytes());
+        for e in entries {
+            emf.extend_from_slice(&e);
+        }
+        emf.extend_from_slice(&48u32.to_le_bytes());
+        emf.extend_from_slice(&12u32.to_le_bytes());
+        emf.extend_from_slice(&1u32.to_le_bytes());
+        emf.extend_from_slice(&blit_bad);
+        assert!(decode_to_rgb24(&wrap_emf(&emf)).is_none());
+
+        // WMF: META_CREATEPALETTE + META_SELECTPALETTE +
+        // META_STRETCHDIB with usage=DIB_PAL_COLORS.
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x0300u16.to_le_bytes());
+        p.extend_from_slice(&2u16.to_le_bytes());
+        for e in entries {
+            p.extend_from_slice(&e);
+        }
+        let mut wmf = wmf_record(0x00F7, &p); // META_CREATEPALETTE (slot 0)
+        wmf.extend_from_slice(&wmf_record(0x0234, &0u16.to_le_bytes())); // SELECTPALETTE
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+        p.extend_from_slice(&1u16.to_le_bytes()); // DIB_PAL_COLORS
+        for n in [1i16, 2, 0, 0, 1, 2, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&dib);
+        wmf.extend_from_slice(&wmf_record(0x0F43, &p)); // META_STRETCHDIB
+        let decoded = decode_to_rgb24(&wrap_wmf(&wmf)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.rgb24, vec![200, 100, 50, 10, 20, 30]);
     }
 
     /// EMR_SETDIBITSTODEVICE (80) and WMF META_SETDIBTODEV (0x0D33)
@@ -6878,8 +8095,11 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (4, 2));
         let want: Vec<u8> = [a, b, a, b, a, b, a, b].concat();
         assert_eq!(decoded.rgb24, want);
-        // DIB_PAL_COLORS: palette indices are not reproduced.
-        assert!(decode_to_rgb24(&wrap_wmf(&dib_patblt(1))).is_none());
+        // DIB_PAL_COLORS on a 24bpp DIB (no colour table) is
+        // the same pattern; an unknown usage stays unsupported.
+        let decoded = decode_to_rgb24(&wrap_wmf(&dib_patblt(1))).unwrap();
+        assert_eq!(decoded.rgb24, want);
+        assert!(decode_to_rgb24(&wrap_wmf(&dib_patblt(2))).is_none());
 
         fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
             let mut v = Vec::new();
