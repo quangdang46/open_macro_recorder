@@ -6621,9 +6621,15 @@ fn rasterize_metafile_shape(
                 // each side), Left/Right not reproduced.
                 // Dashed phase: perimeter arc length from the
                 // left-middle point clockwise (see
-                // `roundrect_dash_distance`). A
-                // round/triangle dashed-line cap on the
-                // curved outline is not reproduced.
+                // `roundrect_dash_distance`). A compound
+                // line or round/triangle dashed-line cap
+                // here would be an EMF+ pen, which never
+                // reaches this GDI ring (an EMF+ roundrect
+                // is a DrawPath figure of lines and bezier
+                // arcs, stroked as segments); the guard
+                // below keeps that unreachable combination
+                // failing cleanly rather than painting a
+                // partial ring.
                 if paint.style.tip.is_some()
                     || (!paint.dash.is_empty() && paint.style.dash_cap != 0)
                     || !paint.style.compound.is_empty()
@@ -7988,8 +7994,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// curved outline at least the smaller diameter wide or
 /// with a non-centre alignment, caps on a
 /// connecting-line arc outline or under a pen at least
-/// the smaller diameter wide, or
-/// dashed-line caps on a roundrect, the reserved
+/// the smaller diameter wide, or the reserved
 /// MultiFormat records (0x4005..0x4007) —
 /// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
@@ -16970,6 +16975,186 @@ mod tests {
         assert!(draw(0x160, 8.0, &optional, &arc).is_none());
         optional.extend_from_slice(&dwords(&[3])); // Outset
         assert!(draw(0x360, 2.0, &optional, &ellipse).is_none());
+    }
+
+    /// EMF+ compound line + dashed-line cap on a
+    /// roundrect outline (ENG-4): GDI+ has no roundrect
+    /// primitive — a rounded rectangle is a GraphicsPath
+    /// figure of lines joined by elliptical arcs
+    /// (Microsoft Learn, GraphicsPath.AddArc: the arc is
+    /// traced along the ellipse bounded by the rect,
+    /// clockwise from the x-axis; AddRoundedRectangle
+    /// likewise builds a path), serialised in EMF+ as
+    /// line/bezier point types and stroked by DrawPath.
+    /// The compound fractions (Pen.CompoundArray:
+    /// alternating line/space starting points as
+    /// fractions across the pen width) and the dash cap
+    /// (DashCap: the shape on both ends of each dash)
+    /// therefore ride the flattened figure's segments,
+    /// fraction 0 at the left of the clockwise travel —
+    /// the outer half here. This pins that the
+    /// roundrect figure already paints (the GDI
+    /// EMR_ROUNDRECT ring branch never carries an EMF+
+    /// pen, so its compound/dash-cap guard is
+    /// unreachable from EMF+; AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_compound_dash_cap_roundrect() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        // Roundrect path object 1: rect (4,3)-(20,13),
+        // corner radius 4, clockwise from the top edge's
+        // left end (8,3); each quarter arc is the cubic
+        // bezier with control offset kappa*radius.
+        let k = 2.209f32;
+        let points: &[(f32, f32)] = &[
+            (8.0, 3.0),
+            (16.0, 3.0),
+            (16.0 + k, 3.0),
+            (20.0, 7.0 - k),
+            (20.0, 7.0),
+            (20.0, 9.0),
+            (20.0, 9.0 + k),
+            (16.0 + k, 13.0),
+            (16.0, 13.0),
+            (8.0, 13.0),
+            (8.0 - k, 13.0),
+            (4.0, 9.0 + k),
+            (4.0, 9.0),
+            (4.0, 7.0),
+            (4.0, 7.0 - k),
+            (8.0 - k, 3.0),
+            (8.0, 3.0),
+        ];
+        let types: &[u8] = &[0, 1, 3, 3, 3, 1, 3, 3, 3, 1, 3, 3, 3, 1, 3, 3, 0x83];
+        let mut path_data = dwords(&[0xDBC0_1002, types.len() as u32, 0]);
+        for (x, y) in points {
+            path_data.extend_from_slice(&floats(&[*x, *y]));
+        }
+        path_data.extend_from_slice(types);
+        while path_data.len() % 4 != 0 {
+            path_data.push(0);
+        }
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+                                                              // Red width-4 pen object 0 + DrawPath of path 1
+                                                              // on a 24x16 canvas.
+        let draw = |flags: u32, optional: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[4.0]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&plus(0x4008, 0x0301, &path_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&plus(0x4015, 1, &dwords(&[0])));
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&23i32.to_le_bytes());
+            img[20..24].copy_from_slice(&15i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (24, 16));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 24 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        let compound = |fractions: &[f32]| {
+            let mut v = dwords(&[fractions.len() as u32]);
+            v.extend_from_slice(&floats(fractions));
+            v
+        };
+        // Compound {0, .5} alone: only the outer half of
+        // the width paints, on every straight edge (top
+        // rows 1-2, bottom rows 13-14, left cols 2-3,
+        // right cols 20-21); the inner half is the
+        // compound space.
+        let img = draw(0x400, &compound(&[0.0, 0.5])).unwrap();
+        assert_eq!(
+            [
+                px(&img, 12, 1),
+                px(&img, 12, 2),
+                px(&img, 12, 3),
+                px(&img, 12, 4),
+                px(&img, 12, 13),
+                px(&img, 12, 14),
+                px(&img, 12, 11),
+                px(&img, 2, 8),
+                px(&img, 3, 8),
+                px(&img, 4, 8),
+                px(&img, 20, 8),
+                px(&img, 21, 8),
+                px(&img, 19, 8),
+            ],
+            [red, red, green, green, red, red, green, red, red, green, red, red, green,]
+        );
+        // Custom dash {2, 2} at width 4 (8 on, 8 gap from
+        // (8,3) clockwise, so the first dash ends where
+        // the top edge meets the corner arc at (16,3))
+        // under compound {0, .5}: a flat dash cap leaves
+        // the corner gap green, a round cap paints its
+        // disc into the gap in the outer compound stripe
+        // only — (16,4) is inside the disc but in the
+        // compound space and stays green — and a
+        // triangle cap likewise reaches (17,2). The
+        // exact cap edge where the boundary falls on a
+        // corner arc is the segment-stamp disc, not a
+        // tangent disc on the true arc (DOC-20).
+        let dashed = |dash_cap: u32| {
+            let mut optional = dwords(&[5, dash_cap, 2]);
+            optional.extend_from_slice(&floats(&[2.0, 2.0]));
+            optional.extend_from_slice(&compound(&[0.0, 0.5]));
+            draw(0x560, &optional).unwrap()
+        };
+        let img = dashed(0);
+        assert_eq!(
+            (px(&img, 12, 1), px(&img, 16, 2), px(&img, 17, 2)),
+            (red, green, green)
+        );
+        let img = dashed(2);
+        assert_eq!(
+            (
+                px(&img, 12, 1),
+                px(&img, 16, 2),
+                px(&img, 17, 2),
+                px(&img, 16, 4)
+            ),
+            (red, red, red, green)
+        );
+        let img = dashed(3);
+        assert_eq!((px(&img, 17, 2), px(&img, 16, 4)), (red, green));
     }
 
     /// EMF+ pen transform, similarity subset (ENG-4):
