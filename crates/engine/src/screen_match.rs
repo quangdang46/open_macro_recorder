@@ -844,6 +844,9 @@ struct MetafileDc {
     bk_mode: u32,
     rop2: u32,
     polyfill: u32,
+    /// AD_COUNTERCLOCKWISE (1, the GDI default) or AD_CLOCKWISE
+    /// (2); validated when an arc/pie/chord is drawn.
+    arc_direction: u32,
     cur: (i64, i64),
     #[allow(dead_code)]
     brush_org: (i64, i64),
@@ -864,9 +867,10 @@ impl Default for MetafileDc {
             },
             bk_color: [255, 255, 255],
             text_color: [0, 0, 0],
-            bk_mode: 2,  // OPAQUE
-            rop2: 13,    // R2_COPYPEN
-            polyfill: 1, // ALTERNATE
+            bk_mode: 2,       // OPAQUE
+            rop2: 13,         // R2_COPYPEN
+            polyfill: 1,      // ALTERNATE
+            arc_direction: 1, // AD_COUNTERCLOCKWISE
             cur: (0, 0),
             brush_org: (0, 0),
             blocked: false,
@@ -1006,6 +1010,22 @@ impl MetafileState {
             if !(1..=16).contains(&self.dc.rop2) {
                 return None;
             }
+        } else if matches!(
+            geom,
+            MetafileGeom::Arc(MetafileArc {
+                kind: MetafileArcKind::Arc,
+                ..
+            })
+        ) {
+            // Arc/ArcTo/AngleArc draw with the pen only; the
+            // brush (even an unsupported one) cannot affect them.
+            if self.dc.pen == MetafilePen::Unsupported {
+                return None;
+            }
+            if matches!(self.dc.pen, MetafilePen::Solid { .. }) && !(1..=16).contains(&self.dc.rop2)
+            {
+                return None;
+            }
         } else {
             if self.dc.brush == MetafileBrush::Unsupported
                 || self.dc.pen == MetafilePen::Unsupported
@@ -1051,6 +1071,159 @@ impl MetafileState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum MetafileArcKind {
+    Arc,
+    Pie,
+    Chord,
+}
+
+/// Elliptical arc sector: `start` is the parametric angle of
+/// the start radial (point = centre + (rx cos t, ry sin t) in
+/// y-down coordinates, so t increasing is visually clockwise)
+/// and `sweep` the signed angle traversed from it (negative =
+/// counterclockwise, the GDI default direction; magnitude
+/// 2*PI = the complete ellipse GDI draws when the start and
+/// end radials coincide). `connect` is the current position an
+/// ArcTo/AngleArc line is drawn from to the arc start.
+struct MetafileArc {
+    rect: (i64, i64, i64, i64),
+    start: f64,
+    sweep: f64,
+    kind: MetafileArcKind,
+    connect: Option<(i64, i64)>,
+}
+
+impl MetafileArc {
+    fn centre_radii(&self) -> (f64, f64, f64, f64) {
+        let (l, t, r, b) = self.rect;
+        let (l, r) = (l.min(r) as f64, l.max(r) as f64);
+        let (t, b) = (t.min(b) as f64, t.max(b) as f64);
+        ((l + r) / 2.0, (t + b) / 2.0, (r - l) / 2.0, (b - t) / 2.0)
+    }
+
+    fn point_at(&self, t: f64) -> (f64, f64) {
+        let (cx, cy, rx, ry) = self.centre_radii();
+        (cx + rx * t.cos(), cy + ry * t.sin())
+    }
+
+    /// Arc endpoint as a pixel coordinate (for the connecting /
+    /// radial / chord segments and the ArcTo current position).
+    fn endpoint_px(&self, t: f64) -> (i64, i64) {
+        let (x, y) = self.point_at(t);
+        (x.round() as i64, y.round() as i64)
+    }
+
+    fn angle_in_sweep(&self, t: f64) -> bool {
+        let magnitude = self.sweep.abs();
+        if magnitude >= std::f64::consts::TAU {
+            return true;
+        }
+        let delta = if self.sweep >= 0.0 {
+            (t - self.start).rem_euclid(std::f64::consts::TAU)
+        } else {
+            (self.start - t).rem_euclid(std::f64::consts::TAU)
+        };
+        delta <= magnitude + 1e-9
+    }
+
+    /// Parametric angle of a pixel centre, in ellipse space.
+    fn pixel_angle(&self, x: i64, y: i64) -> f64 {
+        let (cx, cy, rx, ry) = self.centre_radii();
+        ((y as f64 + 0.5 - cy) / ry).atan2((x as f64 + 0.5 - cx) / rx)
+    }
+}
+
+/// Build an arc/pie/chord geometry from the GDI radial start/end
+/// points (only the direction from the centre matters) and the
+/// DC arc direction. Returns the geometry plus the arc end
+/// point (the ArcTo current position). A radial point at the
+/// centre has no direction: fail rather than guess.
+fn metafile_arc_geom(
+    rect: (i64, i64, i64, i64),
+    start_pt: (i64, i64),
+    end_pt: (i64, i64),
+    kind: MetafileArcKind,
+    arc_direction: u32,
+    connect: Option<(i64, i64)>,
+) -> Option<(MetafileGeom, (i64, i64))> {
+    let counterclockwise = match arc_direction {
+        1 => true,  // AD_COUNTERCLOCKWISE
+        2 => false, // AD_CLOCKWISE
+        _ => return None,
+    };
+    let mut arc = MetafileArc {
+        rect,
+        start: 0.0,
+        sweep: 0.0,
+        kind,
+        connect,
+    };
+    let (cx, cy, rx, ry) = arc.centre_radii();
+    if rx <= 0.0 || ry <= 0.0 {
+        // Degenerate ellipse: GDI draws nothing.
+        return Some((MetafileGeom::Arc(arc), end_pt));
+    }
+    let angle_of = |pt: (i64, i64)| {
+        let dx = (pt.0 as f64 - cx) / rx;
+        let dy = (pt.1 as f64 - cy) / ry;
+        if dx == 0.0 && dy == 0.0 {
+            None
+        } else {
+            Some(dy.atan2(dx))
+        }
+    };
+    arc.start = angle_of(start_pt)?;
+    let end = angle_of(end_pt)?;
+    let tau = std::f64::consts::TAU;
+    arc.sweep = if counterclockwise {
+        let delta = (arc.start - end).rem_euclid(tau);
+        if delta == 0.0 {
+            -tau
+        } else {
+            -delta
+        }
+    } else {
+        let delta = (end - arc.start).rem_euclid(tau);
+        if delta == 0.0 {
+            tau
+        } else {
+            delta
+        }
+    };
+    let end_px = arc.endpoint_px(arc.start + arc.sweep);
+    Some((MetafileGeom::Arc(arc), end_px))
+}
+
+/// EMR_ANGLEARC geometry: centre + radius, start/sweep angles
+/// in degrees counterclockwise from the positive x-axis (the
+/// sweep sign picks the direction, not the DC arc direction).
+fn metafile_angle_arc_geom(
+    centre: (i64, i64),
+    radius: u32,
+    start_deg: f32,
+    sweep_deg: f32,
+    connect: Option<(i64, i64)>,
+) -> Option<(MetafileGeom, (i64, i64))> {
+    if radius == 0 || !start_deg.is_finite() || !sweep_deg.is_finite() {
+        return None;
+    }
+    let r = radius as i64;
+    // y-down parametric angle runs clockwise, hence the sign
+    // flip from GDI's counterclockwise degrees.
+    let sweep =
+        (-(sweep_deg as f64).to_radians()).clamp(-std::f64::consts::TAU, std::f64::consts::TAU);
+    let arc = MetafileArc {
+        rect: (centre.0 - r, centre.1 - r, centre.0 + r, centre.1 + r),
+        start: -(start_deg as f64).to_radians(),
+        sweep,
+        kind: MetafileArcKind::Arc,
+        connect,
+    };
+    let end_px = arc.endpoint_px(arc.start + arc.sweep);
+    Some((MetafileGeom::Arc(arc), end_px))
+}
+
 enum MetafileGeom {
     /// (left, top, right, bottom), right/bottom exclusive.
     Rect(i64, i64, i64, i64),
@@ -1060,6 +1233,7 @@ enum MetafileGeom {
     Polygons(Vec<Vec<(i64, i64)>>),
     Lines(Vec<Vec<(i64, i64)>>),
     Pixel(i64, i64, [u8; 3]),
+    Arc(MetafileArc),
 }
 
 impl MetafileGeom {
@@ -1084,6 +1258,12 @@ impl MetafileGeom {
                     .collect(),
             ),
             Self::Pixel(x, y, color) => Self::Pixel(x + ox, y + oy, color),
+            Self::Arc(mut arc) => {
+                let (l, t, r, b) = arc.rect;
+                arc.rect = (l + ox, t + oy, r + ox, b + oy);
+                arc.connect = arc.connect.map(pt);
+                Self::Arc(arc)
+            }
         }
     }
 
@@ -1119,6 +1299,45 @@ impl MetafileGeom {
             }
             Self::Lines(lines) => points_bounds(lines),
             Self::Pixel(x, y, _) => (*x, *y, 1, 1),
+            Self::Arc(arc) => {
+                let (cx, cy, rx, ry) = arc.centre_radii();
+                if rx <= 0.0 || ry <= 0.0 {
+                    return (0, 0, 0, 0);
+                }
+                // Continuous extent of the swept sector: arc
+                // endpoints, any axis extremum inside the sweep,
+                // the centre for a pie, and the connect point.
+                let mut pts = vec![arc.point_at(arc.start), arc.point_at(arc.start + arc.sweep)];
+                for t in [
+                    0.0,
+                    std::f64::consts::FRAC_PI_2,
+                    std::f64::consts::PI,
+                    3.0 * std::f64::consts::FRAC_PI_2,
+                ] {
+                    if arc.angle_in_sweep(t) {
+                        pts.push(arc.point_at(t));
+                    }
+                }
+                if arc.kind == MetafileArcKind::Pie {
+                    pts.push((cx, cy));
+                }
+                if let Some((x, y)) = arc.connect {
+                    pts.push((x as f64, y as f64));
+                }
+                let lo_x = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let hi_x = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                let lo_y = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                let hi_y = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                // Epsilon so a computed 1.9999999999999996 for an
+                // exact 2 does not widen the canvas by a pixel.
+                let (x0, y0) = ((lo_x + 1e-9).floor() as i64, (lo_y + 1e-9).floor() as i64);
+                (
+                    x0,
+                    y0,
+                    (hi_x - 1e-9).ceil() as i64 - x0,
+                    (hi_y - 1e-9).ceil() as i64 - y0,
+                )
+            }
         }
     }
 }
@@ -1606,6 +1825,81 @@ fn rasterize_metafile_shape(
                 }
             }
         }
+        MetafileGeom::Arc(arc) => {
+            let (l, t, r, b) = arc.rect;
+            let (l, r) = (l.min(r), l.max(r));
+            let (t, b) = (t.min(b), t.max(b));
+            // Pie/chord fill: pixel centres inside the ellipse
+            // and inside the sector (pie) or on the arc side of
+            // the chord line (chord; boundary centres included).
+            if arc.kind != MetafileArcKind::Arc {
+                if let Some(color) = fill_color {
+                    let a = arc.point_at(arc.start);
+                    let end = arc.point_at(arc.start + arc.sweep);
+                    let mid = arc.point_at(arc.start + arc.sweep / 2.0);
+                    let cross =
+                        |p: (f64, f64)| (end.0 - a.0) * (p.1 - a.1) - (end.1 - a.1) * (p.0 - a.0);
+                    let mid_cross = cross(mid);
+                    for y in t.max(cv.cy)..b.min(cv.cy + cv.ch) {
+                        for x in l.max(cv.cx)..r.min(cv.cx + cv.cw) {
+                            if !ellipse_contains(l, t, r, b, x, y) {
+                                continue;
+                            }
+                            let inside = match arc.kind {
+                                MetafileArcKind::Pie => arc.angle_in_sweep(arc.pixel_angle(x, y)),
+                                _ => {
+                                    arc.sweep.abs() >= std::f64::consts::TAU
+                                        || cross((x as f64 + 0.5, y as f64 + 0.5)) * mid_cross
+                                            >= -1e-9
+                                }
+                            };
+                            if inside {
+                                cv.fill_span(y, x, x + 1, color);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((color, width)) = pen {
+                // Arc outline: the ellipse ring (as for Ellipse)
+                // restricted to the sweep.
+                let pad = width / 2 + 1;
+                for y in (t - pad).max(cv.cy)..(b + pad).min(cv.cy + cv.ch) {
+                    for x in (l - pad).max(cv.cx)..(r + pad).min(cv.cx + cv.cw) {
+                        if ellipse_contains(l, t, r, b, x, y)
+                            && !ellipse_contains(l + width, t + width, r - width, b - width, x, y)
+                            && arc.angle_in_sweep(arc.pixel_angle(x, y))
+                        {
+                            cv.plot(x, y, color, shape.rop2);
+                        }
+                    }
+                }
+                let start_px = arc.endpoint_px(arc.start);
+                let end_px = arc.endpoint_px(arc.start + arc.sweep);
+                if let Some(from) = arc.connect {
+                    cv.segment(from, start_px, width, color, shape.rop2, false);
+                }
+                // Closing outline, drawn as one path so joints
+                // are not double-plotted under XOR ROP2: pie goes
+                // centre -> start (arc covers start), then end ->
+                // centre (centre already drawn); chord goes
+                // end -> start. A complete ellipse needs neither.
+                if arc.sweep.abs() < std::f64::consts::TAU {
+                    match arc.kind {
+                        MetafileArcKind::Pie => {
+                            let (cx, cy, _, _) = arc.centre_radii();
+                            let centre_px = (cx.floor() as i64, cy.floor() as i64);
+                            cv.segment(centre_px, start_px, width, color, shape.rop2, false);
+                            cv.segment(end_px, centre_px, width, color, shape.rop2, false);
+                        }
+                        MetafileArcKind::Chord => {
+                            cv.segment(end_px, start_px, width, color, shape.rop2, false);
+                        }
+                        MetafileArcKind::Arc => {}
+                    }
+                }
+            }
+        }
         MetafileGeom::Pixel(x, y, color) => {
             cv.plot(*x, *y, *color, shape.rop2);
         }
@@ -1649,12 +1943,15 @@ impl MetafileMapping {
 /// selection (incl. EMF stock objects), SaveDC/RestoreDC,
 /// bk/text colour, bk mode, ROP2, polyfill mode, MoveTo/LineTo/
 /// Polyline/PolylineTo, Rectangle/Ellipse/RoundRect, Polygon/
-/// PolyPolygon (ALTERNATE and WINDING), SetPixel, and WMF
-/// PatBlt. Vector rasterization uses pixel-centre sampling for
+/// PolyPolygon (ALTERNATE and WINDING), Arc/Pie/Chord (WMF and
+/// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
+/// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
+/// from the current position to the arc start, current
+/// position left at the arc end), SetPixel, and WMF PatBlt. Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens
 /// and ellipse outlines are a residual. Anything else drawing —
-/// text, arcs/pies/chords, paths, regions, clipping, escapes,
+/// text, paths, regions, clipping, escapes,
 /// EMF+, hatched/pattern brushes, dashed pens, per-pixel-alpha,
 /// palette-index colours, partial-scanline bands, scaled
 /// mappings — fails the decode rather than returning a partial
@@ -1708,11 +2005,11 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // SETMAPPERFLAGS, SETSTRETCHBLTMODE, SETTEXTALIGN,
             // SETCOLORADJUSTMENT, SELECTPALETTE,
             // SETPALETTEENTRIES, RESIZEPALETTE, REALIZEPALETTE,
-            // SETARCDIRECTION, SETMITERLIMIT, SETICMMODE,
+            // SETMITERLIMIT, SETICMMODE,
             // SETCOLORSPACE, DELETECOLORSPACE, SETICMPROFILEA/W,
             // SETTEXTJUSTIFICATION, COLORMATCHTOTARGETW.
-            16 | 21 | 22 | 23 | 48 | 50 | 51 | 52 | 57 | 58 | 98 | 100 | 101 | 112 | 113 | 119
-            | 120 => {}
+            16 | 21 | 22 | 23 | 48 | 50 | 51 | 52 | 58 | 98 | 100 | 101 | 112 | 113 | 119 | 120 => {
+            }
             // Object creation that cannot affect the reproduced
             // records: CREATEPALETTE, EXTCREATEFONTINDIRECTW,
             // CREATECOLORSPACE, CREATECOLORSPACEW.
@@ -1773,6 +2070,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // EMR_SAVEDC / EMR_RESTOREDC
             33 => state.save_dc(),
             34 => state.restore_dc(rd_i32(rec, 8)? as i64)?,
+            // EMR_SETARCDIRECTION
+            57 => state.dc.arc_direction = rd_u32(rec, 8)?,
             // EMR_SETBKMODE / SETPOLYFILLMODE / SETROP2 /
             // SETTEXTCOLOR / SETBKCOLOR / SETBRUSHORGEX
             18 => state.dc.bk_mode = rd_u32(rec, 8)?,
@@ -1832,6 +2131,53 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 };
                 let offset = mapping.dest_offset()?;
                 draws.push(state.shape(geom, offset)?);
+            }
+            // EMR_ARC / EMR_CHORD / EMR_PIE / EMR_ARCTO: rclBox,
+            // ptlStart, ptlEnd (radial points). ArcTo also draws
+            // a line from the current position to the arc start
+            // and leaves the current position at the arc end;
+            // the others do not touch it.
+            45 | 46 | 47 | 55 => {
+                let arc_kind = match kind {
+                    46 => MetafileArcKind::Chord,
+                    47 => MetafileArcKind::Pie,
+                    _ => MetafileArcKind::Arc,
+                };
+                let connect = if kind == 55 { Some(state.dc.cur) } else { None };
+                let (geom, end_px) = metafile_arc_geom(
+                    (
+                        rd_i32(rec, 8)? as i64,
+                        rd_i32(rec, 12)? as i64,
+                        rd_i32(rec, 16)? as i64,
+                        rd_i32(rec, 20)? as i64,
+                    ),
+                    (rd_i32(rec, 24)? as i64, rd_i32(rec, 28)? as i64),
+                    (rd_i32(rec, 32)? as i64, rd_i32(rec, 36)? as i64),
+                    arc_kind,
+                    state.dc.arc_direction,
+                    connect,
+                )?;
+                let offset = mapping.dest_offset()?;
+                draws.push(state.shape(geom, offset)?);
+                if kind == 55 {
+                    state.dc.cur = end_px;
+                }
+            }
+            // EMR_ANGLEARC: ptlCenter, nRadius, eStartAngle,
+            // eSweepAngle (degrees, counterclockwise). Like
+            // ArcTo, it connects from and updates the current
+            // position.
+            41 => {
+                let (geom, end_px) = metafile_angle_arc_geom(
+                    (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64),
+                    rd_u32(rec, 16)?,
+                    f32::from_bits(rd_u32(rec, 20)?),
+                    f32::from_bits(rd_u32(rec, 24)?),
+                    Some(state.dc.cur),
+                )?;
+                let offset = mapping.dest_offset()?;
+                draws.push(state.shape(geom, offset)?);
+                state.dc.cur = end_px;
             }
             // EMR_POLYGON / POLYLINE / POLYLINETO (POINTL) and
             // the 16-bit forms: bounds, count, points.
@@ -2272,6 +2618,27 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     MetafileGeom::RoundRect(p(5)?, p(4)?, p(3)?, p(2)?, p(1)?, p(0)?),
                     offset,
                 )?);
+            }
+            // META_ARC / META_PIE / META_CHORD: yEnd, xEnd,
+            // yStart, xStart, bottom, right, top, left. WMF has
+            // no arc-direction record; playback uses the GDI
+            // default counterclockwise.
+            0x0817 | 0x081A | 0x0830 => {
+                let kind = match function {
+                    0x081A => MetafileArcKind::Pie,
+                    0x0830 => MetafileArcKind::Chord,
+                    _ => MetafileArcKind::Arc,
+                };
+                let (geom, _) = metafile_arc_geom(
+                    (p(7)?, p(6)?, p(5)?, p(4)?),
+                    (p(3)?, p(2)?),
+                    (p(1)?, p(0)?),
+                    kind,
+                    1,
+                    None,
+                )?;
+                let offset = mapping.dest_offset()?;
+                draws.push(state.shape(geom, offset)?);
             }
             // META_POLYGON / META_POLYLINE: count, then (x, y)
             // point pairs.
@@ -3844,22 +4211,23 @@ mod tests {
         assert_eq!(decoded.rgb24, [row.clone(), row].concat());
     }
 
-    /// Vector records outside the reproduced subset (arcs, text,
-    /// paths) must stay a decode failure rather than silently
-    /// returning a partial image (AC27 residual), even mixed
-    /// after a supported DIB blit.
+    /// Vector records outside the reproduced subset (text, paths)
+    /// must stay a decode failure rather than silently returning a
+    /// partial image (AC27 residual), even mixed after a supported
+    /// DIB blit.
     #[test]
     fn decode_to_rgb24_rejects_vector_wmf() {
-        // META_ARC (0x0817): yEnd, xEnd, yStart, xStart, bottom,
-        // right, top, left.
+        // META_TEXTOUT (0x0A32): count, string, y, x.
         let mut p = Vec::new();
-        for n in [0i16, 2, 0, 0, 2, 2, 0, 0] {
+        p.extend_from_slice(&1i16.to_le_bytes());
+        p.extend_from_slice(b"A\0");
+        for n in [0i16, 0] {
             p.extend_from_slice(&n.to_le_bytes());
         }
-        let arc = wmf_record(0x0817, &p);
-        assert!(decode_to_rgb24(&wrap_wmf(&arc)).is_none());
+        let text = wmf_record(0x0A32, &p);
+        assert!(decode_to_rgb24(&wrap_wmf(&text)).is_none());
         let mut mixed = wmf_stretch_dib(&dib_2x1(), 2, 1);
-        mixed.extend_from_slice(&arc);
+        mixed.extend_from_slice(&text);
         assert!(decode_to_rgb24(&wrap_wmf(&mixed)).is_none());
     }
 
@@ -3937,17 +4305,18 @@ mod tests {
         assert!(is_decodable_image(&emf));
     }
 
-    /// Unsupported-vector EMF (EMR_ARC) and hostile record sizes
-    /// stay decode failures, never panics or giant allocations.
+    /// Unsupported-vector EMF (EMR_EXTTEXTOUTW) and hostile record
+    /// sizes stay decode failures, never panics or giant
+    /// allocations.
     #[test]
     fn decode_to_rgb24_rejects_vector_and_hostile_emf() {
-        let mut arc = Vec::new();
-        arc.extend_from_slice(&45u32.to_le_bytes()); // EMR_ARC
-        arc.extend_from_slice(&40u32.to_le_bytes());
+        let mut text = Vec::new();
+        text.extend_from_slice(&84u32.to_le_bytes()); // EMR_EXTTEXTOUTW
+        text.extend_from_slice(&40u32.to_le_bytes());
         for n in [0i32, 0, 2, 1, 0, 0, 2, 1] {
-            arc.extend_from_slice(&n.to_le_bytes());
+            text.extend_from_slice(&n.to_le_bytes());
         }
-        assert!(decode_to_rgb24(&wrap_emf(&arc)).is_none());
+        assert!(decode_to_rgb24(&wrap_emf(&text)).is_none());
         // Record size running past the buffer.
         let mut bad = emf_stretch_dibits(&dib_2x1());
         bad[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -4438,6 +4807,189 @@ mod tests {
         recs.extend_from_slice(&wmf_stretch_dib_rop(0x00C0_00CA));
         let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
         assert_eq!(decoded.rgb24, vec![10, 0, 30, 200, 0, 50]);
+    }
+
+    /// WMF META_PIE / META_CHORD / META_ARC on the ellipse
+    /// (0,0)-(4,4), radial start east (4,2), end north (2,0).
+    /// GDI's default arc direction is counterclockwise, so the
+    /// sweep is the NE quadrant. Tight canvas is the sector
+    /// extent x=2..4, y=0..2. Pixel centres inside the circle
+    /// (centre (2,2), r=2) in that quadrant: (2,0), (2,1), (3,1).
+    /// Pie fills all three; chord fills only the cap on the arc
+    /// side of the (4,2)-(2,0) line, i.e. (2,0) and (3,1) (both
+    /// centres lie on the chord line); arc outlines the ring
+    /// pixels (2,0) and (3,1) ((2,1) is interior).
+    #[test]
+    fn decode_to_rgb24_wmf_arc_pie_chord() {
+        let null_pen = |slot: u16| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&5u16.to_le_bytes()); // PS_NULL
+            p.extend_from_slice(&1i16.to_le_bytes());
+            p.extend_from_slice(&0i16.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            let mut v = wmf_record(0x02FA, &p);
+            v.extend_from_slice(&wmf_record(0x012D, &slot.to_le_bytes()));
+            v
+        };
+        // META_PIE/META_CHORD/META_ARC params: yEnd, xEnd, yStart,
+        // xStart, bottom, right, top, left.
+        let arc_params = |y_end: i16, x_end: i16| {
+            let mut p = Vec::new();
+            for n in [y_end, x_end, 2, 4, 4, 4, 0, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p
+        };
+        let red = [255, 0, 0];
+        let green = [0, 255, 0];
+        let black = [0, 0, 0];
+
+        for (function, want) in [
+            (0x081Au16, vec![red, black, red, red].concat()), // META_PIE
+            (0x0830, vec![red, black, black, red].concat()),  // META_CHORD
+        ] {
+            let mut recs = null_pen(0);
+            recs.extend_from_slice(&wmf_solid_brush(1, 0x0000_00FF));
+            recs.extend_from_slice(&wmf_record(function, &arc_params(0, 2)));
+            let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+            assert_eq!((decoded.width, decoded.height), (2, 2), "{function:#x}");
+            assert_eq!(decoded.rgb24, want, "{function:#x}");
+        }
+
+        // META_ARC is pen-only: a selected hatched brush (still
+        // unsupported for fills) must not fail it.
+        let mut p = Vec::new();
+        p.extend_from_slice(&2u16.to_le_bytes()); // BS_HATCHED
+        p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes()); // HS_HORIZONTAL
+        let mut recs = wmf_record(0x02FC, &p);
+        recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x0000_FF00));
+        recs.extend_from_slice(&wmf_record(0x0817, &arc_params(0, 2)));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert_eq!(decoded.rgb24, vec![green, black, black, green].concat());
+
+        // Start == end radial draws the complete ellipse (GDI
+        // rule for Pie/Chord/Arc).
+        let mut recs = null_pen(0);
+        recs.extend_from_slice(&wmf_solid_brush(1, 0x0000_00FF));
+        recs.extend_from_slice(&wmf_record(0x081A, &arc_params(2, 4)));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 4));
+        let want: Vec<u8> = [
+            black, red, red, black, //
+            red, red, red, red, //
+            red, red, red, red, //
+            black, red, red, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+    }
+
+    /// EMF arc direction + EMR_ARCTO / EMR_ANGLEARC current-
+    /// position semantics on the 4x3 header canvas, ellipse
+    /// (0,0)-(4,4) centre (2,2) r=2, green pen.
+    #[test]
+    fn decode_to_rgb24_emf_arc_direction_arcto_anglearc() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        fn green_pen() -> Vec<u8> {
+            // EMR_CREATEPEN ih=1 solid green width 1 + select.
+            let mut p = Vec::new();
+            for n in [1u32, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            for n in [1i32, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+            let mut v = emf_rec(38, &p);
+            v.extend_from_slice(&emf_rec(37, &1u32.to_le_bytes()));
+            v
+        }
+        fn arc_rec(kind: u32) -> Vec<u8> {
+            // rclBox (0,0,4,4), ptlStart east (4,2), ptlEnd north (2,0).
+            let mut p = Vec::new();
+            for n in [0i32, 0, 4, 4, 4, 2, 2, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            emf_rec(kind, &p)
+        }
+        let g = [0, 255, 0];
+        let b = [0, 0, 0];
+
+        // EMR_SETARCDIRECTION AD_CLOCKWISE (2): east -> south ->
+        // west -> north, the long way round; the NE ring pixels
+        // (2,0) and (3,1) are excluded, the rest of the ring is
+        // drawn (row 3 clipped by the 4x3 canvas).
+        let mut recs = green_pen();
+        recs.extend_from_slice(&emf_rec(57, &2u32.to_le_bytes()));
+        recs.extend_from_slice(&arc_rec(45)); // EMR_ARC
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            b, g, b, b, //
+            g, b, b, b, //
+            g, b, b, g,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // EMR_ARCTO: line from the current position (0,2) to the
+        // arc start (4,2), NE arc, current position left at the
+        // arc end (2,0) so the following LINETO (0,0) draws
+        // (2,0),(1,0) (endpoint excluded).
+        let mut recs = green_pen();
+        let mut p = Vec::new();
+        for n in [0i32, 2] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(27, &p)); // MOVETOEX
+        recs.extend_from_slice(&arc_rec(55)); // EMR_ARCTO
+        let mut p = Vec::new();
+        for n in [0i32, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(54, &p)); // LINETO
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            b, g, g, b, //
+            b, b, b, g, //
+            g, g, g, g,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // EMR_ANGLEARC centre (2,2) radius 2, start 0 degrees,
+        // sweep +90 (counterclockwise): same pixels as ArcTo
+        // above, including the connecting line and the updated
+        // current position.
+        let mut recs = green_pen();
+        let mut p = Vec::new();
+        for n in [0i32, 2] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(27, &p)); // MOVETOEX
+        let mut p = Vec::new();
+        for n in [2i32, 2] {
+            p.extend_from_slice(&n.to_le_bytes()); // ptlCenter
+        }
+        p.extend_from_slice(&2u32.to_le_bytes()); // nRadius
+        p.extend_from_slice(&0f32.to_le_bytes()); // eStartAngle
+        p.extend_from_slice(&90f32.to_le_bytes()); // eSweepAngle
+        recs.extend_from_slice(&emf_rec(41, &p)); // EMR_ANGLEARC
+        let mut p = Vec::new();
+        for n in [0i32, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(54, &p)); // LINETO
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(decoded.rgb24, want);
     }
 
     #[test]
