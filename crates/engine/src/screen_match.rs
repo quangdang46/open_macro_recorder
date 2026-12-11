@@ -6110,7 +6110,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 }
 
 /// EMF+ subset (MS-EMFPLUS) rasterized inside an EMF: the
-/// header, solid brush/pen, path and rect-node region
+/// header, solid brush/pen, path and region
 /// objects (64-slot object
 /// table, continued objects reassembled), Clear, FillRects /
 /// DrawRects / FillEllipse / DrawEllipse / DrawLines /
@@ -6123,7 +6123,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// region clipping
 /// (every CombineMode), Save/Restore, and the inert
 /// property records. Anything
-/// else — text, images, path-node regions, gradient/hatch/texture
+/// else — text, images, gradient/hatch/texture
 /// brushes, dashed or
 /// otherwise optional pen data, alpha below 255, containers,
 /// multi-format sections — fails the decode cleanly rather
@@ -6149,13 +6149,19 @@ enum EmfPlusObject {
 
 /// One EmfPlusRegionNode: a combine op (RegionNodeDataType
 /// 1..5 = And/Or/Xor/Exclude/Complement) over left/right
-/// children, or a terminal rect / empty / infinite node.
-/// A path node (0x10000001) is stored as `Unsupported` and
-/// fails cleanly if the region is used.
+/// children, or a terminal rect / path / empty / infinite
+/// node. A path node (0x10000001) carries an inline
+/// EmfPlusPath; one with RLE point types is stored as
+/// `Unsupported` and fails cleanly if the region is used.
 #[derive(Clone)]
 enum EmfPlusRegionNode {
     Combine(u32, Box<EmfPlusRegionNode>, Box<EmfPlusRegionNode>),
     Rect(f64, f64, f64, f64),
+    Path {
+        points: Vec<(f64, f64)>,
+        types: Vec<u8>,
+        winding: bool,
+    },
     Empty,
     Infinite,
     Unsupported,
@@ -6560,6 +6566,17 @@ impl EmfPlusState {
             }) => (points, types, *winding),
             _ => return None,
         };
+        Some((Self::figures_from(points, types, m)?, winding))
+    }
+
+    /// Device figures of parsed path points/types under
+    /// transform `m` (see `path_figures` for the point-type
+    /// rules); shared with region path nodes.
+    fn figures_from(
+        points: &[(f64, f64)],
+        types: &[u8],
+        m: [f64; 6],
+    ) -> Option<Vec<MetafilePathFigure>> {
         let device = points
             .iter()
             .map(|&(x, y)| Self::point(m, x, y))
@@ -6620,7 +6637,7 @@ impl EmfPlusState {
         if let Some(figure) = current.take() {
             figures.push(figure);
         }
-        Some((figures, winding))
+        Some(figures)
     }
 
     /// Device-space point without rounding, for curve
@@ -6784,9 +6801,10 @@ impl EmfPlusState {
     /// SetClipRect (rotated/sheared ones become polygons);
     /// combine nodes fold through the same And/Or/Not
     /// algebra as `combine_clip` (Exclude is left minus
-    /// right, Complement right minus left). A path node, a
-    /// missing/non-region object, or a predicate past the
-    /// clip-node cap fails cleanly.
+    /// right, Complement right minus left); a path node
+    /// converts to its filled area like SetClipPath. An
+    /// unsupported node, a missing/non-region object, or a
+    /// predicate past the clip-node cap fails cleanly.
     fn region_clip(&self, flags: u16, m: [f64; 6]) -> Option<MetafileClip> {
         let id = (flags & 0xFF) as usize;
         if id > 63 {
@@ -6807,6 +6825,25 @@ impl EmfPlusState {
                         MetafileGeom::Rect(l, t, r, b) => MetafileClip::Rects(vec![(l, t, r, b)]),
                         MetafileGeom::Polygons(polys) => MetafileClip::Polys(polys),
                         _ => return None,
+                    }
+                }
+                EmfPlusRegionNode::Path {
+                    points,
+                    types,
+                    winding,
+                } => {
+                    let figures = EmfPlusState::figures_from(points, types, m)?;
+                    let polys: Vec<Vec<(i64, i64)>> =
+                        figures.into_iter().map(|figure| figure.points).collect();
+                    // Clip membership is evaluated per pixel;
+                    // cap the total figure points like
+                    // SetClipPath.
+                    if polys.iter().map(|poly| poly.len()).sum::<usize>() > 0x10000 {
+                        return None;
+                    }
+                    MetafileClip::Path {
+                        polys,
+                        winding: *winding,
                     }
                 }
                 EmfPlusRegionNode::Empty => MetafileClip::Rects(Vec::new()),
@@ -6833,9 +6870,10 @@ impl EmfPlusState {
     /// (preorder: a combine node's left child, then its
     /// right), counting nodes into `*nodes`. Depth and node
     /// count are capped like the other hostile-record
-    /// limits; a path node's PathLength + path data is
-    /// skipped and stored unsupported, an unknown node type
-    /// (whose length cannot be known) fails cleanly.
+    /// limits; a path node's PathLength bounds its inline
+    /// EmfPlusPath data (trailing alignment padding inside
+    /// PathLength is ignored), an unknown node type (whose
+    /// length cannot be known) fails cleanly.
     fn region_node(
         data: &[u8],
         off: &mut usize,
@@ -6869,15 +6907,79 @@ impl EmfPlusState {
             }
             0x1000_0001 => {
                 let len = rd_u32(data, *off)? as usize;
-                *off = off.checked_add(4)?.checked_add(len)?;
-                if *off > data.len() {
-                    return None;
+                let start = off.checked_add(4)?;
+                let end = start.checked_add(len)?;
+                let path = data.get(start..end)?;
+                *off = end;
+                match Self::parse_path(path)? {
+                    EmfPlusObject::Path {
+                        points,
+                        types,
+                        winding,
+                    } => EmfPlusRegionNode::Path {
+                        points,
+                        types,
+                        winding,
+                    },
+                    _ => EmfPlusRegionNode::Unsupported,
                 }
-                EmfPlusRegionNode::Unsupported
             }
             0x1000_0002 => EmfPlusRegionNode::Empty,
             0x1000_0003 => EmfPlusRegionNode::Infinite,
             _ => return None,
+        })
+    }
+
+    /// Parse EmfPlusPath object data (a path object, or the
+    /// inline path of a region path node): version,
+    /// PathPointCount, PathPointFlags, PathPoints,
+    /// PathPointTypes. Flags: C 0x4000 compressed i16
+    /// points, F 0x2000 winding fill (clear: alternate),
+    /// R 0x1000 RLE point types (unsupported: stored, fails
+    /// if used), P 0x0800 relative i8 points; otherwise
+    /// float points. Unknown flag bits, an over-large count,
+    /// or data shorter than the points/types fail cleanly;
+    /// trailing alignment padding is ignored.
+    fn parse_path(data: &[u8]) -> Option<EmfPlusObject> {
+        rd_u32(data, 0)?;
+        let count = rd_u32(data, 4)? as usize;
+        let flags = rd_u32(data, 8)?;
+        if count > 0x100000 || flags & !0x7800 != 0 {
+            return None;
+        }
+        if flags & 0x1000 != 0 {
+            return Some(EmfPlusObject::Unsupported);
+        }
+        let per = if flags & 0x0800 != 0 {
+            2
+        } else if flags & 0x4000 != 0 {
+            4
+        } else {
+            8
+        };
+        let types_at = 12usize.checked_add(count.checked_mul(per)?)?;
+        if data.len() < types_at.checked_add(count)? {
+            return None;
+        }
+        let mut points = Vec::with_capacity(count);
+        let mut at = (0.0f64, 0.0f64);
+        for i in 0..count {
+            let o = 12 + i * per;
+            let point = match per {
+                8 => (emf_plus_f32(data, o)?, emf_plus_f32(data, o + 4)?),
+                4 => (rd_i16(data, o)? as f64, rd_i16(data, o + 2)? as f64),
+                _ => {
+                    at.0 += *data.get(o)? as i8 as f64;
+                    at.1 += *data.get(o + 1)? as i8 as f64;
+                    at
+                }
+            };
+            points.push(point);
+        }
+        Some(EmfPlusObject::Path {
+            points,
+            types: data[types_at..types_at + count].to_vec(),
+            winding: flags & 0x2000 != 0,
         })
     }
 
@@ -6916,54 +7018,7 @@ impl EmfPlusState {
                     }
                 }
             }
-            // EmfPlusPath: version, PathPointCount,
-            // PathPointFlags, PathPoints, PathPointTypes.
-            // Flags: C 0x4000 compressed i16 points, F 0x2000
-            // winding fill (clear: alternate), R 0x1000 RLE
-            // point types (unsupported: stored, fails if used),
-            // P 0x0800 relative i8 points; otherwise float
-            // points. Unknown flag bits fail cleanly.
-            3 => {
-                let count = rd_u32(data, 4)? as usize;
-                let flags = rd_u32(data, 8)?;
-                if count > 0x100000 || flags & !0x7800 != 0 {
-                    return None;
-                }
-                if flags & 0x1000 != 0 {
-                    return Some(EmfPlusObject::Unsupported);
-                }
-                let per = if flags & 0x0800 != 0 {
-                    2
-                } else if flags & 0x4000 != 0 {
-                    4
-                } else {
-                    8
-                };
-                let types_at = 12usize.checked_add(count.checked_mul(per)?)?;
-                if data.len() < types_at.checked_add(count)? {
-                    return None;
-                }
-                let mut points = Vec::with_capacity(count);
-                let mut at = (0.0f64, 0.0f64);
-                for i in 0..count {
-                    let o = 12 + i * per;
-                    let point = match per {
-                        8 => (emf_plus_f32(data, o)?, emf_plus_f32(data, o + 4)?),
-                        4 => (rd_i16(data, o)? as f64, rd_i16(data, o + 2)? as f64),
-                        _ => {
-                            at.0 += *data.get(o)? as i8 as f64;
-                            at.1 += *data.get(o + 1)? as i8 as f64;
-                            at
-                        }
-                    };
-                    points.push(point);
-                }
-                EmfPlusObject::Path {
-                    points,
-                    types: data[types_at..types_at + count].to_vec(),
-                    winding: flags & 0x2000 != 0,
-                }
-            }
+            3 => Self::parse_path(data)?,
             // EmfPlusRegion: version, RegionNodeCount, then
             // RegionNodeCount + 1 preorder region nodes
             // filling the rest of the object data exactly.
@@ -12146,13 +12201,14 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
         assert_eq!(px(&decoded, 1, 2), blue);
         assert_eq!(px(&decoded, 2, 0), white);
-        // Outside the subset / malformed: a path node
-        // (0x10000001 + PathLength + path data), an unknown
+        // Outside the subset / malformed: a path node whose
+        // PathLength runs past the region object, an unknown
         // node type, a node-count mismatch, a missing region
         // object, an unknown combine mode, an unknown
         // FillRegion flag bit and an alpha brush all fail
-        // cleanly.
-        let path_node = dwords(&[0x1000_0001, 12, 0xDBC0_1002, 0, 0]);
+        // cleanly. (Valid path nodes: see the path-region
+        // test below.)
+        let path_node = dwords(&[0x1000_0001, 400, 0xDBC0_1002, 0, 0]);
         let bad_region = |nodes: &[u8], count: u32| {
             let mut s = region(2, count, nodes);
             s.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])));
@@ -12182,6 +12238,189 @@ mod tests {
         ] {
             let mut stream = base();
             stream.extend_from_slice(&bad);
+            stream.extend_from_slice(&fill_all);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ path-node region (ENG-4): a region terminal node
+    /// of type 0x10000001 carries PathLength then an inline
+    /// EmfPlusPath (version, count, flags, points, types,
+    /// padded to a 4-byte boundary). FillRegion fills the
+    /// path's area (alternate/winding per its F flag),
+    /// SetClipRegion clips by it, and combine nodes mix path
+    /// and rect children. RLE point types, unknown path flag
+    /// bits, a PathLength shorter than the path data, and a
+    /// PathLength running past the region object fail cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_region_path() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let region = |id: u16, count: u32, nodes: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, count]);
+            data.extend_from_slice(nodes);
+            plus(0x4008, 0x0400 | id, &data)
+        };
+        // Path node wrapping inline EmfPlusPath data, padded
+        // to a 4-byte boundary inside PathLength.
+        let path_node = |path: &[u8]| {
+            let mut padded = path.to_vec();
+            while padded.len() % 4 != 0 {
+                padded.push(0);
+            }
+            let mut v = dwords(&[0x1000_0001, padded.len() as u32]);
+            v.extend_from_slice(&padded);
+            v
+        };
+        // Triangle (0,0)-(4,0)-(0,3), float points.
+        let triangle = |flags: u32| {
+            let mut v = dwords(&[0xDBC0_1002, 3, flags]);
+            v.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 0.0, 3.0]));
+            v.extend_from_slice(&[0, 1, 0x81]);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let mut fill_data = dwords(&[0xFFC8_0000, 1]);
+        for n in [0i16, 0, 4, 3] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill_all = plus(0x400A, 0xC000, &fill_data);
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let red = [200, 0, 0];
+        let blue = [0, 0, 200];
+        let white = [255, 255, 255];
+        let base = || {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream
+        };
+        // FillRegion inline blue over the triangle alone:
+        // pixel centres with x/4 + y/3 < 1 are inside.
+        let mut stream = base();
+        stream.extend_from_slice(&region(2, 0, &path_node(&triangle(0))));
+        stream.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 0, 0), blue);
+        assert_eq!(px(&decoded, 2, 0), blue);
+        assert_eq!(px(&decoded, 3, 0), white);
+        assert_eq!(px(&decoded, 1, 1), blue);
+        assert_eq!(px(&decoded, 0, 2), blue);
+        assert_eq!(px(&decoded, 1, 2), white);
+        assert_eq!(px(&decoded, 3, 2), white);
+        // Compressed i16 points (C flag) give the same fill.
+        let mut compressed = dwords(&[0xDBC0_1002, 3, 0x4000]);
+        for n in [0i16, 0, 4, 0, 0, 3] {
+            compressed.extend_from_slice(&n.to_le_bytes());
+        }
+        compressed.extend_from_slice(&[0, 1, 0x81]);
+        let mut stream = base();
+        stream.extend_from_slice(&region(2, 0, &path_node(&compressed)));
+        stream.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 0, 2), blue);
+        assert_eq!(px(&decoded, 3, 0), white);
+        // Combine node: OR of the triangle and a rect node
+        // covering the bottom-right pixel.
+        let mut rect_node = dwords(&[0x1000_0000]);
+        rect_node.extend_from_slice(&floats(&[3.0, 2.0, 1.0, 1.0]));
+        let mut or_node = dwords(&[2]);
+        or_node.extend_from_slice(&path_node(&triangle(0)));
+        or_node.extend_from_slice(&rect_node);
+        let mut stream = base();
+        stream.extend_from_slice(&region(2, 2, &or_node));
+        stream.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 3, 2), blue);
+        assert_eq!(px(&decoded, 3, 0), white);
+        assert_eq!(px(&decoded, 0, 0), blue);
+        // Nested figures: the inner rect is a hole under
+        // the alternate rule and fills under the path's
+        // winding flag (F 0x2000).
+        for (flags, centre) in [(0u32, white), (0x2000, blue)] {
+            let mut nested = dwords(&[0xDBC0_1002, 8, flags]);
+            nested.extend_from_slice(&floats(&[
+                0.0, 0.0, 4.0, 0.0, 4.0, 3.0, 0.0, 3.0, 1.0, 1.0, 3.0, 1.0, 3.0, 2.0, 1.0, 2.0,
+            ]));
+            nested.extend_from_slice(&[0, 1, 1, 0x81, 0, 1, 1, 0x81]);
+            let mut stream = base();
+            stream.extend_from_slice(&region(2, 0, &path_node(&nested)));
+            stream.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])));
+            let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+            assert_eq!(px(&decoded, 1, 1), centre, "flags {flags:#x}");
+            assert_eq!(px(&decoded, 0, 0), blue, "flags {flags:#x}");
+        }
+        // SetClipRegion intersect (mode 1) against a clip
+        // rect covering columns 0..3, then fill red: only
+        // the triangle inside the rect paints.
+        let mut stream = base();
+        stream.extend_from_slice(&region(2, 0, &path_node(&triangle(0))));
+        stream.extend_from_slice(&plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 3.0])));
+        stream.extend_from_slice(&plus(0x4034, (1 << 8) | 2, &[]));
+        stream.extend_from_slice(&fill_all);
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 2, 0), red);
+        assert_eq!(px(&decoded, 3, 0), white);
+        assert_eq!(px(&decoded, 0, 2), red);
+        assert_eq!(px(&decoded, 2, 2), white);
+        // Outside the subset / malformed path nodes fail
+        // cleanly: RLE point types, unknown flag bits, a
+        // PathLength shorter than the path data, and a
+        // PathLength past the end of the region object.
+        let short_len = {
+            let mut v = dwords(&[0x1000_0001, 20]);
+            v.extend_from_slice(&triangle(0)[..20]);
+            v
+        };
+        let long_len = {
+            let mut v = dwords(&[0x1000_0001, 400]);
+            v.extend_from_slice(&triangle(0));
+            v.push(0);
+            v
+        };
+        for bad in [
+            path_node(&triangle(0x1000)),
+            path_node(&triangle(0x0001)),
+            short_len,
+            long_len,
+        ] {
+            let mut stream = base();
+            stream.extend_from_slice(&region(2, 0, &bad));
+            stream.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])));
             stream.extend_from_slice(&fill_all);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
