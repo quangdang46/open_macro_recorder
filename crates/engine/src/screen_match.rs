@@ -5000,18 +5000,21 @@ impl MetafileXform {
 
 /// Mapping state shared by the WMF/EMF walks, held in the DC
 /// so SaveDC/RestoreDC save and restore it as in GDI:
-/// MM_TEXT (extents ignored, 1 unit = 1 pixel),
-/// MM_ANISOTROPIC scaled window/viewport extents,
-/// MM_ISOTROPIC when the extents already give equal axis
-/// scales, and a diagonal world transform (scale/translate,
-/// incl. mirroring) composed under the page mapping.
-/// Anything else — fixed metric modes (MM_LOMETRIC etc.,
-/// whose scale is the playback device DPI), isotropic
-/// extents GDI would adjust to preserve aspect, a rotated/
-/// sheared world transform — yields no transform and fails
-/// the decode when actually drawn under, rather than
-/// returning wrong pixels; setting such a state and then
-/// replacing it before drawing is fine.
+/// MM_TEXT (extents ignored, 1 unit = 1 pixel), the fixed
+/// metric modes (MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/
+/// MM_HIENGLISH/MM_TWIPS: extents ignored, logical unit
+/// scaled at the 96-dpi playback device this rasterizer
+/// assumes throughout, y axis up), MM_ANISOTROPIC scaled
+/// window/viewport extents, MM_ISOTROPIC when the extents
+/// already give equal axis scales, and a diagonal world
+/// transform (scale/translate, incl. mirroring) composed
+/// under the page mapping. The window/viewport origins
+/// apply in every mode. Anything else — isotropic extents
+/// GDI would adjust to preserve aspect, a rotated/sheared
+/// world transform — yields no transform and fails the
+/// decode when actually drawn under, rather than returning
+/// wrong pixels; setting such a state and then replacing
+/// it before drawing is fine.
 #[derive(Clone)]
 struct MetafileMapping {
     mode: u32,
@@ -5120,11 +5123,21 @@ impl MetafileMapping {
         }
         let (px, py) = match self.mode {
             1 => (1.0, 1.0), // MM_TEXT ignores the extents
+            // Fixed metric modes ignore the extents too: the
+            // logical unit is a physical size, scaled at the
+            // 96-dpi playback device (the same assumption as
+            // the placeable-WMF frame canvas), and positive y
+            // is up, so the y scale is negative.
+            2 => (96.0 / 254.0, -96.0 / 254.0), // MM_LOMETRIC: 0.1mm
+            3 => (96.0 / 2540.0, -96.0 / 2540.0), // MM_HIMETRIC: 0.01mm
+            4 => (0.96, -0.96),                 // MM_LOENGLISH: 0.01in
+            5 => (0.096, -0.096),               // MM_HIENGLISH: 0.001in
+            6 => (96.0 / 1440.0, -96.0 / 1440.0), // MM_TWIPS: 1/1440in
             7 | 8 => match (self.window_ext, self.viewport_ext) {
                 (Some(w), Some(v)) => (v.0 / w.0, v.1 / w.1),
                 _ => (1.0, 1.0),
             },
-            _ => return None, // fixed metric modes need device DPI
+            _ => return None,
         };
         if self.mode == 7 && (px.abs() - py.abs()).abs() > 1e-9 * px.abs().max(py.abs()) {
             return None; // GDI would adjust an isotropic extent
@@ -5174,14 +5187,13 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT extents ignored, MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with already-equal axis scales, diagonal EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes, mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with already-equal axis scales, diagonal EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes, mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines, hatch phase, and dash run lengths are a
 /// residual. Anything else drawing — text (including text
 /// recorded into a path), drawing escapes and embedded
 /// EMF/WMF/multiformats comments, EMF+,
-/// fixed metric map modes,
 /// isotropic extents GDI would adjust, rotated/sheared world
 /// transforms, anisotropic (elliptical) pen widths — fails
 /// the decode rather than returning a partial
@@ -6064,8 +6076,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 rd_i32(rec, 20)? as i64,
             ),
             // EMR_SETMAPMODE: an out-of-range mode fails in GDI
-            // and leaves the mode unchanged; fixed metric modes
-            // are stored and fail only when drawn under.
+            // and leaves the mode unchanged.
             17 => {
                 let mode = rd_u32(rec, 8)?;
                 if (1..=8).contains(&mode) {
@@ -6927,8 +6938,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }));
             }
             // META_SETMAPMODE: as EMF, an out-of-range mode is
-            // a failed call (no change); fixed metric modes
-            // fail only when drawn under.
+            // a failed call (no change).
             0x0103 => {
                 let mode = rd_u16(rec, 6)? as u32;
                 if (1..=8).contains(&mode) {
@@ -11822,7 +11832,8 @@ mod tests {
     /// Scaled mappings: MM_ANISOTROPIC window/viewport extents
     /// and diagonal world transforms scale shapes and blits;
     /// MM_TEXT ignores extents; SaveDC/RestoreDC restore the
-    /// mapping; rotation and fixed metric modes still fail.
+    /// mapping; fixed metric modes scale at 96 dpi with y
+    /// up; rotation still fails.
     #[test]
     fn decode_to_rgb24_metafile_scaled_mapping() {
         let red = [255, 0, 0];
@@ -12041,16 +12052,91 @@ mod tests {
         recs.extend_from_slice(&emf_rect(0, 0, 2, 1));
         assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
 
-        // Rotation (off-diagonal world transform) and fixed
-        // metric modes still fail cleanly when drawn under.
+        // Rotation (off-diagonal world transform) still fails
+        // cleanly when drawn under.
         let mut recs = emf_brush_pen();
         recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]));
         recs.extend_from_slice(&emf_rect(0, 0, 2, 1));
         assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+
+        // Fixed metric modes scale at the 96-dpi playback
+        // device with y up: one inch of logical units is a
+        // 96x96 device square in every mode. The rect sits at
+        // negative logical y so its device square (y 0..96)
+        // covers the wrap_wmf placeable-frame seed canvas;
+        // the EMF cases below pin the flip itself.
+        for (mode, inch) in [
+            (2u16, 254i16), // MM_LOMETRIC: 0.1mm units
+            (3, 2540),      // MM_HIMETRIC: 0.01mm
+            (4, 100),       // MM_LOENGLISH: 0.01in
+            (5, 1000),      // MM_HIENGLISH: 0.001in
+            (6, 1440),      // MM_TWIPS: 1/1440in
+        ] {
+            let mut recs = wmf_record(0x0103, &mode.to_le_bytes());
+            recs.extend_from_slice(&wmf_solid_brush(0, 0x0000_00FF));
+            recs.extend_from_slice(&wmf_null_pen(1));
+            let mut p = Vec::new();
+            for n in [0, inch, -inch, 0] {
+                p.extend_from_slice(&n.to_le_bytes()); // bottom, right, top, left
+            }
+            recs.extend_from_slice(&wmf_record(0x041B, &p)); // RECTANGLE
+            let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+            assert_eq!((decoded.width, decoded.height), (96, 96), "mode {mode}");
+            assert!(
+                decoded.rgb24.chunks_exact(3).all(|px| px == red),
+                "mode {mode}"
+            );
+        }
+
+        // Window/viewport extents do not move a fixed mode
+        // (only the origins do, below): MM_LOENGLISH with
+        // extents claiming scale 4 still draws 96px per inch.
+        let mut recs = wmf_record(0x0103, &4u16.to_le_bytes());
+        recs.extend_from_slice(&wmf_pair(0x020C, 1, 1)); // window ext
+        recs.extend_from_slice(&wmf_pair(0x020E, 4, 4)); // viewport ext
+        recs.extend_from_slice(&wmf_solid_brush(0, 0x0000_00FF));
+        recs.extend_from_slice(&wmf_null_pen(1));
+        let mut p = Vec::new();
+        for n in [0i16, 100, -100, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x041B, &p));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (96, 96));
+
+        // EMF MM_TWIPS y flip with both origins: window org
+        // (15, 0), viewport org (0, 3), rect (15,15)-(45,0)
+        // is 30x15 twips = 2x1 device px, its logical top
+        // edge (y=15) landing one pixel above the logical
+        // bottom (y=0), i.e. the canvas bottom row.
         let mut recs = emf_brush_pen();
-        recs.extend_from_slice(&emf_rec(17, &2u32.to_le_bytes())); // MM_LOMETRIC
-        recs.extend_from_slice(&emf_rect(0, 0, 2, 1));
-        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        recs.extend_from_slice(&emf_rec(17, &6u32.to_le_bytes())); // MM_TWIPS
+        let pair = |kind: u32, x: i32, y: i32| {
+            let mut p = Vec::new();
+            for n in [x, y] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            emf_rec(kind, &p)
+        };
+        recs.extend_from_slice(&pair(10, 15, 0)); // SETWINDOWORGEX
+        recs.extend_from_slice(&pair(12, 0, 3)); // SETVIEWPORTORGEX
+        recs.extend_from_slice(&emf_rect(15, 15, 45, 0));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(decoded.rgb24[..24], [black; 8].concat());
+        assert_eq!(decoded.rgb24[24..36], [red, red, black, black].concat());
+
+        // A diagonal world transform composes under the fixed
+        // page mapping: MM_LOENGLISH at world scale 1/2 makes
+        // 4x2 logical units 2x1 device px (y still flipped,
+        // so the rect is given top-first).
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&emf_rec(17, &4u32.to_le_bytes())); // MM_LOENGLISH
+        recs.extend_from_slice(&world([0.5, 0.0, 0.0, 0.5, 0.0, 0.0]));
+        recs.extend_from_slice(&pair(12, 0, 1)); // SETVIEWPORTORGEX
+        recs.extend_from_slice(&emf_rect(0, 2, 4, 0));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(decoded.rgb24[..12], [red, red, black, black].concat());
+        assert_eq!(decoded.rgb24[12..24], [black; 4].concat());
     }
 
     #[test]
