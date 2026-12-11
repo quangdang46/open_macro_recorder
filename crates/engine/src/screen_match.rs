@@ -815,6 +815,203 @@ fn decode_emf_dib(
     decode_bmp_lenient_dib_pal(&dib, pal)
 }
 
+/// A SetDIBitsToDevice scanline band: the decoded bits buffer,
+/// which holds only scans `start_scan..start_scan + scans` of
+/// the full DIB. Scan lines are numbered from the DIB origin —
+/// scan 0 is the bottom row of a bottom-up DIB and the top row
+/// of a top-down one — and the bits array holds them in scan
+/// order, so decoding it as a DIB of height `scans` (same
+/// orientation) yields exactly the band's rows.
+struct MetafileBandDib {
+    img: Rgb24Image,
+    full_height: i64,
+    top_down: bool,
+    start_scan: i64,
+    scans: i64,
+}
+
+/// (full height, top-down) from a DIB header; core headers are
+/// always bottom-up.
+fn dib_header_height(bmi: &[u8]) -> Option<(i64, bool)> {
+    match rd_u32(bmi, 0)? {
+        12 => {
+            let h = rd_u16(bmi, 6)? as i64;
+            (h > 0).then_some((h, false))
+        }
+        40 | 108 | 124 => {
+            let h = rd_i32(bmi, 8)? as i64;
+            (h != 0).then_some((h.abs(), h < 0))
+        }
+        _ => None,
+    }
+}
+
+/// Rewrite a DIB header's height to a band of `scans` rows,
+/// keeping the orientation, so the lenient decoder reads the
+/// band bits as a complete (shorter) DIB.
+fn patch_dib_height(bmi: &mut [u8], scans: i64, top_down: bool) {
+    if rd_u32(bmi, 0) == Some(12) {
+        bmi[6..8].copy_from_slice(&(scans as u16).to_le_bytes());
+    } else {
+        let h = if top_down { -scans } else { scans } as i32;
+        bmi[8..12].copy_from_slice(&h.to_le_bytes());
+    }
+}
+
+/// The part of a requested band that lies inside the DIB, as
+/// (start_scan, scans); `None` when the band is empty (no
+/// scans, or starting past the last scan line), which GDI
+/// draws as a no-op. Scans past the end of the DIB are dropped:
+/// the bits array cannot hold rows the DIB does not have.
+fn effective_band(full_height: i64, start_scan: i64, scans: i64) -> Option<(i64, i64)> {
+    if scans <= 0 || start_scan < 0 || start_scan >= full_height {
+        return None;
+    }
+    Some((start_scan, scans.min(full_height - start_scan)))
+}
+
+/// Whether a DIB header carries a BI_JPEG/BI_PNG stream, whose
+/// bits are a whole encoded image rather than scan lines, so a
+/// partial band of it cannot be reproduced.
+fn dib_is_jpeg_png(bmi: &[u8]) -> bool {
+    bmi.len() >= 40 && matches!(rd_u32(bmi, 16), Some(4 | 5))
+}
+
+/// Decode the scanline band of an EMR_SETDIBITSTODEVICE record.
+/// The outer `None` is a malformed/unsupported record; the
+/// inner `None` is an empty band (a no-op draw).
+fn decode_emf_dib_band(
+    record: &[u8],
+    off_bmi: u32,
+    cb_bmi: u32,
+    off_bits: u32,
+    cb_bits: u32,
+    pal: DibPal,
+    start_scan: u32,
+    scans: u32,
+) -> Option<Option<MetafileBandDib>> {
+    if cb_bmi == 0 || cb_bits == 0 {
+        return None;
+    }
+    let bmi = record.get(off_bmi as usize..(off_bmi as usize).checked_add(cb_bmi as usize)?)?;
+    let (full_height, top_down) = dib_header_height(bmi)?;
+    if dib_is_jpeg_png(bmi) {
+        if start_scan != 0 || (scans as i64) < full_height {
+            return None; // partial band of an encoded stream
+        }
+        let img = decode_emf_dib(record, off_bmi, cb_bmi, off_bits, cb_bits, pal)?;
+        let height = img.height as i64;
+        return Some(Some(MetafileBandDib {
+            img,
+            full_height: height,
+            top_down,
+            start_scan: 0,
+            scans: height,
+        }));
+    }
+    let Some((start_scan, scans)) = effective_band(full_height, start_scan as i64, scans as i64)
+    else {
+        return Some(None);
+    };
+    let bits = record.get(off_bits as usize..(off_bits as usize).checked_add(cb_bits as usize)?)?;
+    let info_len = dib_info_len(bmi, pal.is_some())?;
+    let mut dib = Vec::with_capacity(info_len + bits.len());
+    dib.extend_from_slice(&bmi[..bmi.len().min(info_len)]);
+    dib.resize(info_len, 0); // short palette reads black, as lenient BMP
+    patch_dib_height(&mut dib, scans, top_down);
+    dib.extend_from_slice(bits);
+    let img = decode_bmp_lenient_dib_pal(&dib, pal)?;
+    Some(Some(MetafileBandDib {
+        img,
+        full_height,
+        top_down,
+        start_scan,
+        scans,
+    }))
+}
+
+/// Decode the scanline band of a WMF META_SETDIBTODEV record,
+/// whose DIB is contiguous after the parameters. Same
+/// outer/inner `None` convention as [`decode_emf_dib_band`];
+/// negative scan fields are malformed (the API takes UINTs).
+fn decode_wmf_dib_band(
+    dib: &[u8],
+    pal: DibPal,
+    start_scan: i64,
+    scans: i64,
+) -> Option<Option<MetafileBandDib>> {
+    if start_scan < 0 || scans < 0 {
+        return None;
+    }
+    let (full_height, top_down) = dib_header_height(dib)?;
+    if dib_is_jpeg_png(dib) {
+        if start_scan != 0 || scans < full_height {
+            return None; // partial band of an encoded stream
+        }
+        let img = decode_metafile_dib(dib, pal)?;
+        let height = img.height as i64;
+        return Some(Some(MetafileBandDib {
+            img,
+            full_height: height,
+            top_down,
+            start_scan: 0,
+            scans: height,
+        }));
+    }
+    let Some((start_scan, scans)) = effective_band(full_height, start_scan, scans) else {
+        return Some(None);
+    };
+    let mut owned = dib.to_vec();
+    patch_dib_height(&mut owned, scans, top_down);
+    let img = decode_metafile_dib(&owned, pal)?;
+    Some(Some(MetafileBandDib {
+        img,
+        full_height,
+        top_down,
+        start_scan,
+        scans,
+    }))
+}
+
+/// Source rect (inside the band image) and logical dest rect
+/// for a SetDIBitsToDevice band copy, or `None` when the band
+/// and the source rectangle do not intersect (a no-op draw).
+/// `y_src` is measured from the DIB origin like the scan
+/// numbers, so the source rectangle covers scans
+/// `y_src..y_src + cy` in both orientations; only the rows the
+/// band actually holds are drawn, at their offset inside the
+/// destination rectangle.
+fn dib_band_geometry(
+    band: &MetafileBandDib,
+    x_dest: i64,
+    y_dest: i64,
+    x_src: i64,
+    y_src: i64,
+    cx: i64,
+    cy: i64,
+) -> Option<((i64, i64, i64, i64), (i64, i64, i64, i64))> {
+    let lo = y_src.max(band.start_scan).max(0);
+    let hi = (y_src + cy)
+        .min(band.start_scan + band.scans)
+        .min(band.full_height);
+    if hi <= lo {
+        return None;
+    }
+    let height = hi - lo;
+    let (src_y, dest_y) = if band.top_down {
+        // Scan lo is the topmost drawn row.
+        (lo - band.start_scan, y_dest + (lo - y_src))
+    } else {
+        // Scan hi - 1 is the topmost drawn row; in the band
+        // image it sits scans - (hi - start) rows down.
+        (
+            band.start_scan + band.scans - hi,
+            y_dest + (y_src + cy - hi),
+        )
+    };
+    Some(((x_src, src_y, cx, height), (x_dest, dest_y, cx, height)))
+}
+
 /// Extract the mask bitmap of an EMR_MASKBLT / EMR_PLGBLT
 /// record. The outer `None` is a malformed record; the inner
 /// `None` is an absent mask (both buffers empty), which GDI
@@ -943,14 +1140,6 @@ fn metafile_dummy_img() -> Rgb24Image {
         height: 1,
         rgb24: vec![0, 0, 0],
     }
-}
-
-/// Whether the DIB header in `bmi` is top-down (negative height;
-/// core headers are always bottom-up). SetDIBitsToDevice source
-/// coordinates are measured from the DIB origin, so this decides
-/// how ySrc maps to image rows.
-fn dib_is_top_down(bmi: &[u8]) -> bool {
-    rd_u32(bmi, 0).is_some_and(|h| h >= 40) && rd_i32(bmi, 8).is_some_and(|h| h < 0)
 }
 
 /// Composite drawing operations, in record order, onto a black
@@ -4347,7 +4536,9 @@ impl MetafileMapping {
 /// foreground blit), EMR_PLGBLT (affine source-to-parallelogram
 /// map, mask bit 0 leaves the dest), EMR_ALPHABLEND (constant
 /// alpha and AC_SRC_ALPHA premultiplied per-pixel alpha),
-/// EMR_TRANSPARENTBLT, full-scan SetDIBitsToDevice,
+/// EMR_TRANSPARENTBLT, SetDIBitsToDevice including partial
+/// scanline bands (only the scans in the bits buffer draw, at
+/// their offset in the source rectangle),
 /// DIB_PAL_COLORS colour tables and palette-index COLORREFs
 /// resolved through the selected logical palette
 /// (CREATEPALETTE/SELECTPALETTE/SETPALETTEENTRIES/
@@ -4374,7 +4565,7 @@ impl MetafileMapping {
 /// recorded into a path), escapes, EMF+,
 /// user-style or wide
 /// geometric dashed pens, dashed pens on curved outlines,
-/// partial-scanline bands, fixed metric map modes,
+/// fixed metric map modes,
 /// isotropic extents GDI would adjust, rotated/sheared world
 /// transforms, anisotropic (elliptical) pen widths — fails
 /// the decode rather than returning a partial
@@ -5555,11 +5746,12 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }
             // EMR_SETDIBITSTODEVICE (80): xDest, yDest, xSrc, ySrc,
             // cxSrc, cySrc, off/cb Bmi, off/cb Bits, UsageSrc,
-            // iStartScan, cScans. Only the full-scan form is
-            // reproduced; a partial scanline band's bits buffer
-            // holds just that band and would misplace rows.
+            // iStartScan, cScans. The bits buffer holds only the
+            // cScans scan lines starting at iStartScan (numbered
+            // from the DIB origin); the rows of the source
+            // rectangle inside that band are copied.
             80 => {
-                if rec.len() < 76 || rd_u32(rec, 68)? != 0 {
+                if rec.len() < 76 {
                     return None;
                 }
                 let pal = state.dib_pal(rd_u32(rec, 64)?)?;
@@ -5567,43 +5759,40 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if cx <= 0 || cy <= 0 {
                     return None;
                 }
-                let bmi_off = rd_u32(rec, 48)? as usize;
-                let top_down = rec.get(bmi_off..).is_some_and(dib_is_top_down);
-                let img = decode_emf_dib(
+                let band = decode_emf_dib_band(
                     rec,
                     rd_u32(rec, 48)?,
                     rd_u32(rec, 52)?,
                     rd_u32(rec, 56)?,
                     rd_u32(rec, 60)?,
                     pal,
+                    rd_u32(rec, 68)?,
+                    rd_u32(rec, 72)?,
                 )?;
-                if (rd_u32(rec, 72)? as i64) < img.height as i64 {
-                    return None; // partial scanline band
-                }
-                let xform = state.dc.mapping.xform()?;
-                // ySrc is measured from the DIB origin: lower-left
-                // for bottom-up, upper-left for top-down.
-                let src_y = if top_down {
-                    rd_i32(rec, 36)? as i64
-                } else {
-                    img.height as i64 - rd_i32(rec, 36)? as i64 - cy
-                };
-                draws.push(MetafileDraw::Blit(MetafileBlit {
-                    img,
-                    src: (rd_i32(rec, 32)? as i64, src_y, cx, cy),
-                    dest: xform.dest_rect((
+                if let Some(band) = band {
+                    if let Some((src, dest)) = dib_band_geometry(
+                        &band,
                         rd_i32(rec, 24)? as i64,
                         rd_i32(rec, 28)? as i64,
+                        rd_i32(rec, 32)? as i64,
+                        rd_i32(rec, 36)? as i64,
                         cx,
                         cy,
-                    ))?,
-                    op: MetafileOp::Rop(ROP_SRCCOPY),
-                    mask: None,
-                    alpha: None,
-                    plg: None,
-                    pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
-                    clip: state.effective_clip()?,
-                }));
+                    ) {
+                        let xform = state.dc.mapping.xform()?;
+                        draws.push(MetafileDraw::Blit(MetafileBlit {
+                            img: band.img,
+                            src,
+                            dest: xform.dest_rect(dest)?,
+                            op: MetafileOp::Rop(ROP_SRCCOPY),
+                            mask: None,
+                            alpha: None,
+                            plg: None,
+                            pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
+                            clip: state.effective_clip()?,
+                        }));
+                    }
+                }
             }
             // EMR_STRETCHDIBITS (81)
             81 => {
@@ -6152,9 +6341,9 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }
             // META_SETDIBTODEV: usage, numscans, startscan, srcY,
             // srcX, extY, extX, destY, destX, DIB (reverse API
-            // order). Full-scan form only, as with EMF.
+            // order). Partial scanline bands as with EMF.
             0x0D33 => {
-                if rec.len() < 24 || p(2)? != 0 {
+                if rec.len() < 24 {
                     return None;
                 }
                 let pal = state.dib_pal(rd_u16(rec, 6)? as u32)?;
@@ -6162,28 +6351,25 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if cx <= 0 || cy <= 0 {
                     return None;
                 }
-                let top_down = dib_is_top_down(&rec[24..]);
-                let img = decode_metafile_dib(&rec[24..], pal)?;
-                if p(1)? < img.height as i64 {
-                    return None; // partial scanline band
+                let band = decode_wmf_dib_band(&rec[24..], pal, p(2)?, p(1)?)?;
+                if let Some(band) = band {
+                    if let Some((src, dest)) =
+                        dib_band_geometry(&band, p(8)?, p(7)?, p(4)?, p(3)?, cx, cy)
+                    {
+                        let xform = state.dc.mapping.xform()?;
+                        draws.push(MetafileDraw::Blit(MetafileBlit {
+                            img: band.img,
+                            src,
+                            dest: xform.dest_rect(dest)?,
+                            op: MetafileOp::Rop(ROP_SRCCOPY),
+                            mask: None,
+                            alpha: None,
+                            plg: None,
+                            pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
+                            clip: state.effective_clip()?,
+                        }));
+                    }
                 }
-                let xform = state.dc.mapping.xform()?;
-                let src_y = if top_down {
-                    p(3)?
-                } else {
-                    img.height as i64 - p(3)? - cy
-                };
-                draws.push(MetafileDraw::Blit(MetafileBlit {
-                    img,
-                    src: (p(4)?, src_y, cx, cy),
-                    dest: xform.dest_rect((p(8)?, p(7)?, cx, cy))?,
-                    op: MetafileOp::Rop(ROP_SRCCOPY),
-                    mask: None,
-                    alpha: None,
-                    plg: None,
-                    pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
-                    clip: state.effective_clip()?,
-                }));
             }
             // Any other record draws, clips, or escapes in ways
             // this subset does not reproduce.
@@ -8230,8 +8416,9 @@ mod tests {
     }
 
     /// EMR_SETDIBITSTODEVICE (80) and WMF META_SETDIBTODEV (0x0D33)
-    /// full-scan forms copy the DIB; a partial scanline band is
-    /// rejected rather than misplaced.
+    /// full-scan forms copy the DIB; a partial scanline band
+    /// copies just the scans its bits buffer holds, placed by
+    /// iStartScan/ySrc measured from the DIB origin.
     #[test]
     fn decode_to_rgb24_setdibits_to_device() {
         let dib = dib_2x1();
@@ -8258,7 +8445,8 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap_emf(&rec)).unwrap();
         assert_eq!((decoded.width, decoded.height), (4, 3));
         assert_eq!(decoded.rgb24[15..21], [10, 20, 30, 200, 100, 50]);
-        // Partial band (cScans=0): rejected.
+        // Empty band (cScans=0): draws nothing, so alone it
+        // leaves no image.
         let mut band = rec.clone();
         band[72..76].copy_from_slice(&0u32.to_le_bytes());
         assert!(decode_to_rgb24(&wrap_emf(&band)).is_none());
@@ -8273,6 +8461,99 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap_wmf(&wmf_record(0x0D33, &p))).unwrap();
         assert_eq!((decoded.width, decoded.height), (2, 1));
         assert_eq!(decoded.rgb24, vec![10, 20, 30, 200, 100, 50]);
+
+        // Partial bands. 2x4 DIB, rows top-to-bottom red
+        // 40/30/20/10 (second column +1). Bottom-up scan 0 is
+        // the bottom row (10), so the band iStartScan=1,
+        // cScans=2 holds scans 1..3 (rows 20 then 30 in array
+        // order); top-down scan 0 is the top row (40), so the
+        // same band holds rows 30 then 20.
+        let row = |r: u8| [0u8, 0, r, 0, 0, r + 1];
+        let band_bits = |rows: [u8; 2]| -> Vec<u8> {
+            let mut bits = Vec::new();
+            for r in rows {
+                bits.extend_from_slice(&row(r));
+                bits.extend_from_slice(&[0, 0]); // DWORD pad
+            }
+            bits
+        };
+        let emf_band = |height: i32,
+                        bits: &[u8],
+                        dest: (i32, i32),
+                        src: (i32, i32, i32, i32),
+                        start: u32,
+                        scans: u32|
+         -> Vec<u8> {
+            let full = dib_raw(
+                2,
+                height.abs(),
+                24,
+                0,
+                &[],
+                &[&row(40), &row(30), &row(20), &row(10)],
+            );
+            let mut bmi = full[..40].to_vec();
+            bmi[8..12].copy_from_slice(&height.to_le_bytes());
+            let mut rec = Vec::new();
+            rec.extend_from_slice(&80u32.to_le_bytes());
+            rec.extend_from_slice(&((76 + bmi.len() + bits.len()) as u32).to_le_bytes());
+            for n in [0i32, 0, 3, 2] {
+                rec.extend_from_slice(&n.to_le_bytes()); // bounds
+            }
+            for n in [dest.0, dest.1, src.0, src.1, src.2, src.3] {
+                rec.extend_from_slice(&n.to_le_bytes());
+            }
+            rec.extend_from_slice(&76u32.to_le_bytes()); // offBmiSrc
+            rec.extend_from_slice(&(bmi.len() as u32).to_le_bytes());
+            rec.extend_from_slice(&((76 + bmi.len()) as u32).to_le_bytes());
+            rec.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+            rec.extend_from_slice(&0u32.to_le_bytes()); // DIB_RGB_COLORS
+            rec.extend_from_slice(&start.to_le_bytes()); // iStartScan
+            rec.extend_from_slice(&scans.to_le_bytes()); // cScans
+            assert_eq!(rec.len(), 76);
+            rec.extend_from_slice(&bmi);
+            rec.extend_from_slice(bits);
+            rec
+        };
+        // Canvas is 4x3 (wrap_emf bounds); the band rows land
+        // at dest y=1 (red 30) and y=2 (red 20), y=0 stays
+        // black, in every placement form below.
+        let want_band = |decoded: &Rgb24Image| {
+            assert_eq!((decoded.width, decoded.height), (4, 3));
+            assert!(decoded.rgb24[..12].iter().all(|&c| c == 0));
+            assert_eq!(decoded.rgb24[12..18], [30, 0, 0, 31, 0, 0]);
+            assert_eq!(decoded.rgb24[24..30], [20, 0, 0, 21, 0, 0]);
+        };
+        // Bottom-up, source rect = the band itself.
+        let rec = emf_band(4, &band_bits([20, 30]), (0, 1), (0, 1, 2, 2), 1, 2);
+        want_band(&decode_to_rgb24(&wrap_emf(&rec)).unwrap());
+        // Bottom-up, source rect = whole DIB: only the band's
+        // scans are drawn, at their offset inside the rect.
+        let rec = emf_band(4, &band_bits([20, 30]), (0, 0), (0, 0, 2, 4), 1, 2);
+        want_band(&decode_to_rgb24(&wrap_emf(&rec)).unwrap());
+        // Top-down, source rect = the band itself.
+        let rec = emf_band(-4, &band_bits([30, 20]), (0, 1), (0, 1, 2, 2), 1, 2);
+        want_band(&decode_to_rgb24(&wrap_emf(&rec)).unwrap());
+        // Band past the DIB / disjoint from the source rect:
+        // no-op, not a misplaced copy.
+        let rec = emf_band(4, &band_bits([20, 30]), (0, 1), (0, 1, 2, 2), 4, 2);
+        assert!(decode_to_rgb24(&wrap_emf(&rec)).is_none());
+
+        // WMF bottom-up band: header height 4, bits hold only
+        // scans 1..3. Canvas is the dest-rect union (2x2).
+        let full = dib_raw(2, 4, 24, 0, &[], &[&row(40), &row(30), &row(20), &row(10)]);
+        let mut band_dib = full[..40].to_vec();
+        band_dib.extend_from_slice(&band_bits([20, 30]));
+        let mut p = Vec::new();
+        for n in [0i16, 2, 1, 1, 0, 2, 2, 1, 0] {
+            // usage, numscans, startscan, srcY, srcX, extY,
+            // extX, destY, destX
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&band_dib);
+        let decoded = decode_to_rgb24(&wrap_wmf(&wmf_record(0x0D33, &p))).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert_eq!(decoded.rgb24, vec![30, 0, 0, 31, 0, 0, 20, 0, 0, 21, 0, 0]);
     }
 
     /// WMF CREATEBRUSHINDIRECT (solid, COLORREF) + SELECTOBJECT.
