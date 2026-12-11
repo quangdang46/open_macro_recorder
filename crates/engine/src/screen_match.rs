@@ -6857,8 +6857,8 @@ enum EmfPlusBrush {
 /// 1..5 = And/Or/Xor/Exclude/Complement) over left/right
 /// children, or a terminal rect / path / empty / infinite
 /// node. A path node (0x10000001) carries an inline
-/// EmfPlusPath; one with RLE point types is stored as
-/// `Unsupported` and fails cleanly if the region is used.
+/// EmfPlusPath (RLE point types included, via the shared
+/// `parse_path`).
 #[derive(Clone)]
 enum EmfPlusRegionNode {
     Combine(u32, Box<EmfPlusRegionNode>, Box<EmfPlusRegionNode>),
@@ -8087,20 +8087,25 @@ impl EmfPlusState {
     /// PathPointCount, PathPointFlags, PathPoints,
     /// PathPointTypes. Flags: C 0x4000 compressed i16
     /// points, F 0x2000 winding fill (clear: alternate),
-    /// R 0x1000 RLE point types (unsupported: stored, fails
-    /// if used), P 0x0800 relative i8 points; otherwise
-    /// float points. Unknown flag bits, an over-large count,
-    /// or data shorter than the points/types fail cleanly;
-    /// trailing alignment padding is ignored.
+    /// R 0x1000 RLE point types, P 0x0800 relative i8
+    /// points; otherwise float points. With R set the
+    /// types array mixes plain EmfPlusPathPointType bytes
+    /// with EmfPlusPathPointTypeRLE pairs (MS-EMFPLUS
+    /// 2.2.2.32: header byte with the 0x40 bit set, 0x80
+    /// marking a Bezier run, low six bits the run count,
+    /// then the point-type byte repeated run-count times);
+    /// expansion must land exactly on PathPointCount, so a
+    /// zero or overflowing run, a truncated pair, or a
+    /// short expansion fails cleanly, as do unknown flag
+    /// bits, an over-large count, and data shorter than
+    /// the points/types. Trailing alignment padding (at
+    /// most three bytes) is ignored.
     fn parse_path(data: &[u8]) -> Option<EmfPlusObject> {
         rd_u32(data, 0)?;
         let count = rd_u32(data, 4)? as usize;
         let flags = rd_u32(data, 8)?;
         if count > 0x100000 || flags & !0x7800 != 0 {
             return None;
-        }
-        if flags & 0x1000 != 0 {
-            return Some(EmfPlusObject::Unsupported);
         }
         let per = if flags & 0x0800 != 0 {
             2
@@ -8110,9 +8115,37 @@ impl EmfPlusState {
             8
         };
         let types_at = 12usize.checked_add(count.checked_mul(per)?)?;
-        if data.len() < types_at.checked_add(count)? {
+        if data.len() < types_at {
             return None;
         }
+        let types = if flags & 0x1000 != 0 {
+            let mut types = Vec::with_capacity(count);
+            let mut at = types_at;
+            while types.len() < count {
+                let byte = *data.get(at)?;
+                at += 1;
+                if byte & 0x40 != 0 {
+                    let run = (byte & 0x3F) as usize;
+                    if run == 0 || types.len() + run > count {
+                        return None;
+                    }
+                    let point_type = *data.get(at)?;
+                    at += 1;
+                    types.resize(types.len() + run, point_type);
+                } else {
+                    types.push(byte);
+                }
+            }
+            if data.len() - at > 3 {
+                return None;
+            }
+            types
+        } else {
+            if data.len() < types_at.checked_add(count)? {
+                return None;
+            }
+            data[types_at..types_at + count].to_vec()
+        };
         let mut points = Vec::with_capacity(count);
         let mut at = (0.0f64, 0.0f64);
         for i in 0..count {
@@ -8130,7 +8163,7 @@ impl EmfPlusState {
         }
         Some(EmfPlusObject::Path {
             points,
-            types: data[types_at..types_at + count].to_vec(),
+            types,
             winding: flags & 0x2000 != 0,
         })
     }
@@ -15045,7 +15078,7 @@ mod tests {
     /// EmfPlusFillPath (inline or object brush, alternate vs
     /// winding fill) and stroked by EmfPlusDrawPath (object
     /// pen), under the world transform and rect clip. RLE
-    /// point types fail cleanly.
+    /// point types have their own fixture below.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_path() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -15195,19 +15228,124 @@ mod tests {
         assert_eq!(px(&decoded, 1, 0), [17, 34, 51]);
         assert_eq!(px(&decoded, 2, 0), [255, 255, 255]); // clipped
         assert_eq!(px(&decoded, 0, 0), [255, 255, 255]); // translated
-                                                         // Outside the subset: RLE point types and a path
-                                                         // id naming no path object fail.
-        for bad in [
-            {
-                let mut s = path(2, 0x1000, &floats(&[0.0, 0.0, 1.0, 0.0]), &[0, 1]);
-                s.extend_from_slice(&plus(0x4014, 0x8002, &dwords(&[0xFF11_2233])));
-                s
-            },
-            plus(0x4014, 0x8002, &dwords(&[0xFF11_2233])),
-        ] {
+                                                         // A path id naming no path object fails.
+        for bad in [plus(0x4014, 0x8002, &dwords(&[0xFF11_2233]))] {
             let mut stream = header.clone();
             stream.extend_from_slice(&bad);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ RLE path point types (ENG-4): with the R flag
+    /// (0x1000) the PathPointTypes array mixes plain
+    /// EmfPlusPathPointType bytes with EmfPlusPathPointTypeRLE
+    /// pairs (MS-EMFPLUS 2.2.2.32: a header byte whose 0x40
+    /// bit is set, the 0x80 bit marking a Bezier run and the
+    /// low six bits the run count, followed by the point
+    /// type byte repeated that many times). Expansion must
+    /// land exactly on PathPointCount; a zero or overflowing
+    /// run, a truncated pair, a short expansion, or more
+    /// than alignment padding after the last type fails
+    /// cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_path_rle() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        // Path object 2 with an explicit point count (the
+        // encoded type bytes expand to it under RLE).
+        let path = |flags: u32, count: u32, points: &[u8], types: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, count, flags]);
+            data.extend_from_slice(points);
+            data.extend_from_slice(types);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            plus(0x4008, 0x0302, &data)
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let fill = plus(0x4014, 0x8002, &dwords(&[0xFF11_2233]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let scene = |path_record: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(path_record);
+            stream.extend_from_slice(&fill);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // Mixed plain + RLE: rect (0,0)-(2,2), types
+        // [0, 1, 1, 0x81] encoded as plain start, a line
+        // run of two, plain closed line.
+        let rect = floats(&[0.0, 0.0, 2.0, 0.0, 2.0, 2.0, 0.0, 2.0]);
+        let decoded = scene(&path(0x1000, 4, &rect, &[0, 0x42, 1, 0x81])).unwrap();
+        assert_eq!(px(&decoded, 0, 0), [17, 34, 51]);
+        assert_eq!(px(&decoded, 1, 1), [17, 34, 51]);
+        assert_eq!(px(&decoded, 2, 0), [255, 255, 255]);
+        // Bezier run (B bit set): the plain fixture's curve
+        // (0,2) c(0,0) c(3,0) (3,2), types [0, 3, 3, 3].
+        let curve = floats(&[0.0, 2.0, 0.0, 0.0, 3.0, 0.0, 3.0, 2.0]);
+        let decoded = scene(&path(0x1000, 4, &curve, &[0, 0xC3, 3])).unwrap();
+        assert_eq!(px(&decoded, 1, 1), [17, 34, 51]);
+        assert_eq!(px(&decoded, 0, 0), [255, 255, 255]);
+        // RLE combines with compressed i16 points (C flag):
+        // pure runs for start/line, plain closed line last.
+        let mut compressed = Vec::new();
+        for n in [0i16, 0, 2, 0, 2, 2, 0, 2] {
+            compressed.extend_from_slice(&n.to_le_bytes());
+        }
+        let decoded = scene(&path(0x5000, 4, &compressed, &[0x41, 0, 0x42, 1, 0x81])).unwrap();
+        assert_eq!(px(&decoded, 1, 1), [17, 34, 51]);
+        assert_eq!(px(&decoded, 3, 1), [255, 255, 255]);
+        // Malformed encodings fail cleanly: a run past the
+        // point count, a zero run, a run header with no
+        // point-type byte, an expansion short of the count,
+        // and trailing bytes past alignment padding.
+        let five = floats(&[0.0, 0.0, 2.0, 0.0, 2.0, 2.0, 0.0, 2.0, 0.0, 0.0]);
+        for (count, points, types) in [
+            (4, &rect[..], &[0, 0x44, 1][..]),
+            (4, &rect[..], &[0, 0x40, 1, 0x81][..]),
+            (5, &five[..], &[0, 1, 1, 0x41][..]),
+            (5, &five[..], &[0, 0x41, 1, 0x81][..]),
+            (4, &rect[..], &[0, 0x42, 1, 0x81, 9, 9, 9, 9][..]),
+        ] {
+            assert!(
+                scene(&path(0x1000, count, points, types)).is_none(),
+                "types {types:?}"
+            );
         }
     }
 
@@ -15946,9 +16084,10 @@ mod tests {
     /// padded to a 4-byte boundary). FillRegion fills the
     /// path's area (alternate/winding per its F flag),
     /// SetClipRegion clips by it, and combine nodes mix path
-    /// and rect children. RLE point types, unknown path flag
-    /// bits, a PathLength shorter than the path data, and a
-    /// PathLength running past the region object fail cleanly.
+    /// and rect children, RLE point types included. Unknown
+    /// path flag bits, a PathLength shorter than the path
+    /// data, and a PathLength running past the region object
+    /// fail cleanly.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_region_path() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -16094,10 +16233,22 @@ mod tests {
         assert_eq!(px(&decoded, 3, 0), white);
         assert_eq!(px(&decoded, 0, 2), red);
         assert_eq!(px(&decoded, 2, 2), white);
+        // RLE point types in the inline path: the triangle
+        // types [0, 1, 0x81] as plain start, a line run of
+        // one, plain closed line.
+        let mut rle_triangle = dwords(&[0xDBC0_1002, 3, 0x1000]);
+        rle_triangle.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 0.0, 3.0]));
+        rle_triangle.extend_from_slice(&[0, 0x41, 1, 0x81]);
+        let mut stream = base();
+        stream.extend_from_slice(&region(2, 0, &path_node(&rle_triangle)));
+        stream.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 0, 0), blue);
+        assert_eq!(px(&decoded, 3, 2), white);
         // Outside the subset / malformed path nodes fail
-        // cleanly: RLE point types, unknown flag bits, a
-        // PathLength shorter than the path data, and a
-        // PathLength past the end of the region object.
+        // cleanly: unknown flag bits, a PathLength shorter
+        // than the path data, and a PathLength past the end
+        // of the region object.
         let short_len = {
             let mut v = dwords(&[0x1000_0001, 20]);
             v.extend_from_slice(&triangle(0)[..20]);
@@ -16109,12 +16260,7 @@ mod tests {
             v.push(0);
             v
         };
-        for bad in [
-            path_node(&triangle(0x1000)),
-            path_node(&triangle(0x0001)),
-            short_len,
-            long_len,
-        ] {
+        for bad in [path_node(&triangle(0x0001)), short_len, long_len] {
             let mut stream = base();
             stream.extend_from_slice(&region(2, 0, &bad));
             stream.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])));
