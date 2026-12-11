@@ -6112,8 +6112,10 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// header, solid brush/pen and path objects (64-slot object
 /// table, continued objects reassembled), Clear, FillRects /
 /// DrawRects / FillEllipse / DrawEllipse / DrawLines /
-/// FillPolygon / FillPath / DrawPath with solid opaque
-/// colours, world/page transforms, rect and path clipping
+/// FillPolygon / FillPath / DrawPath / FillClosedCurve /
+/// DrawClosedCurve / DrawCurve / DrawBeziers (cardinal
+/// splines flattened through their Bezier form) with solid
+/// opaque colours, world/page transforms, rect and path clipping
 /// (every CombineMode), Save/Restore, and the inert
 /// property records. Anything
 /// else — text, images, regions, gradient/hatch/texture
@@ -6357,22 +6359,16 @@ impl EmfPlusState {
             .collect()
     }
 
-    /// Points of a FillPolygon/DrawLines record. The form is
-    /// taken from the data size (8 bytes float, 4 compressed
-    /// i16, 2 relative i8 per point) and cross-checked
-    /// against the C (0x4000) / P (0x0800) flags; any other
-    /// flag bit (winding fill, closed shape) is outside the
+    /// Points of a point-array record. The form is taken
+    /// from the data size (8 bytes float, 4 compressed i16,
+    /// 2 relative i8 per point) and cross-checked against
+    /// the C (0x4000) / P (0x0800) flags; any flag bit
+    /// outside the record's `known` mask is outside the
     /// subset and fails cleanly.
-    fn points(
-        flags: u16,
-        data: &[u8],
-        count: usize,
-        brush_record: bool,
-    ) -> Option<Vec<(f64, f64)>> {
+    fn points(flags: u16, data: &[u8], count: usize, known: u16) -> Option<Vec<(f64, f64)>> {
         if count == 0 || count > 0x10000 {
             return None;
         }
-        let known = if brush_record { 0xC800 } else { 0x48FF };
         if flags & !known != 0 {
             return None;
         }
@@ -6527,6 +6523,122 @@ impl EmfPlusState {
             figures.push(figure);
         }
         Some((figures, winding))
+    }
+
+    /// Device-space point without rounding, for curve
+    /// control points (flattening rounds the samples).
+    fn point_f(m: [f64; 6], x: f64, y: f64) -> Option<(f64, f64)> {
+        let dx = m[0] * x + m[2] * y + m[4];
+        let dy = m[1] * x + m[3] * y + m[5];
+        (dx.is_finite() && dy.is_finite() && dx.abs() <= 1.0e7 && dy.abs() <= 1.0e7)
+            .then_some((dx, dy))
+    }
+
+    fn device_points(m: [f64; 6], points: Vec<(f64, f64)>) -> Option<Vec<(f64, f64)>> {
+        points
+            .into_iter()
+            .map(|(x, y)| Self::point_f(m, x, y))
+            .collect()
+    }
+
+    /// Flatten connected cubic Bezier segments (each
+    /// start/control/control/end, the next start equal to
+    /// the previous end) into a device polyline. Sample
+    /// density matches `flatten_bezier`; the total is
+    /// capped like the other hostile-record limits.
+    fn bezier_line(segments: &[[(f64, f64); 4]]) -> Option<Vec<(i64, i64)>> {
+        let mut line: Vec<(i64, i64)> = Vec::new();
+        for [p0, p1, p2, p3] in segments {
+            if ![p0, p1, p2, p3].iter().all(|p| {
+                p.0.is_finite() && p.1.is_finite() && p.0.abs() <= 1.0e7 && p.1.abs() <= 1.0e7
+            }) {
+                return None;
+            }
+            if line.is_empty() {
+                line.push((p0.0.round() as i64, p0.1.round() as i64));
+            }
+            let dist = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
+            let length = dist(*p0, *p1) + dist(*p1, *p2) + dist(*p2, *p3);
+            let steps = ((length / 4.0).ceil() as i64).clamp(8, 256);
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let u = 1.0 - t;
+                let x = u * u * u * p0.0
+                    + 3.0 * u * u * t * p1.0
+                    + 3.0 * u * t * t * p2.0
+                    + t * t * t * p3.0;
+                let y = u * u * u * p0.1
+                    + 3.0 * u * u * t * p1.1
+                    + 3.0 * u * t * t * p2.1
+                    + t * t * t * p3.1;
+                let point = (x.round() as i64, y.round() as i64);
+                if line.last() != Some(&point) {
+                    line.push(point);
+                    if line.len() > 0x40000 {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(line)
+    }
+
+    /// Cardinal spline through device `points` as a device
+    /// polyline: each segment becomes a Bezier whose
+    /// control points offset by tension/3 of the tangent
+    /// vector (the neighbour difference, or the adjacent
+    /// segment at an open end), so tension 0 is straight
+    /// lines and the GDI+ default 0.5 is Catmull-Rom.
+    /// `closed` wraps the neighbours and the last segment;
+    /// otherwise segments `offset..offset + segments` of
+    /// the array draw, with tangents still taken from the
+    /// whole array. Exact GDI+ curve flattening/edges are
+    /// unverified (DOC-20), like the rest of the subset.
+    fn cardinal_line(
+        points: &[(f64, f64)],
+        tension: f64,
+        closed: bool,
+        offset: usize,
+        segments: usize,
+    ) -> Option<Vec<(i64, i64)>> {
+        if !tension.is_finite() || !(0.0..=1.0e6).contains(&tension) {
+            return None;
+        }
+        let n = points.len();
+        let k = tension / 3.0;
+        let tangent = |i: usize| -> (f64, f64) {
+            if closed {
+                let prev = points[(i + n - 1) % n];
+                let next = points[(i + 1) % n];
+                (next.0 - prev.0, next.1 - prev.1)
+            } else if i == 0 {
+                (points[1].0 - points[0].0, points[1].1 - points[0].1)
+            } else if i + 1 == n {
+                (
+                    points[n - 1].0 - points[n - 2].0,
+                    points[n - 1].1 - points[n - 2].1,
+                )
+            } else {
+                (
+                    points[i + 1].0 - points[i - 1].0,
+                    points[i + 1].1 - points[i - 1].1,
+                )
+            }
+        };
+        let mut beziers = Vec::with_capacity(segments);
+        for s in 0..segments {
+            let i = if closed { s } else { offset + s };
+            let j = if closed { (i + 1) % n } else { i + 1 };
+            let (a, b) = (points[i], points[j]);
+            let (ta, tb) = (tangent(i), tangent(j));
+            beziers.push([
+                a,
+                (a.0 + k * ta.0, a.1 + k * ta.1),
+                (b.0 - k * tb.0, b.1 - k * tb.1),
+                b,
+            ]);
+        }
+        Self::bezier_line(&beziers)
     }
 
     /// Combine the current clip (`None` is the unbounded
@@ -6777,7 +6889,7 @@ impl EmfPlusState {
                         return None;
                     }
                     let m = self.xform()?;
-                    let poly = Self::points(flags, body.get(8..)?, count, true)?
+                    let poly = Self::points(flags, body.get(8..)?, count, 0xC800)?
                         .into_iter()
                         .map(|(x, y)| Self::point(m, x, y))
                         .collect::<Option<Vec<_>>>()?;
@@ -6791,7 +6903,7 @@ impl EmfPlusState {
                     }
                     let m = self.xform()?;
                     let pen = self.pen(flags, m)?;
-                    let line = Self::points(flags, body.get(4..)?, count, false)?
+                    let line = Self::points(flags, body.get(4..)?, count, 0x48FF)?
                         .into_iter()
                         .map(|(x, y)| Self::point(m, x, y))
                         .collect::<Option<Vec<_>>>()?;
@@ -6841,6 +6953,105 @@ impl EmfPlusState {
                     let pen = self.pen_by_id(rd_u32(body, 0)? as usize, m)?;
                     let (figures, _) = self.path_figures(flags, m)?;
                     draws.push(self.shape(MetafileGeom::Path(figures), None, Some(pen)));
+                }
+                // EmfPlusFillClosedCurve: BrushId, Tension,
+                // Count, PointData. Flags: S inline brush,
+                // C compressed, F (0x2000) winding fill,
+                // P relative points.
+                0x4016 => {
+                    let color = self.brush(flags, rd_u32(body, 0)?)?;
+                    let tension = emf_plus_f32(body, 4)?;
+                    let count = rd_u32(body, 8)? as usize;
+                    if count < 3 {
+                        return None;
+                    }
+                    let m = self.xform()?;
+                    let points = Self::device_points(
+                        m,
+                        Self::points(flags, body.get(12..)?, count, 0xE800)?,
+                    )?;
+                    let mut poly = Self::cardinal_line(&points, tension, true, 0, count)?;
+                    // The closing segment ends back at the
+                    // start; the polygon fill closes itself.
+                    if poly.len() > 1 && poly.first() == poly.last() {
+                        poly.pop();
+                    }
+                    let mut draw =
+                        self.shape(MetafileGeom::Polygons(vec![poly]), Some(color), None);
+                    if flags & 0x2000 != 0 {
+                        if let MetafileDraw::Shape(shape) = &mut draw {
+                            shape.polyfill = 2; // WINDING
+                        }
+                    }
+                    draws.push(draw);
+                }
+                // EmfPlusDrawClosedCurve: Tension, Count,
+                // PointData; pen in flags (C/P as DrawLines).
+                0x4017 => {
+                    let tension = emf_plus_f32(body, 0)?;
+                    let count = rd_u32(body, 4)? as usize;
+                    if count < 3 {
+                        return None;
+                    }
+                    let m = self.xform()?;
+                    let pen = self.pen(flags, m)?;
+                    let points = Self::device_points(
+                        m,
+                        Self::points(flags, body.get(8..)?, count, 0x48FF)?,
+                    )?;
+                    let line = Self::cardinal_line(&points, tension, true, 0, count)?;
+                    draws.push(self.shape(MetafileGeom::Lines(vec![line]), None, Some(pen)));
+                }
+                // EmfPlusDrawCurve: Tension, Offset,
+                // NumSegments, Count, PointData; pen in
+                // flags. No relative point form (only C).
+                0x4018 => {
+                    let tension = emf_plus_f32(body, 0)?;
+                    let offset = rd_i32(body, 4)?;
+                    let segments = rd_i32(body, 8)?;
+                    let count = rd_u32(body, 12)? as usize;
+                    if count < 2
+                        || offset < 0
+                        || segments < 1
+                        || offset as usize + segments as usize > count - 1
+                    {
+                        return None;
+                    }
+                    let m = self.xform()?;
+                    let pen = self.pen(flags, m)?;
+                    let points = Self::device_points(
+                        m,
+                        Self::points(flags, body.get(16..)?, count, 0x40FF)?,
+                    )?;
+                    let line = Self::cardinal_line(
+                        &points,
+                        tension,
+                        false,
+                        offset as usize,
+                        segments as usize,
+                    )?;
+                    draws.push(self.shape(MetafileGeom::Lines(vec![line]), None, Some(pen)));
+                }
+                // EmfPlusDrawBeziers: Count, PointData; pen
+                // in flags. Count is 3n+1 (start, then
+                // control/control/end per segment).
+                0x4019 => {
+                    let count = rd_u32(body, 0)? as usize;
+                    if count < 4 || (count - 1) % 3 != 0 {
+                        return None;
+                    }
+                    let m = self.xform()?;
+                    let pen = self.pen(flags, m)?;
+                    let points = Self::device_points(
+                        m,
+                        Self::points(flags, body.get(4..)?, count, 0x48FF)?,
+                    )?;
+                    let segments: Vec<[(f64, f64); 4]> = (0..count - 1)
+                        .step_by(3)
+                        .map(|i| [points[i], points[i + 1], points[i + 2], points[i + 3]])
+                        .collect();
+                    let line = Self::bezier_line(&segments)?;
+                    draws.push(self.shape(MetafileGeom::Lines(vec![line]), None, Some(pen)));
                 }
                 // Property records: rendering origin, anti-alias,
                 // text hint/contrast, interpolation, pixel
@@ -11116,6 +11327,177 @@ mod tests {
             let mut stream = header.clone();
             stream.extend_from_slice(&bad);
             stream.extend_from_slice(&fill_all);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ curves (ENG-4): EmfPlusDrawBeziers (0x4019,
+    /// Count + PointData, pen in flags), EmfPlusFillClosedCurve
+    /// (0x4016, BrushId + Tension + Count + PointData, S/C/F/P
+    /// flags), EmfPlusDrawClosedCurve (0x4017, Tension + Count
+    /// + PointData) and EmfPlusDrawCurve (0x4018, Tension +
+    /// Offset + NumSegments + Count + PointData, no relative
+    /// form). Cardinal splines convert to Bezier segments with
+    /// control offset tension/3 of the neighbour difference
+    /// (tension 0 is straight lines, 0.5 the Catmull-Rom
+    /// default); malformed counts/tension/flags fail cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_curves() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // Pen object 1: width 1 world unit, solid (200,0,0).
+        let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+        pen_data.extend_from_slice(&floats(&[1.0]));
+        pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+        let pen = plus(0x4008, 0x0201, &pen_data);
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let red = [200, 0, 0];
+        let blue = [0, 0, 200];
+        let white = [255, 255, 255];
+        let base = || {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&pen);
+            stream
+        };
+        // DrawBeziers, two collinear segments: (0,0)->(3,0)
+        // then (3,0)->(3,2); plus a compressed-i16 segment
+        // along row 2. Endpoint of the whole chain excluded.
+        let mut stream = base();
+        let mut data = dwords(&[7]);
+        data.extend_from_slice(&floats(&[
+            0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 3.0, 1.0, 3.0, 2.0, 3.0, 2.0,
+        ]));
+        stream.extend_from_slice(&plus(0x4019, 0x0001, &data));
+        let mut data = dwords(&[4]);
+        for n in [0i16, 2, 1, 2, 2, 2, 3, 2] {
+            data.extend_from_slice(&n.to_le_bytes());
+        }
+        stream.extend_from_slice(&plus(0x4019, 0x4001, &data));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 0, 0), red);
+        assert_eq!(px(&decoded, 2, 0), red);
+        assert_eq!(px(&decoded, 3, 1), red);
+        assert_eq!(px(&decoded, 1, 2), red);
+        assert_eq!(px(&decoded, 0, 1), white);
+        // FillClosedCurve tension 0.5 through (0,2), (4,2),
+        // (2,8): the top segment's controls sit at y=1 (offset
+        // (0.5/3) of the neighbour difference), so it bows to
+        // y=1.25 at x=2 and row 1 fills in the middle, which a
+        // straight top edge at y=2 would not.
+        let mut stream = base();
+        let mut data = dwords(&[0xFF00_00C8]);
+        data.extend_from_slice(&floats(&[0.5]));
+        data.extend_from_slice(&dwords(&[3]));
+        data.extend_from_slice(&floats(&[0.0, 2.0, 4.0, 2.0, 2.0, 8.0]));
+        stream.extend_from_slice(&plus(0x4016, 0x8000, &data));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 1, 1), blue);
+        assert_eq!(px(&decoded, 2, 1), blue);
+        assert_eq!(px(&decoded, 0, 0), white);
+        assert_eq!(px(&decoded, 3, 0), white);
+        assert_eq!(px(&decoded, 1, 2), blue);
+        // FillClosedCurve tension 0 with the winding flag
+        // (0x2000) and relative i8 points: the rectangle
+        // (0,0), (4,0), (4,3), (0,3) fills the canvas.
+        let mut stream = base();
+        let mut data = dwords(&[0xFF00_00C8]);
+        data.extend_from_slice(&floats(&[0.0]));
+        data.extend_from_slice(&dwords(&[4]));
+        data.extend_from_slice(&[0u8, 0, 4, 0, 0, 3, 0xFC, 0]);
+        stream.extend_from_slice(&plus(0x4016, 0xA800, &data));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 0, 0), blue);
+        assert_eq!(px(&decoded, 3, 2), blue);
+        // DrawClosedCurve tension 0: triangle (0,0), (3,0),
+        // (0,2) closes back to the start.
+        let mut stream = base();
+        let mut data = floats(&[0.0]);
+        data.extend_from_slice(&dwords(&[3]));
+        data.extend_from_slice(&floats(&[0.0, 0.0, 3.0, 0.0, 0.0, 2.0]));
+        stream.extend_from_slice(&plus(0x4017, 0x0001, &data));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 1, 0), red);
+        assert_eq!(px(&decoded, 0, 1), red);
+        assert_eq!(px(&decoded, 3, 2), white);
+        assert_eq!(px(&decoded, 2, 2), white);
+        // DrawCurve tension 0, offset 1, two segments of
+        // (0,2), (1,0), (3,0), (3,2): only (1,0)->(3,0)->(3,2)
+        // draws.
+        let mut stream = base();
+        let mut data = floats(&[0.0]);
+        data.extend_from_slice(&dwords(&[1, 2, 4]));
+        data.extend_from_slice(&floats(&[0.0, 2.0, 1.0, 0.0, 3.0, 0.0, 3.0, 2.0]));
+        stream.extend_from_slice(&plus(0x4018, 0x0001, &data));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 1, 0), red);
+        assert_eq!(px(&decoded, 2, 0), red);
+        assert_eq!(px(&decoded, 3, 1), red);
+        assert_eq!(px(&decoded, 0, 1), white);
+        assert_eq!(px(&decoded, 0, 2), white);
+        // Outside the subset / malformed: a Bezier count that
+        // is not 3n+1, negative tension, a DrawCurve range
+        // past the points, a closed curve of two points, and
+        // an unknown flag bit all fail cleanly.
+        let mut bad_beziers = dwords(&[5]);
+        bad_beziers.extend_from_slice(&floats(&[0.0; 10]));
+        let mut bad_tension = dwords(&[0xFF00_00C8]);
+        bad_tension.extend_from_slice(&floats(&[-1.0]));
+        bad_tension.extend_from_slice(&dwords(&[3]));
+        bad_tension.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 2.0, 3.0]));
+        let mut bad_range = floats(&[0.0]);
+        bad_range.extend_from_slice(&dwords(&[1, 3, 4]));
+        bad_range.extend_from_slice(&floats(&[0.0, 2.0, 1.0, 0.0, 3.0, 0.0, 3.0, 2.0]));
+        let mut bad_closed = floats(&[0.0]);
+        bad_closed.extend_from_slice(&dwords(&[2]));
+        bad_closed.extend_from_slice(&floats(&[0.0, 0.0, 3.0, 0.0]));
+        let mut bad_flag = dwords(&[4]);
+        bad_flag.extend_from_slice(&floats(&[0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 0.0]));
+        for bad in [
+            plus(0x4019, 0x0001, &bad_beziers),
+            plus(0x4016, 0x8000, &bad_tension),
+            plus(0x4018, 0x0001, &bad_range),
+            plus(0x4017, 0x0001, &bad_closed),
+            plus(0x4019, 0x2001, &bad_flag),
+        ] {
+            let mut stream = base();
+            stream.extend_from_slice(&bad);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
     }
