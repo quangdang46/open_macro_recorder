@@ -240,19 +240,33 @@ pub fn run_headless_playback(
 /// recorder's full persisted settings (see `play_payload_source` in
 /// `lib.rs` for the agreed APP-8 contract); only compiled exes /
 /// `.mcrpack`s keep the extp exit-0-on-empty behaviour.
+///
+/// Headless playback also takes the playback-only lock
+/// (`SingleInstanceGuard::try_acquire_playback`, APP-10): a second
+/// `--play` while one is running exits `1` instead of injecting input
+/// concurrently. The UI instance is unaffected — the lock is separate
+/// from the recorder guard by design.
 pub fn play_text_headless(text: &str) -> i32 {
-    play_text_headless_platform(text, eng::backends::create_host)
+    play_text_headless_platform(text, eng::backends::create_host, || {
+        eng::SingleInstanceGuard::try_acquire_playback().map(Some)
+    })
 }
 
 /// Injectable variant of [`play_text_headless`] — tests pass a headless or
 /// mock platform host so no real OS backend is touched.
+///
+/// Tests also run WITHOUT the playback lock (`Ok(None)`): unit tests
+/// share one process and would otherwise exclude each other. The
+/// production lock behaviour is covered by tests calling
+/// `play_text_headless_platform` directly with a stub acquire.
 pub fn play_text_headless_with(text: &str, platform: Box<dyn eng::PlatformHost>) -> i32 {
-    play_text_headless_platform(text, || platform)
+    play_text_headless_platform(text, || platform, || Ok(None))
 }
 
 fn play_text_headless_platform(
     text: &str,
     make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
+    acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
 ) -> i32 {
     // `ReadCommandsFromFile`: delay-prefix aware, first malformed line
     // aborts the whole parse (the C# throw surfaces as a nonzero exit).
@@ -267,6 +281,30 @@ fn play_text_headless_platform(
         eprintln!("Empty macro.");
         return 1;
     }
+
+    // Headless playback takes the playback-only lock (APP-10): `--play`
+    // bypasses the single-instance check by design, so without this
+    // two overlapping runs would inject input simultaneously. The guard
+    // is held until this function returns, i.e. for the whole playback.
+    // Parse/empty failures above already returned, so a refused run
+    // never masks a bad macro — and a bad macro never masks a refusal.
+    let _playback_guard = match acquire_playback_lock() {
+        Ok(guard) => guard,
+        Err(eng::AcquireError::AlreadyRunning) => {
+            eprintln!(
+                "openrecorder: another headless playback (--play) is already running; \
+                 refusing to play concurrently"
+            );
+            return 1;
+        }
+        Err(eng::AcquireError::Io(e)) => {
+            // Same degraded-run policy as the UI path's Io fallback
+            // (main.rs): a broken config dir must not wedge scheduled
+            // playback — warn and continue unguarded.
+            eprintln!("openrecorder: playback lock unavailable ({e}); continuing unguarded");
+            None
+        }
+    };
 
     // Same headless-fallback caveat as `play_payload_impl`: on OSes
     // where `create_host()` is `HeadlessHost` every OS service the
@@ -296,18 +334,21 @@ fn play_text_headless_platform(
 /// Unreadable files exit `1` like an empty macro (C# `ReadCommandsFromFile`
 /// returns an empty list for a missing file -> `cmds.Count == 0` -> 1).
 pub fn play_file_headless(path: &Path) -> i32 {
-    play_file_headless_platform(path, eng::backends::create_host)
+    play_file_headless_platform(path, eng::backends::create_host, || {
+        eng::SingleInstanceGuard::try_acquire_playback().map(Some)
+    })
 }
 
 /// Injectable variant of [`play_file_headless`] — see
 /// [`play_text_headless_with`].
 pub fn play_file_headless_with(path: &Path, platform: Box<dyn eng::PlatformHost>) -> i32 {
-    play_file_headless_platform(path, || platform)
+    play_file_headless_platform(path, || platform, || Ok(None))
 }
 
 fn play_file_headless_platform(
     path: &Path,
     make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
+    acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
 ) -> i32 {
     // `File.OpenText` semantics (BOM sniff + lone-\r line splitting).
     // Read bytes + `decode_csharp_bytes` rather than
@@ -318,6 +359,7 @@ fn play_file_headless_platform(
         Ok(bytes) => play_text_headless_platform(
             &eng::mcr::decode_csharp_bytes(&bytes),
             make_platform,
+            acquire_playback_lock,
         ),
         Err(e) => {
             eprintln!("openrecorder: cannot read {}: {e}", path.display());
@@ -574,6 +616,68 @@ mod tests {
             play_file_headless_with(&mcr, Box::new(eng::HeadlessHost::new())),
             0
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- headless --play playback lock (APP-10) ----------
+
+    #[test]
+    fn headless_play_refused_while_playback_lock_held() {
+        // The platform host must never be created: a refused run injects
+        // nothing and starts no engine.
+        let created = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let created2 = std::sync::Arc::clone(&created);
+        let code = play_text_headless_platform(
+            "DELAY : 1\n",
+            move || {
+                created2.store(true, std::sync::atomic::Ordering::SeqCst);
+                Box::new(eng::HeadlessHost::new())
+            },
+            || Err(eng::AcquireError::AlreadyRunning),
+        );
+        assert_eq!(code, 1);
+        assert!(!created.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn headless_play_proceeds_when_lock_io_fails() {
+        // Degraded-run policy (same as the UI Io fallback): warn and
+        // play unguarded rather than wedging scheduled playback.
+        let code = play_text_headless_platform(
+            "DELAY : 1\n",
+            || Box::new(eng::HeadlessHost::new()),
+            || {
+                Err(eng::AcquireError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "test lock failure",
+                )))
+            },
+        );
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn headless_play_excluded_by_real_playback_lock() {
+        let dir = std::env::temp_dir().join(format!("or_cli_test_playlock_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Hold the lock for this dir like a concurrent --play run would.
+        let _held = eng::SingleInstanceGuard::try_acquire_playback_in(&dir).unwrap();
+        let dir2 = dir.clone();
+        let code = play_text_headless_platform(
+            "DELAY : 1\n",
+            || Box::new(eng::HeadlessHost::new()),
+            move || eng::SingleInstanceGuard::try_acquire_playback_in(&dir2).map(Some),
+        );
+        assert_eq!(code, 1);
+        drop(_held);
+        // Released: the same acquire now succeeds and the macro plays.
+        let dir3 = dir.clone();
+        let code = play_text_headless_platform(
+            "DELAY : 1\n",
+            || Box::new(eng::HeadlessHost::new()),
+            move || eng::SingleInstanceGuard::try_acquire_playback_in(&dir3).map(Some),
+        );
+        assert_eq!(code, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

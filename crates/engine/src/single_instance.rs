@@ -41,6 +41,10 @@
 //!   on Windows it remains as the Rust<->Rust fast path (and for older
 //!   port builds), while the broadcast path carries original<->port
 //!   traffic.
+//! - Headless `--play` playback takes a SEPARATE, port-only lock
+//!   ([`SingleInstanceGuard::try_acquire_playback`]) — see its docs.
+//!   C# has no `--play` mode, so there is no original mutex to reuse;
+//!   the lock is file-only and never blocks the UI instance.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -201,6 +205,59 @@ impl SingleInstanceGuard {
     /// Acquire the lock at an explicit file `path`. Split out so tests
     /// can use arbitrary temp files.
     pub fn try_acquire_at(_kind: InstanceKind, path: &Path) -> Result<Self, AcquireError> {
+        Self::acquire_file_lock(path)
+    }
+
+    /// Headless-playback lock file — same directory as the instance
+    /// locks, distinct name so a `--play` run never collides with the
+    /// UI instance guard (or the launcher's).
+    const PLAYBACK_LOCK_FILE: &str = "playback.instance.lock";
+
+    /// Acquire the headless-playback lock for this config dir.
+    ///
+    /// `--play` runs BEFORE the single-instance check (scheduled tasks
+    /// must work while the UI instance is up), so it cannot reuse the
+    /// recorder guard — two overlapping `--play` runs would otherwise
+    /// inject input simultaneously with no mutual exclusion (APP-10).
+    /// This lock serialises headless playbacks against each other only:
+    /// a second `--play` (or `openrecorder-run` once it adopts this
+    /// lock) gets `AlreadyRunning` and must refuse to play, while the
+    /// UI recorder/launcher keep running unaffected.
+    ///
+    /// Port-only: C# has no `--play` mode, so there is no original
+    /// mutex to mirror — the lock is the advisory file lock only, on
+    /// every platform including Windows (no named mutex, no TCP
+    /// server, no broadcast). The file lives in the platform config
+    /// dir, so two users' playbacks do not exclude each other; that
+    /// matches the instance locks' per-config-dir scope.
+    pub fn try_acquire_playback() -> Result<Self, AcquireError> {
+        let dir = config_dir().ok_or_else(|| {
+            AcquireError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "platform config dir unavailable",
+            ))
+        })?;
+        Self::try_acquire_playback_in(&dir)
+    }
+
+    /// Acquire the playback lock with the lock file placed directly at
+    /// `dir` (tests pass a temp dir; production passes `config_dir()`).
+    pub fn try_acquire_playback_in(dir: &Path) -> Result<Self, AcquireError> {
+        std::fs::create_dir_all(dir)?;
+        Self::try_acquire_playback_at(&dir.join(Self::PLAYBACK_LOCK_FILE))
+    }
+
+    /// Acquire the playback lock at an explicit file `path`. Split out
+    /// so tests can use arbitrary temp files.
+    pub fn try_acquire_playback_at(path: &Path) -> Result<Self, AcquireError> {
+        Self::acquire_file_lock(path)
+    }
+
+    /// The file-lock core shared by [`Self::try_acquire_at`] and the
+    /// playback lock: open (creating) the file and take a non-blocking
+    /// exclusive flock. `AlreadyRunning` on contention, `Io` on any
+    /// other failure.
+    fn acquire_file_lock(path: &Path) -> Result<Self, AcquireError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1254,6 +1311,39 @@ mod tests {
         let _g2 = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &d2).unwrap();
         let _ = std::fs::remove_dir_all(&d1);
         let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn playback_lock_conflicts_with_itself() {
+        let dir = temp_dir("playback");
+        let g1 = SingleInstanceGuard::try_acquire_playback_in(&dir).unwrap();
+        // A second headless playback in the same config dir refuses.
+        match SingleInstanceGuard::try_acquire_playback_in(&dir) {
+            Err(AcquireError::AlreadyRunning) => {}
+            other => panic!("expected AlreadyRunning, got {:?}", other.map(|_| ())),
+        }
+        // Same lock at the explicit path.
+        let path = dir.join("playback.instance.lock");
+        match SingleInstanceGuard::try_acquire_playback_at(&path) {
+            Err(AcquireError::AlreadyRunning) => {}
+            other => panic!("expected AlreadyRunning, got {:?}", other.map(|_| ())),
+        }
+        drop(g1);
+        // Released on drop — the next --play may run.
+        let g2 = SingleInstanceGuard::try_acquire_playback_in(&dir).unwrap();
+        drop(g2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playback_lock_coexists_with_recorder_and_launcher_locks() {
+        // The whole point of a separate lock file: a --play run must not
+        // be blocked by (or block) the running UI instance.
+        let dir = temp_dir("playback-coexist");
+        let _rec = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir).unwrap();
+        let _launcher = SingleInstanceGuard::try_acquire_in(InstanceKind::Launcher, &dir).unwrap();
+        let _play = SingleInstanceGuard::try_acquire_playback_in(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
