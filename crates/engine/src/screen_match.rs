@@ -1694,6 +1694,7 @@ enum MetafilePen {
         width: i64,
         dash: Arc<[i64]>,
         widen: MetafilePenWiden,
+        style: MetafilePenStyle,
     },
     Null,
     Unsupported,
@@ -1716,6 +1717,35 @@ struct MetafilePenWiden {
     /// ExtCreatePen PS_COSMETIC): the mapping does not scale
     /// it. CreatePen widths are logical units and do scale.
     device_width: bool,
+}
+
+/// EMF+ optional pen data as resolved to device units:
+/// the dash offset (device pixels; a positive offset
+/// shifts the first dash forward along the figure), the
+/// LineJoinType (0 miter, 1 bevel, 2 round, 3
+/// miter-clipped) with its miter limit (maximum miter
+/// length to line width ratio), and the PenAlignment
+/// (0 centre, 1 inset, 2 left, 3 outset, 4 right). An
+/// EMF+ pen without the optional fields carries the
+/// GDI+ defaults (miter join, limit 10); a GDI pen
+/// carries an infinite limit, so its joins never cut.
+#[derive(Clone, Copy, PartialEq)]
+struct MetafilePenStyle {
+    dash_offset: i64,
+    join: u32,
+    miter_limit: f64,
+    alignment: u32,
+}
+
+impl Default for MetafilePenStyle {
+    fn default() -> Self {
+        Self {
+            dash_offset: 0,
+            join: 0,
+            miter_limit: f64::INFINITY,
+            alignment: 0,
+        }
+    }
 }
 
 impl MetafilePenWiden {
@@ -2771,6 +2801,7 @@ fn metafile_pen(
                 width: width.max(1),
                 dash: Arc::default(),
                 widen,
+                style: MetafilePenStyle::default(),
             },
             None => MetafilePen::Unsupported,
         },
@@ -2786,6 +2817,7 @@ fn metafile_pen(
                 width: width.max(1),
                 dash,
                 widen,
+                style: MetafilePenStyle::default(),
             },
             // CreatePen with width > 1 drops the dash style;
             // a wide cosmetic ExtCreatePen pen is invalid.
@@ -2795,6 +2827,7 @@ fn metafile_pen(
                 width,
                 dash: Arc::default(),
                 widen,
+                style: MetafilePenStyle::default(),
             },
             _ => MetafilePen::Unsupported,
         },
@@ -3193,6 +3226,7 @@ impl Default for MetafileDc {
                 width: 1,
                 dash: Arc::default(),
                 widen: MetafilePenWiden::COSMETIC,
+                style: MetafilePenStyle::default(),
             },
             brush: MetafileBrush::Solid {
                 color: [255, 255, 255],
@@ -3433,6 +3467,7 @@ impl MetafileState {
                     width: 1,
                     dash: Arc::default(),
                     widen: MetafilePenWiden::COSMETIC,
+                    style: MetafilePenStyle::default(),
                 }
             }
             6 => {
@@ -3442,6 +3477,7 @@ impl MetafileState {
                     width: 1,
                     dash: Arc::default(),
                     widen: MetafilePenWiden::COSMETIC,
+                    style: MetafilePenStyle::default(),
                 }
             }
             7 => {
@@ -3451,6 +3487,7 @@ impl MetafileState {
                     width: 1,
                     dash: Arc::default(),
                     widen: MetafilePenWiden::COSMETIC,
+                    style: MetafilePenStyle::default(),
                 }
             }
             8 => self.dc.pen = MetafilePen::Null,
@@ -3903,6 +3940,7 @@ impl MetafileState {
                 width,
                 dash,
                 widen,
+                style,
             } => {
                 let device_width = pen_device_width(*width, *widen, xform)?;
                 let dash = if widen.geometric && !dash.is_empty() {
@@ -3933,6 +3971,7 @@ impl MetafileState {
                     width: device_width,
                     dash,
                     widen: *widen,
+                    style: *style,
                 }
             }
             other => other.clone(),
@@ -4664,13 +4703,18 @@ impl MetafileDraw {
                 )
             }
             Self::Shape(s) => {
-                let width = match s.pen {
-                    MetafilePen::Solid { width, .. } => width.min(0x10000),
-                    _ => 0,
+                let (width, aligned) = match s.pen {
+                    MetafilePen::Solid { width, style, .. } => {
+                        (width.min(0x10000), style.alignment != 0)
+                    }
+                    _ => (0, false),
                 };
                 // Pen stamp extent around a drawn pixel:
-                // [-(width/2), width - width/2) on each axis.
-                let (pad_lo, pad_hi) = (width / 2, (width - width / 2 - 1).max(0));
+                // [-(width/2), width - width/2) on each axis,
+                // plus the half-width shift of a non-centre
+                // PenAlignment.
+                let shift = if aligned { width / 2 } else { 0 };
+                let (pad_lo, pad_hi) = (width / 2 + shift, (width - width / 2 - 1).max(0) + shift);
                 match &s.geom {
                     // Line bounds from the pixels actually drawn
                     // (segment endpoints excluded), so a WMF
@@ -4773,9 +4817,57 @@ struct MetafilePenPaint<'a> {
     alpha: u8,
     width: i64,
     dash: &'a [i64],
+    style: MetafilePenStyle,
     bk_color: [u8; 3],
     bk_mode: u32,
     rop2: u32,
+}
+
+/// Outer-corner cut of one polyline vertex under a
+/// bevel/round/miter-clipped join (or a miter join past
+/// its limit): pen pixels in the miter triangle beyond
+/// the join boundary do not paint. `dirs` are the
+/// incoming/outgoing segment directions, `bisector` the
+/// normalized sum of the outer wall normals, and `limit` the
+/// boundary the mode measures against (the bevel plane's
+/// bisector distance, the round radius, or the clipped
+/// miter distance).
+#[derive(Clone, Copy)]
+struct MetafileJoinCut {
+    vertex: (f64, f64),
+    dirs: [(f64, f64); 2],
+    bisector: (f64, f64),
+    mode: u32,
+    limit: f64,
+}
+
+impl MetafileJoinCut {
+    fn cuts(&self, x: i64, y: i64) -> bool {
+        let rel = (
+            x as f64 + 0.5 - self.vertex.0,
+            y as f64 + 0.5 - self.vertex.1,
+        );
+        let along = rel.0 * self.bisector.0 + rel.1 * self.bisector.1;
+        if along <= 0.0 {
+            return false;
+        }
+        // Only the join quadrant (past the vertex along
+        // the incoming segment, before it along the
+        // outgoing one) is subject to the join; the
+        // segment walls themselves always paint.
+        if rel.0 * self.dirs[0].0 + rel.1 * self.dirs[0].1 <= 0.0
+            || rel.0 * self.dirs[1].0 + rel.1 * self.dirs[1].1 >= 0.0
+        {
+            return false;
+        }
+        match self.mode {
+            // Round: keep the disc of radius half the width.
+            2 => rel.0.hypot(rel.1) > self.limit,
+            // Bevel / miter-clipped: keep up to the plane
+            // perpendicular to the bisector at `limit`.
+            _ => along > self.limit,
+        }
+    }
 }
 
 /// Raster target for vector shapes, clipped to the canvas.
@@ -4792,6 +4884,10 @@ struct MetafileCanvas<'a> {
     /// joints) cover a pixel once in GDI+, so the
     /// source-over blend must not apply twice.
     pen_seen: HashSet<(i64, i64)>,
+    /// Join cuts of the polyline being stroked (empty for
+    /// a miter join within its limit and for every GDI
+    /// pen).
+    join_cuts: Vec<MetafileJoinCut>,
 }
 
 /// Source-over blend of a solid EMF+ colour over the
@@ -4826,6 +4922,9 @@ impl MetafileCanvas<'_> {
             if !clip_contains(clip, x, y) {
                 return;
             }
+        }
+        if self.join_cuts.iter().any(|cut| cut.cuts(x, y)) {
+            return;
         }
         if alpha < 255 && !self.pen_seen.insert((x, y)) {
             return;
@@ -4906,7 +5005,7 @@ impl MetafileCanvas<'_> {
                 return;
             }
             if seg_len == 0.0 {
-                if dash_on(paint.dash, distance) {
+                if dash_on(paint.dash, distance - paint.style.dash_offset as f64) {
                     cv.stamp(x, y, width, color, paint.alpha, rop2);
                 } else if paint.bk_mode == 2 {
                     cv.stamp(x, y, width, paint.bk_color, 255, rop2);
@@ -4924,7 +5023,8 @@ impl MetafileCanvas<'_> {
             let hi = lo + width;
             for sy in (y + lo).max(cv.cy)..(y + hi).min(cv.cy + cv.ch) {
                 for sx in (x + lo).max(cv.cx)..(x + hi).min(cv.cx + cv.cw) {
-                    let at = distance + (sx - x) as f64 * ux + (sy - y) as f64 * uy;
+                    let at = distance + (sx - x) as f64 * ux + (sy - y) as f64 * uy
+                        - paint.style.dash_offset as f64;
                     if dash_on(paint.dash, at) {
                         cv.plot_alpha(sx, sy, color, paint.alpha, rop2);
                     } else if paint.bk_mode == 2 {
@@ -4987,6 +5087,170 @@ impl MetafileCanvas<'_> {
         if points.len() < 2 {
             return;
         }
+        // A non-centre PenAlignment shifts the centreline
+        // by half the pen width: Inset/Outset toward or
+        // away from a closed figure's interior (an open
+        // figure has no interior and keeps the centre),
+        // Left/Right to the named side of the direction
+        // of travel. Each vertex moves along its angle
+        // bisector so both adjoining walls shift by the
+        // half width; a near-reversal vertex falls back
+        // to the plain bisector shift.
+        let aligned;
+        let points = if paint.style.alignment != 0 && paint.width > 1 {
+            let shift = (paint.width / 2) as f64;
+            let mut area2 = 0.0f64;
+            for i in 0..points.len() {
+                let a = points[i];
+                let b = points[(i + 1) % points.len()];
+                area2 += a.0 as f64 * b.1 as f64 - b.0 as f64 * a.1 as f64;
+            }
+            // Left of travel in device coordinates (y
+            // down) is (dy, -dx); a closed figure traversed
+            // with positive signed area keeps its interior
+            // on the right.
+            let side = match paint.style.alignment {
+                1 if closed => {
+                    if area2 > 0.0 {
+                        -1.0
+                    } else {
+                        1.0
+                    }
+                }
+                3 if closed => {
+                    if area2 > 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                }
+                2 => 1.0,
+                4 => -1.0,
+                _ => 0.0,
+            };
+            if side == 0.0 {
+                points
+            } else {
+                let normal = |a: (i64, i64), b: (i64, i64)| {
+                    let (dx, dy) = ((b.0 - a.0) as f64, (b.1 - a.1) as f64);
+                    let len = dx.hypot(dy);
+                    if len == 0.0 {
+                        (0.0, 0.0)
+                    } else {
+                        (side * dy / len, -side * dx / len)
+                    }
+                };
+                let n = points.len();
+                aligned = (0..n)
+                    .map(|i| {
+                        let prev = if i == 0 {
+                            if closed {
+                                normal(points[n - 1], points[0])
+                            } else {
+                                normal(points[0], points[1])
+                            }
+                        } else {
+                            normal(points[i - 1], points[i])
+                        };
+                        let next = if i + 1 == n {
+                            if closed {
+                                normal(points[n - 1], points[0])
+                            } else {
+                                normal(points[n - 2], points[n - 1])
+                            }
+                        } else {
+                            normal(points[i], points[i + 1])
+                        };
+                        let sum = (prev.0 + next.0, prev.1 + next.1);
+                        let len = sum.0.hypot(sum.1);
+                        let offset = if len < 1e-9 {
+                            (prev.0 * shift, prev.1 * shift)
+                        } else {
+                            let unit = (sum.0 / len, sum.1 / len);
+                            let denom = unit.0 * prev.0 + unit.1 * prev.1;
+                            let scale = if denom > 0.25 { shift / denom } else { shift };
+                            (unit.0 * scale, unit.1 * scale)
+                        };
+                        (
+                            (points[i].0 as f64 + offset.0).round() as i64,
+                            (points[i].1 as f64 + offset.1).round() as i64,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                &aligned
+            }
+        } else {
+            points
+        };
+        // Join cuts at every vertex where the figure turns
+        // (closed corners included): Bevel and Round cut
+        // the miter triangle to their boundary, a Miter
+        // join past its limit bevels, and MiterClipped
+        // truncates the miter point at the limit.
+        let saved_cuts = std::mem::take(&mut self.join_cuts);
+        if paint.style.miter_limit.is_finite() {
+            let n = points.len();
+            let half = paint.width as f64 / 2.0;
+            let vertices: Vec<usize> = if closed {
+                (0..n).collect()
+            } else {
+                (1..n - 1).collect()
+            };
+            for i in vertices {
+                let a = points[(i + n - 1) % n];
+                let v = points[i];
+                let b = points[(i + 1) % n];
+                let unit = |p: (i64, i64), q: (i64, i64)| {
+                    let (dx, dy) = ((q.0 - p.0) as f64, (q.1 - p.1) as f64);
+                    let len = dx.hypot(dy);
+                    (len > 0.0).then(|| (dx / len, dy / len))
+                };
+                let (Some(u), Some(w)) = (unit(a, v), unit(v, b)) else {
+                    continue;
+                };
+                let cross = u.0 * w.1 - u.1 * w.0;
+                if cross.abs() < 1e-9 {
+                    continue;
+                }
+                // The outer wall is on the left of travel
+                // when the figure turns right (cross > 0 in
+                // device coordinates), and vice versa.
+                let side = cross.signum();
+                let normals = [(side * u.1, -side * u.0), (side * w.1, -side * w.0)];
+                let sum = (normals[0].0 + normals[1].0, normals[0].1 + normals[1].1);
+                let len = sum.0.hypot(sum.1);
+                if len < 1e-9 {
+                    continue;
+                }
+                let bisector = (sum.0 / len, sum.1 / len);
+                // Miter length / line width for the turn:
+                // 1 / cos(half the angle between segments).
+                let cos_half = ((1.0 + u.0 * w.0 + u.1 * w.1) / 2.0).max(0.0).sqrt();
+                if cos_half < 1e-9 {
+                    continue;
+                }
+                let ratio = 1.0 / cos_half;
+                let bevel_plane = half * cos_half;
+                let (mode, limit) = match paint.style.join {
+                    1 => (1, bevel_plane),
+                    2 => (2, half),
+                    3 if ratio > paint.style.miter_limit => (
+                        3,
+                        (paint.style.miter_limit * paint.width as f64 - half / cos_half)
+                            .max(bevel_plane),
+                    ),
+                    0 if ratio > paint.style.miter_limit => (1, bevel_plane),
+                    _ => continue,
+                };
+                self.join_cuts.push(MetafileJoinCut {
+                    vertex: (v.0 as f64, v.1 as f64),
+                    dirs: [u, w],
+                    bisector,
+                    mode,
+                    limit,
+                });
+            }
+        }
         // One dash phase per figure, continuing across vertices.
         let mut phase = 0.0;
         for pair in points.windows(2) {
@@ -4995,6 +5259,7 @@ impl MetafileCanvas<'_> {
         if closed {
             self.segment(*points.last().unwrap(), points[0], paint, false, &mut phase);
         }
+        self.join_cuts = saved_cuts;
     }
 
     /// One curved-outline ring pixel at dash distance
@@ -5006,7 +5271,7 @@ impl MetafileCanvas<'_> {
     /// are cut across the ring (perpendicular to the curve),
     /// not square-stamp shaped.
     fn dash_plot(&mut self, x: i64, y: i64, paint: MetafilePenPaint<'_>, distance: f64) {
-        if dash_on(paint.dash, distance) {
+        if dash_on(paint.dash, distance - paint.style.dash_offset as f64) {
             self.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
         } else if paint.bk_mode == 2 {
             self.plot(x, y, paint.bk_color, paint.rop2);
@@ -5691,6 +5956,7 @@ fn rasterize_metafile_shape(
         ch: canvas.3,
         clip: shape.clip.as_ref(),
         pen_seen: HashSet::new(),
+        join_cuts: Vec::new(),
     };
     let has_fill = matches!(
         shape.fill,
@@ -5720,12 +5986,14 @@ fn rasterize_metafile_shape(
             alpha,
             width,
             dash,
+            style,
             ..
         } => Some(MetafilePenPaint {
             color: *color,
             alpha: *alpha,
             width: *width,
             dash,
+            style: *style,
             bk_color: shape.bk_color,
             bk_mode: shape.bk_mode,
             rop2: shape.rop2,
@@ -5775,17 +6043,25 @@ fn rasterize_metafile_shape(
                 let width = paint.width;
                 // Ring between the ellipse and itself shrunk by
                 // the pen width (pixel-centre sampling; GDI's
-                // exact edge rule is a documented residual). A
+                // exact edge rule is a documented residual):
+                // Centre/Inset stroke inside the ellipse rect,
+                // Outset strokes in the ring outside it, and
+                // Left/Right alignment is not reproduced. A
                 // dashed pen's phase is the arc length from
                 // angle 0 (the rightmost point) clockwise, as
                 // `flatten_ellipse` records the figure.
+                let (outer, inner) = match paint.style.alignment {
+                    0 | 1 => ((l, t, r, b), (l + width, t + width, r - width, b - width)),
+                    3 => ((l - width, t - width, r + width, b + width), (l, t, r, b)),
+                    _ => return None,
+                };
                 let arc_len = (!paint.dash.is_empty())
                     .then(|| EllipseArcLength::new((r - l) as f64 / 2.0, (b - t) as f64 / 2.0));
-                let pad = width / 2 + 1;
+                let pad = width + 1;
                 for y in (t - pad).max(cv.cy)..(b + pad).min(cv.cy + cv.ch) {
                     for x in (l - pad).max(cv.cx)..(r + pad).min(cv.cx + cv.cw) {
-                        if ellipse_contains(l, t, r, b, x, y)
-                            && !ellipse_contains(l + width, t + width, r - width, b - width, x, y)
+                        if ellipse_contains(outer.0, outer.1, outer.2, outer.3, x, y)
+                            && !ellipse_contains(inner.0, inner.1, inner.2, inner.3, x, y)
                         {
                             match &arc_len {
                                 None => cv.plot_alpha(x, y, paint.color, paint.alpha, shape.rop2),
@@ -5819,29 +6095,44 @@ fn rasterize_metafile_shape(
             }
             if let Some(paint) = pen {
                 let width = paint.width;
+                // As the ellipse ring: Centre/Inset inside
+                // the rect, Outset in the ring outside it
+                // (corner ellipse grown by the width on
+                // each side), Left/Right not reproduced.
                 // Dashed phase: perimeter arc length from the
                 // left-middle point clockwise (see
                 // `roundrect_dash_distance`).
+                let (outer, inner) = match paint.style.alignment {
+                    0 | 1 => (
+                        (l, t, r, b, *cx, *cy),
+                        (l + width, t + width, r - width, b - width, *cx, *cy),
+                    ),
+                    3 => (
+                        (
+                            l - width,
+                            t - width,
+                            r + width,
+                            b + width,
+                            cx + 2 * width,
+                            cy + 2 * width,
+                        ),
+                        (l, t, r, b, *cx, *cy),
+                    ),
+                    _ => return None,
+                };
                 let corner = (!paint.dash.is_empty()).then(|| {
                     let rx = (*cx as f64 / 2.0).min((r - l) as f64 / 2.0).max(0.0);
                     let ry = (*cy as f64 / 2.0).min((b - t) as f64 / 2.0).max(0.0);
                     EllipseArcLength::new(rx, ry)
                 });
-                let pad = width / 2 + 1;
+                let pad = width + 1;
                 for y in (t - pad).max(cv.cy)..(b + pad).min(cv.cy + cv.ch) {
                     for x in (l - pad).max(cv.cx)..(r + pad).min(cv.cx + cv.cw) {
-                        if roundrect_contains(l, t, r, b, *cx, *cy, x, y)
-                            && !roundrect_contains(
-                                l + width,
-                                t + width,
-                                r - width,
-                                b - width,
-                                *cx,
-                                *cy,
-                                x,
-                                y,
-                            )
-                        {
+                        if roundrect_contains(
+                            outer.0, outer.1, outer.2, outer.3, outer.4, outer.5, x, y,
+                        ) && !roundrect_contains(
+                            inner.0, inner.1, inner.2, inner.3, inner.4, inner.5, x, y,
+                        ) {
                             match &corner {
                                 None => cv.plot_alpha(x, y, paint.color, paint.alpha, shape.rop2),
                                 Some(corner) => {
@@ -5951,6 +6242,11 @@ fn rasterize_metafile_shape(
                 }
             }
             if let Some(paint) = pen {
+                // PenAlignment and a non-miter join are not
+                // reproduced on an arc/pie/chord outline.
+                if paint.style.alignment != 0 || paint.style.join != 0 {
+                    return None;
+                }
                 let width = paint.width;
                 let start_px = arc.endpoint_px(arc.start);
                 let end_px = arc.endpoint_px(arc.start + arc.sweep);
@@ -6771,8 +7067,10 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// header, solid, hatch, linear-gradient, texture and
 /// path-gradient (WrapMode Clamp, one surrounding
 /// colour, centre inside the boundary) brush, solid
-/// and dashed pen (LineStyle / custom dash pattern, other
-/// optional pen data only at GDI+ defaults), path, region
+/// and dashed pen (LineStyle / custom dash pattern, dash
+/// offset, join/miter limit and pen alignment; caps, dash
+/// caps, pen transform and compound/custom caps only at
+/// GDI+ defaults), path, region
 /// and bitmap image objects, uncompressed or compressed
 /// (64-slot object table, continued objects reassembled),
 /// Clear, FillRects /
@@ -6800,9 +7098,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// else — text, a malformed image-attributes object,
 /// path-gradient brushes outside that subset (tiling
 /// WrapMode, differing surrounding colours, centre
-/// outside the boundary), non-default optional pen data
-/// (caps, join, transform, alignment, compound/custom
-/// caps, non-zero dash offset), multi-format sections —
+/// outside the boundary), non-default pen caps/dash
+/// caps/transform, compound/custom caps, multi-format
+/// sections —
 /// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
 /// and pixel-offset modes are accepted but not reproduced:
@@ -6819,6 +7117,12 @@ enum EmfPlusObject {
         /// width (empty for a solid pen), resolved to
         /// device pixels at draw time.
         dash: Arc<[f64]>,
+        /// DashOffset as a multiple of the pen width, like
+        /// the dash runs; resolved at draw time.
+        dash_offset: f64,
+        join: u32,
+        miter_limit: f64,
+        alignment: u32,
     },
     Path {
         points: Vec<(f64, f64)>,
@@ -7106,18 +7410,19 @@ impl EmfPlusState {
         &self,
         geom: MetafileGeom,
         fill: Option<MetafileBrush>,
-        pen: Option<(([u8; 3], u8), i64, Arc<[i64]>)>,
+        pen: Option<(([u8; 3], u8), i64, Arc<[i64]>, MetafilePenStyle)>,
     ) -> MetafileDraw {
         MetafileDraw::Shape(MetafileShape {
             geom,
             fill: fill.unwrap_or(MetafileBrush::Null),
             pen: match pen {
-                Some(((color, alpha), width, dash)) => MetafilePen::Solid {
+                Some(((color, alpha), width, dash, style)) => MetafilePen::Solid {
                     color,
                     alpha,
                     width,
                     dash,
                     widen: MetafilePenWiden::COSMETIC,
+                    style,
                 },
                 None => MetafilePen::Null,
             },
@@ -7318,11 +7623,19 @@ impl EmfPlusState {
     /// Pen named by a draw record's low flag byte, as a
     /// device colour/width. A world-unit width scales with
     /// the transform; other units convert at the header DPI.
-    fn pen(&self, flags: u16, m: [f64; 6]) -> Option<(([u8; 3], u8), i64, Arc<[i64]>)> {
+    fn pen(
+        &self,
+        flags: u16,
+        m: [f64; 6],
+    ) -> Option<(([u8; 3], u8), i64, Arc<[i64]>, MetafilePenStyle)> {
         self.pen_by_id((flags & 0xFF) as usize, m)
     }
 
-    fn pen_by_id(&self, id: usize, m: [f64; 6]) -> Option<(([u8; 3], u8), i64, Arc<[i64]>)> {
+    fn pen_by_id(
+        &self,
+        id: usize,
+        m: [f64; 6],
+    ) -> Option<(([u8; 3], u8), i64, Arc<[i64]>, MetafilePenStyle)> {
         if id > 63 {
             return None;
         }
@@ -7332,6 +7645,10 @@ impl EmfPlusState {
                 width,
                 unit,
                 dash,
+                dash_offset,
+                join,
+                miter_limit,
+                alignment,
             }) => {
                 let scale = if *unit == 0 {
                     (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
@@ -7357,13 +7674,29 @@ impl EmfPlusState {
                     }
                     runs.push(device_run as i64);
                 }
+                // The dash offset scales with the width
+                // like the dash runs.
+                let offset = (dash_offset * multiplier).round();
+                if !offset.is_finite() || offset.abs() > 0x10_0000 as f64 {
+                    return None;
+                }
                 let (rgb, alpha) = *color;
                 let alpha = if self.graphics().compositing_copy {
                     255
                 } else {
                     alpha
                 };
-                Some(((rgb, alpha), (device as i64).max(1), Arc::from(runs)))
+                Some((
+                    (rgb, alpha),
+                    (device as i64).max(1),
+                    Arc::from(runs),
+                    MetafilePenStyle {
+                        dash_offset: offset as i64,
+                        join: *join,
+                        miter_limit: *miter_limit,
+                        alignment: *alignment,
+                    },
+                ))
             }
             _ => None,
         }
@@ -8859,16 +9192,18 @@ impl EmfPlusState {
     /// space and dot one pen width, dash two) or a custom
     /// EmfPlusDashedLineData pattern (even count, positive
     /// lengths, each a multiple of the pen width) is
-    /// reproduced. The other fields are accepted only at
-    /// their GDI+ defaults (identity transform, flat caps,
-    /// miter join, miter limit 10, flat dashed-line cap,
-    /// zero dash offset, centre alignment), which the
-    /// rasterizer already draws; anything else — compound
-    /// lines, custom caps, a non-zero dash offset (its
-    /// unit is unverified), an odd custom pattern, a
-    /// non-solid embedded brush — returns
-    /// `None`, stored unsupported and failing cleanly if
-    /// the pen is used.
+    /// reproduced, as are Join (miter/bevel/round/
+    /// miter-clipped) with its MiterLimit, a DashOffset
+    /// (a multiple of the pen width like the dash runs;
+    /// a positive offset shifts the first dash forward),
+    /// and PenAlignment (centre/inset/left/outset/right).
+    /// The remaining fields are accepted only at their
+    /// GDI+ defaults (identity transform, flat caps, flat
+    /// dashed-line cap); anything else — compound lines,
+    /// custom caps, an unknown join/alignment, a
+    /// non-positive miter limit, an odd custom pattern, a
+    /// non-solid embedded brush — returns `None`, stored
+    /// unsupported and failing cleanly if the pen is used.
     fn pen_object(&self, data: &[u8]) -> Option<EmfPlusObject> {
         let flags = rd_u32(data, 8)?;
         let unit = rd_u32(data, 12)?;
@@ -8906,17 +9241,24 @@ impl EmfPlusState {
         {
             return None;
         }
-        // Join: LineJoinType Miter (0) only.
-        if dword(data, &mut off, flags & 0x08 != 0)?.is_some_and(|v| v != 0) {
+        // Join: LineJoinType Miter/Bevel/Round/
+        // MiterClipped (0..3), default Miter.
+        let join = dword(data, &mut off, flags & 0x08 != 0)?.unwrap_or(0);
+        if join > 3 {
             return None;
         }
-        if flags & 0x10 != 0 {
-            // MiterLimit: the GDI+ default.
-            if emf_plus_f32(data, off)? != 10.0 {
+        // MiterLimit: maximum miter length to line width
+        // ratio, default 10.
+        let miter_limit = if flags & 0x10 != 0 {
+            let limit = emf_plus_f32(data, off)?;
+            off += 4;
+            if !(0.0 < limit && limit <= 1.0e6) {
                 return None;
             }
-            off += 4;
-        }
+            limit
+        } else {
+            10.0
+        };
         // LineStyle: Solid/Dash/Dot/DashDot/DashDotDot/Custom.
         let style = dword(data, &mut off, flags & 0x20 != 0)?;
         if style.is_some_and(|v| v > 5) {
@@ -8926,13 +9268,20 @@ impl EmfPlusState {
         if dword(data, &mut off, flags & 0x40 != 0)?.is_some_and(|v| v != 0) {
             return None;
         }
-        if flags & 0x80 != 0 {
-            // DashOffset: zero only (unit unverified).
-            if emf_plus_f32(data, off)? != 0.0 {
+        // DashOffset: distance from the start of the line
+        // to the start of the first space, in pen-width
+        // multiples like the dash runs (the unit is not
+        // stated in MS-EMFPLUS; DOC-20).
+        let dash_offset = if flags & 0x80 != 0 {
+            let offset = emf_plus_f32(data, off)?;
+            off += 4;
+            if offset.abs() > 1.0e6 {
                 return None;
             }
-            off += 4;
-        }
+            offset
+        } else {
+            0.0
+        };
         let custom = if flags & 0x100 != 0 {
             // EmfPlusDashedLineData: count, then that many
             // dash/space lengths in pen-width multiples.
@@ -8954,8 +9303,10 @@ impl EmfPlusState {
         } else {
             None
         };
-        // PenAlignment: Center (0) only.
-        if dword(data, &mut off, flags & 0x200 != 0)?.is_some_and(|v| v != 0) {
+        // PenAlignment: Center/Inset/Left/Outset/Right
+        // (0..4), default Center.
+        let alignment = dword(data, &mut off, flags & 0x200 != 0)?.unwrap_or(0);
+        if alignment > 4 {
             return None;
         }
         let dash: Arc<[f64]> = match (style, custom) {
@@ -8977,6 +9328,10 @@ impl EmfPlusState {
             width,
             unit,
             dash,
+            dash_offset,
+            join,
+            miter_limit,
+            alignment,
         })
     }
 
@@ -13628,10 +13983,10 @@ mod tests {
     /// being multiples of the pen width (space = width, dot
     /// = width, dash = 2*width) and gaps leaving the
     /// background untouched. Default-valued cap/join/miter
-    /// optional fields are walked over; a non-zero
-    /// DashOffset, a non-flat DashedLineCap, a non-miter
-    /// join, or an odd custom pattern stays unsupported and
-    /// fails cleanly if used (AC27).
+    /// optional fields are walked over; a non-flat
+    /// DashedLineCap or an odd custom pattern stays
+    /// unsupported and fails cleanly if used (AC27).
+    /// DashOffset/join/alignment have their own fixture.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_dashed_pen() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -13743,17 +14098,206 @@ mod tests {
             row(0x3E, 1.0, &optional, 0xFFC8_0000),
             Some(pattern(red, &[2, 1]))
         );
-        // Unsupported optional data fails cleanly: non-zero
-        // DashOffset, round DashedLineCap, bevel Join, an
-        // odd custom pattern.
-        let mut optional = dwords(&[1]);
-        optional.extend_from_slice(&floats(&[1.0]));
-        assert_eq!(row(0xA0, 1.0, &optional, 0xFFC8_0000), None);
-        assert_eq!(row(0x60, 1.0, &dwords(&[1, 1]), 0xFFC8_0000), None);
-        assert_eq!(row(0x28, 1.0, &dwords(&[1, 1]), 0xFFC8_0000), None);
+        // Unsupported optional data fails cleanly: a round
+        // DashedLineCap, an odd custom pattern.
+        assert_eq!(row(0x60, 1.0, &dwords(&[1, 2]), 0xFFC8_0000), None);
         let mut optional = dwords(&[5, 3]);
         optional.extend_from_slice(&floats(&[2.0, 1.0, 1.0]));
         assert_eq!(row(0x120, 1.0, &optional, 0xFFC8_0000), None);
+    }
+
+    /// EMF+ non-default optional pen data (ENG-4):
+    /// DashOffset shifts the dash pattern (positive shifts
+    /// the first dash forward, in pen-width multiples like
+    /// the dash runs), Join Bevel/Round/MiterClipped cuts
+    /// the outer corner of a polyline vertex (a Miter join
+    /// past its MiterLimit bevels), and PenAlignment
+    /// Inset/Outset/Left/Right offsets the stroke by half
+    /// the pen width. Caps, dash caps, a non-identity pen
+    /// transform, compound lines and custom caps stay
+    /// unsupported and fail cleanly if used (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_optional_data() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+                                                              // Red pen object 0 (flags/width/optional data), Clear,
+                                                              // then one draw record, on a 16x12 canvas.
+        let draw = |flags: u32, width: f32, optional: &[u8], record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[width]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        let lines = |points: &[(f32, f32)]| {
+            let mut data = dwords(&[points.len() as u32]);
+            for (x, y) in points {
+                data.extend_from_slice(&floats(&[*x, *y]));
+            }
+            plus(0x400D, 0, &data)
+        };
+        let row = |img: &Rgb24Image, y: usize| (0..16).map(|x| px(img, x, y)).collect::<Vec<_>>();
+        // DashOffset +1 (LineStyle Dash, width 1): the first
+        // dash shifts one pixel forward, a gap comes first.
+        let mut optional = dwords(&[1]);
+        optional.extend_from_slice(&floats(&[1.0]));
+        let img = draw(0xA0, 1.0, &optional, &lines(&[(0.0, 1.0), (16.0, 1.0)])).unwrap();
+        let expected: Vec<_> = (0..16)
+            .map(|x| if x % 3 == 0 { green } else { red })
+            .collect();
+        assert_eq!(row(&img, 1), expected);
+        // DashOffset -1: the pattern starts one pixel in.
+        let mut optional = dwords(&[1]);
+        optional.extend_from_slice(&floats(&[-1.0]));
+        let img = draw(0xA0, 1.0, &optional, &lines(&[(0.0, 1.0), (16.0, 1.0)])).unwrap();
+        let expected: Vec<_> = (0..16)
+            .map(|x| if x % 3 == 1 { green } else { red })
+            .collect();
+        assert_eq!(row(&img, 1), expected);
+        // DashOffset is in pen-width multiples like the dash
+        // runs: custom {2, 1} at width 2 (device runs 4/2)
+        // with offset 1 shifts by two device pixels.
+        let mut optional = dwords(&[5]);
+        optional.extend_from_slice(&floats(&[1.0]));
+        optional.extend_from_slice(&dwords(&[2]));
+        optional.extend_from_slice(&floats(&[2.0, 1.0]));
+        let img = draw(0x1A0, 2.0, &optional, &lines(&[(0.0, 1.0), (16.0, 1.0)])).unwrap();
+        let expected: Vec<_> = (0..16)
+            .map(|x| if x % 6 < 2 { green } else { red })
+            .collect();
+        assert_eq!(row(&img, 1), expected);
+        // Join at the (5, 5) vertex of a width-7 polyline
+        // turning from northbound to eastbound: the outer
+        // corner is top-left. Miter keeps it, Bevel cuts
+        // past the line between the outer wall ends, Round
+        // keeps only the disc of radius half the width.
+        let corner = lines(&[(5.0, 11.0), (5.0, 5.0), (11.0, 5.0)]);
+        let joined = |join: u32, limit: Option<f32>| {
+            let mut optional = dwords(&[join]);
+            let mut flags = 0x08;
+            if let Some(limit) = limit {
+                flags |= 0x10;
+                optional.extend_from_slice(&floats(&[limit]));
+            }
+            draw(flags, 7.0, &optional, &corner).unwrap()
+        };
+        let img = joined(0, None); // Miter
+        assert_eq!((px(&img, 2, 2), px(&img, 2, 3)), (red, red));
+        let img = joined(1, None); // Bevel
+        assert_eq!(
+            (px(&img, 2, 2), px(&img, 2, 3), px(&img, 3, 2)),
+            (green, green, green)
+        );
+        let img = joined(2, None); // Round
+        assert_eq!(
+            (px(&img, 2, 2), px(&img, 2, 3), px(&img, 3, 2)),
+            (green, red, red)
+        );
+        // Miter past its limit (ratio sqrt(2) > 1) bevels;
+        // MiterClipped truncates the miter point instead.
+        let img = joined(0, Some(1.0));
+        assert_eq!((px(&img, 2, 2), px(&img, 2, 3)), (green, green));
+        let img = joined(3, Some(1.2));
+        assert_eq!((px(&img, 2, 2), px(&img, 2, 3)), (green, red));
+        let img = joined(0, Some(10.0));
+        assert_eq!(px(&img, 2, 2), red);
+        // PenAlignment on a width-3 DrawRects (2,2,7,7):
+        // Centre straddles the outline, Inset strokes
+        // inside it, Outset outside it.
+        let rect = {
+            let mut data = dwords(&[1]);
+            data.extend_from_slice(&floats(&[2.0, 2.0, 7.0, 7.0]));
+            plus(0x400B, 0, &data)
+        };
+        let aligned = |alignment: u32, record: &[u8]| {
+            draw(0x200, 3.0, &dwords(&[alignment]), record).unwrap()
+        };
+        let img = aligned(0, &rect);
+        assert_eq!((px(&img, 1, 1), px(&img, 0, 0)), (red, green));
+        let img = aligned(1, &rect); // Inset
+        assert_eq!(
+            (px(&img, 1, 1), px(&img, 2, 2), px(&img, 5, 5)),
+            (green, red, green)
+        );
+        let img = aligned(3, &rect); // Outset
+        assert_eq!((px(&img, 0, 0), px(&img, 5, 5)), (red, green));
+        // Left/Right offset an open line by half the width
+        // to the named side of its direction.
+        let east = lines(&[(2.0, 5.0), (10.0, 5.0)]);
+        let img = aligned(2, &east); // Left: north of eastbound
+        assert_eq!((px(&img, 5, 3), px(&img, 5, 6)), (red, green));
+        let img = aligned(4, &east); // Right: south
+        assert_eq!((px(&img, 5, 7), px(&img, 5, 3)), (red, green));
+        // Outset ellipse strokes outside the ellipse rect;
+        // Left alignment on an ellipse is not reproduced.
+        let ellipse = plus(0x400F, 0, &floats(&[4.0, 4.0, 4.0, 4.0]));
+        let img = draw(0x200, 2.0, &dwords(&[3]), &ellipse).unwrap();
+        assert_eq!(px(&img, 4, 2), red);
+        let img = draw(0x200, 2.0, &dwords(&[1]), &ellipse).unwrap();
+        assert_eq!(px(&img, 4, 2), green);
+        assert!(draw(0x200, 2.0, &dwords(&[2]), &ellipse).is_none());
+        // Malformed / unsupported optional data fails
+        // cleanly: unknown Join or PenAlignment, a
+        // non-positive MiterLimit, an infinite DashOffset,
+        // a square StartCap, a round DashedLineCap, a
+        // non-identity pen transform.
+        assert!(draw(0x08, 1.0, &dwords(&[4]), &east).is_none());
+        assert!(draw(0x200, 1.0, &dwords(&[5]), &east).is_none());
+        assert!(draw(0x10, 1.0, &floats(&[0.0]), &east).is_none());
+        assert!(draw(0x10, 1.0, &floats(&[-1.0]), &east).is_none());
+        let mut optional = dwords(&[1]);
+        optional.extend_from_slice(&floats(&[f32::INFINITY]));
+        assert!(draw(0xA0, 1.0, &optional, &east).is_none());
+        assert!(draw(0x02, 1.0, &dwords(&[1]), &east).is_none());
+        assert!(draw(0x60, 1.0, &dwords(&[1, 2]), &east).is_none());
+        assert!(draw(0x01, 1.0, &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]), &east).is_none());
     }
 
     /// EMF+ linear gradient brush (ENG-4): BrushType 4 with
