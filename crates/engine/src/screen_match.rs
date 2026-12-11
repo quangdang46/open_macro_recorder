@@ -76,14 +76,16 @@ impl From<&ScreenCaptureRgb24> for Rgb24Image {
 /// Returns `None` on empty input or decode failure.
 ///
 /// Strict decode (`image::load_from_memory`) runs first so complete
-/// payloads behave exactly as before. Three lenient fallbacks mirror
+/// payloads behave exactly as before. Lenient fallbacks mirror
 /// C# `Image.FromStream` header/lazy acceptance (AC27, ENG-4
 /// remainder): ICO containers (whose PNG entries the `image` crate
 /// rejects unless RGBA, and whose BMP entries are bare DIBs), PNGs
 /// cut short mid-IDAT (rows decoded before the cut are kept, the
-/// rest read black), and BMPs with a valid header but a truncated
+/// rest read black), BMPs with a valid header but a truncated
 /// raster (missing rows read black, as GDI+ yields a header-valid
-/// bitmap and zero-fills the unread rows).
+/// bitmap and zero-fills the unread rows), and WMF/EMF metafiles
+/// whose only drawing operations blit embedded DIBs (see
+/// [`decode_metafile_to_rgb24`]).
 pub fn decode_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     if encoded.is_empty() {
         return None;
@@ -100,6 +102,7 @@ pub fn decode_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     decode_ico_to_rgb24(encoded)
         .or_else(|| decode_png_lenient(encoded))
         .or_else(|| decode_bmp_lenient(encoded))
+        .or_else(|| decode_metafile_to_rgb24(encoded))
 }
 
 /// Whether `bytes` decode to an image under the same lenient rules as
@@ -353,8 +356,6 @@ fn decode_bmp_lenient_dib(dib: &[u8]) -> Option<Rgb24Image> {
 /// a header with no pixel data at all stays a decode failure (the
 /// fuzz-72 truncated-header payload must keep aborting the parse;
 /// whether GDI+ accepts a zero-row PNG is unverified, DOC-20).
-/// WMF/EMF metafiles remain unsupported — they carry no raster and
-/// would need a metafile renderer (AC27 residual).
 fn decode_png_lenient(encoded: &[u8]) -> Option<Rgb24Image> {
     if !encoded.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
@@ -421,6 +422,530 @@ fn decode_png_lenient(encoded: &[u8]) -> Option<Rgb24Image> {
         height: height as i32,
         rgb24,
     })
+}
+
+/// One embedded-DIB blit extracted from a metafile: the decoded
+/// bitmap plus source/destination rectangles (signed sizes carry
+/// mirror flips, as in GDI).
+struct MetafileBlit {
+    img: Rgb24Image,
+    src: (i64, i64, i64, i64),  // x, y, w, h
+    dest: (i64, i64, i64, i64), // x, y, w, h
+}
+
+/// SRCCOPY ternary raster operation — the only ROP reproduced.
+const ROP_SRCCOPY: u32 = 0x00CC_0020;
+
+fn rd_u16(b: &[u8], off: usize) -> Option<u16> {
+    b.get(off..off + 2)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+}
+fn rd_i16(b: &[u8], off: usize) -> Option<i16> {
+    rd_u16(b, off).map(|v| v as i16)
+}
+fn rd_u32(b: &[u8], off: usize) -> Option<u32> {
+    b.get(off..off + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+fn rd_i32(b: &[u8], off: usize) -> Option<i32> {
+    rd_u32(b, off).map(|v| v as i32)
+}
+
+/// Decode a bare DIB (BITMAPINFO + bits) extracted from a metafile
+/// record. `BI_JPEG`/`BI_PNG` compression (allowed in EMF bitmap
+/// records) carries a JPEG/PNG stream instead of pixels.
+fn decode_metafile_dib(dib: &[u8]) -> Option<Rgb24Image> {
+    if dib.len() >= 40 {
+        let header_size = rd_u32(dib, 0)? as usize;
+        let compression = rd_u32(dib, 16)?;
+        if matches!(compression, 4 | 5) && matches!(header_size, 40 | 108 | 124) {
+            let stream = dib.get(header_size..)?;
+            if stream.starts_with(b"\x89PNG") || stream.starts_with(b"\xFF\xD8") {
+                return decode_to_rgb24(stream);
+            }
+            return None;
+        }
+    }
+    decode_bmp_lenient_dib(dib)
+}
+
+/// Byte length of BITMAPINFO (header + masks + palette) for the
+/// DIB header in `bmi`, mirroring [`decode_bmp_lenient_dib`]'s
+/// data-start computation. EMF records store BMI and bits as
+/// separate buffers, so the BMI is padded/truncated to this length
+/// before the bits are appended to rebuild a contiguous DIB.
+fn dib_info_len(bmi: &[u8]) -> Option<usize> {
+    let header_size = rd_u32(bmi, 0)?;
+    if header_size == 12 {
+        let bpp = rd_u16(bmi, 10)? as u32;
+        let count = if bpp <= 8 { 1usize << bpp } else { 0 };
+        Some(12 + count * 3)
+    } else if matches!(header_size, 40 | 108 | 124) {
+        if bmi.len() < 40 {
+            return None;
+        }
+        let bpp = rd_u16(bmi, 14)? as u32;
+        let compression = rd_u32(bmi, 16)?;
+        let colors_used = rd_u32(bmi, 32)?;
+        let count = if bpp <= 8 {
+            if colors_used == 0 {
+                1usize << bpp
+            } else {
+                (colors_used as usize).min(1usize << bpp)
+            }
+        } else {
+            0
+        };
+        let masks_len = if compression == 3 && matches!(bpp, 16 | 32) && header_size < 108 {
+            12
+        } else {
+            0
+        };
+        Some(header_size as usize + masks_len + count * 4)
+    } else {
+        None
+    }
+}
+
+/// Extract and decode the DIB from an EMF bitmap record's separate
+/// BMI/bits buffers (offsets are from the record start).
+fn decode_emf_dib(
+    record: &[u8],
+    off_bmi: u32,
+    cb_bmi: u32,
+    off_bits: u32,
+    cb_bits: u32,
+) -> Option<Rgb24Image> {
+    if cb_bmi == 0 || cb_bits == 0 {
+        return None; // no source bitmap (pattern-only ROP form)
+    }
+    let bmi = record.get(off_bmi as usize..(off_bmi as usize).checked_add(cb_bmi as usize)?)?;
+    let bits = record.get(off_bits as usize..(off_bits as usize).checked_add(cb_bits as usize)?)?;
+    if bmi.len() >= 40 && matches!(rd_u32(bmi, 16)?, 4 | 5) {
+        // BI_JPEG / BI_PNG: the bits buffer is the encoded stream.
+        if bits.starts_with(b"\x89PNG") || bits.starts_with(b"\xFF\xD8") {
+            return decode_to_rgb24(bits);
+        }
+        return None;
+    }
+    let info_len = dib_info_len(bmi)?;
+    let mut dib = Vec::with_capacity(info_len + bits.len());
+    dib.extend_from_slice(&bmi[..bmi.len().min(info_len)]);
+    dib.resize(info_len, 0); // short palette reads black, as lenient BMP
+    dib.extend_from_slice(bits);
+    decode_bmp_lenient_dib(&dib)
+}
+
+/// Composite extracted blits onto a black canvas. `canvas` is
+/// (x, y, w, h) in destination coordinates (EMF header bounds);
+/// without it the canvas is the union of the destination rects.
+/// Scaling is nearest-neighbour; GDI's stretch mode (halftone etc.)
+/// is not reproduced.
+fn composite_metafile_blits(
+    blits: Vec<MetafileBlit>,
+    canvas: Option<(i64, i64, i64, i64)>,
+) -> Option<Rgb24Image> {
+    if blits.is_empty() {
+        return None;
+    }
+    // Normalize negative dest sizes into origin + source flip.
+    let mut norm: Vec<MetafileBlit> = Vec::with_capacity(blits.len());
+    for mut b in blits {
+        if b.dest.2 == 0 || b.dest.3 == 0 || b.src.2 == 0 || b.src.3 == 0 {
+            return None;
+        }
+        if b.dest.2 < 0 {
+            b.dest.0 += b.dest.2;
+            b.dest.2 = -b.dest.2;
+            b.src.0 += b.src.2;
+            b.src.2 = -b.src.2;
+        }
+        if b.dest.3 < 0 {
+            b.dest.1 += b.dest.3;
+            b.dest.3 = -b.dest.3;
+            b.src.1 += b.src.3;
+            b.src.3 = -b.src.3;
+        }
+        norm.push(b);
+    }
+    let (cx, cy, cw, ch) = match canvas {
+        Some(c) if c.2 > 0 && c.3 > 0 && c.2 * c.3 <= LENIENT_BMP_MAX_PIXELS => c,
+        _ => {
+            let x0 = norm.iter().map(|b| b.dest.0).min()?;
+            let y0 = norm.iter().map(|b| b.dest.1).min()?;
+            let x1 = norm.iter().map(|b| b.dest.0 + b.dest.2).max()?;
+            let y1 = norm.iter().map(|b| b.dest.1 + b.dest.3).max()?;
+            (x0, y0, x1 - x0, y1 - y0)
+        }
+    };
+    if cw <= 0 || ch <= 0 || cw * ch > LENIENT_BMP_MAX_PIXELS {
+        return None;
+    }
+    let mut rgb24 = vec![0u8; (cw * ch * 3) as usize];
+    for b in &norm {
+        // Clip the dest rect to the canvas before iterating, so a
+        // hostile dest size cannot force unbounded work.
+        let dx0 = b.dest.0.max(cx);
+        let dy0 = b.dest.1.max(cy);
+        let dx1 = (b.dest.0 + b.dest.2).min(cx + cw);
+        let dy1 = (b.dest.1 + b.dest.3).min(cy + ch);
+        for dy in dy0..dy1 {
+            let sy = b.src.1 + (((dy - b.dest.1) * 2 + 1) * b.src.3).div_euclid(2 * b.dest.3);
+            if sy < 0 || sy >= b.img.height as i64 {
+                continue;
+            }
+            for dx in dx0..dx1 {
+                let sx = b.src.0 + (((dx - b.dest.0) * 2 + 1) * b.src.2).div_euclid(2 * b.dest.2);
+                if sx < 0 || sx >= b.img.width as i64 {
+                    continue;
+                }
+                let s = ((sy * b.img.width as i64 + sx) * 3) as usize;
+                let d = (((dy - cy) * cw + (dx - cx)) * 3) as usize;
+                rgb24[d..d + 3].copy_from_slice(&b.img.rgb24[s..s + 3]);
+            }
+        }
+    }
+    Some(Rgb24Image {
+        width: cw as i32,
+        height: ch as i32,
+        rgb24,
+    })
+}
+
+/// Mapping state shared by the WMF/EMF walks: only identity-scale
+/// mappings (window ext == viewport ext) are reproduced; the
+/// origin offset is applied to destination rects.
+#[derive(Default)]
+struct MetafileMapping {
+    window_ext: Option<(i64, i64)>,
+    viewport_ext: Option<(i64, i64)>,
+    window_org: (i64, i64),
+    viewport_org: (i64, i64),
+}
+
+impl MetafileMapping {
+    /// Destination offset for a blit under the current mapping, or
+    /// `None` when the mapping scales (not reproduced).
+    fn dest_offset(&self) -> Option<(i64, i64)> {
+        if let (Some(w), Some(v)) = (self.window_ext, self.viewport_ext) {
+            if w != v || w.0 == 0 || w.1 == 0 {
+                return None;
+            }
+        }
+        Some((
+            self.viewport_org.0 - self.window_org.0,
+            self.viewport_org.1 - self.window_org.1,
+        ))
+    }
+}
+
+/// WMF/EMF metafile whose only drawing operations are SRCCOPY
+/// blits of embedded DIBs (the common "bitmap wrapped in a
+/// metafile" shape GDI+ `Image.FromStream` rasterizes): extract
+/// and composite those DIBs. Pure-vector or mixed metafiles need a
+/// real GDI renderer and stay a decode failure rather than
+/// returning a partial image (AC27 residual). State/object records
+/// that cannot draw are skipped; any other drawing, clipping,
+/// escape, EMF+, non-SRCCOPY, palette-index, or scaled-mapping
+/// record also fails the decode. A malformed/truncated tail after
+/// at least one complete blit is tolerated, matching the lenient
+/// BMP/PNG paths.
+fn decode_metafile_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
+    decode_emf_to_rgb24(encoded).or_else(|| decode_wmf_to_rgb24(encoded))
+}
+
+fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
+    if encoded.len() < 88 || rd_u32(encoded, 0)? != 1 {
+        return None;
+    }
+    // ENHMETAHEADER signature " EMF" at offset 40.
+    if rd_u32(encoded, 40)? != 0x464D_4520 {
+        return None;
+    }
+    let header_size = rd_u32(encoded, 4)? as usize;
+    if header_size < 88 || header_size > encoded.len() {
+        return None;
+    }
+    let bounds = (
+        rd_i32(encoded, 8)? as i64,
+        rd_i32(encoded, 12)? as i64,
+        rd_i32(encoded, 16)? as i64,
+        rd_i32(encoded, 20)? as i64,
+    );
+    let canvas = (
+        bounds.0,
+        bounds.1,
+        bounds.2 - bounds.0 + 1,
+        bounds.3 - bounds.1 + 1,
+    );
+    let mut mapping = MetafileMapping::default();
+    let mut blits: Vec<MetafileBlit> = Vec::new();
+    let mut off = header_size;
+    while off + 8 <= encoded.len() {
+        let kind = rd_u32(encoded, off)?;
+        let size = rd_u32(encoded, off + 4)? as usize;
+        if size < 8 || off.checked_add(size).is_none_or(|end| end > encoded.len()) {
+            break; // truncated tail: keep blits already collected
+        }
+        let rec = &encoded[off..off + size];
+        off += size;
+        match kind {
+            // EMR_EOF
+            14 => break,
+            // State/object records that cannot draw on their own.
+            13 | 16 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 27 | 33 | 34 | 37 | 38 | 39 | 40
+            | 48 | 49 | 50 | 51 | 52 | 57 | 58 | 82 | 93 | 94 | 95 | 98 | 99 | 100 | 101 | 112
+            | 113 | 119 | 120 | 122 => {}
+            // EMR_SETWINDOWEXTEX / SETVIEWPORTEXTEX / orgs: (cx, cy)/(x, y)
+            9 => mapping.window_ext = Some((rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64)),
+            11 => mapping.viewport_ext = Some((rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64)),
+            10 => mapping.window_org = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64),
+            12 => mapping.viewport_org = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64),
+            // EMR_SETMAPMODE: only MM_TEXT / MM_ISOTROPIC /
+            // MM_ANISOTROPIC with identity extents are reproduced.
+            17 => {
+                if !matches!(rd_u32(rec, 8)?, 1 | 7 | 8) {
+                    return None;
+                }
+            }
+            // EMR_SETWORLDTRANSFORM: identity matrix only.
+            35 => {
+                let m: Vec<f32> = (0..6)
+                    .map(|i| rd_u32(rec, 8 + i * 4).map(f32::from_bits))
+                    .collect::<Option<_>>()?;
+                if m != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+                    return None;
+                }
+            }
+            // EMR_MODIFYWORLDTRANSFORM: MWT_IDENTITY reset only.
+            36 => {
+                if rd_u32(rec, 32)? != 1 {
+                    return None;
+                }
+            }
+            // EMR_GDICOMMENT: plain comments are inert, but an
+            // EMF+ payload inside one draws vector content.
+            70 => {
+                let data_len = rd_u32(rec, 8)? as usize;
+                let data = rec.get(12..12usize.checked_add(data_len)?)?;
+                if data.starts_with(b"EMF+") {
+                    return None;
+                }
+            }
+            // EMR_SETLAYOUT: LAYOUT_RTL mirrors drawing.
+            115 => {
+                if rd_u32(rec, 8)? != 0 {
+                    return None;
+                }
+            }
+            // EMR_BITBLT (76) / EMR_STRETCHBLT (77): shared layout,
+            // stretch adds cxSrc/cySrc at the end.
+            76 | 77 => {
+                if rec.len() < if kind == 76 { 100 } else { 108 } {
+                    return None;
+                }
+                if rd_u32(rec, 40)? != ROP_SRCCOPY || rd_u32(rec, 80)? != 0 {
+                    return None;
+                }
+                // xformSrc must be identity.
+                let m: Vec<f32> = (0..6)
+                    .map(|i| rd_u32(rec, 52 + i * 4).map(f32::from_bits))
+                    .collect::<Option<_>>()?;
+                if m != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+                    return None;
+                }
+                let img = decode_emf_dib(
+                    rec,
+                    rd_u32(rec, 84)?,
+                    rd_u32(rec, 88)?,
+                    rd_u32(rec, 92)?,
+                    rd_u32(rec, 96)?,
+                )?;
+                let (ox, oy) = mapping.dest_offset()?;
+                let dest = (
+                    rd_i32(rec, 24)? as i64 + ox,
+                    rd_i32(rec, 28)? as i64 + oy,
+                    rd_i32(rec, 32)? as i64,
+                    rd_i32(rec, 36)? as i64,
+                );
+                let src = if kind == 76 {
+                    (
+                        rd_i32(rec, 44)? as i64,
+                        rd_i32(rec, 48)? as i64,
+                        dest.2,
+                        dest.3,
+                    )
+                } else {
+                    (
+                        rd_i32(rec, 44)? as i64,
+                        rd_i32(rec, 48)? as i64,
+                        rd_i32(rec, 100)? as i64,
+                        rd_i32(rec, 104)? as i64,
+                    )
+                };
+                blits.push(MetafileBlit { img, src, dest });
+            }
+            // EMR_STRETCHDIBITS (81)
+            81 => {
+                if rec.len() < 80 || rd_u32(rec, 68)? != ROP_SRCCOPY || rd_u32(rec, 64)? != 0 {
+                    return None;
+                }
+                let img = decode_emf_dib(
+                    rec,
+                    rd_u32(rec, 48)?,
+                    rd_u32(rec, 52)?,
+                    rd_u32(rec, 56)?,
+                    rd_u32(rec, 60)?,
+                )?;
+                let (ox, oy) = mapping.dest_offset()?;
+                blits.push(MetafileBlit {
+                    img,
+                    src: (
+                        rd_i32(rec, 32)? as i64,
+                        rd_i32(rec, 36)? as i64,
+                        rd_i32(rec, 40)? as i64,
+                        rd_i32(rec, 44)? as i64,
+                    ),
+                    dest: (
+                        rd_i32(rec, 24)? as i64 + ox,
+                        rd_i32(rec, 28)? as i64 + oy,
+                        rd_i32(rec, 72)? as i64,
+                        rd_i32(rec, 76)? as i64,
+                    ),
+                });
+            }
+            // Any other record draws, clips, or escapes in ways
+            // this subset does not reproduce.
+            _ => return None,
+        }
+    }
+    composite_metafile_blits(blits, Some(canvas))
+}
+
+fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
+    // Optional 22-byte placeable header (key 0x9AC6CDD7), then the
+    // 18-byte standard header: type, header size (9 WORDs), version.
+    let header_off = if rd_u32(encoded, 0) == Some(0x9AC6_CDD7) {
+        22
+    } else {
+        0
+    };
+    let header = encoded.get(header_off..header_off + 18)?;
+    let kind = rd_u16(header, 0)?;
+    if !matches!(kind, 1 | 2) || rd_u16(header, 2)? != 9 {
+        return None;
+    }
+    if !matches!(rd_u16(header, 4)?, 0x0100 | 0x0300) {
+        return None;
+    }
+    let mut mapping = MetafileMapping::default();
+    let mut blits: Vec<MetafileBlit> = Vec::new();
+    let mut off = header_off + 18;
+    while off + 6 <= encoded.len() {
+        let size_words = rd_u32(encoded, off)? as usize;
+        let function = rd_u16(encoded, off + 4)?;
+        let size = size_words.checked_mul(2)?;
+        if size < 6 || off.checked_add(size).is_none_or(|end| end > encoded.len()) {
+            break; // truncated tail: keep blits already collected
+        }
+        let rec = &encoded[off..off + size];
+        off += size;
+        // i16 params after the 6-byte record header.
+        let p = |i: usize| rd_i16(rec, 6 + i * 2).map(|v| v as i64);
+        match function {
+            // META_EOF
+            0x0000 => break,
+            // State/object records that cannot draw on their own:
+            // SAVEDC, CREATEPALETTE, SETPALETTEENTRIES, SETBKMODE,
+            // SETROP2, SETRELABS, SETPOLYFILLMODE,
+            // SETSTRETCHBLTMODE, SETTEXTCHAREXTRA, RESTOREDC,
+            // SELECTOBJECT, SETTEXTALIGN, RESIZEPALETTE,
+            // DIBCREATEPATTERNBRUSH, DELETEOBJECT,
+            // CREATEPATTERNBRUSH, SETBKCOLOR, SETTEXTCOLOR,
+            // SETTEXTJUSTIFICATION, MOVETO, SELECTPALETTE,
+            // REALIZEPALETTE, CREATEPENINDIRECT,
+            // CREATEFONTINDIRECT, CREATEBRUSHINDIRECT,
+            // CREATEBITMAPINDIRECT, ANIMATEPALETTE, CREATEBITMAP.
+            0x001E | 0x00F7 | 0x0037 | 0x0102 | 0x0104 | 0x0105 | 0x0106 | 0x0107 | 0x0108
+            | 0x0127 | 0x012D | 0x012E | 0x0139 | 0x0142 | 0x01F0 | 0x01F9 | 0x0201 | 0x0209
+            | 0x020A | 0x0214 | 0x0234 | 0x0235 | 0x02FA | 0x02FB | 0x02FC | 0x02FD | 0x0436
+            | 0x06FE => {}
+            // META_SETMAPMODE: identity-scale modes only (see EMF).
+            0x0103 => {
+                if !matches!(rd_u16(rec, 6)?, 1 | 7 | 8) {
+                    return None;
+                }
+            }
+            // META_SETLAYOUT: LAYOUT_RTL mirrors drawing.
+            0x0149 => {
+                if rd_u16(rec, 6).is_some_and(|v| v != 0) {
+                    return None;
+                }
+            }
+            // Window/viewport org/ext params are (y, x).
+            0x020B => mapping.window_org = (p(1)?, p(0)?),
+            0x020C => mapping.window_ext = Some((p(1)?, p(0)?)),
+            0x020D => mapping.viewport_org = (p(1)?, p(0)?),
+            0x020E => mapping.viewport_ext = Some((p(1)?, p(0)?)),
+            0x020F => {
+                mapping.window_org.0 += p(1)?;
+                mapping.window_org.1 += p(0)?;
+            }
+            0x0211 => {
+                mapping.viewport_org.0 += p(1)?;
+                mapping.viewport_org.1 += p(0)?;
+            }
+            // META_STRETCHDIB: rop, usage, srcH, srcW, ySrc, xSrc,
+            // destH, destW, yDest, xDest, DIB.
+            0x0F43 => {
+                if rec.len() < 28 || rd_u32(rec, 6)? != ROP_SRCCOPY || rd_u16(rec, 10)? != 0 {
+                    return None;
+                }
+                let img = decode_metafile_dib(&rec[28..])?;
+                let (ox, oy) = mapping.dest_offset()?;
+                blits.push(MetafileBlit {
+                    img,
+                    src: (p(6)?, p(5)?, p(4)?, p(3)?),
+                    dest: (p(10)? + ox, p(9)? + oy, p(8)?, p(7)?),
+                });
+            }
+            // META_DIBSTRETCHBLT: rop, srcH, srcW, ySrc, xSrc,
+            // destH, destW, yDest, xDest, DIB (RGB colors implied).
+            0x0B41 => {
+                if rec.len() < 26 || rd_u32(rec, 6)? != ROP_SRCCOPY {
+                    return None;
+                }
+                let img = decode_metafile_dib(&rec[26..])?;
+                let (ox, oy) = mapping.dest_offset()?;
+                blits.push(MetafileBlit {
+                    img,
+                    src: (p(5)?, p(4)?, p(3)?, p(2)?),
+                    dest: (p(9)? + ox, p(8)? + oy, p(7)?, p(6)?),
+                });
+            }
+            // META_DIBBITBLT: rop, ySrc, xSrc, height, width,
+            // yDest, xDest, DIB. The no-DIB form (pattern/device
+            // source) is not reproduced.
+            0x0940 => {
+                if rec.len() <= 22 || rd_u32(rec, 6)? != ROP_SRCCOPY {
+                    return None;
+                }
+                let img = decode_metafile_dib(&rec[22..])?;
+                let (ox, oy) = mapping.dest_offset()?;
+                blits.push(MetafileBlit {
+                    img,
+                    src: (p(3)?, p(2)?, p(5)?, p(4)?),
+                    dest: (p(7)? + ox, p(6)? + oy, p(5)?, p(4)?),
+                });
+            }
+            // Any other record draws, clips, or escapes in ways
+            // this subset does not reproduce.
+            _ => return None,
+        }
+    }
+    // WMF has no pixel-space canvas in the header (the placeable
+    // bbox is in logical units), so the canvas is the dest union.
+    composite_metafile_blits(blits, None)
 }
 
 /// Read `count` palette entries of `entry_size` bytes starting at
@@ -1694,6 +2219,274 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (2, 2));
         assert_eq!(decoded.rgb24[..3], [10, 20, 30]);
         assert_eq!(decoded.rgb24[9..], [100, 110, 120]);
+    }
+
+    /// 2x1 24bpp bare DIB (BITMAPINFOHEADER + one BGR row, padded):
+    /// pixels (10,20,30) and (200,100,50). The raster a metafile
+    /// blit record would embed.
+    fn dib_2x1() -> Vec<u8> {
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes()); // header size
+        dib.extend_from_slice(&2i32.to_le_bytes()); // width
+        dib.extend_from_slice(&1i32.to_le_bytes()); // height
+        dib.extend_from_slice(&1u16.to_le_bytes()); // planes
+        dib.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib.extend_from_slice(&8u32.to_le_bytes()); // image size
+        dib.extend_from_slice(&0i32.to_le_bytes()); // x ppm
+        dib.extend_from_slice(&0i32.to_le_bytes()); // y ppm
+        dib.extend_from_slice(&0u32.to_le_bytes()); // colors used
+        dib.extend_from_slice(&0u32.to_le_bytes()); // important colors
+        dib.extend_from_slice(&[30, 20, 10, 50, 100, 200, 0, 0]); // BGR row + pad
+        dib
+    }
+
+    /// One WMF record: size in WORDs, function, then params.
+    fn wmf_record(function: u16, params: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&(((6 + params.len()) / 2) as u32).to_le_bytes());
+        v.extend_from_slice(&function.to_le_bytes());
+        v.extend_from_slice(params);
+        v
+    }
+
+    /// Placeable WMF wrapping `records`: 22-byte placeable header
+    /// (bbox 0,0..2,1 at 96 dpi) + 18-byte standard header + records
+    /// + META_EOF.
+    fn wrap_wmf(records: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&2u16.to_le_bytes()); // type: disk metafile
+        body.extend_from_slice(&9u16.to_le_bytes()); // header size in WORDs
+        body.extend_from_slice(&0x0300u16.to_le_bytes()); // version
+        let total_words = (22 + 18 + records.len() + 6) / 2;
+        body.extend_from_slice(&(total_words as u32).to_le_bytes()); // file size WORDs
+        body.extend_from_slice(&0u16.to_le_bytes()); // num objects
+        body.extend_from_slice(&0u32.to_le_bytes()); // max record WORDs
+        body.extend_from_slice(&0u16.to_le_bytes()); // num params
+        body.extend_from_slice(records);
+        body.extend_from_slice(&wmf_record(0x0000, &[])); // META_EOF
+        let mut v = Vec::new();
+        v.extend_from_slice(&0x9AC6_CDD7u32.to_le_bytes()); // placeable key
+        v.extend_from_slice(&0u16.to_le_bytes()); // handle
+        for n in [0i16, 0, 2, 1] {
+            v.extend_from_slice(&n.to_le_bytes()); // bbox l,t,r,b
+        }
+        v.extend_from_slice(&96u16.to_le_bytes()); // units per inch
+        v.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        let checksum = v
+            .chunks_exact(2)
+            .fold(0u16, |a, w| a ^ u16::from_le_bytes([w[0], w[1]]));
+        v.extend_from_slice(&checksum.to_le_bytes());
+        v.extend_from_slice(&body);
+        v
+    }
+
+    /// META_STRETCHDIB (0x0F43) blitting `dib` src (0,0,2,1) to
+    /// dest (0,0,dest_w,dest_h) with SRCCOPY.
+    fn wmf_stretch_dib(dib: &[u8], dest_w: i16, dest_h: i16) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+        p.extend_from_slice(&0u16.to_le_bytes()); // DIB_RGB_COLORS
+        for n in [1i16, 2, 0, 0, dest_h, dest_w, 0, 0] {
+            // srcH, srcW, ySrc, xSrc, destH, destW, yDest, xDest
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(dib);
+        wmf_record(0x0F43, &p)
+    }
+
+    /// C# `Image.FromStream` rasterizes WMF; a metafile whose only
+    /// drawing op blits an embedded DIB must decode to that bitmap,
+    /// not fail the whole `.mcr` parse (AC27).
+    #[test]
+    fn decode_to_rgb24_accepts_wmf_wrapping_dib() {
+        let wmf = wrap_wmf(&wmf_stretch_dib(&dib_2x1(), 2, 1));
+        let decoded = decode_to_rgb24(&wmf).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.rgb24, vec![10, 20, 30, 200, 100, 50]);
+        assert!(is_decodable_image(&wmf));
+    }
+
+    /// A stretched dest rect scales the embedded DIB (nearest
+    /// neighbour) instead of returning it at natural size.
+    #[test]
+    fn decode_to_rgb24_wmf_stretch_scales_dib() {
+        let wmf = wrap_wmf(&wmf_stretch_dib(&dib_2x1(), 4, 2));
+        let decoded = decode_to_rgb24(&wmf).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 2));
+        let row = vec![10, 20, 30, 10, 20, 30, 200, 100, 50, 200, 100, 50];
+        assert_eq!(decoded.rgb24, [row.clone(), row].concat());
+    }
+
+    /// Pure-vector and mixed vector+DIB metafiles need a real GDI
+    /// renderer; they must stay a decode failure rather than
+    /// silently returning only the embedded bitmap (AC27 residual).
+    #[test]
+    fn decode_to_rgb24_rejects_vector_wmf() {
+        // META_RECTANGLE (0x041B): bottom, right, top, left.
+        let mut p = Vec::new();
+        for n in [1i16, 2, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        let rect = wmf_record(0x041B, &p);
+        assert!(decode_to_rgb24(&wrap_wmf(&rect)).is_none());
+        let mut mixed = wmf_stretch_dib(&dib_2x1(), 2, 1);
+        mixed.extend_from_slice(&rect);
+        assert!(decode_to_rgb24(&wrap_wmf(&mixed)).is_none());
+        // Non-SRCCOPY raster op and palette-index colors are not
+        // reproduced either.
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x0055_0009u32.to_le_bytes()); // DSTINVERT
+        p.extend_from_slice(&0u16.to_le_bytes());
+        for n in [1i16, 2, 0, 0, 1, 2, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&dib_2x1());
+        assert!(decode_to_rgb24(&wrap_wmf(&wmf_record(0x0F43, &p))).is_none());
+    }
+
+    /// EMF wrapping `records`: EMR_HEADER (bounds 0,0..3,2) +
+    /// records + EMR_EOF. The DIB blit lands at dest (1,1) 2x1, so
+    /// the canvas keeps a black margin like GDI+ rasterization.
+    fn wrap_emf(records: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&1u32.to_le_bytes()); // EMR_HEADER
+        v.extend_from_slice(&88u32.to_le_bytes()); // header size
+        for n in [0i32, 0, 3, 2] {
+            v.extend_from_slice(&n.to_le_bytes()); // rclBounds
+        }
+        for n in [0i32, 0, 794, 529] {
+            v.extend_from_slice(&n.to_le_bytes()); // rclFrame (.01mm)
+        }
+        v.extend_from_slice(&0x464D_4520u32.to_le_bytes()); // " EMF"
+        v.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // version
+        v.extend_from_slice(&0u32.to_le_bytes()); // bytes (patched below)
+        v.extend_from_slice(&0u32.to_le_bytes()); // records
+        v.extend_from_slice(&0u16.to_le_bytes()); // handles
+        v.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        v.extend_from_slice(&0u32.to_le_bytes()); // nDescription
+        v.extend_from_slice(&0u32.to_le_bytes()); // offDescription
+        v.extend_from_slice(&0u32.to_le_bytes()); // nPalEntries
+        for n in [4i32, 3, 1, 1] {
+            v.extend_from_slice(&n.to_le_bytes()); // device/mm size
+        }
+        assert_eq!(v.len(), 88);
+        v.extend_from_slice(records);
+        v.extend_from_slice(&14u32.to_le_bytes()); // EMR_EOF
+        v.extend_from_slice(&20u32.to_le_bytes());
+        v.extend_from_slice(&[0u8; 12]); // pal entries/offset + size
+        let total = v.len() as u32;
+        v[48..52].copy_from_slice(&total.to_le_bytes());
+        v
+    }
+
+    /// EMR_STRETCHDIBITS (81) blitting `dib` to dest (1,1) 2x1.
+    /// BMI and bits are separate buffers in the record.
+    fn emf_stretch_dibits(dib: &[u8]) -> Vec<u8> {
+        let (bmi, bits) = dib.split_at(40);
+        let mut v = Vec::new();
+        v.extend_from_slice(&81u32.to_le_bytes());
+        v.extend_from_slice(&((80 + dib.len()) as u32).to_le_bytes());
+        for n in [1i32, 1, 2, 1] {
+            v.extend_from_slice(&n.to_le_bytes()); // bounds l,t,r,b
+        }
+        for n in [1i32, 1, 0, 0, 2, 1] {
+            v.extend_from_slice(&n.to_le_bytes()); // xDest,yDest,xSrc,ySrc,cxSrc,cySrc
+        }
+        v.extend_from_slice(&80u32.to_le_bytes()); // offBmiSrc
+        v.extend_from_slice(&(bmi.len() as u32).to_le_bytes()); // cbBmiSrc
+        v.extend_from_slice(&((80 + bmi.len()) as u32).to_le_bytes()); // offBitsSrc
+        v.extend_from_slice(&(bits.len() as u32).to_le_bytes()); // cbBitsSrc
+        v.extend_from_slice(&0u32.to_le_bytes()); // DIB_RGB_COLORS
+        v.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+        for n in [2i32, 1] {
+            v.extend_from_slice(&n.to_le_bytes()); // cxDest, cyDest
+        }
+        assert_eq!(v.len(), 80);
+        v.extend_from_slice(bmi);
+        v.extend_from_slice(bits);
+        v
+    }
+
+    #[test]
+    fn decode_to_rgb24_accepts_emf_wrapping_dib() {
+        let emf = wrap_emf(&emf_stretch_dibits(&dib_2x1()));
+        let decoded = decode_to_rgb24(&emf).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let mut want = vec![0u8; 4 * 3 * 3];
+        want[15..21].copy_from_slice(&[10, 20, 30, 200, 100, 50]);
+        assert_eq!(decoded.rgb24, want);
+        assert!(is_decodable_image(&emf));
+    }
+
+    /// Pure-vector EMF (EMR_RECTANGLE) and hostile record sizes
+    /// stay decode failures, never panics or giant allocations.
+    #[test]
+    fn decode_to_rgb24_rejects_vector_and_hostile_emf() {
+        let mut rect = Vec::new();
+        rect.extend_from_slice(&43u32.to_le_bytes()); // EMR_RECTANGLE
+        rect.extend_from_slice(&24u32.to_le_bytes());
+        for n in [0i32, 0, 2, 1] {
+            rect.extend_from_slice(&n.to_le_bytes());
+        }
+        assert!(decode_to_rgb24(&wrap_emf(&rect)).is_none());
+        // Record size running past the buffer.
+        let mut bad = emf_stretch_dibits(&dib_2x1());
+        bad[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        // Truncated metafiles of either flavour.
+        let wmf = wrap_wmf(&wmf_stretch_dib(&dib_2x1(), 2, 1));
+        assert!(decode_to_rgb24(&wmf[..30]).is_none());
+        let emf = wrap_emf(&emf_stretch_dibits(&dib_2x1()));
+        assert!(decode_to_rgb24(&emf[..60]).is_none());
+    }
+
+    /// The other two blit forms: WMF META_DIBBITBLT in a
+    /// non-placeable file, and EMF EMR_BITBLT (identity xformSrc).
+    #[test]
+    fn decode_to_rgb24_accepts_dibbitblt_and_emf_bitblt() {
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+        for n in [0i16, 0, 1, 2, 0, 0] {
+            // ySrc, xSrc, height, width, yDest, xDest
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&dib_2x1());
+        let placeable = wrap_wmf(&wmf_record(0x0940, &p));
+        let mut wmf = placeable[22..].to_vec(); // drop placeable header
+        let words = (wmf.len() / 2) as u32;
+        wmf[6..10].copy_from_slice(&words.to_le_bytes());
+        let decoded = decode_to_rgb24(&wmf).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.rgb24, vec![10, 20, 30, 200, 100, 50]);
+
+        let dib = dib_2x1();
+        let (bmi, bits) = dib.split_at(40);
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&76u32.to_le_bytes()); // EMR_BITBLT
+        rec.extend_from_slice(&((100 + dib.len()) as u32).to_le_bytes());
+        for n in [1i32, 1, 2, 1, 1, 1, 2, 1] {
+            rec.extend_from_slice(&n.to_le_bytes()); // bounds + xDest,yDest,cxDest,cyDest
+        }
+        rec.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+        for n in [0i32, 0] {
+            rec.extend_from_slice(&n.to_le_bytes()); // xSrc, ySrc
+        }
+        for f in [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0] {
+            rec.extend_from_slice(&f.to_le_bytes()); // xformSrc identity
+        }
+        rec.extend_from_slice(&0u32.to_le_bytes()); // crBkColorSrc
+        rec.extend_from_slice(&0u32.to_le_bytes()); // DIB_RGB_COLORS
+        rec.extend_from_slice(&100u32.to_le_bytes()); // offBmiSrc
+        rec.extend_from_slice(&(bmi.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&140u32.to_le_bytes()); // offBitsSrc
+        rec.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+        assert_eq!(rec.len(), 100);
+        rec.extend_from_slice(bmi);
+        rec.extend_from_slice(bits);
+        let decoded = decode_to_rgb24(&wrap_emf(&rec)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        assert_eq!(decoded.rgb24[15..21], [10, 20, 30, 200, 100, 50]);
     }
 
     #[test]
