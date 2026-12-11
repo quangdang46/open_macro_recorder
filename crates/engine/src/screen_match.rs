@@ -1818,6 +1818,22 @@ enum MetafileBrush {
         wrap: u32,
         copy: bool,
     },
+    /// EMF+ DrawImage / DrawImagePoints image, resolved
+    /// into device space at draw time like `Texture`, but
+    /// bounded by the SrcRect (`src` x/y/w/h in image
+    /// pixels): a pixel centre mapping outside it (or
+    /// outside the image) paints nothing instead of
+    /// wrapping. `pixels` is row-major RGBA; alpha
+    /// composites source-over unless `copy`.
+    Image {
+        pixels: Arc<Vec<u8>>,
+        width: i64,
+        height: i64,
+        u: [f64; 3],
+        v: [f64; 3],
+        src: (f64, f64, f64, f64),
+        copy: bool,
+    },
     Null,
     Unsupported,
 }
@@ -2117,6 +2133,39 @@ fn brush_pixel(
             let sx = axis(u[0] * px + u[1] * py + u[2], *width, wrap & 1 != 0)?;
             let sy = axis(v[0] * px + v[1] * py + v[2], *height, wrap & 2 != 0)?;
             let i = (sy * *width as usize + sx) * 4;
+            Some((
+                [*pixels.get(i)?, *pixels.get(i + 1)?, *pixels.get(i + 2)?],
+                if *copy { 255 } else { *pixels.get(i + 3)? },
+            ))
+        }
+        MetafileBrush::Image {
+            pixels,
+            width,
+            height,
+            u,
+            v,
+            src,
+            copy,
+        } => {
+            let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+            let (su, sv) = (u[0] * px + u[1] * py + u[2], v[0] * px + v[1] * py + v[2]);
+            // Inside the SrcRect (either orientation) and
+            // inside the image; nearest pixel by floor.
+            let inside = |value: f64, start: f64, size: f64| {
+                value >= start.min(start + size) && value < start.max(start + size)
+            };
+            if !su.is_finite()
+                || !sv.is_finite()
+                || !inside(su, src.0, src.2)
+                || !inside(sv, src.1, src.3)
+            {
+                return None;
+            }
+            let (sx, sy) = (su.floor() as i64, sv.floor() as i64);
+            if sx < 0 || sy < 0 || sx >= *width || sy >= *height {
+                return None;
+            }
+            let i = (sy as usize * *width as usize + sx as usize) * 4;
             Some((
                 [*pixels.get(i)?, *pixels.get(i + 1)?, *pixels.get(i + 2)?],
                 if *copy { 255 } else { *pixels.get(i + 3)? },
@@ -5443,6 +5492,7 @@ fn rasterize_metafile_shape(
             | MetafileBrush::LinearGradient { .. }
             | MetafileBrush::HatchPlus { .. }
             | MetafileBrush::Texture { .. }
+            | MetafileBrush::Image { .. }
     );
     let fill_at = |x: i64, y: i64| {
         brush_pixel(
@@ -6477,17 +6527,20 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 }
 
 /// EMF+ subset (MS-EMFPLUS) rasterized inside an EMF: the
-/// header, solid, hatch and linear-gradient brush, solid
+/// header, solid, hatch, linear-gradient and texture
+/// brush, solid
 /// and dashed pen (LineStyle / custom dash pattern, other
-/// optional pen data only at GDI+ defaults), path and region
-/// objects (64-slot object
+/// optional pen data only at GDI+ defaults), path, region
+/// and uncompressed-bitmap image objects (64-slot object
 /// table, continued objects reassembled), Clear, FillRects /
 /// DrawRects / FillEllipse / DrawEllipse / DrawLines /
 /// FillPolygon / FillPie / DrawPie / DrawArc / FillRegion /
 /// FillPath /
 /// DrawPath / FillClosedCurve /
 /// DrawClosedCurve / DrawCurve / DrawBeziers (cardinal
-/// splines flattened through their Bezier form), solid
+/// splines flattened through their Bezier form) /
+/// DrawImage / DrawImagePoints (nearest sampling, no
+/// ImageAttributes or effect), solid
 /// brush/pen colours at any alpha composited source-over
 /// onto the opaque canvas (CompositingMode SourceCopy
 /// overwrites instead; hatch/gradient colours and Clear
@@ -6498,7 +6551,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// a nested world transform and clip inside the outer
 /// ones, sharing the Save stack), and the inert
 /// property records. Anything
-/// else — text, images, path-gradient
+/// else — text, compressed/metafile images or image
+/// attributes, path-gradient
 /// brushes, non-default optional pen data (caps, join,
 /// transform, alignment, compound/custom caps, non-zero
 /// dash offset), alpha in a hatch/gradient colour or
@@ -6525,6 +6579,16 @@ enum EmfPlusObject {
         winding: bool,
     },
     Region(EmfPlusRegionNode),
+    /// EmfPlusImage holding an uncompressed bitmap (the
+    /// texture-brush subset), row-major RGBA.
+    Image {
+        pixels: Arc<Vec<u8>>,
+        width: i64,
+        height: i64,
+    },
+    /// EmfPlusImageAttributes: recorded but not
+    /// reproduced; a DrawImage naming one fails cleanly.
+    ImageAttributes,
     Unsupported,
 }
 
@@ -6599,6 +6663,13 @@ struct EmfPlusGraphics {
     /// saved/restored with the graphics state. The default
     /// SourceOver (0) blends by the colour's alpha.
     compositing_copy: bool,
+    /// InterpolationMode explicitly set by
+    /// EmfPlusSetInterpolationMode, if any. DrawImage
+    /// sampling here is nearest-neighbour, so a mode other
+    /// than NearestNeighbor (5) fails cleanly at draw
+    /// time; unset keeps the nearest model (the GDI+
+    /// default filtering is unverified, DOC-20).
+    interpolation: Option<u32>,
 }
 
 impl Default for EmfPlusGraphics {
@@ -6610,6 +6681,7 @@ impl Default for EmfPlusGraphics {
             clip: None,
             origin: (0, 0),
             compositing_copy: false,
+            interpolation: None,
         }
     }
 }
@@ -6987,6 +7059,159 @@ impl EmfPlusState {
             }
             _ => None,
         }
+    }
+
+    /// EmfPlusDrawImage (0x401A) / EmfPlusDrawImagePoints
+    /// (0x401B): ImageAttributesID, SrcUnit, SrcRect, then
+    /// the destination RectData (compressed with C) or
+    /// Count + three parallelogram PointData (C/P forms).
+    /// The image object id is the low flag byte. Only the
+    /// uncompressed-bitmap image subset, a SrcRect inside
+    /// the image (UnitPixel, either orientation), no real
+    /// ImageAttributes object named, no effect (E flag),
+    /// and nearest (or unset) interpolation are
+    /// reproduced, sampled nearest at pixel centres under
+    /// the world transform and clip; anything else
+    /// returns `None` and fails the decode cleanly.
+    fn draw_image(&self, kind: u16, flags: u16, body: &[u8]) -> Option<MetafileDraw> {
+        let attributes = rd_u32(body, 0)?;
+        if rd_u32(body, 4)? != 2 {
+            return None; // SrcUnit must be UnitTypePixel
+        }
+        // An ImageAttributesID naming a recorded
+        // attributes object is outside the subset; any
+        // other value (the no-attributes recording) draws
+        // unadjusted.
+        if attributes <= 63
+            && matches!(
+                self.objects.get(attributes as usize),
+                Some(Some(EmfPlusObject::ImageAttributes))
+            )
+        {
+            return None;
+        }
+        if self.graphics().interpolation.is_some_and(|mode| mode != 5) {
+            return None; // only NearestNeighbor sampling
+        }
+        let src = (
+            emf_plus_f32(body, 8)?,
+            emf_plus_f32(body, 12)?,
+            emf_plus_f32(body, 16)?,
+            emf_plus_f32(body, 20)?,
+        );
+        let id = (flags & 0xFF) as usize;
+        if id > 63 {
+            return None;
+        }
+        let (pixels, width, height) = match self.objects.get(id)? {
+            Some(EmfPlusObject::Image {
+                pixels,
+                width,
+                height,
+            }) => (pixels.clone(), *width, *height),
+            _ => return None,
+        };
+        let inside = |start: f64, size: f64, limit: i64| {
+            size != 0.0 && start.min(start + size) >= 0.0 && start.max(start + size) <= limit as f64
+        };
+        if !inside(src.0, src.2, width) || !inside(src.1, src.3, height) {
+            return None;
+        }
+        let m = self.xform()?;
+        // World coordinates of a device point, as affine
+        // coefficients (the inverse transform, as in the
+        // texture brush resolution).
+        let det = m[0] * m[3] - m[1] * m[2];
+        if det == 0.0 || !det.is_finite() {
+            return None;
+        }
+        let wx = [m[3] / det, -m[2] / det, (-m[3] * m[4] + m[2] * m[5]) / det];
+        let wy = [-m[1] / det, m[0] / det, (m[1] * m[4] - m[0] * m[5]) / det];
+        // Source coordinates as alpha*wx + beta*wy + gamma.
+        let (geom, u_of, v_of) = if kind == 0x401A {
+            let rect_size = if flags & 0x4000 != 0 { 8 } else { 16 };
+            if body.len() != 24 + rect_size {
+                return None;
+            }
+            let dest = Self::rects(flags, body.get(24..)?, 1)?[0];
+            if dest.2 == 0.0 || dest.3 == 0.0 {
+                return None;
+            }
+            let geom = Self::rect_geom(
+                m,
+                (
+                    dest.0.min(dest.0 + dest.2),
+                    dest.1.min(dest.1 + dest.3),
+                    dest.2.abs(),
+                    dest.3.abs(),
+                ),
+                false,
+            )?;
+            let (au, bu) = (src.2 / dest.2, src.3 / dest.3);
+            (
+                geom,
+                (au, 0.0, src.0 - au * dest.0),
+                (0.0, bu, src.1 - bu * dest.1),
+            )
+        } else {
+            if flags & 0x2000 != 0 || rd_u32(body, 24)? != 3 {
+                return None; // effect, or not three points
+            }
+            let points = Self::points(flags, body.get(28..)?, 3, 0xFFFF)?;
+            let (p0, p1, p2) = (points[0], points[1], points[2]);
+            let e1 = (p1.0 - p0.0, p1.1 - p0.1);
+            let e2 = (p2.0 - p0.0, p2.1 - p0.1);
+            let basis = e1.0 * e2.1 - e1.1 * e2.0;
+            if basis == 0.0 || !basis.is_finite() {
+                return None;
+            }
+            let corners = [p0, p1, (p1.0 + e2.0, p1.1 + e2.1), p2];
+            let poly = corners
+                .iter()
+                .map(|&(x, y)| Self::point(m, x, y))
+                .collect::<Option<Vec<_>>>()?;
+            // Parallelogram parameters s (along e1) and t
+            // (along e2) of a world point.
+            let s = (e2.1 / basis, -e2.0 / basis);
+            let t = (-e1.1 / basis, e1.0 / basis);
+            (
+                MetafileGeom::Polygons(vec![poly]),
+                (
+                    src.2 * s.0,
+                    src.2 * s.1,
+                    src.0 - src.2 * (s.0 * p0.0 + s.1 * p0.1),
+                ),
+                (
+                    src.3 * t.0,
+                    src.3 * t.1,
+                    src.1 - src.3 * (t.0 * p0.0 + t.1 * p0.1),
+                ),
+            )
+        };
+        let compose = |(alpha, beta, gamma): (f64, f64, f64)| {
+            [
+                alpha * wx[0] + beta * wy[0],
+                alpha * wx[1] + beta * wy[1],
+                alpha * wx[2] + beta * wy[2] + gamma,
+            ]
+        };
+        let (u, v) = (compose(u_of), compose(v_of));
+        if !u.iter().chain(v.iter()).all(|value| value.is_finite()) {
+            return None;
+        }
+        Some(self.shape(
+            geom,
+            Some(MetafileBrush::Image {
+                pixels,
+                width,
+                height,
+                u,
+                v,
+                src,
+                copy: self.graphics().compositing_copy,
+            }),
+            None,
+        ))
     }
 
     /// Rectangles of a FillRects/DrawRects record (data after
@@ -7799,9 +8024,29 @@ impl EmfPlusState {
         } else {
             None
         };
-        // EmfPlusImage: version, Type (1 = bitmap), then the
-        // EmfPlusBitmap: Width, Height, Stride, PixelFormat,
-        // Type (0 = pixel data), BitmapData.
+        let (pixels, width, height) = Self::emf_plus_image(data, off)?;
+        Some(EmfPlusBrush::Texture {
+            wrap,
+            transform,
+            pixels,
+            width,
+            height,
+        })
+    }
+
+    /// EmfPlusImage at `off`: version, Type (1 = bitmap),
+    /// then the EmfPlusBitmap (Width, Height, Stride,
+    /// PixelFormat, Type, BitmapData). Only an
+    /// uncompressed bitmap (BitmapDataTypePixel) in
+    /// PixelFormat32bppARGB / 32bppRGB / 24bppRGB with a
+    /// positive multiple-of-four stride is reproduced,
+    /// stored row-major RGBA (32bppRGB/24bppRGB opaque).
+    /// A metafile or compressed image, another pixel
+    /// format (indexed/palette, premultiplied, 16/48/64bpp),
+    /// a negative stride, hostile dimensions, or pixel
+    /// data short of / longer than the stride rows (bar
+    /// alignment padding) returns `None`.
+    fn emf_plus_image(data: &[u8], off: usize) -> Option<(Arc<Vec<u8>>, i64, i64)> {
         rd_u32(data, off)?;
         if rd_u32(data, off + 4)? != 1 {
             return None;
@@ -7853,13 +8098,7 @@ impl EmfPlusState {
                 };
             }
         }
-        Some(EmfPlusBrush::Texture {
-            wrap,
-            transform,
-            pixels: Arc::new(pixels),
-            width,
-            height,
-        })
+        Some((Arc::new(pixels), width, height))
     }
 
     /// EmfPlusHatchBrushData after the version and
@@ -8054,6 +8293,21 @@ impl EmfPlusState {
                 }
                 EmfPlusObject::Region(node)
             }
+            // EmfPlusImage: the uncompressed-bitmap subset
+            // shared with the texture brush; a compressed
+            // or metafile image stays unsupported and fails
+            // cleanly if drawn.
+            5 => match Self::emf_plus_image(data, 0) {
+                Some((pixels, width, height)) => EmfPlusObject::Image {
+                    pixels,
+                    width,
+                    height,
+                },
+                None => EmfPlusObject::Unsupported,
+            },
+            // EmfPlusImageAttributes: not reproduced; a
+            // DrawImage naming one fails cleanly.
+            8 => EmfPlusObject::ImageAttributes,
             _ => EmfPlusObject::Unsupported,
         })
     }
@@ -8426,6 +8680,13 @@ impl EmfPlusState {
                     let line = Self::bezier_line(&segments)?;
                     draws.push(self.shape(MetafileGeom::Lines(vec![line]), None, Some(pen)));
                 }
+                // EmfPlusDrawImage / EmfPlusDrawImagePoints:
+                // an uncompressed-bitmap image object scaled
+                // from SrcRect into the destination rect or
+                // parallelogram (see draw_image).
+                0x401A | 0x401B => {
+                    draws.push(self.draw_image(kind, flags, body)?);
+                }
                 // EmfPlusSetRenderingOrigin: X, Y (signed)
                 // anchor hatch patterns in device space.
                 0x401D => {
@@ -8438,18 +8699,25 @@ impl EmfPlusState {
                     );
                 }
                 // Property records: anti-alias, text
-                // hint/contrast, interpolation, pixel offset,
+                // hint/contrast, pixel offset and
                 // compositing quality are accepted (see the
                 // subset note); compositing mode must be
                 // SourceOver (0) or SourceCopy (1) and is
                 // tracked, as it decides whether an alpha
-                // solid colour blends or overwrites.
+                // solid colour blends or overwrites, and
+                // interpolation mode is tracked, as
+                // DrawImage sampling is nearest only.
                 0x401E..=0x4024 => {
                     if kind == 0x4023 {
                         if flags & 0xFF > 1 {
                             return None;
                         }
                         self.graphics_mut().compositing_copy = flags & 0xFF == 1;
+                    }
+                    // EmfPlusSetInterpolationMode: tracked,
+                    // as DrawImage sampling is nearest only.
+                    if kind == 0x4021 {
+                        self.graphics_mut().interpolation = Some(flags as u32 & 0xFF);
                     }
                 }
                 // EmfPlusSave / EmfPlusRestore: the stack id is
@@ -8515,6 +8783,7 @@ impl EmfPlusState {
                         // A container inherits the
                         // compositing mode.
                         compositing_copy: self.graphics().compositing_copy,
+                        interpolation: self.graphics().interpolation,
                     };
                     self.begin_container(rd_u32(body, 32)?, level)?;
                 }
@@ -8529,6 +8798,7 @@ impl EmfPlusState {
                     }
                     let level = EmfPlusGraphics {
                         compositing_copy: self.graphics().compositing_copy,
+                        interpolation: self.graphics().interpolation,
                         ..EmfPlusGraphics::default()
                     };
                     self.begin_container(rd_u32(body, 0)?, level)?;
@@ -13328,6 +13598,189 @@ mod tests {
         ] {
             assert!(scene(&bad).is_none());
         }
+    }
+
+    /// EMF+ DrawImage / DrawImagePoints (ENG-4): an
+    /// EmfPlusImage object (ObjectTypeImage) holding an
+    /// uncompressed bitmap (the texture-brush subset:
+    /// 32bppARGB / 32bppRGB / 24bppRGB, positive stride)
+    /// drawn scaled from SrcRect (UnitPixel) into the
+    /// destination rect (float or compressed) or the
+    /// three-point parallelogram (float, compressed, or
+    /// relative points), sampled nearest at pixel centres
+    /// under the world transform and clip, alpha
+    /// source-over (SourceCopy overwrites). A compressed
+    /// or metafile image, another pixel format, a negative
+    /// stride, truncated pixels, a real ImageAttributes
+    /// object, a non-pixel SrcUnit, an effect, a
+    /// non-nearest interpolation mode, or a SrcRect
+    /// outside the image fails cleanly (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_draw_image() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Image object 0: EmfPlusImage (version, Type),
+        // EmfPlusBitmap (Width, Height, Stride, PixelFormat,
+        // Type), pixel bytes.
+        let image = |image_type: u32, format: u32, bitmap_type: u32, stride: i32, pixels: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, image_type]);
+            data.extend_from_slice(&dwords(&[2, 2, stride as u32, format, bitmap_type]));
+            data.extend_from_slice(pixels);
+            plus(0x4008, 0x0500, &data)
+        };
+        // 2x2 32bppARGB (stored BGRA): red, green / blue,
+        // half-alpha white.
+        let argb = dwords(&[0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0x80FF_FFFF]);
+        let good_image = image(1, 0x0026_200A, 0, 8, &argb);
+        // DrawImage: ImageAttributesID, SrcUnit, SrcRect,
+        // RectData (float, or compressed i16 with C).
+        let draw = |attr: u32, unit: u32, src: [f32; 4], dest: [f32; 4]| {
+            let mut data = dwords(&[attr, unit]);
+            data.extend_from_slice(&floats(&src));
+            data.extend_from_slice(&floats(&dest));
+            plus(0x401A, 0, &data)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, blue, half, black) = (
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [128, 128, 128],
+            [0, 0, 0],
+        );
+        let scene = |extra: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFF00_0000])));
+            stream.extend_from_slice(&good_image);
+            stream.extend_from_slice(extra);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let row = |img: &Rgb24Image, y: usize| {
+            [px(img, 0, y), px(img, 1, y), px(img, 2, y), px(img, 3, y)]
+        };
+        // Natural size at the origin; half-alpha blends
+        // over the black clear.
+        let img = scene(&draw(0, 2, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0])).unwrap();
+        assert_eq!(row(&img, 0), [red, green, black, black]);
+        assert_eq!(row(&img, 1), [blue, half, black, black]);
+        assert_eq!(row(&img, 2), [black; 4]);
+        // Scaled x2 horizontally, nearest.
+        let img = scene(&draw(0, 2, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 4.0, 2.0])).unwrap();
+        assert_eq!(row(&img, 0), [red, red, green, green]);
+        assert_eq!(row(&img, 1), [blue, blue, half, half]);
+        // SrcRect sub-rectangle (right column) into a
+        // compressed destination rect.
+        let mut data = dwords(&[0, 2]);
+        data.extend_from_slice(&floats(&[1.0, 0.0, 1.0, 2.0]));
+        for n in [0i16, 0, 1, 2] {
+            data.extend_from_slice(&n.to_le_bytes());
+        }
+        let img = scene(&plus(0x401A, 0x4000, &data)).unwrap();
+        assert_eq!(row(&img, 0), [green, black, black, black]);
+        assert_eq!(row(&img, 1), [half, black, black, black]);
+        // World translate and clip both apply.
+        let mut extra = plus(0x402D, 0, &floats(&[2.0, 0.0]));
+        extra.extend_from_slice(&draw(0, 2, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]));
+        let img = scene(&extra).unwrap();
+        assert_eq!(row(&img, 0), [black, black, red, green]);
+        let mut extra = plus(0x4032, 0, &floats(&[0.0, 0.0, 1.0, 3.0]));
+        extra.extend_from_slice(&draw(0, 2, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]));
+        let img = scene(&extra).unwrap();
+        assert_eq!(row(&img, 0), [red, black, black, black]);
+        assert_eq!(row(&img, 1), [blue, black, black, black]);
+        // SourceCopy overwrites with the half-alpha white.
+        let mut extra = plus(0x4023, 1, &[]);
+        extra.extend_from_slice(&draw(0, 2, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]));
+        let img = scene(&extra).unwrap();
+        assert_eq!(px(&img, 1, 1), [255, 255, 255]);
+        // DrawImagePoints into the parallelogram
+        // (0,0) (2,0) (1,2): sheared sampling.
+        let points = |flags: u16, point_data: &[u8]| {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&dwords(&[3]));
+            data.extend_from_slice(point_data);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            plus(0x401B, flags, &data)
+        };
+        let img = scene(&points(0, &floats(&[0.0, 0.0, 2.0, 0.0, 1.0, 2.0]))).unwrap();
+        assert_eq!(row(&img, 0), [red, green, black, black]);
+        assert_eq!(row(&img, 1), [black, blue, half, black]);
+        // Relative point form of the same parallelogram.
+        let img = scene(&points(0x0800, &[0, 0, 2, 0, 0xFF, 2])).unwrap();
+        assert_eq!(row(&img, 0), [red, green, black, black]);
+        assert_eq!(row(&img, 1), [black, blue, half, black]);
+        // Unsupported forms fail cleanly.
+        let full = draw(0, 2, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]);
+        for bad_image in [
+            image(2, 0x0026_200A, 0, 8, &argb),      // metafile image
+            image(1, 0x0026_200A, 1, 8, &argb),      // compressed
+            image(1, 0x0003_0101, 0, 8, &argb),      // 1bpp indexed
+            image(1, 0x0026_200A, 0, -8, &argb),     // negative stride
+            image(1, 0x0026_200A, 0, 8, &argb[..8]), // truncated
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&bad_image);
+            stream.extend_from_slice(&full);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+        // A real ImageAttributes object (type 8, id 1)
+        // named by the draw.
+        let mut extra = plus(0x4008, 0x0801, &dwords(&[0xDBC0_1002, 0]));
+        extra.extend_from_slice(&draw(1, 2, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]));
+        assert!(scene(&extra).is_none());
+        // Non-pixel SrcUnit, SrcRect outside the image,
+        // degenerate destination, unknown image id.
+        assert!(scene(&draw(0, 4, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0])).is_none());
+        assert!(scene(&draw(0, 2, [0.0, 0.0, 3.0, 2.0], [0.0, 0.0, 2.0, 2.0])).is_none());
+        assert!(scene(&draw(0, 2, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 0.0, 2.0])).is_none());
+        let mut data = dwords(&[0, 2]);
+        data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+        data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+        assert!(scene(&plus(0x401A, 5, &data)).is_none());
+        // Effect flag on DrawImagePoints, and a bilinear
+        // interpolation mode in effect for a draw.
+        assert!(scene(&points(0x2000, &floats(&[0.0, 0.0, 2.0, 0.0, 1.0, 2.0]))).is_none());
+        let mut extra = plus(0x4021, 3, &[]);
+        extra.extend_from_slice(&full);
+        assert!(scene(&extra).is_none());
     }
 
     /// EMF+ path objects (ENG-4): EmfPlusPath (float,
