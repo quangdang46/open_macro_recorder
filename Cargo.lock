@@ -4211,6 +4211,7 @@ dependencies = [
  "libc",
  "num-bigint",
  "num-traits",
+ "png",
  "rand",
  "regex",
  "serde",

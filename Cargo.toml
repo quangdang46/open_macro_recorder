@@ -30,6 +30,12 @@ sha1 = "0.10"
 image = { version = "0.25", default-features = false, features = [
     "bmp", "png", "jpeg", "gif", "webp", "tiff", "ico",
 ] }
+# Direct PNG row decoder for the lenient truncated-PNG fallback in
+# screen_match.rs (ENG-4 remainder / AC27): `image` only offers
+# whole-frame decode, so a PNG cut mid-IDAT fails outright where
+# GDI+ `Image.FromStream` yields the rows decoded so far. Same
+# version `image` 0.25 already pulls in — no new crate in the tree.
+png = "0.18"
 directories = "6"
 # Fast substring search for the compiled-exe payload/marker scans
 # (BUILD-2b): `slice::windows().rposition()` on a ~400MB debug runner

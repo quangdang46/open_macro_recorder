@@ -76,12 +76,14 @@ impl From<&ScreenCaptureRgb24> for Rgb24Image {
 /// Returns `None` on empty input or decode failure.
 ///
 /// Strict decode (`image::load_from_memory`) runs first so complete
-/// payloads behave exactly as before. Two lenient fallbacks mirror C#
-/// `Image.FromStream` header/lazy acceptance (AC27, ENG-4 remainder):
-/// ICO containers (whose PNG entries the `image` crate rejects unless
-/// RGBA, and whose BMP entries are bare DIBs) and BMPs with a valid
-/// header but a truncated raster (missing rows read black, as GDI+
-/// yields a header-valid bitmap and zero-fills the unread rows).
+/// payloads behave exactly as before. Three lenient fallbacks mirror
+/// C# `Image.FromStream` header/lazy acceptance (AC27, ENG-4
+/// remainder): ICO containers (whose PNG entries the `image` crate
+/// rejects unless RGBA, and whose BMP entries are bare DIBs), PNGs
+/// cut short mid-IDAT (rows decoded before the cut are kept, the
+/// rest read black), and BMPs with a valid header but a truncated
+/// raster (missing rows read black, as GDI+ yields a header-valid
+/// bitmap and zero-fills the unread rows).
 pub fn decode_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     if encoded.is_empty() {
         return None;
@@ -95,7 +97,9 @@ pub fn decode_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             rgb24: rgb.into_raw(),
         });
     }
-    decode_ico_to_rgb24(encoded).or_else(|| decode_bmp_lenient(encoded))
+    decode_ico_to_rgb24(encoded)
+        .or_else(|| decode_png_lenient(encoded))
+        .or_else(|| decode_bmp_lenient(encoded))
 }
 
 /// Whether `bytes` decode to an image under the same lenient rules as
@@ -329,6 +333,87 @@ fn decode_bmp_lenient_dib(dib: &[u8]) -> Option<Rgb24Image> {
             rgb24[o] = r;
             rgb24[o + 1] = g;
             rgb24[o + 2] = b;
+        }
+    }
+    Some(Rgb24Image {
+        width: width as i32,
+        height: height as i32,
+        rgb24,
+    })
+}
+
+/// Lenient PNG decode: a PNG whose IDAT stream is cut short (or
+/// whose trailing chunks/CRC are damaged) fails the strict
+/// whole-frame decode, but GDI+ `Image.FromStream` yields a bitmap
+/// with the rows decoded so far. Decode row-by-row with the `png`
+/// crate (the same decoder `image` wraps, used directly because
+/// `image` exposes no partial-row API), keep every complete row,
+/// and leave rows past the cut black — the same zero-fill the
+/// lenient BMP path applies. At least one complete row is required:
+/// a header with no pixel data at all stays a decode failure (the
+/// fuzz-72 truncated-header payload must keep aborting the parse;
+/// whether GDI+ accepts a zero-row PNG is unverified, DOC-20).
+/// WMF/EMF metafiles remain unsupported — they carry no raster and
+/// would need a metafile renderer (AC27 residual).
+fn decode_png_lenient(encoded: &[u8]) -> Option<Rgb24Image> {
+    if !encoded.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(encoded));
+    // 8-bit samples, palette/tRNS expanded: output is one of
+    // Grayscale/GrayscaleAlpha/Rgb/Rgba at BitDepth::Eight.
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let (width, height) = reader.info().size();
+    if width == 0 || height == 0 || width as i64 * height as i64 > LENIENT_BMP_MAX_PIXELS {
+        return None;
+    }
+    let (color, depth) = reader.output_color_type();
+    if depth != png::BitDepth::Eight {
+        return None;
+    }
+    let samples = color.samples();
+    let stride = width as usize * samples;
+    let mut pixels = vec![0u8; stride * height as usize];
+    let mut rows = 0usize;
+    let mut y = 0usize;
+    loop {
+        match reader.next_interlaced_row() {
+            Ok(Some(row)) => {
+                rows += 1;
+                match *row.interlace() {
+                    png::InterlaceInfo::Adam7(info) => {
+                        png::expand_interlaced_row(
+                            &mut pixels,
+                            stride,
+                            row.data(),
+                            &info,
+                            (samples * 8) as u8,
+                        );
+                    }
+                    png::InterlaceInfo::Null(_) => {
+                        if y < height as usize {
+                            let dst = &mut pixels[y * stride..(y + 1) * stride];
+                            let n = dst.len().min(row.data().len());
+                            dst[..n].copy_from_slice(&row.data()[..n]);
+                        }
+                        y += 1;
+                    }
+                }
+            }
+            // End of frame, or the cut/corruption point: either way
+            // the rows already collected are the lenient result.
+            Ok(None) | Err(_) => break,
+        }
+    }
+    if rows == 0 {
+        return None;
+    }
+    let mut rgb24 = vec![0u8; width as usize * height as usize * 3];
+    for (src, dst) in pixels.chunks_exact(samples).zip(rgb24.chunks_exact_mut(3)) {
+        match samples {
+            1 | 2 => dst.fill(src[0]),           // gray (+alpha dropped)
+            _ => dst.copy_from_slice(&src[..3]), // rgb (+alpha dropped)
         }
     }
     Some(Rgb24Image {
@@ -1525,6 +1610,90 @@ mod tests {
             decoded.rgb24,
             vec![0, 0, 0, 0, 0, 0, 70, 80, 90, 100, 110, 120]
         );
+    }
+
+    /// A PNG cut mid-IDAT: GDI+ `Image.FromStream` yields the rows
+    /// decoded before the cut, so the `.mcr` parse must not fail
+    /// (AC27). The port keeps complete rows and zero-fills the rest,
+    /// like the lenient BMP path. Incompressible pixels keep IDAT
+    /// large enough that a mid-stream cut lands between rows.
+    #[test]
+    fn decode_to_rgb24_accepts_truncated_png_idat() {
+        let (w, h) = (16u32, 16u32);
+        let mut rgb = image::RgbImage::new(w, h);
+        let mut state = 0x2545_F491u32;
+        for px in rgb.pixels_mut() {
+            let mut ch = [0u8; 3];
+            for c in &mut ch {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *c = (state >> 24) as u8;
+            }
+            *px = image::Rgb(ch);
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(rgb.clone())
+            .write_to(&mut buf, ImageFormat::Png)
+            .unwrap();
+        let full = buf.into_inner();
+        let row = (w * 3) as usize;
+        // Find a cut that keeps the first row, loses the last, and
+        // leaves every kept row byte-identical to the original with
+        // only black rows after it (no partial-row garbage).
+        let mut partial = None;
+        for cut in (full.len() / 3..full.len()).rev() {
+            let Some(decoded) = decode_to_rgb24(&full[..cut]) else {
+                continue;
+            };
+            assert_eq!((decoded.width, decoded.height), (w as i32, h as i32));
+            if decoded.rgb24[..row] == rgb.as_raw()[..row]
+                && decoded.rgb24[(h as usize - 1) * row..]
+                    .iter()
+                    .all(|&b| b == 0)
+            {
+                partial = Some(decoded);
+                break;
+            }
+        }
+        let decoded = partial.expect("no truncation point yielded a partial-row decode");
+        let kept = decoded
+            .rgb24
+            .chunks_exact(row)
+            .zip(rgb.as_raw().chunks_exact(row))
+            .take_while(|(got, want)| got == want)
+            .count();
+        assert!(kept >= 1 && kept < h as usize, "kept {kept} rows");
+        assert!(
+            decoded.rgb24[kept * row..].iter().all(|&b| b == 0),
+            "rows past the cut must read black"
+        );
+        // Header with no pixel data at all stays a failure (fuzz-72
+        // line 9 shape: signature + IHDR + IDAT chunk header only).
+        assert!(decode_to_rgb24(&full[..40]).is_none());
+        assert!(!is_decodable_image(&full[..40]));
+        assert!(is_decodable_image(&full[..full.len() - 20]));
+    }
+
+    /// Trailing damage after a complete IDAT (bad CRC / missing
+    /// IEND) also fails the strict decode; the lenient path returns
+    /// the full image instead of failing the parse.
+    #[test]
+    fn decode_to_rgb24_accepts_png_with_damaged_tail() {
+        let mut rgb = image::RgbImage::new(2, 2);
+        rgb.put_pixel(0, 0, image::Rgb([10, 20, 30]));
+        rgb.put_pixel(1, 1, image::Rgb([100, 110, 120]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut buf, ImageFormat::Png)
+            .unwrap();
+        let full = buf.into_inner();
+        // Drop IEND (12 bytes) and corrupt the IDAT CRC before it.
+        let mut damaged = full[..full.len() - 12].to_vec();
+        let n = damaged.len();
+        damaged[n - 1] ^= 0xFF;
+        let decoded = decode_to_rgb24(&damaged).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert_eq!(decoded.rgb24[..3], [10, 20, 30]);
+        assert_eq!(decoded.rgb24[9..], [100, 110, 120]);
     }
 
     #[test]

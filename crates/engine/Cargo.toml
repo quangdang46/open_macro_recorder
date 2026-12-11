@@ -17,6 +17,7 @@ num-bigint.workspace = true
 num-traits.workspace = true
 sha1.workspace = true
 image.workspace = true
+png.workspace = true
 directories.workspace = true
 # fd-lock works on Unix and Windows (LockFileEx); needed by
 # single_instance.rs on every platform.
