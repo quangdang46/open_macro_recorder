@@ -5387,7 +5387,7 @@ impl MetafileCanvas<'_> {
         // positioned inside/outside/to the left/right of
         // the theoretical line, distributing the pen
         // width orthogonal to it). Under an anisotropic
-        // tip (Inset only, see `pen_object`) the width
+        // tip (see `pen_object`) the width
         // orthogonal to a segment is its support width
         // `|tip^T n|`, so each segment shifts by half
         // its own support width and the whole stroke
@@ -6701,7 +6701,7 @@ fn rasterize_metafile_shape(
                 // under Outset alignment, still fails
                 // cleanly.
                 // An anisotropic tip (flat caps and flat
-                // dashed-line cap, centre or inset
+                // dashed-line cap, centre/inset/outset
                 // alignment on this ring, solid or
                 // dashed, plain or compound) shrinks the
                 // inner ellipse by its support thickness
@@ -6718,19 +6718,24 @@ fn rasterize_metafile_shape(
                 // ellipse is the theoretical outline and
                 // the width orthogonal to it under the
                 // tip is the support thickness, as on an
-                // inset segment. Left/Right with a tip
-                // never reach here (`pen_object`).
-                let tip_inner = match paint.style.tip {
-                    Some(tip) => Some(tip_ring_inner_radii(
-                        tip,
-                        (r - l) as f64 / 2.0,
-                        (b - t) as f64 / 2.0,
-                    )?),
+                // inset segment. Outset is the mirror
+                // ring: the inner ellipse is the outline
+                // and the outer grows by the support
+                // thickness on each axis. Left/Right on
+                // this ring fail cleanly below, as
+                // without a tip.
+                let (rx, ry) = ((r - l) as f64 / 2.0, (b - t) as f64 / 2.0);
+                let tip_radii = match paint.style.tip {
+                    Some(tip) if paint.style.alignment == 3 => Some((
+                        (rx + tip[0].hypot(tip[2]), ry + tip[1].hypot(tip[3])),
+                        (rx, ry),
+                    )),
+                    Some(tip) => Some(((rx, ry), tip_ring_inner_radii(tip, rx, ry)?)),
                     None => None,
                 };
                 let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
                 if (dash_cap_on && (width >= (r - l).min(b - t) || paint.style.alignment == 3))
-                    || (tip_inner.is_none()
+                    || (tip_radii.is_none()
                         && !paint.style.compound.is_empty()
                         && width >= (r - l).min(b - t))
                 {
@@ -6743,30 +6748,44 @@ fn rasterize_metafile_shape(
                 };
                 let arc_len = (!paint.dash.is_empty())
                     .then(|| EllipseArcLength::new((r - l) as f64 / 2.0, (b - t) as f64 / 2.0));
-                let pad = width + 1;
+                // The scan pad covers the outset ring's
+                // support thickness, which can exceed
+                // the nominal width under a tip.
+                let pad = match tip_radii {
+                    Some((outer_radii, _)) => {
+                        width
+                            .max((outer_radii.0 - rx).ceil() as i64)
+                            .max((outer_radii.1 - ry).ceil() as i64)
+                            + 1
+                    }
+                    None => width + 1,
+                };
                 for y in (t - pad).max(cv.cy)..(b + pad).min(cv.cy + cv.ch) {
                     for x in (l - pad).max(cv.cx)..(r + pad).min(cv.cx + cv.cw) {
-                        if ellipse_contains(outer.0, outer.1, outer.2, outer.3, x, y)
-                            && !match tip_inner {
-                                Some(radii) => ellipse_contains_radii(
-                                    ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0),
-                                    radii,
-                                    x,
-                                    y,
-                                ),
-                                None => ellipse_contains(inner.0, inner.1, inner.2, inner.3, x, y),
+                        if match tip_radii {
+                            Some((outer_radii, inner_radii)) => {
+                                let centre = ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0);
+                                ellipse_contains_radii(centre, outer_radii, x, y)
+                                    && !ellipse_contains_radii(centre, inner_radii, x, y)
                             }
-                        {
+                            None => {
+                                ellipse_contains(outer.0, outer.1, outer.2, outer.3, x, y)
+                                    && !ellipse_contains(inner.0, inner.1, inner.2, inner.3, x, y)
+                            }
+                        } {
                             let compound_on = paint.style.compound.is_empty() || {
                                 compound_on(
                                     &paint.style.compound,
                                     compound_fraction_ellipse(
                                         ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0),
                                         ((r - l) as f64 / 2.0, (b - t) as f64 / 2.0),
-                                        tip_inner.unwrap_or((
-                                            (r - l) as f64 / 2.0 - width as f64,
-                                            (b - t) as f64 / 2.0 - width as f64,
-                                        )),
+                                        tip_radii.map_or(
+                                            (
+                                                (r - l) as f64 / 2.0 - width as f64,
+                                                (b - t) as f64 / 2.0 - width as f64,
+                                            ),
+                                            |(_, inner_radii)| inner_radii,
+                                        ),
                                         x,
                                         y,
                                     ),
@@ -8331,7 +8350,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// the ellipse/arc/pie ring
 /// with its inner ellipse shrunk by the tip's axis
 /// support thicknesses (flat caps and flat
-/// dashed-line cap, centre or inset alignment,
+/// dashed-line cap, any PenAlignment,
 /// solid or dashed, plain or compound, miter,
 /// bevel or round join), custom
 /// caps only at GDI+ defaults),
@@ -8371,8 +8390,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// WrapMode, differing surrounding colours, centre
 /// outside the boundary), anchor/custom pen caps, an
 /// anisotropic/sheared pen transform combined with
-/// caps/a dashed-line cap/a left/outset/right
-/// alignment/a miter-clipped join
+/// caps/a dashed-line cap/a miter-clipped join
 /// (or
 /// a turn past the miter limit), compound lines on a
 /// curved outline at least the smaller diameter wide or
@@ -10548,12 +10566,13 @@ impl EmfPlusState {
     /// each segment
     /// stroking at the tip's support width perpendicular
     /// to it — flat caps and a flat dashed-line cap,
-    /// centre or inset alignment (Inset shifts each
-    /// segment inward by half its support width, so
-    /// the stroke lies inside the figure; on an
-    /// ellipse the outer ellipse is the theoretical
-    /// outline and the inner shrinks by the support
-    /// thickness, and an open arc keeps the centre),
+    /// any PenAlignment (a non-centre alignment shifts
+    /// each segment by half its support width, so the
+    /// stroke lies on the aligned side of the
+    /// theoretical line; on an ellipse Inset strokes
+    /// the ring inside the outline and Outset the ring
+    /// outside it, grown by the support thickness, and
+    /// an open arc keeps the centre under Inset/Outset),
     /// solid or dashed (dash runs are
     /// multiples of the nominal pen width, Microsoft
     /// Learn Pen.DashPattern, measured along the figure's
@@ -10771,14 +10790,10 @@ impl EmfPlusState {
             _ => Arc::default(),
         };
         if tip.is_some()
-            && (start_cap != 0
-                || end_cap != 0
-                || dash_cap != 0
-                || !matches!(alignment, 0 | 1)
-                || !matches!(join, 0 | 1 | 2))
+            && (start_cap != 0 || end_cap != 0 || dash_cap != 0 || !matches!(join, 0 | 1 | 2))
         {
             // Only the flat-cap, flat-dashed-line-cap,
-            // centre-or-inset-aligned, solid-or-dashed,
+            // solid-or-dashed,
             // plain-or-compound, miter/bevel/round-join
             // anisotropic subset is reproduced: a compound fraction
             // is a fraction of the distance across the
@@ -10787,29 +10802,32 @@ impl EmfPlusState {
             // the support width perpendicular to travel
             // (the ring thickness on an ellipse/arc),
             // which the rasterizer already strokes.
-            // Inset alignment (MS-EMFPLUS PenAlignment:
-            // the pen positioned on the inside of the
-            // theoretical line; Microsoft Learn
-            // Pen.Alignment: the width of the pen inside
-            // the outline, the only non-centre value
-            // that changes a drawn line's appearance,
-            // and never with a compound line or a
-            // triangle dashed-line cap — both already
-            // excluded here) shifts each segment's
-            // centreline inward by half its support
-            // width in `polyline`, so the stroke lies
-            // entirely inside the figure. Left/Outset/
-            // Right stay unsupported with a tip: the
-            // same Pen.Alignment remarks say they result
-            // in a centred pen, contradicting the
-            // MS-EMFPLUS positioning, so which width
-            // they would distribute is not pinned
-            // (DOC-20). An inset ellipse strokes the
-            // ring inside the theoretical outline, an
-            // inset open arc keeps the centre, and an
-            // inset pie/chord shifts its closing
-            // segments into the wedge/segment (see the
-            // ellipse/arc arms).
+            // A non-centre alignment (MS-EMFPLUS
+            // PenAlignment: the pen positioned on the
+            // inside/outside/to the left/right of the
+            // theoretical line, distributing the pen
+            // width orthogonal to it; Microsoft Learn
+            // Pen.Alignment puts the Inset width inside
+            // the outline and says Left/Outset/Right
+            // result in a centred pen in the GDI+ API,
+            // contradicting the MS-EMFPLUS positioning
+            // this decoder follows for the isotropic
+            // subset — the same distribution is applied
+            // here, DOC-20) shifts each segment's
+            // centreline by half its support width in
+            // `polyline`, the width orthogonal to the
+            // segment under the elliptical tip, so the
+            // stroke lies entirely on the aligned side.
+            // An inset ellipse strokes the ring inside
+            // the theoretical outline and an outset
+            // ellipse the ring outside it, an inset
+            // open arc keeps the centre, and an inset
+            // pie/chord shifts its closing segments
+            // into the wedge/segment (see the
+            // ellipse/arc arms); Left/Right on the
+            // ellipse ring and a non-inset alignment
+            // on an arc fail cleanly there, as without
+            // a tip.
             return None;
         }
         if rd_u32(data, off)? != 0 {
@@ -18247,13 +18265,13 @@ mod tests {
             ),
             (green, red, red, green)
         );
-        // A round dashed-line cap, square caps and
-        // left alignment combined with an anisotropic
-        // tip fail cleanly (their width-relative
-        // semantics under an elliptical tip are not
-        // pinned; plain dash, compound, inset
-        // alignment and bevel/round joins are
-        // reproduced, see the fixtures below).
+        // A round dashed-line cap and square caps
+        // combined with an anisotropic tip fail
+        // cleanly (their width-relative semantics
+        // under an elliptical tip are not pinned;
+        // plain dash, compound, every PenAlignment
+        // and bevel/round joins are reproduced, see
+        // the fixtures below).
         let tip = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         let mut optional = tip.clone();
         optional.extend_from_slice(&dwords(&[1, 2])); // Dash + round dash cap
@@ -18263,7 +18281,7 @@ mod tests {
         assert!(draw(0x07, 2.0, &optional, &east).is_none());
         let mut optional = tip.clone();
         optional.extend_from_slice(&dwords(&[2])); // alignment Left
-        assert!(draw(0x201, 2.0, &optional, &east).is_none());
+        assert!(draw(0x201, 2.0, &optional, &east).is_some());
         let mut optional = tip.clone();
         optional.extend_from_slice(&dwords(&[3])); // join MiterClipped
         assert!(draw(0x09, 2.0, &optional, &east).is_none());
@@ -18307,8 +18325,8 @@ mod tests {
     /// circular tip; the exact GDI+ offset-curve edge
     /// between the cardinal points is a residual (DOC-20),
     /// as for the compound ring. The subset is the
-    /// straight-figure one (flat caps, centre or inset
-    /// alignment — inset ellipse/arc in the inset
+    /// straight-figure one (flat caps, any alignment
+    /// — inset/outset ellipse and inset arc in the
     /// fixture below — miter join, uniform positive
     /// world scale; dash has the fixture below)
     /// plus positive inner radii; a tip at least a radius
@@ -19011,20 +19029,21 @@ mod tests {
     /// Pen.Alignment puts the width inside the outline
     /// (the only non-centre value that changes a drawn
     /// line; Left/Outset/Right result in a centred pen
-    /// there, contradicting MS-EMFPLUS, so they stay
-    /// unsupported with a tip, DOC-20). The width
-    /// orthogonal to a segment under the elliptical
-    /// tip is its support width, so each segment's
-    /// centreline shifts inward by half its support
-    /// width and the stroke lies entirely inside the
-    /// figure. Width 2, tip diag(2, 1): east/west
+    /// there, contradicting the MS-EMFPLUS positioning
+    /// the isotropic subset follows, so the same
+    /// distribution is applied under a tip, DOC-20).
+    /// The width orthogonal to a segment under the
+    /// elliptical tip is its support width, so each
+    /// segment's centreline shifts by half its support
+    /// width and the stroke lies entirely on the
+    /// aligned side. Width 2, tip diag(2, 1): east/west
     /// segments stroke 2 thick, north/south 4. On an
-    /// ellipse the outer ellipse is the theoretical
-    /// outline and the inner shrinks by the support
+    /// ellipse Inset strokes inside the theoretical
+    /// outline and Outset outside it, by the support
     /// thickness on each axis; an open arc has no
     /// interior and keeps the centred ring.
     #[test]
-    fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic_inset() {
+    fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic_alignment() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
             let mut v = Vec::new();
             v.extend_from_slice(&kind.to_le_bytes());
@@ -19159,12 +19178,82 @@ mod tests {
             (px(&img, 6, 2), px(&img, 8, 2), px(&img, 7, 1)),
             (red, green, green)
         );
-        // Left/Outset/Right with a tip and inset with a
-        // compound line or a square cap still fail
-        // cleanly.
-        for alignment in [2, 3, 4] {
-            assert!(draw(0x201, &dwords(&[alignment]), &rect).is_none());
+        // Outset: every wall lies outside the outline,
+        // shifted by half its support width (left/right
+        // walls cols -2..1 and 13..16, top/bottom rows
+        // 0..1 and 9..10; a nominal-width shift would
+        // cover cols 0..3). Left on this clockwise rect
+        // is the same outward side; Right is the inset
+        // side. On the open east line Left shifts north
+        // and Right south by half the support width 2,
+        // while Outset has no interior and keeps the
+        // centre, as Inset does.
+        for alignment in [3, 2] {
+            let img = draw(0x201, &dwords(&[alignment]), &rect).unwrap();
+            assert_eq!(
+                (
+                    px(&img, 1, 5),
+                    px(&img, 2, 5),
+                    px(&img, 12, 5),
+                    px(&img, 13, 5),
+                    px(&img, 7, 0),
+                    px(&img, 7, 1),
+                    px(&img, 7, 2),
+                    px(&img, 7, 8),
+                    px(&img, 7, 9),
+                    px(&img, 7, 10)
+                ),
+                (red, green, green, red, red, red, green, green, red, red)
+            );
         }
+        let img = draw(0x201, &dwords(&[4]), &rect).unwrap();
+        assert_eq!(
+            (
+                px(&img, 1, 5),
+                px(&img, 2, 5),
+                px(&img, 5, 5),
+                px(&img, 6, 5),
+                px(&img, 7, 1),
+                px(&img, 7, 2)
+            ),
+            (green, red, red, green, green, red)
+        );
+        let img = draw(0x201, &dwords(&[2]), &east).unwrap();
+        assert_eq!(
+            (
+                px(&img, 7, 3),
+                px(&img, 7, 4),
+                px(&img, 7, 5),
+                px(&img, 7, 6)
+            ),
+            (green, red, red, green)
+        );
+        let img = draw(0x201, &dwords(&[4]), &east).unwrap();
+        assert_eq!(
+            (
+                px(&img, 7, 5),
+                px(&img, 7, 6),
+                px(&img, 7, 7),
+                px(&img, 7, 8)
+            ),
+            (green, red, red, green)
+        );
+        let img = draw(0x201, &dwords(&[3]), &east).unwrap();
+        assert_eq!(
+            (
+                px(&img, 7, 4),
+                px(&img, 7, 5),
+                px(&img, 7, 6),
+                px(&img, 7, 7)
+            ),
+            (green, red, red, green)
+        );
+        // Dashed outset: dash runs stay nominal along
+        // the shifted top wall (on at x=7, gap at x=10).
+        let img = draw(0x221, &dwords(&[1, 3]), &rect).unwrap();
+        assert_eq!((px(&img, 7, 0), px(&img, 10, 0)), (red, green));
+        // Inset with a compound line or a square cap
+        // still fails cleanly.
         let mut optional = dwords(&[1, 2]);
         optional.extend_from_slice(&floats(&[0.0, 0.5]));
         assert!(draw(0x601, &optional, &rect).is_none());
@@ -19196,9 +19285,37 @@ mod tests {
         // centred ring, so (8,2) falls in a space.
         let img = draw(0x221, &dwords(&[1, 1]), &ellipse).unwrap();
         assert_eq!((px(&img, 11, 6), px(&img, 8, 2)), (red, green));
+        // Outset ellipse: the ring lies outside the
+        // theoretical outline, grown by the support
+        // thickness on each axis (outer radii (9,6),
+        // inner the outline (5,4)), so (0,3)/(7,0)
+        // paint — a nominal-width outer ellipse (7,6)
+        // would leave (0,3) green — while (7,2) is
+        // inside the outline and (7,6) in the hole.
+        // Left/Right on the ellipse ring and any
+        // non-inset alignment on an arc still fail
+        // cleanly, as without a tip.
+        let img = draw(0x201, &dwords(&[3]), &ellipse).unwrap();
+        assert_eq!(
+            (
+                px(&img, 0, 3),
+                px(&img, 0, 6),
+                px(&img, 7, 0),
+                px(&img, 7, 1),
+                px(&img, 7, 2),
+                px(&img, 7, 6)
+            ),
+            (red, red, red, red, green, green)
+        );
+        for alignment in [2, 4] {
+            assert!(draw(0x201, &dwords(&[alignment]), &ellipse).is_none());
+        }
         // An open arc has no interior: inset keeps the
         // centred ring, restricted to the sweep.
         let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
+        for alignment in [2, 3, 4] {
+            assert!(draw(0x201, &dwords(&[alignment]), &arc).is_none());
+        }
         let img = draw(0x201, &dwords(&[1]), &arc).unwrap();
         assert_eq!(
             (
