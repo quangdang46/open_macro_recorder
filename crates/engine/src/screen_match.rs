@@ -1586,10 +1586,19 @@ fn metafile_brush(
     }
 }
 
-/// EMF stock brush by index (WHITE_BRUSH..NULL_BRUSH).
-/// DC_BRUSH (18) is rejected: its colour is DC state set
-/// outside the records reproduced here.
-fn stock_brush(index: u32) -> Option<MetafileBrush> {
+/// EMF stock brush by index (WHITE_BRUSH..NULL_BRUSH, plus
+/// DC_BRUSH). DC_BRUSH (18) paints with the playback DC's
+/// brush colour ([`MetafileDc::dc_brush_color`], white by
+/// default). There is no EMR_SETDCBRUSHCOLOR record (EMR_MAX
+/// is 122, EMR_CREATECOLORSPACEW): a GDI recorder turns
+/// SetDCBrushColor/SetDCPenColor into ordinary
+/// EMR_CREATEBRUSHINDIRECT/EMR_CREATEPEN + EMR_SELECTOBJECT
+/// records, so a colour change arrives as a normal brush/pen
+/// object and only the stock selection itself needs the DC
+/// colour state. WMF likewise has no stock-object selection
+/// or SetDC*Color record; its recorder synthesises ordinary
+/// META_CREATEBRUSHINDIRECT/META_CREATEPENINDIRECT objects.
+fn stock_brush(index: u32, dc_brush_color: [u8; 3]) -> Option<MetafileBrush> {
     let gray = |v: u8| MetafileBrush::Solid { color: [v, v, v] };
     Some(match index {
         0 => gray(255), // WHITE_BRUSH
@@ -1598,6 +1607,9 @@ fn stock_brush(index: u32) -> Option<MetafileBrush> {
         3 => gray(64),  // DKGRAY_BRUSH
         4 => gray(0),   // BLACK_BRUSH
         5 => MetafileBrush::Null,
+        18 => MetafileBrush::Solid {
+            color: dc_brush_color,
+        },
         _ => return None,
     })
 }
@@ -1726,6 +1738,14 @@ struct MetafileDc {
     /// (TRANSPARENT).
     bk_color: [u8; 3],
     text_color: [u8; 3],
+    /// DC_BRUSH/DC_PEN colours (SetDCBrushColor/SetDCPenColor
+    /// state): white brush, black pen by default. Saved and
+    /// restored with the DC like every other field here. No
+    /// metafile record sets them (see [`stock_brush`]), so in
+    /// playback they hold their defaults unless a future
+    /// record form appears.
+    dc_brush_color: [u8; 3],
+    dc_pen_color: [u8; 3],
     bk_mode: u32,
     rop2: u32,
     polyfill: u32,
@@ -1760,6 +1780,8 @@ impl Default for MetafileDc {
             },
             bk_color: [255, 255, 255],
             text_color: [0, 0, 0],
+            dc_brush_color: [255, 255, 255],
+            dc_pen_color: [0, 0, 0],
             bk_mode: 2,       // OPAQUE
             rop2: 13,         // R2_COPYPEN
             polyfill: 1,      // ALTERNATE
@@ -1962,11 +1984,18 @@ impl MetafileState {
     }
 
     /// EMF stock objects, selected with the 0x80000000 flag.
-    /// DC_BRUSH/DC_PEN (17/18) are rejected: their colour is DC
-    /// state set outside the records reproduced here.
+    /// DC_BRUSH/DC_PEN are 18/19 (17 is DEFAULT_GUI_FONT) and
+    /// paint with the DC brush/pen colours.
     fn select_stock(&mut self, index: u32) -> Option<()> {
         match index {
-            0..=5 => self.dc.brush = stock_brush(index)?,
+            0..=5 | 18 => self.dc.brush = stock_brush(index, self.dc.dc_brush_color)?,
+            19 => {
+                self.dc.pen = MetafilePen::Solid {
+                    color: self.dc.dc_pen_color,
+                    width: 1,
+                    dash: &[],
+                }
+            }
             6 => {
                 self.dc.pen = MetafilePen::Solid {
                     color: [255, 255, 255],
@@ -1983,7 +2012,8 @@ impl MetafileState {
             }
             8 => self.dc.pen = MetafilePen::Null,
             // Fonts cannot affect the reproduced records.
-            9..=14 | 16 => {}
+            // (9 is not a stock object; 17 is DEFAULT_GUI_FONT.)
+            10..=14 | 16 | 17 => {}
             15 => self.dc.palette = None, // DEFAULT_PALETTE
             _ => return None,
         }
@@ -3704,7 +3734,8 @@ impl MetafileMapping {
 /// creation (mono patterns paint 0 bits with the text colour
 /// and 1 bits with the bk colour; colour patterns tile their
 /// own pixels from the brush origin)
-/// and selection (incl. EMF stock objects), SaveDC/RestoreDC,
+/// and selection (incl. EMF stock objects, DC_BRUSH/DC_PEN
+/// painting with the DC brush/pen colours), SaveDC/RestoreDC,
 /// bk/text colour, bk mode (hatched background and dashed-pen
 /// gaps), brush origin, ROP2, polyfill mode, MoveTo/LineTo/
 /// Polyline/PolylineTo, Rectangle/Ellipse/RoundRect, Polygon/
@@ -3757,7 +3788,7 @@ fn emf_rgn_data(data: &[u8], (ox, oy): (i64, i64)) -> Option<MetafileClip> {
 /// brush with the 0x80000000 flag.
 fn emf_brush(state: &MetafileState, index: u32) -> Option<MetafileBrush> {
     if index & 0x8000_0000 != 0 {
-        stock_brush(index & 0x7FFF_FFFF)
+        stock_brush(index & 0x7FFF_FFFF, state.dc.dc_brush_color)
     } else {
         state.brush_object(index as usize)
     }
@@ -7846,6 +7877,76 @@ mod tests {
         let bk = [0, 0, 0];
         let want: Vec<u8> = [bl, bl, bl, bk, bl, bl, bk, bk, bl, bk, bk, bk].concat();
         assert_eq!(decoded.rgb24, want);
+    }
+
+    /// Stock DC_BRUSH (18) / DC_PEN (19) paint with the DC
+    /// brush/pen colours (defaults white / black; no
+    /// EMR_SETDCBRUSHCOLOR record exists — a GDI recorder
+    /// synthesises ordinary create/select records for
+    /// SetDCBrushColor/SetDCPenColor). SaveDC/RestoreDC restore
+    /// the selection, FILLRGN can name DC_BRUSH, the
+    /// DEFAULT_GUI_FONT stock font (17) is a no-op, and unknown
+    /// stock indexes (9, 20) fail cleanly.
+    #[test]
+    fn decode_to_rgb24_emf_dc_brush_pen_stock() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let i32s = |ns: &[i32]| {
+            let mut p = Vec::new();
+            for n in ns {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p
+        };
+        let select_stock = |index: u32| emf_rec(37, &(0x8000_0000u32 | index).to_le_bytes());
+        let rect = |l: i32, t: i32, r: i32, b: i32| emf_rec(43, &i32s(&[l, t, r, b]));
+
+        let mut recs = Vec::new();
+        recs.extend_from_slice(&select_stock(17)); // DEFAULT_GUI_FONT
+        recs.extend_from_slice(&select_stock(18)); // DC_BRUSH (white)
+        recs.extend_from_slice(&select_stock(8)); // NULL_PEN
+        recs.extend_from_slice(&rect(0, 0, 4, 3)); // white ground
+        recs.extend_from_slice(&select_stock(19)); // DC_PEN (black)
+        recs.extend_from_slice(&rect(2, 0, 4, 2));
+        recs.extend_from_slice(&emf_rec(33, &[])); // SAVEDC
+        recs.extend_from_slice(&select_stock(4)); // BLACK_BRUSH
+        recs.extend_from_slice(&select_stock(6)); // WHITE_PEN
+        recs.extend_from_slice(&rect(0, 2, 2, 3));
+        recs.extend_from_slice(&emf_rec(34, &i32s(&[-1]))); // RESTOREDC
+        recs.extend_from_slice(&rect(2, 2, 4, 3));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let w = [255, 255, 255];
+        let bk = [0, 0, 0];
+        let want: Vec<u8> = [w, w, bk, bk, w, w, bk, bk, w, w, bk, bk].concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // FILLRGN naming stock DC_BRUSH fills white.
+        let mut data = Vec::new();
+        data.extend_from_slice(&32u32.to_le_bytes()); // dwSize
+        data.extend_from_slice(&1u32.to_le_bytes()); // RDH_RECTANGLES
+        data.extend_from_slice(&1u32.to_le_bytes()); // nCount
+        data.extend_from_slice(&16u32.to_le_bytes()); // nRgnSize
+        data.extend_from_slice(&i32s(&[0, 0, 2, 1])); // rcBound
+        data.extend_from_slice(&i32s(&[0, 0, 2, 1]));
+        let mut p = i32s(&[0, 0, 2, 1]); // rclBounds
+        p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        p.extend_from_slice(&0x8000_0012u32.to_le_bytes()); // DC_BRUSH
+        p.extend_from_slice(&data);
+        let decoded = decode_to_rgb24(&wrap_emf(&emf_rec(71, &p))).unwrap();
+        assert_eq!(decoded.rgb24[..6], [255, 255, 255, 255, 255, 255]);
+
+        // Unknown stock indexes fail cleanly.
+        for index in [9u32, 20] {
+            let mut recs = select_stock(index);
+            recs.extend_from_slice(&rect(0, 0, 2, 2));
+            assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none(), "stock {index}");
+        }
     }
 
     /// Unsupported vector state still fails cleanly instead of
