@@ -5898,9 +5898,16 @@ impl MetafileMapping {
 /// ellipse outlines and dash origin on a
 /// closed figure are a residual (predefined dash run lengths,
 /// the cosmetic style unit, and the exact hatch-pattern phase
-/// within the 8x8 cell are reproduced). Anything else drawing — text with characters
+/// within the 8x8 cell are reproduced). An EMF+ payload
+/// plays through a bounded subset (header, solid brush/pen
+/// objects, Clear, FillRects/DrawRects/FillEllipse/
+/// DrawEllipse/DrawLines/FillPolygon, world/page transforms,
+/// rect clipping, Save/Restore; the GDI fallback records of
+/// a dual metafile are suppressed unless an EmfPlusGetDC
+/// record asks for them). Anything else drawing — text with characters
 /// (including text recorded into a path), drawing escapes and embedded
-/// EMF/WMF/multiformats comments, EMF+,
+/// EMF/WMF/multiformats comments, EMF+ records/objects
+/// outside that subset,
 /// anisotropic (elliptical) pen widths — fails
 /// the decode rather than returning a partial
 /// image (AC27 residual). A malformed/truncated tail after at
@@ -6060,6 +6067,695 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
     Some(line)
 }
 
+/// EMF+ subset (MS-EMFPLUS) rasterized inside an EMF: the
+/// header, solid brush/pen objects (64-slot object table,
+/// continued objects reassembled), Clear, FillRects /
+/// DrawRects / FillEllipse / DrawEllipse / DrawLines /
+/// FillPolygon with solid opaque colours, world/page
+/// transforms, rect clipping, Save/Restore, and the inert
+/// property records. Anything else — text, images, paths,
+/// regions, gradient/hatch/texture brushes, dashed or
+/// otherwise optional pen data, alpha below 255, containers,
+/// multi-format sections — fails the decode cleanly rather
+/// than drawing a partial image (AC27 residual). Anti-alias
+/// and pixel-offset modes are accepted but not reproduced:
+/// edges take the same pixel-centre rule as the GDI subset.
+#[derive(Clone)]
+enum EmfPlusObject {
+    Brush([u8; 3]),
+    Pen {
+        color: [u8; 3],
+        width: f64,
+        unit: u32,
+    },
+    Unsupported,
+}
+
+#[derive(Clone)]
+struct EmfPlusGraphics {
+    /// World transform, GDI+ matrix order (m11, m12, m21,
+    /// m22, dx, dy): x' = m11*x + m21*y + dx,
+    /// y' = m12*x + m22*y + dy.
+    world: [f64; 6],
+    page_unit: u32,
+    page_scale: f64,
+    clip: Option<MetafileClip>,
+}
+
+impl Default for EmfPlusGraphics {
+    fn default() -> Self {
+        Self {
+            world: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            page_unit: 2, // UnitTypePixel
+            page_scale: 1.0,
+            clip: None,
+        }
+    }
+}
+
+struct EmfPlusState {
+    seen: bool,
+    /// GDI records are being played (after EmfPlusGetDC,
+    /// until the next EMF+ comment); otherwise the GDI
+    /// records of a dual metafile are the fallback rendering
+    /// of the same content and must not draw over the EMF+.
+    gdi_play: bool,
+    dpi: (f64, f64),
+    objects: Vec<Option<EmfPlusObject>>,
+    /// Continued object being reassembled:
+    /// (object id, object type, total size, bytes so far).
+    pending: Option<(usize, u32, usize, Vec<u8>)>,
+    graphics: EmfPlusGraphics,
+    saved: Vec<(u16, EmfPlusGraphics)>,
+    canvas: (i64, i64, i64, i64),
+}
+
+fn emf_plus_argb(value: u32) -> Option<[u8; 3]> {
+    // EmfPlusARGB is AARRGGBB; only opaque colours are
+    // reproduced, alpha would need compositing the shape
+    // rasterizer does not do.
+    if value >> 24 != 0xFF {
+        return None;
+    }
+    Some([(value >> 16) as u8, (value >> 8) as u8, value as u8])
+}
+
+fn emf_plus_f32(b: &[u8], off: usize) -> Option<f64> {
+    let v = f32::from_bits(rd_u32(b, off)?) as f64;
+    v.is_finite().then_some(v)
+}
+
+/// Device pixels per unit of a UnitType value at `dpi`
+/// (the header LogicalDpi, 96 when absent). World units are
+/// scaled by the world transform instead, so they report 1.
+fn emf_plus_unit_scale(unit: u32, dpi: f64) -> Option<f64> {
+    Some(match unit {
+        0 | 1 | 2 => 1.0, // World / Display / Pixel
+        3 => dpi / 72.0,  // Point
+        4 => dpi,         // Inch
+        5 => dpi / 300.0, // Document (1/300 inch)
+        6 => dpi / 25.4,  // Millimeter
+        _ => return None,
+    })
+}
+
+impl EmfPlusState {
+    fn new(canvas: (i64, i64, i64, i64)) -> Self {
+        Self {
+            seen: false,
+            gdi_play: false,
+            dpi: (96.0, 96.0),
+            objects: vec![None; 64],
+            pending: None,
+            graphics: EmfPlusGraphics::default(),
+            saved: Vec::new(),
+            canvas,
+        }
+    }
+
+    /// World -> device transform: the world matrix, then
+    /// the page unit/scale.
+    fn xform(&self) -> Option<[f64; 6]> {
+        let sx =
+            emf_plus_unit_scale(self.graphics.page_unit, self.dpi.0)? * self.graphics.page_scale;
+        let sy =
+            emf_plus_unit_scale(self.graphics.page_unit, self.dpi.1)? * self.graphics.page_scale;
+        let w = self.graphics.world;
+        let m = [
+            w[0] * sx,
+            w[1] * sy,
+            w[2] * sx,
+            w[3] * sy,
+            w[4] * sx,
+            w[5] * sy,
+        ];
+        (m.iter().all(|v| v.is_finite()) && m[0] * m[3] - m[1] * m[2] != 0.0).then_some(m)
+    }
+
+    fn point(m: [f64; 6], x: f64, y: f64) -> Option<(i64, i64)> {
+        let dx = m[0] * x + m[2] * y + m[4];
+        let dy = m[1] * x + m[3] * y + m[5];
+        if !dx.is_finite() || !dy.is_finite() || dx.abs() > 1.0e7 || dy.abs() > 1.0e7 {
+            return None;
+        }
+        Some((dx.round() as i64, dy.round() as i64))
+    }
+
+    fn shape(
+        &self,
+        geom: MetafileGeom,
+        fill: Option<[u8; 3]>,
+        pen: Option<([u8; 3], i64)>,
+    ) -> MetafileDraw {
+        MetafileDraw::Shape(MetafileShape {
+            geom,
+            fill: match fill {
+                Some(color) => MetafileBrush::Solid { color },
+                None => MetafileBrush::Null,
+            },
+            pen: match pen {
+                Some((color, width)) => MetafilePen::Solid {
+                    color,
+                    width,
+                    dash: Arc::default(),
+                    widen: MetafilePenWiden::COSMETIC,
+                },
+                None => MetafilePen::Null,
+            },
+            rop2: 13,
+            polyfill: 1, // alternate, the GDI+ default
+            bk_color: [255, 255, 255],
+            text_color: [0, 0, 0],
+            bk_mode: 2,
+            brush_org: (0, 0),
+            clip: self.graphics.clip.clone(),
+        })
+    }
+
+    /// Brush named by a fill record: inline ARGB when the S
+    /// flag (0x8000) is set, else an object-table brush.
+    fn brush(&self, flags: u16, brush_id: u32) -> Option<[u8; 3]> {
+        if flags & 0x8000 != 0 {
+            emf_plus_argb(brush_id)
+        } else if brush_id <= 63 {
+            match self.objects.get(brush_id as usize)? {
+                Some(EmfPlusObject::Brush(color)) => Some(*color),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Pen named by a draw record's low flag byte, as a
+    /// device colour/width. A world-unit width scales with
+    /// the transform; other units convert at the header DPI.
+    fn pen(&self, flags: u16, m: [f64; 6]) -> Option<([u8; 3], i64)> {
+        let id = (flags & 0xFF) as usize;
+        if id > 63 {
+            return None;
+        }
+        match self.objects.get(id)? {
+            Some(EmfPlusObject::Pen { color, width, unit }) => {
+                let scale = if *unit == 0 {
+                    (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
+                } else {
+                    emf_plus_unit_scale(*unit, self.dpi.0)?
+                };
+                let device = (width * scale).round();
+                if !device.is_finite() || device > 0x10000 as f64 {
+                    return None;
+                }
+                Some((*color, (device as i64).max(1)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Rectangles of a FillRects/DrawRects record (data after
+    /// the fixed fields): compressed EmfPlusRect (i16) when
+    /// the C flag (0x4000) is set, else EmfPlusRectF.
+    fn rects(flags: u16, data: &[u8], count: usize) -> Option<Vec<(f64, f64, f64, f64)>> {
+        if count == 0 || count > 0x10000 {
+            return None;
+        }
+        let compressed = flags & 0x4000 != 0;
+        let size = if compressed { 8 } else { 16 };
+        if data.len() < count.checked_mul(size)? {
+            return None;
+        }
+        (0..count)
+            .map(|i| {
+                let o = i * size;
+                if compressed {
+                    Some((
+                        rd_i16(data, o)? as f64,
+                        rd_i16(data, o + 2)? as f64,
+                        rd_i16(data, o + 4)? as f64,
+                        rd_i16(data, o + 6)? as f64,
+                    ))
+                } else {
+                    Some((
+                        emf_plus_f32(data, o)?,
+                        emf_plus_f32(data, o + 4)?,
+                        emf_plus_f32(data, o + 8)?,
+                        emf_plus_f32(data, o + 12)?,
+                    ))
+                }
+            })
+            .collect()
+    }
+
+    /// Points of a FillPolygon/DrawLines record. The form is
+    /// taken from the data size (8 bytes float, 4 compressed
+    /// i16, 2 relative i8 per point) and cross-checked
+    /// against the C (0x4000) / P (0x0800) flags; any other
+    /// flag bit (winding fill, closed shape) is outside the
+    /// subset and fails cleanly.
+    fn points(
+        flags: u16,
+        data: &[u8],
+        count: usize,
+        brush_record: bool,
+    ) -> Option<Vec<(f64, f64)>> {
+        if count == 0 || count > 0x10000 {
+            return None;
+        }
+        let known = if brush_record { 0xC800 } else { 0x48FF };
+        if flags & !known != 0 {
+            return None;
+        }
+        let per = data.len() / count;
+        if per * count > data.len() || data.len() - per * count >= 4 {
+            return None;
+        }
+        let mut points = Vec::with_capacity(count);
+        let mut at = (0.0f64, 0.0f64);
+        for i in 0..count {
+            let o = i * per;
+            let point = match per {
+                8 => (emf_plus_f32(data, o)?, emf_plus_f32(data, o + 4)?),
+                4 => (rd_i16(data, o)? as f64, rd_i16(data, o + 2)? as f64),
+                2 => {
+                    at.0 += *data.get(o)? as i8 as f64;
+                    at.1 += *data.get(o + 1)? as i8 as f64;
+                    at
+                }
+                _ => return None,
+            };
+            points.push(point);
+        }
+        // The flags must agree with the form the size implies.
+        let compressed = flags & 0x4000 != 0;
+        let relative = flags & 0x0800 != 0;
+        let agrees = match per {
+            8 => !compressed && !relative,
+            4 => compressed && !relative,
+            _ => relative,
+        };
+        agrees.then_some(points)
+    }
+
+    /// One rect/ellipse geometry in device coordinates:
+    /// axis-aligned transforms keep the exact Rect/Ellipse
+    /// rasterizer, rotated/sheared ones become a polygon
+    /// (ellipse sampled at ~1 point per device pixel).
+    fn rect_geom(m: [f64; 6], rect: (f64, f64, f64, f64), ellipse: bool) -> Option<MetafileGeom> {
+        let (x, y, w, h) = rect;
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        if m[1] == 0.0 && m[2] == 0.0 {
+            let (l, t) = Self::point(m, x, y)?;
+            let (r, b) = Self::point(m, x + w, y + h)?;
+            return Some(if ellipse {
+                MetafileGeom::Ellipse(l, t, r, b)
+            } else {
+                MetafileGeom::Rect(l, t, r, b)
+            });
+        }
+        let corners = if ellipse {
+            let steps = 64usize;
+            (0..steps)
+                .map(|i| {
+                    let t = i as f64 / steps as f64 * std::f64::consts::TAU;
+                    (
+                        x + w / 2.0 + w / 2.0 * t.cos(),
+                        y + h / 2.0 + h / 2.0 * t.sin(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        } else {
+            vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+        };
+        let poly = corners
+            .into_iter()
+            .map(|(px, py)| Self::point(m, px, py))
+            .collect::<Option<Vec<_>>>()?;
+        Some(MetafileGeom::Polygons(vec![poly]))
+    }
+
+    fn object(&mut self, object_type: u32, data: &[u8]) -> Option<EmfPlusObject> {
+        // Every graphics object starts with a version dword.
+        rd_u32(data, 0)?;
+        Some(match object_type {
+            // EmfPlusBrush: version, BrushType, BrushData.
+            // Only a solid colour is reproduced.
+            1 => {
+                if rd_u32(data, 4)? == 0 {
+                    EmfPlusObject::Brush(emf_plus_argb(rd_u32(data, 8)?)?)
+                } else {
+                    EmfPlusObject::Unsupported
+                }
+            }
+            // EmfPlusPen: version, type, PenData (flags, unit,
+            // width, optional data, embedded brush type+data).
+            // Any optional data (dash, caps, join, alignment,
+            // transform) stays unsupported.
+            2 => {
+                let flags = rd_u32(data, 8)?;
+                let unit = rd_u32(data, 12)?;
+                let width = emf_plus_f32(data, 16)?;
+                if flags != 0
+                    || !(0.0..=1.0e6).contains(&width)
+                    || emf_plus_unit_scale(unit, self.dpi.0).is_none()
+                    || rd_u32(data, 20)? != 0
+                {
+                    EmfPlusObject::Unsupported
+                } else {
+                    EmfPlusObject::Pen {
+                        color: emf_plus_argb(rd_u32(data, 24)?)?,
+                        width,
+                        unit,
+                    }
+                }
+            }
+            _ => EmfPlusObject::Unsupported,
+        })
+    }
+
+    /// Play one EMR_GDICOMMENT EMF+ payload (the bytes after
+    /// the "EMF+" identifier), appending draws in order.
+    fn play(&mut self, data: &[u8], draws: &mut Vec<MetafileDraw>) -> Option<()> {
+        self.seen = true;
+        self.gdi_play = false;
+        let mut off = 0usize;
+        while off < data.len() {
+            let rec = data.get(off..)?;
+            if rec.len() < 12 {
+                return None;
+            }
+            let kind = rd_u16(rec, 0)?;
+            let flags = rd_u16(rec, 2)?;
+            let size = rd_u32(rec, 4)? as usize;
+            if size < 12 || size % 4 != 0 || size > rec.len() {
+                return None;
+            }
+            let rec = &rec[..size];
+            off += size;
+            // EmfPlusObject with the continue bit (0x8000), and
+            // every fragment of a continued object, carries a
+            // TotalObjectSize dword before DataSize.
+            let continued = kind == 0x4008 && (flags & 0x8000 != 0 || self.pending.is_some());
+            let (data_size, body) = if continued {
+                (rd_u32(rec, 12)? as usize, rec.get(16..)?)
+            } else {
+                (rd_u32(rec, 8)? as usize, rec.get(12..)?)
+            };
+            if data_size > body.len() {
+                return None;
+            }
+            let body = &body[..data_size];
+            match kind {
+                // EmfPlusHeader: version, flags, logical DPI.
+                // The dual bit (flags & 1) needs no action:
+                // EMF+ content plays either way and the GDI
+                // fallback is suppressed unless GetDC asks.
+                0x4001 => {
+                    let dpi_x = rd_u32(body, 8)?;
+                    let dpi_y = rd_u32(body, 12)?;
+                    if dpi_x > 0 && dpi_y > 0 && dpi_x <= 10000 && dpi_y <= 10000 {
+                        self.dpi = (dpi_x as f64, dpi_y as f64);
+                    }
+                }
+                // EmfPlusEndOfFile / EmfPlusComment: inert.
+                0x4002 | 0x4003 => {}
+                // EmfPlusGetDC: following GDI records play.
+                0x4004 => self.gdi_play = true,
+                // EmfPlusObject: flags hold the continue bit,
+                // the object type (bits 8..14) and the object
+                // id (low byte, 0..63).
+                0x4008 => {
+                    let id = (flags & 0xFF) as usize;
+                    let object_type = ((flags >> 8) & 0x7F) as u32;
+                    if id > 63 {
+                        return None;
+                    }
+                    if continued || self.pending.is_some() {
+                        let total = rd_u32(rec, 8)? as usize;
+                        if total > 1 << 24 {
+                            return None;
+                        }
+                        let entry = self
+                            .pending
+                            .get_or_insert_with(|| (id, object_type, total, Vec::new()));
+                        if entry.0 != id || entry.1 != object_type || entry.2 != total {
+                            return None;
+                        }
+                        entry.3.extend_from_slice(body);
+                        if entry.3.len() > total {
+                            return None;
+                        }
+                        if entry.3.len() == total {
+                            let (_, _, _, bytes) = self.pending.take()?;
+                            let object = self.object(object_type, &bytes)?;
+                            self.objects[id] = Some(object);
+                        }
+                    } else {
+                        let object = self.object(object_type, body)?;
+                        self.objects[id] = Some(object);
+                    }
+                }
+                // EmfPlusClear: fill the whole canvas.
+                0x4009 => {
+                    let color = emf_plus_argb(rd_u32(body, 0)?)?;
+                    let (cx, cy, cw, ch) = self.canvas;
+                    let mut draw = self.shape(
+                        MetafileGeom::Rect(cx, cy, cx + cw, cy + ch),
+                        Some(color),
+                        None,
+                    );
+                    if let MetafileDraw::Shape(shape) = &mut draw {
+                        shape.clip = None;
+                    }
+                    draws.push(draw);
+                }
+                // EmfPlusFillRects: BrushId, Count, RectData.
+                0x400A => {
+                    let color = self.brush(flags, rd_u32(body, 0)?)?;
+                    let count = rd_u32(body, 4)? as usize;
+                    let m = self.xform()?;
+                    for rect in Self::rects(flags, body.get(8..)?, count)? {
+                        draws.push(self.shape(Self::rect_geom(m, rect, false)?, Some(color), None));
+                    }
+                }
+                // EmfPlusDrawRects: Count, RectData; pen in flags.
+                0x400B => {
+                    let count = rd_u32(body, 0)? as usize;
+                    let m = self.xform()?;
+                    let pen = self.pen(flags, m)?;
+                    for rect in Self::rects(flags, body.get(4..)?, count)? {
+                        draws.push(self.shape(Self::rect_geom(m, rect, false)?, None, Some(pen)));
+                    }
+                }
+                // EmfPlusFillPolygon: BrushId, Count, PointData.
+                0x400C => {
+                    let color = self.brush(flags, rd_u32(body, 0)?)?;
+                    let count = rd_u32(body, 4)? as usize;
+                    if count < 3 {
+                        return None;
+                    }
+                    let m = self.xform()?;
+                    let poly = Self::points(flags, body.get(8..)?, count, true)?
+                        .into_iter()
+                        .map(|(x, y)| Self::point(m, x, y))
+                        .collect::<Option<Vec<_>>>()?;
+                    draws.push(self.shape(MetafileGeom::Polygons(vec![poly]), Some(color), None));
+                }
+                // EmfPlusDrawLines: Count, PointData; pen in flags.
+                0x400D => {
+                    let count = rd_u32(body, 0)? as usize;
+                    if count < 2 {
+                        return None;
+                    }
+                    let m = self.xform()?;
+                    let pen = self.pen(flags, m)?;
+                    let line = Self::points(flags, body.get(4..)?, count, false)?
+                        .into_iter()
+                        .map(|(x, y)| Self::point(m, x, y))
+                        .collect::<Option<Vec<_>>>()?;
+                    draws.push(self.shape(MetafileGeom::Lines(vec![line]), None, Some(pen)));
+                }
+                // EmfPlusFillEllipse / EmfPlusDrawEllipse: one
+                // rect (BrushId first for the fill).
+                0x400E | 0x400F => {
+                    let m = self.xform()?;
+                    if kind == 0x400E {
+                        let color = self.brush(flags, rd_u32(body, 0)?)?;
+                        let rect = Self::rects(flags, body.get(4..)?, 1)?[0];
+                        draws.push(self.shape(Self::rect_geom(m, rect, true)?, Some(color), None));
+                    } else {
+                        let pen = self.pen(flags, m)?;
+                        let rect = Self::rects(flags, body, 1)?[0];
+                        draws.push(self.shape(Self::rect_geom(m, rect, true)?, None, Some(pen)));
+                    }
+                }
+                // Property records: rendering origin, anti-alias,
+                // text hint/contrast, interpolation, pixel
+                // offset, compositing quality are accepted (see
+                // the subset note); compositing mode must be
+                // SourceOver (0) or SourceCopy (1), which agree
+                // for opaque colours.
+                0x401D..=0x4024 => {
+                    if kind == 0x4023 && flags & 0xFF > 1 {
+                        return None;
+                    }
+                }
+                // EmfPlusSave / EmfPlusRestore: the stack id is
+                // the low flag byte.
+                0x4025 => {
+                    let id = flags & 0xFF;
+                    self.saved.retain(|(saved, _)| *saved != id);
+                    self.saved.push((id, self.graphics.clone()));
+                }
+                0x4026 => {
+                    let id = flags & 0xFF;
+                    let pos = self.saved.iter().position(|(saved, _)| *saved == id)?;
+                    self.graphics = self.saved[pos].1.clone();
+                    self.saved.truncate(pos);
+                }
+                // World transform records. The A flag (0x2000)
+                // post-multiplies; without it the new transform
+                // is pre-multiplied (applied to points first).
+                0x402A => {
+                    let mut m = [0.0; 6];
+                    for (i, slot) in m.iter_mut().enumerate() {
+                        *slot = emf_plus_f32(body, i * 4)?;
+                    }
+                    self.graphics.world = m;
+                }
+                0x402B => self.graphics.world = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                0x402C..=0x402F => {
+                    let m = match kind {
+                        0x402C => {
+                            let mut m = [0.0; 6];
+                            for (i, slot) in m.iter_mut().enumerate() {
+                                *slot = emf_plus_f32(body, i * 4)?;
+                            }
+                            m
+                        }
+                        0x402D => [
+                            1.0,
+                            0.0,
+                            0.0,
+                            1.0,
+                            emf_plus_f32(body, 0)?,
+                            emf_plus_f32(body, 4)?,
+                        ],
+                        0x402E => [
+                            emf_plus_f32(body, 0)?,
+                            0.0,
+                            0.0,
+                            emf_plus_f32(body, 4)?,
+                            0.0,
+                            0.0,
+                        ],
+                        _ => {
+                            let angle = emf_plus_f32(body, 0)?.to_radians();
+                            let (sin, cos) = angle.sin_cos();
+                            [cos, sin, -sin, cos, 0.0, 0.0]
+                        }
+                    };
+                    let compose = |outer: [f64; 6], inner: [f64; 6]| {
+                        [
+                            outer[0] * inner[0] + outer[2] * inner[1],
+                            outer[1] * inner[0] + outer[3] * inner[1],
+                            outer[0] * inner[2] + outer[2] * inner[3],
+                            outer[1] * inner[2] + outer[3] * inner[3],
+                            outer[0] * inner[4] + outer[2] * inner[5] + outer[4],
+                            outer[1] * inner[4] + outer[3] * inner[5] + outer[5],
+                        ]
+                    };
+                    self.graphics.world = if flags & 0x2000 != 0 {
+                        compose(m, self.graphics.world)
+                    } else {
+                        compose(self.graphics.world, m)
+                    };
+                }
+                // EmfPlusSetPageTransform: unit in the low flag
+                // byte, page scale in the body.
+                0x4030 => {
+                    let unit = flags as u32 & 0xFF;
+                    let scale = emf_plus_f32(body, 0)?;
+                    if emf_plus_unit_scale(unit, self.dpi.0).is_none()
+                        || scale <= 0.0
+                        || scale > 1.0e6
+                    {
+                        return None;
+                    }
+                    self.graphics.page_unit = unit;
+                    self.graphics.page_scale = scale;
+                }
+                // EmfPlusResetClip.
+                0x4031 => self.graphics.clip = None,
+                // EmfPlusSetClipRect: combine mode in flag bits
+                // 8..11 (Replace 0 / Intersect 1 reproduced),
+                // then an EmfPlusRectF.
+                0x4032 => {
+                    let mode = (flags >> 8) & 0xF;
+                    let rect = (
+                        emf_plus_f32(body, 0)?,
+                        emf_plus_f32(body, 4)?,
+                        emf_plus_f32(body, 8)?,
+                        emf_plus_f32(body, 12)?,
+                    );
+                    let m = self.xform()?;
+                    let clip = match Self::rect_geom(m, rect, false)? {
+                        MetafileGeom::Rect(l, t, r, b) => MetafileClip::Rects(vec![(l, t, r, b)]),
+                        MetafileGeom::Polygons(polys) => MetafileClip::Polys(polys),
+                        _ => return None,
+                    };
+                    self.graphics.clip = Some(match (mode, self.graphics.clip.take()) {
+                        (0, _) => clip,
+                        (1, Some(current)) => MetafileClip::And(Box::new(current), Box::new(clip)),
+                        (1, None) => clip,
+                        _ => return None,
+                    });
+                }
+                // EmfPlusOffsetClip: dx, dy in world units.
+                0x4035 => {
+                    let m = self.xform()?;
+                    let (dx, dy) = (emf_plus_f32(body, 0)?, emf_plus_f32(body, 4)?);
+                    let ox = (m[0] * dx + m[2] * dy).round() as i64;
+                    let oy = (m[1] * dx + m[3] * dy).round() as i64;
+                    fn offset(clip: &mut MetafileClip, ox: i64, oy: i64) {
+                        match clip {
+                            MetafileClip::Rects(rects) => {
+                                for rect in rects {
+                                    rect.0 += ox;
+                                    rect.1 += oy;
+                                    rect.2 += ox;
+                                    rect.3 += oy;
+                                }
+                            }
+                            MetafileClip::Polys(polys) => {
+                                for poly in polys {
+                                    for point in poly {
+                                        point.0 += ox;
+                                        point.1 += oy;
+                                    }
+                                }
+                            }
+                            MetafileClip::And(a, b) | MetafileClip::Or(a, b) => {
+                                offset(a, ox, oy);
+                                offset(b, ox, oy);
+                            }
+                            MetafileClip::Not(a) => offset(a, ox, oy),
+                        }
+                    }
+                    if let Some(clip) = &mut self.graphics.clip {
+                        offset(clip, ox, oy);
+                    }
+                }
+                // Everything else draws or states in ways this
+                // subset does not reproduce.
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+}
+
 fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     if encoded.len() < 88 || rd_u32(encoded, 0)? != 1 {
         return None;
@@ -6089,6 +6785,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         state.clip_bound = Some((canvas.0, canvas.1, canvas.0 + canvas.2, canvas.1 + canvas.3));
     }
     let mut draws: Vec<MetafileDraw> = Vec::new();
+    let mut emf_plus = EmfPlusState::new(canvas);
     let mut off = header_size;
     while off + 8 <= encoded.len() {
         let kind = rd_u32(encoded, off)?;
@@ -6098,6 +6795,14 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         }
         let rec = &encoded[off..off + size];
         off += size;
+        // Once EMF+ content has been seen, GDI records are
+        // the dual-mode fallback rendering of the same
+        // content and are not played, except the ones after
+        // an EmfPlusGetDC record (MS-EMFPLUS metafile
+        // structure). Comment and EOF records always pass.
+        if emf_plus.seen && !emf_plus.gdi_play && !matches!(kind, 14 | 70) {
+            continue;
+        }
         // Inside BeginPath..EndPath only path-construction and
         // state records may appear; a drawing/clipping record
         // there is malformed (GDI would not have recorded it).
@@ -6919,18 +7624,18 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }
             // EMR_GDICOMMENT: plain/private comments and the
             // EMFSPOOL font-definition form (identifier 0) are
-            // inert, but an EMF+ payload draws vector content,
-            // and the public comments (CommentIdentifier
-            // 0x43494447) that embed a WMF image
-            // (0x80000001) or multiple formats (0x40000004)
-            // draw too; only the grouping/unicode public
-            // comments are skipped, an unknown public
-            // identifier fails cleanly.
+            // inert; an EMF+ payload plays through the EMF+
+            // subset (see EmfPlusState); and the public
+            // comments (CommentIdentifier 0x43494447) that
+            // embed a WMF image (0x80000001) or multiple
+            // formats (0x40000004) draw too; only the
+            // grouping/unicode public comments are skipped,
+            // an unknown public identifier fails cleanly.
             70 => {
                 let data_len = rd_u32(rec, 8)? as usize;
                 let data = rec.get(12..12usize.checked_add(data_len)?)?;
                 if data.starts_with(b"EMF+") {
-                    return None;
+                    emf_plus.play(&data[4..], &mut draws)?;
                 }
                 if rd_u32(data, 0) == Some(0x4349_4447)
                     && !matches!(rd_u32(data, 4), Some(2 | 3 | 0x40 | 0x80))
@@ -7353,8 +8058,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             _ => return None,
         }
     }
-    if state.path_open() {
-        return None; // BeginPath without EndPath
+    if state.path_open() || emf_plus.pending.is_some() {
+        return None; // BeginPath / continued object without its end
     }
     composite_metafile_draws(draws, Some(canvas), false)
 }
@@ -9609,6 +10314,186 @@ mod tests {
             let mut mixed = emf_stretch_dibits(&dib_2x1());
             mixed.extend_from_slice(&escape);
             assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+        }
+    }
+
+    /// EMF+ subset (ENG-4): header, solid brush/pen objects,
+    /// Clear, FillRects/DrawRects/FillEllipse/DrawLines/
+    /// FillPolygon and world/page transforms rasterize inside
+    /// the EMF header canvas; the GDI fallback records of a
+    /// dual metafile are not played over the EMF+ content
+    /// (only GDI records after EmfPlusGetDC are), and records
+    /// or objects outside the subset (text, alpha, gradient
+    /// brush) fail the decode cleanly (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus() {
+        // One EMF+ record: type, flags, size, data size, data.
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        // EMR_GDICOMMENT carrying "EMF+" plus EMF+ records.
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Brush object 0: solid ARGB (17,34,51). Pen object 1:
+        // width 1 world unit, solid ARGB (200,0,0).
+        let brush = plus(0x4008, 0x0100, &dwords(&[0xDBC0_1002, 0, 0xFF11_2233]));
+        let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+        pen_data.extend_from_slice(&floats(&[1.0]));
+        pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+        let pen = plus(0x4008, 0x0201, &pen_data);
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // FillRects, compressed rect (1,0,2,2) with brush 0.
+        let mut fill_rects_data = dwords(&[0, 1]);
+        for n in [1i16, 0, 2, 2] {
+            fill_rects_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill_rects = plus(0x400A, 0x4000, &fill_rects_data);
+        // DrawRects, compressed rect (0,2,3,1) with pen 1.
+        let mut draw_rects_data = dwords(&[1]);
+        for n in [0i16, 2, 3, 1] {
+            draw_rects_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let draw_rects = plus(0x400B, 0x4001, &draw_rects_data);
+        // FillEllipse, inline ARGB (0,200,0), rect (3,0,1,1).
+        let mut ellipse_data = dwords(&[0xFF00_C800]);
+        ellipse_data.extend_from_slice(&floats(&[3.0, 0.0, 1.0, 1.0]));
+        let fill_ellipse = plus(0x400E, 0x8000, &ellipse_data);
+        // DrawLines with pen 1: (3,1) -> (3,3), endpoint excluded.
+        let mut lines_data = dwords(&[2]);
+        lines_data.extend_from_slice(&floats(&[3.0, 1.0, 3.0, 3.0]));
+        let draw_lines = plus(0x400D, 0x0001, &lines_data);
+        // FillPolygon, inline ARGB (0,0,200), the unit square
+        // at (0,1).
+        let mut polygon_data = dwords(&[0xFF00_00C8, 4]);
+        polygon_data.extend_from_slice(&floats(&[0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 2.0]));
+        let fill_polygon = plus(0x400C, 0x8000, &polygon_data);
+        // Translate the world transform by (1,0), then fill
+        // the compressed rect (2,2,1,1) inline (0,200,200):
+        // it lands on device pixel (3,2).
+        let translate = plus(0x402A, 0, &floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0]));
+        let mut moved_data = dwords(&[0xFF00_C8C8, 1]);
+        for n in [2i16, 2, 1, 1] {
+            moved_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let moved = plus(0x400A, 0xC000, &moved_data);
+        let eof = plus(0x4002, 0, &[]);
+        let mut stream = Vec::new();
+        for rec in [
+            &header,
+            &brush,
+            &pen,
+            &clear,
+            &fill_rects,
+            &draw_rects,
+            &fill_ellipse,
+            &draw_lines,
+            &fill_polygon,
+            &translate,
+            &moved,
+            &eof,
+        ] {
+            stream.extend_from_slice(rec);
+        }
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let px = |x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [decoded.rgb24[i], decoded.rgb24[i + 1], decoded.rgb24[i + 2]]
+        };
+        assert_eq!(px(0, 0), [255, 255, 255]); // Clear
+        assert_eq!(px(1, 0), [17, 34, 51]); // FillRects brush object
+        assert_eq!(px(2, 1), [17, 34, 51]);
+        assert_eq!(px(3, 0), [0, 200, 0]); // FillEllipse inline
+        assert_eq!(px(0, 1), [0, 0, 200]); // FillPolygon inline
+        assert_eq!(px(3, 1), [200, 0, 0]); // DrawLines pen object
+        assert_eq!(px(0, 2), [200, 0, 0]); // DrawRects pen object
+        assert_eq!(px(2, 2), [200, 0, 0]);
+        assert_eq!(px(3, 2), [0, 200, 200]); // world-translated fill
+                                             // Page transform: unit Pixel (2) at scale 2 doubles
+                                             // the filled rect.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&plus(0x4030, 2, &floats(&[2.0])));
+        let mut data = dwords(&[0xFF11_2233, 1]);
+        for n in [0i16, 0, 1, 1] {
+            data.extend_from_slice(&n.to_le_bytes());
+        }
+        stream.extend_from_slice(&plus(0x400A, 0xC000, &data));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(&decoded.rgb24[0..6], &[17, 34, 51, 17, 34, 51]);
+        assert_eq!(&decoded.rgb24[12..18], &[17, 34, 51, 17, 34, 51]);
+        // A GDI fallback rectangle after the EMF+ content is
+        // not played; the same rectangle after EmfPlusGetDC
+        // is. EMR_RECTANGLE (43): bounds, then the rect.
+        let mut gdi_rect = Vec::new();
+        gdi_rect.extend_from_slice(&43u32.to_le_bytes());
+        gdi_rect.extend_from_slice(&40u32.to_le_bytes());
+        for n in [0i32, 0, 4, 3, 0, 0, 4, 3] {
+            gdi_rect.extend_from_slice(&n.to_le_bytes());
+        }
+        let mut records = comment(&stream);
+        records.extend_from_slice(&gdi_rect);
+        let decoded = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+        assert_eq!(&decoded.rgb24[24..27], &[0, 0, 0]); // untouched
+        let mut stream2 = header.clone();
+        stream2.extend_from_slice(&plus(0x4004, 0, &[])); // GetDC
+        let mut records = comment(&stream2);
+        records.extend_from_slice(&gdi_rect);
+        let decoded = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+        assert_eq!(&decoded.rgb24[15..18], &[255, 255, 255]); // GDI fill
+                                                              // Outside the subset: DrawString, an alpha fill, and
+                                                              // a gradient brush object used by a fill all fail
+                                                              // cleanly instead of drawing something wrong.
+        for bad in [
+            plus(0x401C, 0, &dwords(&[0, 0, 0, 0])),
+            plus(0x400A, 0xC000, &{
+                let mut d = dwords(&[0x8011_2233, 1]);
+                for n in [0i16, 0, 1, 1] {
+                    d.extend_from_slice(&n.to_le_bytes());
+                }
+                d
+            }),
+            {
+                let mut s = plus(
+                    0x4008,
+                    0x0100,
+                    &dwords(&[0xDBC0_1002, 4, 0, 0, 0, 0, 0, 0, 0, 0]),
+                );
+                s.extend_from_slice(&fill_rects);
+                s
+            },
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&bad);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
     }
 
