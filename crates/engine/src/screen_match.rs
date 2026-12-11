@@ -6672,9 +6672,12 @@ fn rasterize_metafile_shape(
                 // Ring between the ellipse and itself shrunk by
                 // the pen width (pixel-centre sampling; GDI's
                 // exact edge rule is a documented residual):
-                // Centre/Inset stroke inside the ellipse rect,
-                // Outset strokes in the ring outside it, and
-                // Left/Right alignment is not reproduced. A
+                // Centre/Inset stroke inside the ellipse rect
+                // and Outset in the ring outside it; the
+                // ellipse is traversed clockwise, so Left of
+                // travel (MS-EMFPLUS PenAlignmentLeft: the pen
+                // to the left of the theoretical line) is the
+                // outset ring and Right the inset ring. A
                 // dashed pen's phase is the arc length from
                 // angle 0 (the rightmost point) clockwise, as
                 // `flatten_ellipse` records the figure. A
@@ -6697,12 +6700,12 @@ fn rasterize_metafile_shape(
                 // `compound_fraction_ellipse`; the exact
                 // GDI+ offset-curve edge is a residual,
                 // DOC-20). A pen at least the smaller
-                // diameter wide, or a dashed-line cap
-                // under Outset alignment, still fails
+                // diameter wide, or a dashed-line cap on the
+                // outside ring (Outset/Left), still fails
                 // cleanly.
                 // An anisotropic tip (flat caps and flat
-                // dashed-line cap, centre/inset/outset
-                // alignment on this ring, solid or
+                // dashed-line cap, any alignment on this
+                // ring, solid or
                 // dashed, plain or compound) shrinks the
                 // inner ellipse by its support thickness
                 // on each axis (see
@@ -6721,12 +6724,12 @@ fn rasterize_metafile_shape(
                 // inset segment. Outset is the mirror
                 // ring: the inner ellipse is the outline
                 // and the outer grows by the support
-                // thickness on each axis. Left/Right on
-                // this ring fail cleanly below, as
-                // without a tip.
+                // thickness on each axis; Left takes that
+                // outside ring and Right the inset ring,
+                // as without a tip.
                 let (rx, ry) = ((r - l) as f64 / 2.0, (b - t) as f64 / 2.0);
                 let tip_radii = match paint.style.tip {
-                    Some(tip) if paint.style.alignment == 3 => Some((
+                    Some(tip) if matches!(paint.style.alignment, 2 | 3) => Some((
                         (rx + tip[0].hypot(tip[2]), ry + tip[1].hypot(tip[3])),
                         (rx, ry),
                     )),
@@ -6734,7 +6737,8 @@ fn rasterize_metafile_shape(
                     None => None,
                 };
                 let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
-                if (dash_cap_on && (width >= (r - l).min(b - t) || paint.style.alignment == 3))
+                if (dash_cap_on
+                    && (width >= (r - l).min(b - t) || matches!(paint.style.alignment, 2 | 3)))
                     || (tip_radii.is_none()
                         && !paint.style.compound.is_empty()
                         && width >= (r - l).min(b - t))
@@ -6742,8 +6746,8 @@ fn rasterize_metafile_shape(
                     return None;
                 }
                 let (outer, inner) = match paint.style.alignment {
-                    0 | 1 => ((l, t, r, b), (l + width, t + width, r - width, b - width)),
-                    3 => ((l - width, t - width, r + width, b + width), (l, t, r, b)),
+                    0 | 1 | 4 => ((l, t, r, b), (l + width, t + width, r - width, b - width)),
+                    2 | 3 => ((l - width, t - width, r + width, b + width), (l, t, r, b)),
                     _ => return None,
                 };
                 let arc_len = (!paint.dash.is_empty())
@@ -7009,23 +7013,37 @@ fn rasterize_metafile_shape(
             }
             if let Some(paint) = pen {
                 // A non-miter join is not reproduced on
-                // an arc/pie/chord outline, and neither
-                // is a non-centre PenAlignment except
-                // Inset: Pen.Alignment governs closed
-                // curves and polygons, an open arc has
-                // no interior, so inset keeps the centred
-                // ring there (as an open polyline keeps
-                // the centre); a pie is a closed wedge
-                // (Microsoft Learn Graphics.DrawPie: an
-                // arc and the two radial lines) and a
-                // chord a closed segment, so inset puts
-                // the closing segments' width inside the
-                // figure as well -- the interior side of
-                // a radius is the sector side, right of
-                // travel for a clockwise sweep and left
-                // for a counterclockwise one, and of a
-                // chord the arc side (see the closing
-                // outline below).
+                // an arc/pie/chord outline. PenAlignment
+                // (MS-EMFPLUS: the pen inside/outside/to
+                // the left/right of the theoretical line,
+                // distributing its width orthogonal to
+                // it): an open arc has no interior, so
+                // Inset/Outset keep the centred ring
+                // there (as an open polyline keeps the
+                // centre), while Left/Right stroke the
+                // ring on the named side of travel -- the
+                // outside ring for a clockwise sweep
+                // (Microsoft Learn Graphics.DrawArc: the
+                // sweep is measured clockwise) under Left
+                // and the inside ring under Right, flipped
+                // counterclockwise. A pie is a closed
+                // wedge (Microsoft Learn
+                // Graphics.DrawPie: an arc and the two
+                // radial lines) and a chord a closed
+                // segment, so Inset/Outset also put the
+                // closing segments' width inside/outside
+                // the figure and Left/Right on the named
+                // side of their travel -- the interior
+                // side of a radius is the sector side,
+                // right of travel for a clockwise sweep
+                // and left for a counterclockwise one, and
+                // of a chord the arc side (see the
+                // closing outline below). Left/Right with
+                // a connecting line (its own shift is not
+                // reproduced) or a zero sweep (no travel
+                // direction), and a Left/Outset/Right
+                // alignment on a zero-sweep pie/chord,
+                // fail cleanly.
                 // A round/triangle dashed-line cap
                 // (DashedLineCapType) is reproduced on the
                 // arc portion narrower than the smaller
@@ -7073,8 +7091,24 @@ fn rasterize_metafile_shape(
                 // extension paints only the line stripes.
                 let caps = paint.style.start_cap != 0 || paint.style.end_cap != 0;
                 let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
+                // The ring lies outside the outline under
+                // Outset on a closed pie/chord, and under
+                // Left/Right on the travel side that is
+                // the outside; Centre/Inset (and Outset
+                // on an open arc) keep the inside ring.
+                let ring_outside = match paint.style.alignment {
+                    3 => arc.kind != MetafileArcKind::Arc,
+                    2 => arc.sweep > 0.0,
+                    4 => arc.sweep < 0.0,
+                    _ => false,
+                };
                 if (paint.style.tip.is_some() && (caps || dash_cap_on))
-                    || !matches!(paint.style.alignment, 0 | 1)
+                    || (matches!(paint.style.alignment, 2 | 4)
+                        && (arc.sweep == 0.0 || arc.connect.is_some()))
+                    || (matches!(paint.style.alignment, 2 | 3 | 4)
+                        && arc.kind != MetafileArcKind::Arc
+                        && arc.sweep == 0.0)
+                    || (dash_cap_on && ring_outside)
                     || (paint.style.tip.is_none()
                         && !paint.style.compound.is_empty()
                         && paint.width >= (r - l).min(b - t))
@@ -7088,19 +7122,25 @@ fn rasterize_metafile_shape(
                     return None;
                 }
                 let width = paint.width;
-                // An anisotropic tip shrinks the ring's
-                // inner ellipse by its support thickness
-                // on each axis, as on the ellipse ring
-                // (see `tip_ring_inner_radii`); the
+                // Ring radii: inside, the outline ellipse
+                // and itself shrunk by the pen width;
+                // outside, the outline grown by the width
+                // and the outline itself. An anisotropic
+                // tip grows/shrinks by its support
+                // thickness on each axis instead, as on
+                // the ellipse ring (see
+                // `tip_ring_inner_radii`); the
                 // closing/connecting segments stroke at
                 // their own support width in `segment`.
-                let tip_inner = match paint.style.tip {
-                    Some(tip) => Some(tip_ring_inner_radii(
-                        tip,
-                        (r - l) as f64 / 2.0,
-                        (b - t) as f64 / 2.0,
-                    )?),
-                    None => None,
+                let (rx, ry) = ((r - l) as f64 / 2.0, (b - t) as f64 / 2.0);
+                let (outer_radii, inner_radii) = match paint.style.tip {
+                    Some(tip) if ring_outside => (
+                        (rx + tip[0].hypot(tip[2]), ry + tip[1].hypot(tip[3])),
+                        (rx, ry),
+                    ),
+                    Some(tip) => ((rx, ry), tip_ring_inner_radii(tip, rx, ry)?),
+                    None if ring_outside => ((rx + width as f64, ry + width as f64), (rx, ry)),
+                    None => ((rx, ry), (rx - width as f64, ry - width as f64)),
                 };
                 let start_px = arc.endpoint_px(arc.start);
                 let end_px = arc.endpoint_px(arc.start + arc.sweep);
@@ -7116,35 +7156,33 @@ fn rasterize_metafile_shape(
                 let arc_len = (!paint.dash.is_empty())
                     .then(|| EllipseArcLength::new((r - l) as f64 / 2.0, (b - t) as f64 / 2.0));
                 // Arc outline: the ellipse ring (as for Ellipse)
-                // restricted to the sweep.
-                let pad = width / 2 + 1;
+                // restricted to the sweep. The scan pad
+                // covers the outside ring's growth, which
+                // can exceed the nominal width under a tip.
+                let pad = width
+                    .max((outer_radii.0 - rx).ceil() as i64)
+                    .max((outer_radii.1 - ry).ceil() as i64)
+                    + 1;
                 for y in (t - pad).max(cv.cy)..(b + pad).min(cv.cy + cv.ch) {
                     for x in (l - pad).max(cv.cx)..(r + pad).min(cv.cx + cv.cw) {
-                        if ellipse_contains(l, t, r, b, x, y)
-                            && !match tip_inner {
-                                Some(radii) => ellipse_contains_radii(
-                                    ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0),
-                                    radii,
-                                    x,
-                                    y,
-                                ),
-                                None => ellipse_contains(
-                                    l + width,
-                                    t + width,
-                                    r - width,
-                                    b - width,
-                                    x,
-                                    y,
-                                ),
-                            }
-                            && arc.angle_in_sweep(arc.pixel_angle(x, y))
+                        if ellipse_contains_radii(
+                            ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0),
+                            outer_radii,
+                            x,
+                            y,
+                        ) && !ellipse_contains_radii(
+                            ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0),
+                            inner_radii,
+                            x,
+                            y,
+                        ) && arc.angle_in_sweep(arc.pixel_angle(x, y))
                         {
                             let compound_on = paint.style.compound.is_empty() || {
-                                let (cx, cy, rx, ry) = arc.centre_radii();
+                                let (cx, cy, _, _) = arc.centre_radii();
                                 let fraction = compound_fraction_ellipse(
                                     (cx, cy),
-                                    (rx, ry),
-                                    tip_inner.unwrap_or((rx - width as f64, ry - width as f64)),
+                                    outer_radii,
+                                    inner_radii,
                                     x,
                                     y,
                                 );
@@ -7215,18 +7253,19 @@ fn rasterize_metafile_shape(
                 // end -> centre (centre excluded), then centre ->
                 // start (arc covers start); chord goes end ->
                 // start. A complete ellipse needs neither.
-                // Under inset alignment each closing segment's
-                // centreline shifts toward the figure's
-                // interior by half the width stroked orthogonal
+                // Under a non-centre alignment each closing
+                // segment's centreline shifts to the aligned
+                // side by half the width stroked orthogonal
                 // to it (half the nominal width, or half the
                 // tip's support width rounded as `segment`
                 // rounds its stamp width -- the same shift an
-                // inset polyline edge takes), so the whole
-                // stroke lies inside the wedge/segment; the
-                // pie's centre vertex takes the offset lines'
-                // intersection, as an inset polyline vertex
-                // does, falling back to the mean offset for a
-                // collinear (half-turn) or near-reversal wedge.
+                // aligned polyline edge takes), so the whole
+                // stroke lies on that side of the theoretical
+                // line; the pie's centre vertex takes the
+                // offset lines' intersection, as an aligned
+                // polyline vertex does, falling back to the
+                // mean offset for a collinear (half-turn) or
+                // near-reversal wedge.
                 if arc.sweep.abs() < std::f64::consts::TAU {
                     // Offset of segment a -> b toward `side`
                     // (+1 left of travel, -1 right; left in
@@ -7262,12 +7301,21 @@ fn rasterize_metafile_shape(
                         MetafileArcKind::Pie => {
                             let (cx, cy, _, _) = arc.centre_radii();
                             let centre_px = (cx.floor() as i64, cy.floor() as i64);
-                            let (end_px, centre_px, start_px) = if paint.style.alignment == 1 {
+                            let (end_px, centre_px, start_px) = if paint.style.alignment != 0 {
                                 // The sector is right of
                                 // travel for a clockwise
                                 // sweep, left for a
-                                // counterclockwise one.
-                                let side = if arc.sweep > 0.0 { -1.0 } else { 1.0 };
+                                // counterclockwise one: Inset
+                                // shifts to that side, Outset
+                                // away from it, Left/Right to
+                                // the named side of travel.
+                                let interior = if arc.sweep > 0.0 { -1.0 } else { 1.0 };
+                                let side = match paint.style.alignment {
+                                    1 => interior,
+                                    3 => -interior,
+                                    2 => 1.0,
+                                    _ => -1.0,
+                                };
                                 let (o1, n1, h1) = inset_offset(end_px, centre_px, side);
                                 let (o2, n2, h2) = inset_offset(centre_px, start_px, side);
                                 let det = n1.0 * n2.1 - n1.1 * n2.0;
@@ -7296,9 +7344,13 @@ fn rasterize_metafile_shape(
                             cv.segment(centre_px, start_px, &paint, false, &mut phase);
                         }
                         MetafileArcKind::Chord => {
-                            let (end_px, start_px) = if paint.style.alignment == 1 {
+                            let (end_px, start_px) = if paint.style.alignment != 0 {
                                 // The segment's interior is
-                                // the arc side of the chord.
+                                // the arc side of the chord:
+                                // Inset shifts to that side,
+                                // Outset away from it,
+                                // Left/Right to the named side
+                                // of the end-to-start travel.
                                 let mid = arc.point_at(arc.start + arc.sweep / 2.0);
                                 let chord_mid = (
                                     (end_px.0 + start_px.0) as f64 / 2.0,
@@ -7307,10 +7359,28 @@ fn rasterize_metafile_shape(
                                 let (o, normal, _) = inset_offset(end_px, start_px, 1.0);
                                 let toward = normal.0 * (mid.0 - chord_mid.0)
                                     + normal.1 * (mid.1 - chord_mid.1);
-                                if toward == 0.0 {
+                                if toward == 0.0 && matches!(paint.style.alignment, 1 | 3) {
                                     return None;
                                 }
-                                let o = if toward > 0.0 { o } else { (-o.0, -o.1) };
+                                let sign = match paint.style.alignment {
+                                    1 => {
+                                        if toward > 0.0 {
+                                            1.0
+                                        } else {
+                                            -1.0
+                                        }
+                                    }
+                                    3 => {
+                                        if toward > 0.0 {
+                                            -1.0
+                                        } else {
+                                            1.0
+                                        }
+                                    }
+                                    2 => 1.0,
+                                    _ => -1.0,
+                                };
+                                let o = (o.0 * sign, o.1 * sign);
                                 (shifted(end_px, o), shifted(start_px, o))
                             } else {
                                 (end_px, start_px)
@@ -7335,7 +7405,10 @@ fn rasterize_metafile_shape(
                 // straight figure.
                 if caps && arc.kind == MetafileArcKind::Arc {
                     let (cx, cy, rx, ry) = arc.centre_radii();
-                    let (mid_rx, mid_ry) = (rx - width as f64 / 2.0, ry - width as f64 / 2.0);
+                    let (mid_rx, mid_ry) = (
+                        (outer_radii.0 + inner_radii.0) / 2.0,
+                        (outer_radii.1 + inner_radii.1) / 2.0,
+                    );
                     let lo = -(width / 2);
                     let ends = [
                         (arc.start, paint.style.start_cap, true, 0.0),
@@ -10569,10 +10642,14 @@ impl EmfPlusState {
     /// any PenAlignment (a non-centre alignment shifts
     /// each segment by half its support width, so the
     /// stroke lies on the aligned side of the
-    /// theoretical line; on an ellipse Inset strokes
-    /// the ring inside the outline and Outset the ring
-    /// outside it, grown by the support thickness, and
-    /// an open arc keeps the centre under Inset/Outset),
+    /// theoretical line; on an ellipse Inset/Right
+    /// stroke the ring inside the outline and
+    /// Outset/Left the ring outside it, grown by the
+    /// support thickness, an open arc keeps the centre
+    /// under Inset/Outset and strokes the ring on the
+    /// named side of travel under Left/Right, and a
+    /// pie/chord shifts its closing segments to the
+    /// aligned side),
     /// solid or dashed (dash runs are
     /// multiples of the nominal pen width, Microsoft
     /// Learn Pen.DashPattern, measured along the figure's
@@ -10818,16 +10895,16 @@ impl EmfPlusState {
             // `polyline`, the width orthogonal to the
             // segment under the elliptical tip, so the
             // stroke lies entirely on the aligned side.
-            // An inset ellipse strokes the ring inside
-            // the theoretical outline and an outset
-            // ellipse the ring outside it, an inset
-            // open arc keeps the centre, and an inset
-            // pie/chord shifts its closing segments
-            // into the wedge/segment (see the
-            // ellipse/arc arms); Left/Right on the
-            // ellipse ring and a non-inset alignment
-            // on an arc fail cleanly there, as without
-            // a tip.
+            // An inset/right ellipse strokes the ring
+            // inside the theoretical outline and an
+            // outset/left ellipse the ring outside it
+            // (the ellipse is traversed clockwise), an
+            // inset/outset open arc keeps the centre
+            // while left/right stroke the ring on the
+            // named side of the sweep's travel, and a
+            // pie/chord shifts its closing segments to
+            // the aligned side (see the ellipse/arc
+            // arms), as without a tip.
             return None;
         }
         if rd_u32(data, off)? != 0 {
@@ -16216,14 +16293,57 @@ mod tests {
         assert_eq!((px(&img, 5, 3), px(&img, 5, 6)), (red, green));
         let img = aligned(4, &east); // Right: south
         assert_eq!((px(&img, 5, 7), px(&img, 5, 3)), (red, green));
-        // Outset ellipse strokes outside the ellipse rect;
-        // Left alignment on an ellipse is not reproduced.
+        // Outset ellipse strokes outside the ellipse rect.
+        // The ellipse is traversed clockwise, so Left of
+        // travel is the outside (the outset ring) and
+        // Right the inside (the inset ring): MS-EMFPLUS
+        // PenAlignmentLeft/Right position the pen to the
+        // left/right of the theoretical line.
         let ellipse = plus(0x400F, 0, &floats(&[4.0, 4.0, 4.0, 4.0]));
         let img = draw(0x200, 2.0, &dwords(&[3]), &ellipse).unwrap();
         assert_eq!(px(&img, 4, 2), red);
         let img = draw(0x200, 2.0, &dwords(&[1]), &ellipse).unwrap();
         assert_eq!(px(&img, 4, 2), green);
-        assert!(draw(0x200, 2.0, &dwords(&[2]), &ellipse).is_none());
+        let img = draw(0x200, 2.0, &dwords(&[2]), &ellipse).unwrap();
+        assert_eq!((px(&img, 4, 2), px(&img, 6, 4)), (red, green));
+        let img = draw(0x200, 2.0, &dwords(&[4]), &ellipse).unwrap();
+        assert_eq!((px(&img, 4, 2), px(&img, 6, 4)), (green, red));
+        // A clockwise arc (DrawArc's sweep is measured
+        // clockwise, Microsoft Learn Graphics.DrawArc):
+        // Left strokes the ring outside the outline and
+        // Right the ring inside it; a counterclockwise
+        // sweep flips Left/Right. Outset on an open arc
+        // has no interior and keeps the centred ring, as
+        // Inset does. The diameter closing a pie shifts
+        // to the aligned side too.
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 6.0]));
+        let img = draw(0x200, 2.0, &dwords(&[2]), &arc).unwrap();
+        assert_eq!((px(&img, 6, 9), px(&img, 6, 7)), (red, green));
+        for alignment in [3, 4] {
+            let img = draw(0x200, 2.0, &dwords(&[alignment]), &arc).unwrap();
+            assert_eq!((px(&img, 6, 9), px(&img, 6, 7)), (green, red));
+        }
+        let arc = plus(0x4012, 0, &floats(&[0.0, -180.0, 2.0, 2.0, 8.0, 6.0]));
+        let img = draw(0x200, 2.0, &dwords(&[4]), &arc).unwrap();
+        assert_eq!((px(&img, 6, 0), px(&img, 6, 2)), (red, green));
+        for alignment in [2, 3] {
+            let img = draw(0x200, 2.0, &dwords(&[alignment]), &arc).unwrap();
+            assert_eq!((px(&img, 6, 0), px(&img, 6, 2)), (green, red));
+        }
+        // Outset pie (lower half): the closing diameter
+        // shifts north, out of the wedge (centreline
+        // row 5, stamp rows 4..6), where inset shifted
+        // it south (below).
+        let pie = plus(0x4011, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
+        let img = aligned(3, &pie);
+        assert_eq!(
+            (px(&img, 7, 3), px(&img, 7, 4), px(&img, 7, 7)),
+            (green, red, green)
+        );
+        // Left on the same clockwise pie strokes the
+        // ring outside the outline, as Outset does.
+        let img = aligned(2, &pie);
+        assert_eq!((px(&img, 7, 10), px(&img, 7, 9)), (red, green));
         // Inset pie (closed wedge): the closing diameter
         // shifts into the lower half, so row 5 above it
         // stays green where a centred or wrong-side
@@ -19292,30 +19412,61 @@ mod tests {
         // paint — a nominal-width outer ellipse (7,6)
         // would leave (0,3) green — while (7,2) is
         // inside the outline and (7,6) in the hole.
-        // Left/Right on the ellipse ring and any
-        // non-inset alignment on an arc still fail
-        // cleanly, as without a tip.
-        let img = draw(0x201, &dwords(&[3]), &ellipse).unwrap();
+        // The ellipse is traversed clockwise, so Left
+        // of travel is that same outside ring and Right
+        // the inset ring (MS-EMFPLUS PenAlignmentLeft/
+        // Right: the pen to the left/right of the
+        // theoretical line).
+        for alignment in [3, 2] {
+            let img = draw(0x201, &dwords(&[alignment]), &ellipse).unwrap();
+            assert_eq!(
+                (
+                    px(&img, 0, 3),
+                    px(&img, 0, 6),
+                    px(&img, 7, 0),
+                    px(&img, 7, 1),
+                    px(&img, 7, 2),
+                    px(&img, 7, 6)
+                ),
+                (red, red, red, red, green, green)
+            );
+        }
+        let img = draw(0x201, &dwords(&[4]), &ellipse).unwrap();
         assert_eq!(
             (
-                px(&img, 0, 3),
-                px(&img, 0, 6),
-                px(&img, 7, 0),
-                px(&img, 7, 1),
-                px(&img, 7, 2),
-                px(&img, 7, 6)
+                px(&img, 1, 6),
+                px(&img, 2, 6),
+                px(&img, 5, 6),
+                px(&img, 7, 4)
             ),
-            (red, red, red, red, green, green)
+            (green, red, red, green)
         );
-        for alignment in [2, 4] {
-            assert!(draw(0x201, &dwords(&[alignment]), &ellipse).is_none());
-        }
-        // An open arc has no interior: inset keeps the
-        // centred ring, restricted to the sweep.
+        // An open arc has no interior: inset/outset keep
+        // the centred ring, restricted to the sweep. A
+        // clockwise sweep (Microsoft Learn
+        // Graphics.DrawArc: sweep measured clockwise)
+        // puts Left on the ring outside the outline
+        // (outer radii (9,6) as the ellipse) and Right
+        // on the inside ring; a counterclockwise sweep
+        // flips Left/Right.
         let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
-        for alignment in [2, 3, 4] {
-            assert!(draw(0x201, &dwords(&[alignment]), &arc).is_none());
+        let img = draw(0x201, &dwords(&[2]), &arc).unwrap();
+        assert_eq!(
+            (px(&img, 7, 10), px(&img, 7, 9), px(&img, 7, 2)),
+            (red, green, green)
+        );
+        for alignment in [3, 4] {
+            let img = draw(0x201, &dwords(&[alignment]), &arc).unwrap();
+            assert_eq!((px(&img, 7, 10), px(&img, 7, 8)), (green, red));
         }
+        let arc = plus(0x4012, 0, &floats(&[0.0, -180.0, 2.0, 2.0, 10.0, 8.0]));
+        let img = draw(0x201, &dwords(&[4]), &arc).unwrap();
+        assert_eq!((px(&img, 7, 0), px(&img, 7, 2)), (red, green));
+        for alignment in [2, 3] {
+            let img = draw(0x201, &dwords(&[alignment]), &arc).unwrap();
+            assert_eq!((px(&img, 7, 0), px(&img, 7, 3)), (green, red));
+        }
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
         let img = draw(0x201, &dwords(&[1]), &arc).unwrap();
         assert_eq!(
             (
