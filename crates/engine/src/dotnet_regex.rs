@@ -49,14 +49,18 @@
 //!    spellings too) with the dedicated backtracking evaluator in
 //!    [`crate::balancing_regex`] (DOC-4, 2026-12-11): they are stack
 //!    manipulation over capture groups, which neither engine can
-//!    express, so a pattern containing one routes there whole. That
-//!    evaluator also covers the lookaround conditions whose assertion
-//!    captures, when they appear in a balancing pattern.
+//!    express, so a pattern containing one routes there whole. A
+//!    lookaround condition whose assertion captures or backreferences
+//!    (`(?(?=(a))…|…)`) routes there whole too: the layer-2 rewrite
+//!    would duplicate the assertion and renumber its captures, while
+//!    the evaluator runs the assertion once and lets its captures
+//!    persist into the yes-branch, as .NET does. Character-class
+//!    subtraction (`[a-z-[b]]`, nested included) and explicitly
+//!    numbered group definitions (`(?<2>…)`) also evaluate inside
+//!    patterns routed to that evaluator.
 //! 4. **Detect** the constructs no engine here can evaluate —
-//!    lookaround conditions whose assertion captures (in a
-//!    non-balancing pattern), character-class subtraction or
-//!    explicitly numbered groups inside a balancing pattern, and other
-//!    unparseable conditional forms — and report them as
+//!    unparseable conditional forms and the evaluator's own bounded
+//!    subset limits — and report them as
 //!    [`UserRegex::UnsupportedDotNet`] instead of letting them reach
 //!    `Regex::new`. Callers treat that as condition-false (jump to
 //!    ELSE/ENDIF) and log the reason — deterministic and safe, never the
@@ -93,8 +97,9 @@ pub enum TranslatedPattern {
     /// backtracking engine evaluates.
     Fancy(String),
     /// The original pattern, untranslated: it contains a balancing
-    /// group, so the whole pattern is evaluated by
-    /// [`crate::balancing_regex`] instead of either regex engine.
+    /// group or a lookaround condition whose assertion captures, so
+    /// the whole pattern is evaluated by [`crate::balancing_regex`]
+    /// instead of either regex engine.
     Balancing(String),
     /// The pattern uses .NET-only syntax neither engine can evaluate.
     /// The `&'static str` names the construct for the log line.
@@ -138,11 +143,14 @@ pub enum UserRegex {
 ///   group-name conditions are native to it (a bare `(?(name)…)` is
 ///   rewritten to `(?(<name>)…)`), and lookaround conditions are
 ///   rewritten as `(?:P(?:yes)|N(?:no))` (see [`translate_conditional`]).
-///   A conditional whose lookaround condition captures, or whose form
-///   neither engine parses, returns [`TranslatedPattern::UnsupportedDotNet`].
-/// * Balancing groups (either spelling) route the whole pattern,
-///   untranslated, to [`TranslatedPattern::Balancing`] — the caller
-///   must not compile it with either regex engine. `\G` translates to
+///   A conditional whose lookaround condition captures routes the
+///   whole pattern to the balancing evaluator instead (below); a
+///   conditional whose form neither engine parses returns
+///   [`TranslatedPattern::UnsupportedDotNet`].
+/// * Balancing groups (either spelling) and lookaround conditions
+///   whose assertion captures or backreferences route the whole
+///   pattern, untranslated, to [`TranslatedPattern::Balancing`] — the
+///   caller must not compile it with either regex engine. `\G` translates to
 ///   `\A`: exact for every call site here (all single-shot `is_match`
 ///   from position 0 — see the module docs); inside a character class
 ///   `\G` is passed through unchanged, as before.
@@ -150,11 +158,14 @@ pub enum UserRegex {
 ///   inline flags and character classes. Escaped parentheses and anything
 ///   inside `[...]` is never mistaken for group syntax.
 ///
-/// A numeric group name (`(?<1>…)`) is left untouched: .NET reads it as a
-/// numbered group, the `regex` crate rejects `(?P<1>`, and the pattern then
-/// takes the invalid-pattern path like any other uncompilable pattern.
+/// A numeric group name (`(?<1>…)`) in a pattern that routes to the
+/// balancing evaluator is an explicitly numbered group there and
+/// evaluates; in any other pattern it is left untouched, the `regex`
+/// crate rejects it, and the pattern takes the invalid-pattern path
+/// like any other uncompilable pattern (a remaining DOC-4 gap, as is
+/// character-class subtraction outside evaluator-routed patterns).
 pub fn translate_dotnet_pattern(pattern: &str) -> TranslatedPattern {
-    if contains_balancing_group(pattern) {
+    if contains_balancing_group(pattern) || contains_capturing_lookaround_conditional(pattern) {
         return TranslatedPattern::Balancing(pattern.to_string());
     }
     let chars: Vec<char> = pattern.chars().collect();
@@ -734,9 +745,11 @@ enum Conditional {
 ///   through to the no-branch (the negated lookahead `N` fails when `P`
 ///   succeeded). The rewrite is only used when the assertion holds no
 ///   capturing group or backreference, because duplicating it would
-///   renumber the captures.
-/// * Anything else (a condition the parser cannot split, a capturing
-///   assertion, a non-lookaround general expression) stays
+///   renumber the captures; a capturing assertion routes the whole
+///   pattern to the balancing evaluator before this scan runs (see
+///   [`contains_capturing_lookaround_conditional`]).
+/// * Anything else (a condition the parser cannot split, a
+///   non-lookaround general expression) stays
 ///   [`Conditional::Unsupported`], except an unterminated conditional,
 ///   which passes through so the engine rejects it as invalid — .NET
 ///   throws for it too.
@@ -775,6 +788,10 @@ fn translate_conditional(chars: &[char], start: usize) -> Conditional {
             };
             let inner = &chars[k - 1 + opener_len..cond_end - 1];
             if lookaround_condition_has_captures(inner) {
+                // Unreachable via `translate_dotnet_pattern` (the whole
+                // pattern routes to the balancing evaluator first);
+                // kept as the safe fallback if the scanner and this
+                // parser ever disagree.
                 return Conditional::Unsupported("conditional with captures in lookaround");
             }
             let inner_text: String = inner.iter().collect();
@@ -838,12 +855,13 @@ fn translate_conditional(chars: &[char], start: usize) -> Conditional {
 }
 
 /// `Some(what)` when the pattern uses .NET-only syntax no engine here
-/// can evaluate (unevaluatable conditionals, class subtraction inside
-/// a balancing pattern, …); `None` otherwise (the pattern may still
-/// be invalid in both engines — that is [`UserRegex::Invalid`]'s job,
-/// not this one's). Lookaround, backrefs, atomic groups, evaluatable
-/// conditionals and balancing groups are NOT reported here:
-/// `fancy-regex` / the balancing evaluator evaluate them.
+/// can evaluate (unevaluatable conditionals, the balancing
+/// evaluator's subset limits, …); `None` otherwise (the pattern may
+/// still be invalid in both engines — that is [`UserRegex::Invalid`]'s
+/// job, not this one's). Lookaround, backrefs, atomic groups,
+/// evaluatable conditionals (capturing-lookaround ones included) and
+/// balancing groups are NOT reported here: `fancy-regex` / the
+/// balancing evaluator evaluate them.
 pub fn unsupported_dotnet_syntax(pattern: &str) -> Option<&'static str> {
     match translate_dotnet_pattern(pattern) {
         TranslatedPattern::UnsupportedDotNet(what) => Some(what),
@@ -894,6 +912,66 @@ fn contains_balancing_group(pattern: &str) -> bool {
                         }
                         if j < chars.len() && hyphen {
                             return true;
+                        }
+                        i += 3;
+                    }
+                    _ => i += 2,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// True when the pattern contains a lookaround conditional whose
+/// assertion holds a capturing group or a backreference
+/// (`(?(?=(a))…|…)`, `(?(?<=…)…|…)`, negated forms too), ignoring
+/// escapes, character classes and `(?#…)` comments. Those route the
+/// whole pattern to the balancing evaluator: the `fancy-regex`
+/// rewrite duplicates the assertion, which would renumber the
+/// captures and break backreferences to them, while the evaluator
+/// runs the assertion once and its captures persist into the
+/// yes-branch, as in .NET. A non-capturing lookaround conditional
+/// keeps the existing `fancy-regex` rewrite bit-for-bit.
+fn contains_capturing_lookaround_conditional(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '[' => i = skip_class(&chars, i),
+            '(' if i + 2 < chars.len() && chars[i + 1] == '?' => {
+                match chars[i + 2] {
+                    '#' => match chars[i + 3..].iter().position(|&c| c == ')') {
+                        Some(rel) => i += 3 + rel + 1,
+                        None => return false,
+                    },
+                    '(' => {
+                        // Conditional. A lookaround condition opens
+                        // at `i + 2`: `(?(` + `?=` / `?!` / `?<=` /
+                        // `?<!`.
+                        let opener_len = if i + 4 < chars.len()
+                            && chars[i + 3] == '?'
+                            && (chars[i + 4] == '=' || chars[i + 4] == '!')
+                        {
+                            Some(3)
+                        } else if i + 5 < chars.len()
+                            && chars[i + 3] == '?'
+                            && chars[i + 4] == '<'
+                            && (chars[i + 5] == '=' || chars[i + 5] == '!')
+                        {
+                            Some(4)
+                        } else {
+                            None
+                        };
+                        if let Some(opener_len) = opener_len {
+                            if let Some(cond_end) = find_group_end(&chars, i + 2) {
+                                let inner = &chars[i + 2 + opener_len..cond_end - 1];
+                                if lookaround_condition_has_captures(inner) {
+                                    return true;
+                                }
+                            }
                         }
                         i += 3;
                     }
@@ -1063,19 +1141,97 @@ mod tests {
         assert_eq!(ready("[(?<a-b>x)]"), "[(?<a-b>x)]");
         assert_eq!(ready("\\(?<a-b>x)"), "\\(?<a-b>x)");
         assert_eq!(ready("(?#x(?<a-b>y)z"), "z");
+        // Class subtraction and explicitly numbered groups inside an
+        // evaluator-routed pattern evaluate now.
+        assert_eq!(unsupported_dotnet_syntax("(?<d>x)(?<-d>)[a-z-[b]]"), None);
+        assert_eq!(unsupported_dotnet_syntax("(?<d>x)(?<-d>)(?<2>y)"), None);
         // A construct the evaluator cannot cover stays unsupported.
         assert_eq!(
-            unsupported_dotnet_syntax("(?<d>x)(?<-d>)[a-z-[b]]"),
-            Some("character class subtraction in balancing pattern")
-        );
-        // A lookaround condition whose assertion captures cannot be
-        // rewritten without renumbering the captures.
-        assert_eq!(
-            unsupported("(?(?=(a))b|c)"),
-            "conditional with captures in lookaround"
+            unsupported_dotnet_syntax("(?<d>x)(?<-d>)(?<10001>y)"),
+            Some("explicitly numbered group past evaluator bound")
         );
         // A general-expression condition is not a .NET construct.
         assert_eq!(unsupported("(?(a|b)c|d)"), "conditional");
+    }
+
+    #[test]
+    fn capturing_lookaround_conditionals_route_to_the_balancing_evaluator() {
+        // Capturing / backreferencing assertions, all four lookaround
+        // kinds, nested inside another conditional's branch.
+        for pat in [
+            "(?(?=(a))b|c)",
+            "(?(?!(?<w>a))b|c)",
+            "a(?(?<=(a))b|c)",
+            "a(?(?<!(a))b|c)",
+            r"(a)(?(?=\1)b|c)",
+            "(?(?=x)(?(?=(a))b|c)|d)",
+        ] {
+            assert!(
+                matches!(
+                    translate_dotnet_pattern(pat),
+                    TranslatedPattern::Balancing(_)
+                ),
+                "{pat:?} should route to the balancing evaluator"
+            );
+            assert_eq!(unsupported_dotnet_syntax(pat), None);
+        }
+        // Lookalikes in a class, escape or comment do not route.
+        assert_eq!(ready("[(?(?=(a))b|c)]"), "[(?(?=(a))b|c)]");
+        assert_eq!(
+            ready("\\(\\?\\(\\?=\\(a\\)\\)b\\|c\\)"),
+            "\\(\\?\\(\\?=\\(a\\)\\)b\\|c\\)"
+        );
+        // The comment ends at the first `)`, as in .NET.
+        assert_eq!(ready("(?#x(?(?=(a))b|c))z"), ")b|c))z");
+        // Ordinary patterns keep their existing routing bit-for-bit:
+        // non-capturing lookaround conditionals still rewrite to
+        // fancy-regex, plain lookaround/backrefs still fancy, plain
+        // patterns still ready.
+        assert_eq!(fancy("(?(?=x)a|b)"), "(?:(?=x)(?:a)|(?!x)(?:b))");
+        assert_eq!(fancy("(a)?(?(1)b|c)"), "(a)?(?(1)b|c)");
+        assert_eq!(fancy("a(?=b)"), "a(?=b)");
+        assert_eq!(ready("notepad"), "notepad");
+        assert_eq!(ready("(?<w>not)epad"), "(?P<w>not)epad");
+    }
+
+    #[test]
+    fn compile_user_regex_capturing_lookaround_conditionals_match() {
+        fn eval_matches(pattern: &str, text: &str) -> bool {
+            match compile_user_regex(pattern, true) {
+                UserRegex::Balancing(re) => re.is_match(text),
+                other => panic!("{pattern:?} unexpectedly compiled as {}", describe(&other)),
+            }
+        }
+        // The assertion's capture persists into the yes-branch; a
+        // failing yes-branch never falls through to the no-branch.
+        assert!(eval_matches(r"^(?(?=(?<w>a))a\k<w>|b)$", "aa"));
+        assert!(eval_matches(r"^(?(?=(?<w>a))a\k<w>|b)$", "b"));
+        assert!(!eval_matches(r"^(?(?=(?<w>a))a\k<w>|b)$", "ab"));
+        // A backreference inside the assertion reads the earlier
+        // capture.
+        assert!(eval_matches(r"^(a)(?(?=\1)ab|c)$", "aab"));
+        assert!(eval_matches(r"^(a)(?(?=\1)ab|c)$", "ac"));
+        assert!(!eval_matches(r"^(a)(?(?=\1)ab|c)$", "aa"));
+        // Capturing lookbehind condition.
+        let pat = r"^(?:x|a)(?(?<=(?<w>a))b\k<w>|c)$";
+        assert!(eval_matches(pat, "aba"));
+        assert!(eval_matches(pat, "xc"));
+        assert!(!eval_matches(pat, "xba"));
+        assert!(!eval_matches(pat, "ac"));
+        // Subtraction and numbered groups ride along in a pattern
+        // routed only by its capturing conditional.
+        assert!(eval_matches(
+            r"^(?(?=(?<w>a))a[a-z-[b]]\k<w>|(?<2>c)\2)$",
+            "aca"
+        ));
+        assert!(!eval_matches(
+            r"^(?(?=(?<w>a))a[a-z-[b]]\k<w>|(?<2>c)\2)$",
+            "aba"
+        ));
+        assert!(eval_matches(
+            r"^(?(?=(?<w>a))a[a-z-[b]]\k<w>|(?<2>c)\2)$",
+            "cc"
+        ));
     }
 
     #[test]

@@ -396,9 +396,10 @@ pub struct TitleMatcher {
     /// plain patterns (those live in `regex`) and for patterns neither
     /// engine can evaluate (those set `unsupported_dotnet` instead).
     fancy: Option<fancy_regex::Regex>,
-    /// A pattern using balancing groups, compiled by the dedicated
-    /// evaluator in `crate::balancing_regex` (AC20 / DOC-4). `None`
-    /// for plain/fancy patterns and for unevaluatable ones.
+    /// A pattern using balancing groups or a capturing-lookaround
+    /// conditional, compiled by the dedicated evaluator in
+    /// `crate::balancing_regex` (AC20 / DOC-4). `None` for
+    /// plain/fancy patterns and for unevaluatable ones.
     balancing: Option<crate::balancing_regex::BalancingRegex>,
     /// `Regex.IsMatch` threw `ArgumentException` on the first non-empty
     /// titled window — the C# enum callback has no catch, so an invalid
@@ -803,19 +804,26 @@ mod tests {
 
     #[test]
     fn title_matcher_still_unsupported_syntax_matches_nothing_without_flagging() {
-        // Class subtraction inside a balancing pattern is valid .NET
-        // but the balancing evaluator does not cover it. The matcher
-        // must report no match WITHOUT setting `invalid_regex` —
-        // that flag is reserved for patterns invalid in .NET too (the
-        // enum proc panics on it), and a .NET-valid pattern must never
-        // take that path.
-        let m = build_matcher("(?<d>x)(?<-d>)[a-z-[b]]notepad", true);
+        // An explicitly numbered group past the balancing
+        // evaluator's sanity bound is valid .NET but unevaluatable
+        // here. The matcher must report no match WITHOUT setting
+        // `invalid_regex` — that flag is reserved for patterns
+        // invalid in .NET too (the enum proc panics on it), and a
+        // .NET-valid pattern must never take that path.
+        let m = build_matcher("(?<d>x)(?<-d>)(?<10001>y)notepad", true);
         assert!(m.unsupported_dotnet);
         assert!(!m.invalid_regex);
         assert!(m.regex.is_none());
         assert!(m.fancy.is_none());
         assert!(!m.is_match("notepad"));
-        assert!(!m.is_match("xnotepad"));
+        assert!(!m.is_match("xynotepad"));
+        // Class subtraction inside a balancing pattern evaluates
+        // now: b is excluded from the class.
+        let m2 = build_matcher("(?<d>x)(?<-d>)[a-z-[b]]notepad", true);
+        assert!(!m2.unsupported_dotnet);
+        assert!(!m2.invalid_regex);
+        assert!(m2.is_match("xanotepad"));
+        assert!(!m2.is_match("xbnotepad"));
     }
 
     #[test]

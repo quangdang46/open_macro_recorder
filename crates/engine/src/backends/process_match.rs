@@ -189,25 +189,37 @@ mod tests {
 
     #[test]
     fn dotnet_only_pattern_reports_no_match_instead_of_panicking() {
-        // DOC-4/AC20: a pattern no engine here can evaluate (class
-        // subtraction inside a balancing pattern here) is valid .NET
-        // but must report no match — never panic into the engine's
-        // catch_unwind, which would continue inside the IF body (the
-        // TRUE branch) for a condition that was never evaluated. The
-        // checked variant agrees with Some(false).
+        // DOC-4/AC20: a pattern no engine here can evaluate (an
+        // explicitly numbered group past the evaluator's bound
+        // here) is valid .NET but must report no match — never panic
+        // into the engine's catch_unwind, which would continue inside
+        // the IF body (the TRUE branch) for a condition that was
+        // never evaluated. The checked variant agrees with
+        // Some(false).
         assert!(!process_name_matches(
             &names(),
-            "(?<d>x)(?<-d>)[a-z-[b]]chrome",
+            "(?<d>x)(?<-d>)(?<10001>y)chrome",
             true
         ));
         assert_eq!(
-            process_name_matches_checked(&names(), "(?<d>x)(?<-d>)[a-z-[b]]chrome", true),
+            process_name_matches_checked(&names(), "(?<d>x)(?<-d>)(?<10001>y)chrome", true),
             Some(false)
         );
-        // Balancing groups themselves evaluate now.
+        // Balancing groups themselves evaluate now, and so does
+        // class subtraction inside one.
         assert!(process_name_matches(
             &names(),
             "(?<open>chr)(?<close-open>ome)",
+            true
+        ));
+        assert!(process_name_matches(
+            &names(),
+            "(?<d>c)(?<-d>)[a-z-[x]]rome",
+            true
+        ));
+        assert!(!process_name_matches(
+            &names(),
+            "(?<d>c)(?<-d>)[a-z-[h]]rome",
             true
         ));
     }

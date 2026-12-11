@@ -18,10 +18,14 @@
 //!
 //! This module is a small backtracking evaluator for exactly those
 //! patterns. It is only ever reached when the pattern contains a
-//! balancing group; every other pattern keeps the existing
-//! `regex`/`fancy-regex` routing bit-for-bit. The evaluator covers the
+//! balancing group or a lookaround condition whose assertion captures
+//! or backreferences (the `fancy-regex` conditional rewrite would
+//! duplicate that assertion and renumber its captures); every other
+//! pattern keeps the existing `regex`/`fancy-regex` routing
+//! bit-for-bit. The evaluator covers the
 //! constructs that plausibly surround a balancing group — literals,
-//! character classes (incl. `\p{Is…}` block names), anchors, greedy and
+//! character classes (incl. `\p{Is…}` block names and .NET class
+//! subtraction `[a-z-[b]]`, nested included), anchors, greedy and
 //! lazy quantifiers, alternation, capturing/named/non-capturing/atomic
 //! groups, lookahead/lookbehind, backreferences, group and lookaround
 //! conditionals (including a lookaround condition whose assertion
@@ -32,12 +36,17 @@
 //! every capture; backreferences and conditionals read the top of the
 //! stack).
 //!
+//! Explicitly numbered group definitions (`(?<2>…)`, `(?'2'…)`)
+//! evaluate too, including as a balancing group's push target
+//! (`(?<2-1>…)`): unnamed groups are numbered first, named groups
+//! take the first numbers after the unnamed and explicitly numbered
+//! ones, and a reference to a number no group defines is invalid.
+//!
 //! Constructs outside that subset report
 //! [`BalancingError::Unsupported`] so the caller keeps the logged
 //! deterministic-false behaviour — never a panic and never a guessed
-//! match. Currently unsupported inside a balancing pattern:
-//! character-class subtraction (`[a-z-[b]]`) and explicitly numbered
-//! group definitions (`(?<2>…)`). Patterns invalid in .NET too
+//! match (currently only an explicitly numbered group past the
+//! evaluator's sanity bound). Patterns invalid in .NET too
 //! (unbalanced parentheses, a balancing pop / backreference /
 //! conditional naming a group the pattern never defines, a nested
 //! quantifier, an unknown escape or property, …) report
@@ -87,6 +96,10 @@ struct ClassNode {
     negated: bool,
     case_i: bool,
     items: Vec<ClassItem>,
+    /// .NET character-class subtraction (`[base-[excluded]]`): the
+    /// excluded class, itself possibly negated or a nested
+    /// subtraction. Subtraction is always the last element.
+    subtract: Option<Box<ClassNode>>,
 }
 
 impl ClassNode {
@@ -103,7 +116,14 @@ impl ClassNode {
                 ClassItem::Pred(p) => p(v),
             })
         });
-        hit != self.negated
+        // The base group may itself be negated (`[^0-9-[a]]` is
+        // "not a digit, and not a"): subtraction removes the excluded
+        // set from the base set, whichever form the base took.
+        let base = hit != self.negated;
+        base && self
+            .subtract
+            .as_ref()
+            .map_or(true, |excluded| !excluded.matches(c))
     }
 }
 
@@ -113,6 +133,9 @@ impl ClassNode {
 enum Cap {
     Unnamed(usize),
     Named(String),
+    /// Explicitly numbered definition `(?<2>…)` / `(?'2'…)` (also a
+    /// balancing push target `(?<2-1>…)`).
+    Numbered(usize),
 }
 
 /// A reference to a group (backreference, conditional, balancing pop).
@@ -156,7 +179,7 @@ enum Node {
         node: Box<Node>,
     },
     Balancing {
-        push: Option<String>,
+        push: Option<Cap>,
         pop: GroupRef,
         node: Box<Node>,
     },
@@ -221,6 +244,7 @@ impl BalancingRegex {
             pos: 0,
             unnamed_count: 0,
             named_defs: Vec::new(),
+            explicit_numbers: Vec::new(),
             refs: Vec::new(),
         };
         let mut flags = Flags {
@@ -238,13 +262,31 @@ impl BalancingRegex {
             )));
         }
         // .NET group numbering: unnamed groups first (by appearance),
-        // then named groups in definition order.
+        // then named groups in definition order, taking the first
+        // numbers after the unnamed and explicitly numbered groups.
+        let explicit_max = parser.explicit_numbers.iter().copied().max().unwrap_or(0);
         let mut named_ids = HashMap::new();
         for name in &parser.named_defs {
-            let id = parser.unnamed_count + named_ids.len() + 1;
+            let id = parser.unnamed_count.max(explicit_max) + named_ids.len() + 1;
             named_ids.insert(name.clone(), id);
         }
-        let group_count = parser.unnamed_count + named_ids.len();
+        let group_count = parser
+            .unnamed_count
+            .max(explicit_max)
+            .max(named_ids.values().copied().max().unwrap_or(0));
+        // Numbers a group actually defines: the unnamed range, the
+        // explicitly numbered definitions (which may be sparse —
+        // `(?<3>a)` defines no group 1), and the named groups' ids.
+        let mut defined = vec![false; group_count + 1];
+        for n in 1..=parser.unnamed_count {
+            defined[n] = true;
+        }
+        for &n in &parser.explicit_numbers {
+            defined[n] = true;
+        }
+        for &id in named_ids.values() {
+            defined[id] = true;
+        }
         // A pop / backreference / conditional naming a group the
         // pattern never defines is a parse error in .NET
         // ("Reference to undefined group name"), not a failed match.
@@ -255,7 +297,7 @@ impl BalancingRegex {
                         "reference to undefined group name '{name}'"
                     )));
                 }
-                GroupRef::Number(n) if *n == 0 || *n > group_count => {
+                GroupRef::Number(n) if *n == 0 || *n > group_count || !defined[*n] => {
                     return Err(BalancingError::Invalid(format!(
                         "reference to undefined group number {n}"
                     )));
@@ -314,7 +356,7 @@ struct Matcher<'a> {
 impl Matcher<'_> {
     fn cap_id(&self, cap: &Cap) -> usize {
         match cap {
-            Cap::Unnamed(n) => *n,
+            Cap::Unnamed(n) | Cap::Numbered(n) => *n,
             Cap::Named(name) => self.named_ids[name],
         }
     }
@@ -506,7 +548,7 @@ impl Matcher<'_> {
             }
             Node::Balancing { push, pop, node } => {
                 let pop_id = self.ref_id(pop);
-                let push_id = push.as_ref().map(|name| self.named_ids[name]);
+                let push_id = push.as_ref().map(|cap| self.cap_id(cap));
                 self.run(node, pos, state, &|m, p2, mut s2| {
                     // The subexpression has matched; now pop. An empty
                     // stack backtracks into the subexpression's other
@@ -625,6 +667,7 @@ struct Parser {
     pos: usize,
     unnamed_count: usize,
     named_defs: Vec<String>,
+    explicit_numbers: Vec<usize>,
     refs: Vec<GroupRef>,
 }
 
@@ -672,6 +715,25 @@ impl Parser {
         if !self.named_defs.iter().any(|n| n == name) {
             self.named_defs.push(name.to_string());
         }
+    }
+
+    /// Register an explicitly numbered definition `(?<n>…)`. Group 0
+    /// is the whole match and cannot be redefined (.NET throws); a
+    /// number past the sanity bound stays unsupported rather than
+    /// sizing the capture-state vector by it.
+    fn define_numbered(&mut self, n: usize) -> Result<(), BalancingError> {
+        if n == 0 {
+            return Err(invalid("capture number cannot be zero"));
+        }
+        if n > 10_000 {
+            return Err(BalancingError::Unsupported(
+                "explicitly numbered group past evaluator bound",
+            ));
+        }
+        if !self.explicit_numbers.contains(&n) {
+            self.explicit_numbers.push(n);
+        }
+        Ok(())
     }
 
     /// In `x` mode, whitespace and `#` comments between tokens are
@@ -1044,9 +1106,13 @@ impl Parser {
         match parts.as_slice() {
             [name] => {
                 if name.chars().all(|c| c.is_ascii_digit()) && !name.is_empty() {
-                    return Err(BalancingError::Unsupported(
-                        "explicitly numbered group in balancing pattern",
-                    ));
+                    let n: usize = name.parse().map_err(|_| invalid("invalid group number"))?;
+                    self.define_numbered(n)?;
+                    let node = self.parse_group_body(flags)?;
+                    return Ok(Node::Capture {
+                        cap: Cap::Numbered(n),
+                        node: Box::new(node),
+                    });
                 }
                 if !valid_name(name) {
                     return Err(invalid(format!("invalid group name '{name}'")));
@@ -1065,12 +1131,12 @@ impl Parser {
                 let push = if name1.is_empty() {
                     None
                 } else if name1.chars().all(|c| c.is_ascii_digit()) {
-                    return Err(BalancingError::Unsupported(
-                        "explicitly numbered group in balancing pattern",
-                    ));
+                    let n: usize = name1.parse().map_err(|_| invalid("invalid group number"))?;
+                    self.define_numbered(n)?;
+                    Some(Cap::Numbered(n))
                 } else if valid_name(name1) {
                     self.define_named(name1);
-                    Some(name1.to_string())
+                    Some(Cap::Named(name1.to_string()))
                 } else {
                     return Err(invalid(format!("invalid group name '{name1}'")));
                 };
@@ -1231,6 +1297,7 @@ impl Parser {
                 negated: c.is_ascii_uppercase(),
                 case_i: flags.i,
                 items: vec![ClassItem::Pred(class_escape_pred(c.to_ascii_lowercase()))],
+                subtract: None,
             })),
             'p' | 'P' => {
                 let pred = self.parse_unicode_property(c == 'P')?;
@@ -1238,6 +1305,7 @@ impl Parser {
                     negated: false,
                     case_i: flags.i,
                     items: vec![ClassItem::Pred(pred)],
+                    subtract: None,
                 }))
             }
             '0' => {
@@ -1319,7 +1387,16 @@ impl Parser {
     }
 
     fn parse_class(&mut self, flags: &Flags) -> Result<Node, BalancingError> {
-        // Cursor is just past '['.
+        Ok(Node::Class(self.parse_class_node(flags)?))
+    }
+
+    /// A character class body, cursor just past `[`, through the
+    /// closing `]`. .NET class subtraction (`[base-[excluded]]`)
+    /// recurses for the excluded group, which may itself be negated
+    /// or a nested subtraction; the subtraction must be the last
+    /// element, so anything but the outer `]` after the excluded
+    /// group is invalid, as in .NET.
+    fn parse_class_node(&mut self, flags: &Flags) -> Result<ClassNode, BalancingError> {
         let negated = if self.peek() == Some('^') {
             self.pos += 1;
             true
@@ -1337,12 +1414,19 @@ impl Parser {
                 break;
             }
             first = false;
-            // `-[` at class level is .NET class subtraction
-            // (`[a-z-[b]]`), not a literal '-' and a nested class.
-            if c == '-' && self.peek_at(1) == Some('[') {
-                return Err(BalancingError::Unsupported(
-                    "character class subtraction in balancing pattern",
-                ));
+            // `-[` after a non-empty base group is .NET class
+            // subtraction (`[a-z-[b]]`), not a literal '-' and a
+            // nested class. A leading '-' stays a literal.
+            if c == '-' && self.peek_at(1) == Some('[') && !items.is_empty() {
+                self.pos += 2; // "-["
+                let excluded = self.parse_class_node(flags)?;
+                self.expect(']')?;
+                return Ok(ClassNode {
+                    negated,
+                    case_i: flags.i,
+                    items,
+                    subtract: Some(Box::new(excluded)),
+                });
             }
             // One class element: a predicate escape, or a single char
             // that may start a range.
@@ -1391,9 +1475,18 @@ impl Parser {
             // `]`. `-[` is .NET class subtraction, not a range.
             if self.peek() == Some('-') && self.peek_at(1).map_or(false, |n| n != ']') {
                 if self.peek_at(1) == Some('[') {
-                    return Err(BalancingError::Unsupported(
-                        "character class subtraction in balancing pattern",
-                    ));
+                    // `[ab-[c]]`: the char just read ends the base
+                    // group; `-[` starts the subtraction.
+                    items.push(ClassItem::Char(lo));
+                    self.pos += 2; // "-["
+                    let excluded = self.parse_class_node(flags)?;
+                    self.expect(']')?;
+                    return Ok(ClassNode {
+                        negated,
+                        case_i: flags.i,
+                        items,
+                        subtract: Some(Box::new(excluded)),
+                    });
                 }
                 self.pos += 1; // '-'
                 let hi = if self.peek() == Some('\\') {
@@ -1420,11 +1513,12 @@ impl Parser {
                 items.push(ClassItem::Char(lo));
             }
         }
-        Ok(Node::Class(ClassNode {
+        Ok(ClassNode {
             negated,
             case_i: flags.i,
             items,
-        }))
+            subtract: None,
+        })
     }
 }
 
@@ -1593,11 +1687,98 @@ mod tests {
                 "{pat:?} should be invalid"
             );
         }
-        // Class subtraction is valid .NET but outside the evaluator.
+        // An explicitly numbered group past the evaluator's sanity
+        // bound is valid .NET but stays unsupported (logged false),
+        // never invalid.
         assert!(matches!(
-            BalancingRegex::compile(r"(?<d>x)(?<-d>)[a-z-[b]]", true),
+            BalancingRegex::compile(r"(?<d>x)(?<-d>)(?<10001>y)", true),
             Err(BalancingError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn class_subtraction_evaluates() {
+        // Plain subtraction, case-insensitively (the helper compiles
+        // with IgnoreCase, like the call sites): vowels excluded.
+        let pat = r"^(?<d>x)(?<-d>)[a-z-[aeiou]]$";
+        assert!(matches(pat, "xb"));
+        assert!(matches(pat, "xB"));
+        assert!(!matches(pat, "xa"));
+        assert!(!matches(pat, "xA"));
+        assert!(!matches(pat, "x1"));
+        // Subtraction after a single char and after a predicate.
+        assert!(matches(r"^(?<d>x)(?<-d>)[ab-[b]]$", "xa"));
+        assert!(!matches(r"^(?<d>x)(?<-d>)[ab-[b]]$", "xb"));
+        assert!(matches(r"^(?<d>x)(?<-d>)[\w-[\d]]$", "xa"));
+        assert!(!matches(r"^(?<d>x)(?<-d>)[\w-[\d]]$", "x5"));
+        // Nested subtraction evaluates innermost-out (Microsoft
+        // Learn's example): [a-z-[d-w-[m-o]]] = a-c, m-o, x-z.
+        let nested = r"^(?<d>x)(?<-d>)[a-z-[d-w-[m-o]]]$";
+        for text in ["xb", "xm", "xo", "xy"] {
+            assert!(matches(nested, text), "{text:?} should match");
+        }
+        for text in ["xd", "xl", "xp", "xw"] {
+            assert!(!matches(nested, text), "{text:?} should not match");
+        }
+        // Negated base group: [^0-9-[a]] is "not a digit, not a".
+        let neg_base = r"^(?<d>x)(?<-d>)[^0-9-[a]]$";
+        assert!(matches(neg_base, "xb"));
+        assert!(!matches(neg_base, "xa"));
+        assert!(!matches(neg_base, "x5"));
+        // Negated excluded group: [a-z-[^b]] leaves only b.
+        let neg_excluded = r"^(?<d>x)(?<-d>)[a-z-[^b]]$";
+        assert!(matches(neg_excluded, "xb"));
+        assert!(!matches(neg_excluded, "xc"));
+        assert!(!matches(neg_excluded, "x1"));
+        // Subtraction must be the last element and must close:
+        // both are invalid in .NET too, not merely unsupported.
+        for pat in [
+            r"(?<d>x)(?<-d>)[0-9-[4-6]a-f]",
+            r"(?<d>x)(?<-d>)[a-z-[b]-[c]]",
+            r"(?<d>x)(?<-d>)[a-z-[b]",
+        ] {
+            assert!(
+                matches!(
+                    BalancingRegex::compile(pat, true),
+                    Err(BalancingError::Invalid(_))
+                ),
+                "{pat:?} should be invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn explicitly_numbered_groups_evaluate() {
+        // Explicit numbers, both spellings: group 2 opens first.
+        assert!(matches(r"^(?<2>a)(?<1>b)\1\2$", "abba"));
+        assert!(!matches(r"^(?<2>a)(?<1>b)\1\2$", "abab"));
+        assert!(matches(r"^(?'2'a)(?'1'b)\1\2$", "abba"));
+        // Unnamed groups are numbered first, skipping the explicit
+        // definition: (b) is group 1, (?<2>a) is group 2.
+        assert!(matches(r"^(?<2>a)(b)\1\2$", "abba"));
+        assert!(!matches(r"^(?<2>a)(b)\1\2$", "abab"));
+        // Named groups take the first numbers after the unnamed and
+        // explicitly numbered ones: x is group 2 here.
+        assert!(matches(r"^(?<1>a)(?<x>b)\2$", "abb"));
+        assert!(matches(r"^(?<1>a)(?<x>b)\1$", "aba"));
+        // A balancing push can target an explicit number: the
+        // interval capture lands in group 2.
+        assert!(matches(r"^(?<d>o)+(?<2-d>c)+\2$", "ooocccoocc"));
+        assert!(!matches(r"^(?<d>o)+(?<2-d>c)+\2$", "ooocccocc"));
+        // A balancing pop can name an explicit number.
+        assert!(matches(r"^(?<1>o)(?<-1>c)$", "oc"));
+        assert!(!matches(r"^(?<1>o)(?<-1>c)$", "o"));
+        // Sparse explicit numbers define no other groups, and
+        // group 0 cannot be redefined: both invalid, as in .NET.
+        for pat in [r"(?<3>a)\1", r"(?<0>a)", r"(?<d>x)(?<-d>)(?<2>y)\1"] {
+            assert!(
+                matches!(
+                    BalancingRegex::compile(pat, true),
+                    Err(BalancingError::Invalid(_))
+                ),
+                "{pat:?} should be invalid"
+            );
+        }
     }
 
     #[test]
