@@ -6555,19 +6555,19 @@ fn rasterize_metafile_shape(
                 // diameter wide, or a dashed-line cap
                 // under Outset alignment, still fails
                 // cleanly.
-                // An anisotropic tip (flat caps, centre
-                // alignment, solid — the pen-creation
+                // An anisotropic tip (flat caps and flat
+                // dashed-line cap, centre alignment,
+                // solid or dashed — the pen-creation
                 // subset) shrinks the inner ellipse by
                 // its support thickness on each axis (see
-                // `tip_ring_inner_radii`); combined with
-                // dash/compound or a non-centre alignment
+                // `tip_ring_inner_radii`), and a dashed
+                // ring takes its phase from the arc
+                // length as above; combined with a
+                // compound line or a non-centre alignment
                 // it is not reproduced.
                 let tip_inner = match paint.style.tip {
                     Some(tip) => {
-                        if paint.style.alignment != 0
-                            || !paint.dash.is_empty()
-                            || !paint.style.compound.is_empty()
-                        {
+                        if paint.style.alignment != 0 || !paint.style.compound.is_empty() {
                             return None;
                         }
                         Some(tip_ring_inner_radii(
@@ -8067,8 +8067,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// segment at the elliptical tip's support width and
 /// the ellipse/arc/pie ring
 /// with its inner ellipse shrunk by the tip's axis
-/// support thicknesses (flat caps, centre alignment,
-/// solid, miter join), custom caps only at GDI+
+/// support thicknesses (flat caps and flat
+/// dashed-line cap, centre alignment, solid or
+/// dashed, miter join), custom caps only at GDI+
 /// defaults),
 /// path, region
 /// and bitmap image objects, uncompressed or compressed
@@ -8100,7 +8101,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// WrapMode, differing surrounding colours, centre
 /// outside the boundary), anchor/custom pen caps, an
 /// anisotropic/sheared pen transform combined with
-/// dash/caps/compound/alignment/a non-miter join (or
+/// caps/a dashed-line cap/compound/alignment/a
+/// non-miter join (or
 /// a turn past the miter limit), compound lines on a
 /// curved outline at least the smaller diameter wide or
 /// with a non-centre alignment, caps on a
@@ -10266,9 +10268,15 @@ impl EmfPlusState {
     /// and the circular outline (ellipse/arc/pie),
     /// each segment
     /// stroking at the tip's support width perpendicular
-    /// to it — flat caps, centre alignment, no dash or
-    /// compound line, miter join (their width-relative
-    /// semantics under an elliptical tip are not pinned);
+    /// to it — flat caps and a flat dashed-line cap,
+    /// centre alignment, solid or dashed (dash runs are
+    /// multiples of the nominal pen width, Microsoft
+    /// Learn Pen.DashPattern, measured along the figure's
+    /// arc length; the elliptical tip only sets the
+    /// stroke width perpendicular to travel), no
+    /// compound line, miter join (the remaining
+    /// width-relative semantics under an elliptical tip
+    /// are not pinned);
     /// anything else — custom caps, the wider-than-the-line anchor caps
     /// (round/diamond/arrow, whose size the spec leaves
     /// at SHOULD), NoAnchor, an unknown cap/join/
@@ -10471,10 +10479,10 @@ impl EmfPlusState {
                 || dash_cap != 0
                 || alignment != 0
                 || join != 0
-                || !compound.is_empty()
-                || !dash.is_empty())
+                || !compound.is_empty())
         {
-            // Only the flat-cap, centre-aligned, solid,
+            // Only the flat-cap, flat-dashed-line-cap,
+            // centre-aligned, solid-or-dashed,
             // miter-join anisotropic subset is reproduced.
             return None;
         }
@@ -17527,14 +17535,15 @@ mod tests {
     /// straight segment strokes at that effective width
     /// (rounded, at least 1) under the rasterizer's square
     /// stamp. The subset is flat caps, centre alignment,
-    /// no dash/compound, miter join within its limit,
+    /// no compound line, miter join within its limit
+    /// (dash has the fixture below),
     /// straight figures (DrawLines/DrawRects/line-only
     /// DrawPath; ellipse/arc/pie and the flattened
     /// curved figures have the fixtures below), and a
     /// uniform positive world scale (the
     /// scalar commutes with the tip matrix, so the
     /// composition order cannot matter); anything else —
-    /// dash/caps/compound/alignment/join
+    /// caps/dashed-line-cap/compound/alignment/join
     /// combinations, a rotated/anisotropic world transform,
     /// a singular or huge matrix, the zero-width hairline —
     /// fails cleanly if used (AC27).
@@ -17767,14 +17776,16 @@ mod tests {
             ),
             (green, red, red, green)
         );
-        // Dash, square caps, compound, non-centre alignment
-        // and a bevel join combined with an anisotropic tip
-        // fail cleanly (their width-relative semantics under
-        // an elliptical tip are not pinned).
+        // A round dashed-line cap, square caps, compound,
+        // non-centre alignment and a bevel join combined
+        // with an anisotropic tip fail cleanly (their
+        // width-relative semantics under an elliptical tip
+        // are not pinned; plain dash is reproduced, see
+        // the dashed fixture below).
         let tip = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         let mut optional = tip.clone();
-        optional.extend_from_slice(&dwords(&[1])); // LineStyle Dash
-        assert!(draw(0x21, 2.0, &optional, &east).is_none());
+        optional.extend_from_slice(&dwords(&[1, 2])); // Dash + round dash cap
+        assert!(draw(0x61, 2.0, &optional, &east).is_none());
         let mut optional = tip.clone();
         optional.extend_from_slice(&dwords(&[1, 1])); // square caps
         assert!(draw(0x07, 2.0, &optional, &east).is_none());
@@ -17829,7 +17840,8 @@ mod tests {
     /// between the cardinal points is a residual (DOC-20),
     /// as for the compound ring. The subset is the
     /// straight-figure one (flat caps, centre alignment,
-    /// solid, miter join, uniform positive world scale)
+    /// miter join, uniform positive world scale; dash
+    /// has the fixture below)
     /// plus positive inner radii; a tip at least a radius
     /// thick on either axis still fails cleanly (AC27).
     /// Pie closing segments
@@ -17999,7 +18011,7 @@ mod tests {
     /// curve paints wider under diag(2, 1) than a
     /// near-horizontal one. The subset is the
     /// straight-figure one (flat caps, centre alignment,
-    /// solid, miter join within its limit — a cusp past
+    /// miter join within its limit — a cusp past
     /// the limit still fails cleanly in `polyline`,
     /// uniform positive world scale); the exact GDI+
     /// offset-curve edge between flattened segments is a
@@ -18137,6 +18149,183 @@ mod tests {
         // between its y=2 endpoints (neighbour tangents),
         // stroking there at effective width 2 (rows 0..1).
         assert_eq!((px(&img, 7, 1), px(&img, 7, 2)), (red, green));
+    }
+
+    /// EMF+ pen transform, anisotropic tip with dash
+    /// (ENG-4): Pen.Transform defines an elliptical tip
+    /// (Microsoft Learn Pen.Transform), and a dash
+    /// pattern's run lengths are the pattern elements
+    /// times the nominal pen width (Microsoft Learn
+    /// Pen.DashPattern), measured along the figure's arc
+    /// length — so the tip sets only the stroke width
+    /// perpendicular to travel (each segment at its
+    /// support width, the ellipse/arc ring by its axis
+    /// support thicknesses) while the dash phase runs
+    /// at the nominal-width scale on straight, flattened
+    /// curved and ring figures alike. The subset is the
+    /// anisotropic one (flat caps and a flat dashed-line
+    /// cap, centre alignment, no compound line, miter
+    /// join within its limit, uniform positive world
+    /// scale); a round/triangle dashed-line cap under an
+    /// elliptical tip still fails cleanly (its shape is
+    /// sized by the line width, which the tip makes
+    /// direction-dependent — DOC-20).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic_dash() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+                                                              // Pen width 2, tip diag(2, 1); `optional` carries
+                                                              // the dash fields after the transform matrix.
+        let draw = |flags: u32, optional: &[u8], record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[2.0]));
+            pen_data.extend_from_slice(&floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        let lines = |points: &[(f32, f32)]| {
+            let mut data = dwords(&[points.len() as u32]);
+            for (x, y) in points {
+                data.extend_from_slice(&floats(&[*x, *y]));
+            }
+            plus(0x400D, 0, &data)
+        };
+        let east = lines(&[(1.0, 6.0), (15.0, 6.0)]);
+        let north = lines(&[(8.0, 1.0), (8.0, 11.0)]);
+        // LineStyle Dash at nominal width 2: runs [4, 2]
+        // along the figure. East strokes at effective
+        // width 2 (rows 5..6), columns 1..4 on, 5..6 off,
+        // 7..10 on. North strokes at effective width 4
+        // (cols 6..9) but the dash still runs [4, 2] by
+        // nominal width, not [8, 4] by effective width:
+        // rows 1..4 on, 5..6 off, 7..10 on.
+        let dash = dwords(&[1]);
+        let img = draw(0x21, &dash, &east).unwrap();
+        assert_eq!(
+            (
+                px(&img, 4, 5),
+                px(&img, 5, 5),
+                px(&img, 6, 6),
+                px(&img, 7, 5),
+                px(&img, 4, 4),
+                px(&img, 4, 7)
+            ),
+            (red, green, green, red, green, green)
+        );
+        let img = draw(0x21, &dash, &north).unwrap();
+        assert_eq!(
+            (
+                px(&img, 6, 4),
+                px(&img, 6, 5),
+                px(&img, 9, 6),
+                px(&img, 9, 7),
+                px(&img, 5, 7),
+                px(&img, 10, 7)
+            ),
+            (red, green, green, red, green, green)
+        );
+        // DashOffset 1 (one nominal width = 2 device
+        // pixels) shifts the east pattern forward: column
+        // 1 falls in the gap, 3..6 on, 7 off.
+        let mut optional = dwords(&[1]);
+        optional.extend_from_slice(&floats(&[1.0]));
+        let img = draw(0xA1, &optional, &east).unwrap();
+        assert_eq!(
+            (px(&img, 1, 5), px(&img, 3, 5), px(&img, 7, 5)),
+            (green, red, green)
+        );
+        // Custom pattern [1.5, 0.5] at nominal width 2:
+        // runs [3, 1] on the north line (rows 1..3 on,
+        // 4 off, 5..7 on) at effective width 4.
+        let mut optional = dwords(&[5, 2]);
+        optional.extend_from_slice(&floats(&[1.5, 0.5]));
+        let img = draw(0x121, &optional, &north).unwrap();
+        assert_eq!(
+            (px(&img, 6, 3), px(&img, 9, 4), px(&img, 6, 5)),
+            (red, green, red)
+        );
+        // Ellipse rect (2,2,10,8) as in the ring fixture:
+        // side thickness 4, top/bottom 2, dash phase the
+        // arc length from angle 0 clockwise — the right
+        // side (arc ~0.6) and bottom (arc ~6.3) are in an
+        // on run, (8,9) (arc ~5.5) and (4,8) (arc ~10.4)
+        // in gaps a solid tip would paint.
+        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
+        let img = draw(0x21, &dash, &ellipse).unwrap();
+        assert_eq!(
+            (
+                px(&img, 11, 6),
+                px(&img, 7, 8),
+                px(&img, 8, 9),
+                px(&img, 4, 8),
+                px(&img, 7, 6)
+            ),
+            (red, red, green, green, green)
+        );
+        // DrawArc 0..180 (the lower half): the same ring
+        // and phase from the start radial.
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
+        let img = draw(0x21, &dash, &arc).unwrap();
+        assert_eq!(
+            (
+                px(&img, 11, 6),
+                px(&img, 7, 8),
+                px(&img, 8, 9),
+                px(&img, 7, 2)
+            ),
+            (red, red, green, green)
+        );
+        // A round dashed-line cap under the elliptical
+        // tip still fails cleanly.
+        assert!(draw(0x61, &dwords(&[1, 2]), &east).is_none());
     }
 
     /// EMF+ linear gradient brush (ENG-4): BrushType 4 with
