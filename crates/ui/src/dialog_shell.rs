@@ -341,7 +341,11 @@ fn modal_dialog_close(ctx: &ShellCtx) {
 // behind), moves with the owner as its child window, and sits at
 // the owner's level, below the dialogs' modal-panel level.
 // WelcomeForm keeps its sheet (its form handle is available on
-// every close path). Linux/X11 gets the real pairing instead —
+// every close path). The launcher process reuses the same depth
+// counter + primitives against its registered parent window
+// (`launcher_owner_disable_acquire`/`release`, driven by the
+// launcher's `dialog_open` transitions for EditHotkey/Settings).
+// Linux/X11 gets the real pairing instead —
 // `WM_TRANSIENT_FOR` + `_NET_WM_STATE_MODAL` applied per dialog
 // window by `apply_linux_x11_modality` (the X connection lives in
 // the engine crate, which already carries x11rb); Wayland-native
@@ -442,6 +446,83 @@ fn set_owner_window_enabled(ctx: &ShellCtx, enabled: bool) {
     }
 }
 
+/// Launcher counterpart of [`owner_disable_acquire`] — the launcher
+/// binary has no [`ShellCtx`], so the owner is the window registered
+/// via [`set_launcher_dialog_parent`]. Same depth counter (the
+/// launcher is a separate process, so no interlock with the
+/// recorder's dialogs) and same primitives: `EnableWindow(FALSE)`
+/// on Windows, dim overlay on macOS, no-op on Linux (the launcher
+/// dialogs already get the X11 modal transient from
+/// [`apply_linux_x11_modality`]) and Wayland-native. Call when
+/// `EditHotkeyForm`/`SettingsForm` opens (before `show()` — the
+/// owner HWND/NSWindow already exists) and pair with
+/// [`launcher_owner_disable_release`] on EVERY close path
+/// (OK/Cancel/X/show-failure/panic), exactly where the launcher
+/// clears its `dialog_open` flag.
+pub fn launcher_owner_disable_acquire() {
+    let (depth, disable_now) = owner_disable_acquire_depth(owner_disable_depth());
+    OWNER_DISABLE_DEPTH.with(|d| d.set(depth));
+    if disable_now {
+        set_launcher_owner_enabled(false);
+    }
+}
+
+/// Counterpart of [`launcher_owner_disable_acquire`] — re-enable
+/// the launcher window on the last release and hand activation
+/// back to it (visible, non-minimized owners only, like
+/// [`owner_disable_release`]). Saturating: a stray release at
+/// depth 0 (e.g. a panic path unwinding past an inner close that
+/// already released) is a no-op.
+pub fn launcher_owner_disable_release() {
+    let (depth, enable_now) = owner_disable_release_depth(owner_disable_depth());
+    OWNER_DISABLE_DEPTH.with(|d| d.set(depth));
+    #[cfg(any(windows, target_os = "macos"))]
+    if enable_now {
+        set_launcher_owner_enabled(true);
+        PARENT_WINDOW.with(|p| {
+            if let Some(DialogParent::Launcher(w)) = p.borrow().as_ref() {
+                if let Some(win) = w.upgrade() {
+                    let window = win.window();
+                    if window.is_visible() && !window.is_minimized() {
+                        crate::strips::foreground_window(window);
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = enable_now;
+    }
+}
+
+/// [`set_owner_window_enabled`] for the launcher's registered
+/// parent window instead of a [`ShellCtx`] main window.
+fn set_launcher_owner_enabled(enabled: bool) {
+    #[cfg(windows)]
+    {
+        let hwnd = PARENT_WINDOW.with(|p| match p.borrow().as_ref() {
+            Some(DialogParent::Launcher(w)) => w.upgrade().and_then(|c| component_hwnd(&c)),
+            _ => None,
+        });
+        if let Some(hwnd) = hwnd {
+            set_hwnd_enabled(hwnd, enabled);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let owner = PARENT_WINDOW.with(|p| match p.borrow().as_ref() {
+            Some(DialogParent::Launcher(w)) => w.upgrade().and_then(|c| component_ns_window(&c)),
+            _ => None,
+        });
+        set_macos_overlay_on(owner, enabled);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = enabled;
+    }
+}
+
 #[cfg(target_os = "macos")]
 thread_local! {
     /// The installed owner-dim overlay, if any — retained here for
@@ -469,6 +550,17 @@ thread_local! {
 /// float on its own).
 #[cfg(target_os = "macos")]
 fn set_macos_owner_overlay(ctx: &ShellCtx, enabled: bool) {
+    let owner = ctx.window.upgrade().and_then(|w| component_ns_window(&w));
+    set_macos_overlay_on(owner, enabled);
+}
+
+/// Core of [`set_macos_owner_overlay`] against an already-resolved
+/// owner window (the recorder main window or the launcher window).
+#[cfg(target_os = "macos")]
+fn set_macos_overlay_on(
+    owner: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+    enabled: bool,
+) {
     use objc2::MainThreadOnly;
     use objc2_app_kit::{
         NSBackingStoreType, NSColor, NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode,
@@ -486,7 +578,7 @@ fn set_macos_owner_overlay(ctx: &ShellCtx, enabled: bool) {
     if welcome_dialog_open() || OWNER_DISABLE_OVERLAY.with(|o| o.borrow().is_some()) {
         return;
     }
-    let Some(owner) = ctx.window.upgrade().and_then(|w| component_ns_window(&w)) else {
+    let Some(owner) = owner else {
         return;
     };
     if !owner.isVisible() || owner.isMiniaturized() {
@@ -3482,9 +3574,14 @@ fn detach_welcome_sheet(ctx: &ShellCtx, form: &WelcomeForm) {
 
 #[cfg(windows)]
 fn main_window_hwnd(ctx: &ShellCtx) -> Option<isize> {
+    component_hwnd(&ctx.window.upgrade()?)
+}
+
+/// A component's realised Win32 HWND, if any.
+#[cfg(windows)]
+fn component_hwnd<T: ComponentHandle>(form: &T) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let win = ctx.window.upgrade()?;
-    let handle = win.window().window_handle();
+    let handle = form.window().window_handle();
     let rwh = handle.window_handle().ok()?;
     let RawWindowHandle::Win32(w) = rwh.as_raw() else {
         return None;
@@ -3496,11 +3593,15 @@ fn main_window_hwnd(ctx: &ShellCtx) -> Option<isize> {
 /// C# `ShowDialog` owner-disable. No-op until the HWND is realised.
 #[cfg(windows)]
 fn set_main_window_enabled(ctx: &ShellCtx, enabled: bool) {
+    if let Some(hwnd) = main_window_hwnd(ctx) {
+        set_hwnd_enabled(hwnd, enabled);
+    }
+}
+
+#[cfg(windows)]
+fn set_hwnd_enabled(hwnd: isize, enabled: bool) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-    let Some(hwnd) = main_window_hwnd(ctx) else {
-        return;
-    };
     unsafe {
         EnableWindow(hwnd as HWND, enabled as i32);
     }

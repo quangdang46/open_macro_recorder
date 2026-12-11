@@ -1741,6 +1741,28 @@ fn apply_delete_remap(
     ghost_row
 }
 
+/// `EditHotkeyForm`/`SettingsForm` `ShowDialog` open transition:
+/// latch `dialog_open` (the in-process owner freeze) AND disable
+/// the launcher window at the OS level — `EnableWindow(FALSE)` on
+/// Windows, dim overlay on macOS, no-op on Linux (the X11 modal
+/// transient is applied per dialog after `show()`); see
+/// `dialog_shell::launcher_owner_disable_acquire`. Every open must
+/// pair with [`launcher_dialog_closed`] on all close paths.
+fn launcher_dialog_opened(state: &RefCell<LauncherState>) {
+    state.borrow_mut().dialog_open = true;
+    openrecorder_ui::dialog_shell::launcher_owner_disable_acquire();
+}
+
+/// Close counterpart of [`launcher_dialog_opened`] — clears
+/// `dialog_open` BEFORE the caller hides the form (a `hide` panic
+/// must not latch either flag) and re-enables the launcher window.
+/// Saturating, so panic-recovery paths may call it after an inner
+/// close already did.
+fn launcher_dialog_closed(state: &RefCell<LauncherState>) {
+    state.borrow_mut().dialog_open = false;
+    openrecorder_ui::dialog_shell::launcher_owner_disable_release();
+}
+
 /// `btnNew_Click`'s / `lstHotKeys_DoubleClick`'s `OpenForEditing` ->
 /// `EditHotkeyForm.ShowDialog`. `is_new` marks the `btnNew_Click` path:
 /// C# removes the just-added `MacroHotkey` when the dialog result isn't
@@ -1775,7 +1797,7 @@ fn open_edit_dialog(
     // `MacroHotkey.OpenForEditing`: `UnregisterAllHotkeys()` before
     // `ShowDialog`, `RegisterAllHotkeys()` after — hotkeys must not fire
     // while the edit dialog is open.
-    state.borrow_mut().dialog_open = true;
+    launcher_dialog_opened(&state);
     // `dialog_open` must not latch if the unregister/dialog
     // wiring/`show()` panics (rfd/Slint fault) — reset it before the
     // payload reaches `guard_ui_action`'s ExceptionForm so the owner
@@ -1785,7 +1807,7 @@ fn open_edit_dialog(
         edit_dialog_modal(state, &form, index, is_new, ghost_slot, &window_weak)
     }));
     if let Err(payload) = result {
-        state.borrow_mut().dialog_open = false;
+        launcher_dialog_closed(&state);
         std::panic::resume_unwind(payload);
     }
 }
@@ -1848,7 +1870,7 @@ fn edit_dialog_modal(
                             // Clear `dialog_open` BEFORE `hide()`: a panic in
                             // hide would otherwise latch the owner-modal flag
                             // and wedge every owner handler.
-                            state.borrow_mut().dialog_open = false;
+                            launcher_dialog_closed(&state);
                             let _ = form.hide();
                             runtime.register_all();
                             // `MacroHotkey.OpenForEditing` OK path calls
@@ -1907,7 +1929,7 @@ fn edit_dialog_modal(
                     }
                 }));
                 if let Err(payload) = result {
-                    state.borrow_mut().dialog_open = false;
+                    launcher_dialog_closed(&state);
                     runtime.register_all();
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let _ = form.hide();
@@ -1923,7 +1945,7 @@ fn edit_dialog_modal(
         let window_weak = window_weak.clone();
         form.on_cancel(move || {
             guard_ui_action(|| {
-                state.borrow_mut().dialog_open = false;
+                launcher_dialog_closed(&state);
                 if let Some(form) = weak.upgrade() {
                     let _ = form.hide();
                 }
@@ -1938,7 +1960,7 @@ fn edit_dialog_modal(
         let window_weak = window_weak.clone();
         form.window().on_close_requested(move || {
             guard_ui_callback(|| {
-                state.borrow_mut().dialog_open = false;
+                launcher_dialog_closed(&state);
                 state.borrow().runtime.register_all();
                 cancel_new_entry(&state, index, is_new, &window_weak);
                 slint::CloseRequestResponse::HideWindow
@@ -1991,7 +2013,7 @@ fn edit_dialog_modal(
         }
         Err(e) => {
             eprintln!("openrecorder-launcher: cannot show edit dialog: {e}");
-            state.borrow_mut().dialog_open = false;
+            launcher_dialog_closed(&state);
             state.borrow().runtime.register_all();
             // Same cleanup the Cancel/X paths run — without it the
             // `btnNew_Click` placeholder entry would survive as a
@@ -2024,7 +2046,7 @@ fn cancel_new_entry(
 
 /// `toolStripButton1_Click` -> `SettingsForm.ShowDialog`.
 fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
-    state.borrow_mut().dialog_open = true;
+    launcher_dialog_opened(&state);
     // `dialog_open` must not latch if the draft load/`show()` panics —
     // reset it before the payload reaches `guard_ui_action`'s
     // ExceptionForm so the owner window stays usable (same guard as
@@ -2033,7 +2055,7 @@ fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
         settings_dialog_modal(state)
     }));
     if let Err(payload) = result {
-        state.borrow_mut().dialog_open = false;
+        launcher_dialog_closed(&state);
         std::panic::resume_unwind(payload);
     }
 }
@@ -2046,7 +2068,7 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("openrecorder-launcher: cannot create settings dialog: {e}");
-            state.borrow_mut().dialog_open = false;
+            launcher_dialog_closed(&state);
             return;
         }
     };
@@ -2068,11 +2090,11 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
                     if let Err(e) = commit_settings(&runtime, &draft) {
                         eprintln!("openrecorder-launcher: cannot save settings: {e}");
                     }
-                    state.borrow_mut().dialog_open = false;
+                    launcher_dialog_closed(&state);
                     let _ = form.hide();
                 }));
                 if let Err(payload) = result {
-                    state.borrow_mut().dialog_open = false;
+                    launcher_dialog_closed(&state);
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let _ = form.hide();
                     }));
@@ -2086,7 +2108,7 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
         let state = Rc::clone(state);
         form.on_cancel(move || {
             guard_ui_action(|| {
-                state.borrow_mut().dialog_open = false;
+                launcher_dialog_closed(&state);
                 if let Some(form) = weak.upgrade() {
                     let _ = form.hide();
                 }
@@ -2097,7 +2119,7 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
         let state = Rc::clone(state);
         form.window().on_close_requested(move || {
             guard_ui_callback(|| {
-                state.borrow_mut().dialog_open = false;
+                launcher_dialog_closed(&state);
                 slint::CloseRequestResponse::HideWindow
             })
             .unwrap_or(slint::CloseRequestResponse::KeepWindowShown)
@@ -2115,7 +2137,7 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
         }
         Err(e) => {
             eprintln!("openrecorder-launcher: cannot show settings dialog: {e}");
-            state.borrow_mut().dialog_open = false;
+            launcher_dialog_closed(&state);
         }
     }
 }
