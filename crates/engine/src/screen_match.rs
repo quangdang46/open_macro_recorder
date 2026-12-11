@@ -5353,13 +5353,23 @@ impl MetafileCanvas<'_> {
         // away from a closed figure's interior (an open
         // figure has no interior and keeps the centre),
         // Left/Right to the named side of the direction
-        // of travel. Each vertex moves along its angle
-        // bisector so both adjoining walls shift by the
-        // half width; a near-reversal vertex falls back
-        // to the plain bisector shift.
+        // of travel (MS-EMFPLUS PenAlignment: the pen is
+        // positioned inside/outside/to the left/right of
+        // the theoretical line, distributing the pen
+        // width orthogonal to it). Under an anisotropic
+        // tip (Inset only, see `pen_object`) the width
+        // orthogonal to a segment is its support width
+        // `|tip^T n|`, so each segment shifts by half
+        // its own support width and the whole stroke
+        // lies inside the figure; a vertex offset
+        // satisfies both adjoining segments' wall
+        // constraints (the offset lines' intersection),
+        // reducing to the angle-bisector shift when both
+        // halves are equal. A near-reversal vertex falls
+        // back to the plain bisector shift.
         let aligned;
-        let points = if paint.style.alignment != 0 && paint.width > 1 {
-            let shift = (paint.width / 2) as f64;
+        let points = if paint.style.alignment != 0 && (paint.width > 1 || paint.style.tip.is_some())
+        {
             let mut area2 = 0.0f64;
             for i in 0..points.len() {
                 let a = points[i];
@@ -5392,13 +5402,30 @@ impl MetafileCanvas<'_> {
             if side == 0.0 {
                 points
             } else {
+                // The segment's alignment normal (unit,
+                // toward the aligned side) and half the
+                // width stroked orthogonal to it: half
+                // the nominal width, or half the tip's
+                // support width rounded as `segment`
+                // rounds its stamp width.
                 let normal = |a: (i64, i64), b: (i64, i64)| {
                     let (dx, dy) = ((b.0 - a.0) as f64, (b.1 - a.1) as f64);
                     let len = dx.hypot(dy);
                     if len == 0.0 {
-                        (0.0, 0.0)
+                        ((0.0, 0.0), (paint.width / 2) as f64)
                     } else {
-                        (side * dy / len, -side * dx / len)
+                        let half = match paint.style.tip {
+                            Some(tip) => {
+                                let (nx, ny) = (-dy / len, dx / len);
+                                let width = (tip[0] * nx + tip[1] * ny)
+                                    .hypot(tip[2] * nx + tip[3] * ny)
+                                    .round()
+                                    .max(1.0) as i64;
+                                (width / 2) as f64
+                            }
+                            None => (paint.width / 2) as f64,
+                        };
+                        ((side * dy / len, -side * dx / len), half)
                     }
                 };
                 let n = points.len();
@@ -5422,15 +5449,43 @@ impl MetafileCanvas<'_> {
                         } else {
                             normal(points[i], points[i + 1])
                         };
+                        let (prev, prev_half) = prev;
+                        let (next, next_half) = next;
                         let sum = (prev.0 + next.0, prev.1 + next.1);
                         let len = sum.0.hypot(sum.1);
                         let offset = if len < 1e-9 {
-                            (prev.0 * shift, prev.1 * shift)
+                            (prev.0 * prev_half, prev.1 * prev_half)
                         } else {
                             let unit = (sum.0 / len, sum.1 / len);
                             let denom = unit.0 * prev.0 + unit.1 * prev.1;
-                            let scale = if denom > 0.25 { shift / denom } else { shift };
-                            (unit.0 * scale, unit.1 * scale)
+                            // The offset lines' intersection:
+                            // `prev . o = prev_half` and
+                            // `next . o = next_half`, so both
+                            // adjoining walls shift by their
+                            // own half width. Bounded to a
+                            // miter-like reach; a sharper or
+                            // near-parallel vertex (flattened
+                            // curve jitter) keeps the plain
+                            // bisector shift at the mean half.
+                            let det = prev.0 * next.1 - prev.1 * next.0;
+                            let exact = (denom > 0.25 && det.abs() > 1e-9).then(|| {
+                                (
+                                    (next.1 * prev_half - prev.1 * next_half) / det,
+                                    (prev.0 * next_half - next.0 * prev_half) / det,
+                                )
+                            });
+                            match exact {
+                                Some(o)
+                                    if o.0.hypot(o.1) <= 4.0 * prev_half.max(next_half) + 2.0 =>
+                                {
+                                    o
+                                }
+                                _ => {
+                                    let mean = (prev_half + next_half) / 2.0;
+                                    let scale = if denom > 0.25 { mean / denom } else { mean };
+                                    (unit.0 * scale, unit.1 * scale)
+                                }
+                            }
                         };
                         (
                             (points[i].0 as f64 + offset.0).round() as i64,
@@ -6558,9 +6613,9 @@ fn rasterize_metafile_shape(
                 // under Outset alignment, still fails
                 // cleanly.
                 // An anisotropic tip (flat caps and flat
-                // dashed-line cap, centre alignment,
-                // solid or dashed, plain or compound —
-                // the pen-creation subset) shrinks the
+                // dashed-line cap, centre alignment on
+                // this ring, solid or dashed, plain or
+                // compound) shrinks the
                 // inner ellipse by its support thickness
                 // on each axis (see
                 // `tip_ring_inner_radii`), a dashed ring
@@ -8078,8 +8133,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// the ellipse/arc/pie ring
 /// with its inner ellipse shrunk by the tip's axis
 /// support thicknesses (flat caps and flat
-/// dashed-line cap, centre alignment, solid or
-/// dashed, plain or compound, miter join), custom
+/// dashed-line cap, centre or inset alignment,
+/// solid or dashed, plain or compound, miter
+/// join), custom
 /// caps only at GDI+ defaults),
 /// path, region
 /// and bitmap image objects, uncompressed or compressed
@@ -8111,7 +8167,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// WrapMode, differing surrounding colours, centre
 /// outside the boundary), anchor/custom pen caps, an
 /// anisotropic/sheared pen transform combined with
-/// caps/a dashed-line cap/alignment/a non-miter join
+/// caps/a dashed-line cap/a left/outset/right
+/// alignment (or an inset ellipse/arc outline)/
+/// a non-miter join
 /// (or
 /// a turn past the miter limit), compound lines on a
 /// curved outline at least the smaller diameter wide or
@@ -10279,7 +10337,11 @@ impl EmfPlusState {
     /// each segment
     /// stroking at the tip's support width perpendicular
     /// to it — flat caps and a flat dashed-line cap,
-    /// centre alignment, solid or dashed (dash runs are
+    /// centre or inset alignment (Inset shifts each
+    /// segment inward by half its support width, so
+    /// the stroke lies inside the figure; an inset
+    /// ellipse/arc outline still fails at draw time),
+    /// solid or dashed (dash runs are
     /// multiples of the nominal pen width, Microsoft
     /// Learn Pen.DashPattern, measured along the figure's
     /// arc length; the elliptical tip only sets the
@@ -10486,10 +10548,14 @@ impl EmfPlusState {
             _ => Arc::default(),
         };
         if tip.is_some()
-            && (start_cap != 0 || end_cap != 0 || dash_cap != 0 || alignment != 0 || join != 0)
+            && (start_cap != 0
+                || end_cap != 0
+                || dash_cap != 0
+                || !matches!(alignment, 0 | 1)
+                || join != 0)
         {
             // Only the flat-cap, flat-dashed-line-cap,
-            // centre-aligned, solid-or-dashed,
+            // centre-or-inset-aligned, solid-or-dashed,
             // plain-or-compound, miter-join anisotropic
             // subset is reproduced: a compound fraction
             // is a fraction of the distance across the
@@ -10498,6 +10564,25 @@ impl EmfPlusState {
             // the support width perpendicular to travel
             // (the ring thickness on an ellipse/arc),
             // which the rasterizer already strokes.
+            // Inset alignment (MS-EMFPLUS PenAlignment:
+            // the pen positioned on the inside of the
+            // theoretical line; Microsoft Learn
+            // Pen.Alignment: the width of the pen inside
+            // the outline, the only non-centre value
+            // that changes a drawn line's appearance,
+            // and never with a compound line or a
+            // triangle dashed-line cap — both already
+            // excluded here) shifts each segment's
+            // centreline inward by half its support
+            // width in `polyline`, so the stroke lies
+            // entirely inside the figure. Left/Outset/
+            // Right stay unsupported with a tip: the
+            // same Pen.Alignment remarks say they result
+            // in a centred pen, contradicting the
+            // MS-EMFPLUS positioning, so which width
+            // they would distribute is not pinned
+            // (DOC-20). An inset ellipse/arc outline
+            // still fails at draw time.
             return None;
         }
         if rd_u32(data, off)? != 0 {
@@ -17791,11 +17876,12 @@ mod tests {
             (green, red, red, green)
         );
         // A round dashed-line cap, square caps,
-        // non-centre alignment and a bevel join combined
+        // left alignment and a bevel join combined
         // with an anisotropic tip fail cleanly (their
         // width-relative semantics under an elliptical tip
-        // are not pinned; plain dash and compound are
-        // reproduced, see the fixtures below).
+        // are not pinned; plain dash, compound and inset
+        // alignment are reproduced, see the fixtures
+        // below).
         let tip = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         let mut optional = tip.clone();
         optional.extend_from_slice(&dwords(&[1, 2])); // Dash + round dash cap
@@ -17804,7 +17890,7 @@ mod tests {
         optional.extend_from_slice(&dwords(&[1, 1])); // square caps
         assert!(draw(0x07, 2.0, &optional, &east).is_none());
         let mut optional = tip.clone();
-        optional.extend_from_slice(&dwords(&[1])); // alignment Inset
+        optional.extend_from_slice(&dwords(&[2])); // alignment Left
         assert!(draw(0x201, 2.0, &optional, &east).is_none());
         let mut optional = tip.clone();
         optional.extend_from_slice(&dwords(&[1])); // join Bevel
@@ -18542,6 +18628,172 @@ mod tests {
         let mut optional = dwords(&[1, 2]);
         optional.extend_from_slice(&half);
         assert!(draw(0x461, &optional, &east).is_none());
+    }
+
+    /// EMF+ pen transform, anisotropic tip with inset
+    /// alignment (ENG-4): MS-EMFPLUS PenAlignmentInset
+    /// positions the pen on the inside of the
+    /// theoretical line, distributing the pen width
+    /// orthogonal to it, and Microsoft Learn
+    /// Pen.Alignment puts the width inside the outline
+    /// (the only non-centre value that changes a drawn
+    /// line; Left/Outset/Right result in a centred pen
+    /// there, contradicting MS-EMFPLUS, so they stay
+    /// unsupported with a tip, DOC-20). The width
+    /// orthogonal to a segment under the elliptical
+    /// tip is its support width, so each segment's
+    /// centreline shifts inward by half its support
+    /// width and the stroke lies entirely inside the
+    /// figure. Width 2, tip diag(2, 1): east/west
+    /// segments stroke 2 thick, north/south 4.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic_inset() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+                                                              // Pen width 2, tip diag(2, 1); `optional` carries
+                                                              // the fields after the transform matrix.
+        let draw = |flags: u32, optional: &[u8], record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[2.0]));
+            pen_data.extend_from_slice(&floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        // DrawRects (2,2,12,8): outline (2,2)-(13,9).
+        let rect = {
+            let mut data = dwords(&[1]);
+            data.extend_from_slice(&floats(&[2.0, 2.0, 12.0, 8.0]));
+            plus(0x400B, 0, &data)
+        };
+        // Centre alignment straddles the outline: the
+        // left wall (support width 4) covers cols 0..3,
+        // the top wall (width 2) rows 1..2.
+        let img = draw(0x001, &[], &rect).unwrap();
+        assert_eq!(
+            (px(&img, 1, 5), px(&img, 5, 5), px(&img, 7, 1)),
+            (red, green, red)
+        );
+        // Inset: every wall lies inside the outline.
+        // Left/right walls shift by half the support
+        // width 4 (cols 2..5 and 9..12 — a nominal-width
+        // shift would cover cols 1..4 and 10..13), the
+        // top/bottom walls by half of 2 (rows 2..3 and
+        // 7..8).
+        let img = draw(0x201, &dwords(&[1]), &rect).unwrap();
+        let got: Vec<_> = [
+            (1, 5),
+            (2, 5),
+            (5, 5),
+            (6, 5),
+            (8, 5),
+            (9, 5),
+            (12, 5),
+            (13, 5),
+            (7, 1),
+            (7, 2),
+            (7, 3),
+            (7, 4),
+            (7, 6),
+            (7, 7),
+            (7, 8),
+            (7, 9),
+            (7, 5),
+        ]
+        .iter()
+        .map(|&(x, y)| px(&img, x, y))
+        .collect();
+        assert_eq!(
+            got,
+            [
+                green, red, red, green, green, red, red, green, green, red, red, green, green, red,
+                red, green, green,
+            ]
+        );
+        // An open figure has no interior: inset keeps
+        // the centre, as the isotropic subset does.
+        let east = {
+            let mut data = dwords(&[2]);
+            data.extend_from_slice(&floats(&[1.0, 6.0, 15.0, 6.0]));
+            plus(0x400D, 0, &data)
+        };
+        let img = draw(0x201, &dwords(&[1]), &east).unwrap();
+        assert_eq!(
+            (
+                px(&img, 7, 4),
+                px(&img, 7, 5),
+                px(&img, 7, 6),
+                px(&img, 7, 7)
+            ),
+            (green, red, red, green)
+        );
+        // Dashed inset: dash runs stay nominal ([4, 2]
+        // along the top wall from its shifted start),
+        // the wall still lies inside the outline.
+        let img = draw(0x221, &dwords(&[1, 1]), &rect).unwrap();
+        assert_eq!(
+            (px(&img, 6, 2), px(&img, 8, 2), px(&img, 7, 1)),
+            (red, green, green)
+        );
+        // Left/Outset/Right with a tip, inset with a
+        // compound line or a square cap, and an inset
+        // ellipse outline still fail cleanly.
+        for alignment in [2, 3, 4] {
+            assert!(draw(0x201, &dwords(&[alignment]), &rect).is_none());
+        }
+        let mut optional = dwords(&[1, 2]);
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        assert!(draw(0x601, &optional, &rect).is_none());
+        assert!(draw(0x203, &dwords(&[1, 1]), &rect).is_none());
+        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
+        assert!(draw(0x201, &dwords(&[1]), &ellipse).is_none());
     }
 
     /// EMF+ linear gradient brush (ENG-4): BrushType 4 with
