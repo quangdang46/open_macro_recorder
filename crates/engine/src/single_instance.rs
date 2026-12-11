@@ -32,8 +32,13 @@
 //!   dies, so a crashed instance never leaves a stale lock. It is NOT
 //!   interoperable with the original Windows binary's mutex.
 //! - `LastOpenFile` registry value + `WM_SHOWME` broadcast -> a localhost
-//!   TCP handshake on a fixed port derived from the mutex name. The
-//!   payload is a small line-based [`ShowMeRequest`]; the first instance
+//!   TCP handshake on a fixed port derived from the mutex name AND the
+//!   platform config dir (per-user, per-config-context; OS-user scope
+//!   when no config dir resolves) — so a second user's launch can
+//!   never forward into another user's recorder (AC24 cross-session
+//!   leak, fixed 2026-12-11; the legacy mutex-name-only port is still
+//!   tried as a forward-only fallback while an old build is running).
+//!   The payload is a small line-based [`ShowMeRequest`]; the first instance
 //!   runs [`InstanceServer`] on a background thread and dispatches each
 //!   request to a UI callback (un-minimise/foreground + load file).
 //!   Windows `RegisterWindowMessage`/`PostMessage` cannot be reproduced
@@ -470,10 +475,60 @@ const TOTAL_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// in principle.
 const INSTANCE_GREETING: &[u8] = b"openrecorder-instance-greeting\n";
 
+/// OS-user scope mixed into the loopback port so one user's instance
+/// server never answers another user's second instance (AC24
+/// cross-session leak: the fd-lock is per-config-dir, i.e. per-user,
+/// but the old mutex-name-only port was machine-global, so user B's
+/// launch forwarded B's file path into user A's recorder).
+///
+/// Unix uses the real uid (`libc::getuid`, not the spoofable `USER`
+/// env var); Windows uses the logon `USERNAME`. When the identity
+/// cannot be determined the scope is empty and the port falls back to
+/// the legacy machine-global mapping — reachable on Windows only when
+/// `USERNAME` is unset, which a logon session essentially never does.
+fn user_scope() -> String {
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid is async-signal-safe and has no failure mode.
+        format!("uid:{}", unsafe { libc::getuid() })
+    }
+    #[cfg(windows)]
+    {
+        match std::env::var("USERNAME") {
+            Ok(name) if !name.is_empty() => format!("user:{name}"),
+            _ => String::new(),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        String::new()
+    }
+}
+
+/// Scope mixed into the loopback port: the platform config dir when
+/// known, else the OS-user scope. The config dir is per-user AND
+/// per-config-context (`HOME`/`XDG_CONFIG_HOME` variants get different
+/// dirs), which closes both halves of AL9 — the fd-lock lives in the
+/// same dir, so a second instance's guard and its port always agree
+/// about which first instance it belongs to. Falls back to
+/// [`user_scope`] when no config dir resolves.
+fn port_scope() -> String {
+    match config_dir() {
+        Some(dir) => format!("cfg:{}", dir.display()),
+        None => user_scope(),
+    }
+}
+
 /// Deterministic loopback port for `kind`, derived from the original
 /// mutex name. Collisions are possible in principle; on bind failure the
 /// server reports the error and forwarding degrades to "second instance
 /// exits without notifying" (same end state as C# when no window exists).
+///
+/// Kept byte-identical to the pre-fix mapping: it is the LEGACY port
+/// old builds listen on, and the forward path still tries it as a
+/// fallback while an old build is running (upgrade window) — see
+/// [`forward_to_instance`]. New builds bind the per-user port from
+/// [`port_for_mutex_scoped`] instead.
 fn port_for_mutex(mutex_name: &str) -> u16 {
     const BASE: u32 = 49152; // IANA dynamic/private range start
     const RANGE: u32 = 16384;
@@ -488,9 +543,46 @@ fn port_for_mutex(mutex_name: &str) -> u16 {
     (BASE + (h % RANGE as u64) as u32) as u32 as u16
 }
 
+/// Deterministic loopback port for `kind` + `scope`: the FNV-1a hash
+/// covers the mutex name, a NUL separator, then the scope string, so
+/// two OS users never share a port for the same kind. An empty scope
+/// reproduces the legacy [`port_for_mutex`] mapping.
+fn port_for_mutex_scoped(mutex_name: &str, scope: &str) -> u16 {
+    if scope.is_empty() {
+        return port_for_mutex(mutex_name);
+    }
+    const BASE: u32 = 49152; // IANA dynamic/private range start
+    const RANGE: u32 = 16384;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in mutex_name
+        .as_bytes()
+        .iter()
+        .chain(b"\0")
+        .chain(scope.as_bytes())
+    {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (BASE + (h % RANGE as u64) as u32) as u32 as u16
+}
+
 /// Loopback address the first instance listens on and second instances
-/// connect to.
+/// connect to. Per-config-dir: the port mixes in [`port_scope`], so a
+/// second user's launch never reaches this user's server (their
+/// fd-lock is per-config-dir, so their guard succeeds and they become
+/// their own first instance instead), and neither does a second
+/// config context of the same user (AL9).
 pub fn instance_addr(kind: InstanceKind) -> SocketAddr {
+    SocketAddr::from((
+        [127, 0, 0, 1],
+        port_for_mutex_scoped(kind.mutex_name(), &port_scope()),
+    ))
+}
+
+/// Pre-fix loopback address: the mutex-name-only port old builds
+/// listen on. Used ONLY as a forward fallback while an old build is
+/// still running (upgrade window); new builds never bind it.
+fn legacy_instance_addr(kind: InstanceKind) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port_for_mutex(kind.mutex_name())))
 }
 
@@ -558,17 +650,31 @@ pub fn send_request(addr: SocketAddr, request: &ShowMeRequest) -> io::Result<()>
 /// see [`win32::broadcast_showme`]. The fallback also covers a port
 /// first-instance whose TCP server failed to bind but whose broadcast
 /// listener is alive.
+///
+/// Both TCP attempts are per-config-dir ports ([`instance_addr`]); the
+/// legacy mutex-name-only port is tried second so a second instance
+/// launched during an upgrade still reaches an old build that is
+/// still running and only listens there. The legacy try is safe: it
+/// only fires when the scoped port has no listener, i.e. no new-build
+/// first instance of THIS user exists — a second user never reaches
+/// this path at all (their fd-lock is per-config-dir, so their guard
+/// succeeds and they become their own first instance).
 pub fn forward_to_instance(kind: InstanceKind, request: &ShowMeRequest) -> io::Result<()> {
+    let scoped = send_request(instance_addr(kind), request);
+    if scoped.is_ok() {
+        return scoped;
+    }
+    let legacy = send_request(legacy_instance_addr(kind), request);
+    if legacy.is_ok() {
+        return legacy;
+    }
     #[cfg(windows)]
     {
-        match send_request(instance_addr(kind), request) {
-            Ok(()) => Ok(()),
-            Err(_) => win32::broadcast_showme(kind, request),
-        }
+        win32::broadcast_showme(kind, request)
     }
     #[cfg(not(windows))]
     {
-        send_request(instance_addr(kind), request)
+        scoped
     }
 }
 
@@ -1492,6 +1598,67 @@ mod tests {
         assert!((49152..=65535).contains(&p1));
         // Recorder and launcher should (very likely) differ.
         assert_ne!(p1, port_for_mutex(LAUNCHER_MUTEX_NAME));
+        // The scoped port is deterministic for a fixed scope too.
+        let s1 = port_for_mutex_scoped(RECORDER_MUTEX_NAME, "uid:1000");
+        let s2 = port_for_mutex_scoped(RECORDER_MUTEX_NAME, "uid:1000");
+        assert_eq!(s1, s2);
+        assert!((49152..=65535).contains(&s1));
+        assert_ne!(s1, port_for_mutex_scoped(LAUNCHER_MUTEX_NAME, "uid:1000"));
+    }
+
+    /// AC24 cross-session leak: two OS users must never share a
+    /// loopback port for the same kind, and an empty scope reproduces
+    /// the legacy mutex-name-only port (the forward fallback target).
+    #[test]
+    fn port_scoped_differs_across_users() {
+        let alice = port_for_mutex_scoped(RECORDER_MUTEX_NAME, "uid:1000");
+        let bob = port_for_mutex_scoped(RECORDER_MUTEX_NAME, "uid:1001");
+        assert_ne!(alice, bob);
+        assert_ne!(alice, port_for_mutex(RECORDER_MUTEX_NAME));
+        assert_eq!(
+            port_for_mutex_scoped(RECORDER_MUTEX_NAME, ""),
+            port_for_mutex(RECORDER_MUTEX_NAME)
+        );
+    }
+
+    /// The live address uses the current config-dir scope.
+    #[test]
+    fn instance_addr_uses_current_user_scope() {
+        assert_eq!(
+            instance_addr(InstanceKind::Recorder).port(),
+            port_for_mutex_scoped(RECORDER_MUTEX_NAME, &port_scope())
+        );
+        assert!(!port_scope().is_empty(), "config dir / uid must resolve");
+        #[cfg(unix)]
+        assert!(!user_scope().is_empty(), "uid must resolve");
+    }
+
+    /// A second instance launched during an upgrade still reaches an
+    /// old build that only listens on the legacy mutex-name-only port:
+    /// `forward_to_instance` falls back to it when the scoped port has
+    /// no listener. Skipped when the legacy port is already bound (a
+    /// real instance is running on this machine).
+    #[test]
+    fn forward_falls_back_to_legacy_port() {
+        use std::sync::mpsc::channel;
+        let addr = legacy_instance_addr(InstanceKind::Recorder);
+        let (tx, rx) = channel();
+        let server = match InstanceServer::bind_at(addr, move |req| {
+            let _ = tx.send(req);
+        }) {
+            Ok(server) => server,
+            Err(_) => return, // legacy port busy — a real instance owns it
+        };
+        let req = ShowMeRequest {
+            path: Some("C:\\legacy\\fallback.mcr".to_string()),
+            autoplay: false,
+            autoclose: false,
+            scheduler: false,
+        };
+        forward_to_instance(InstanceKind::Recorder, &req).unwrap();
+        let got = rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
+        assert_eq!(got.path.as_deref(), Some("C:\\legacy\\fallback.mcr"));
+        server.shutdown();
     }
 
     /// Drain whatever a fake peer sends after the greeting exchange.

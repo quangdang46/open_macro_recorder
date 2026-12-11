@@ -46,6 +46,12 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Unix single-instance port scoping (single_instance.rs `user_scope`):
+# the real uid, so one user's loopback server never answers another
+# user's second instance (AC24 cross-session leak).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # macOS backend (crates/engine/src/backends/macos). Versions match the
 # spike crates (docs/spike-input-screen.md, docs/spike-slint-hotkey.md).
 [target.'cfg(target_os = "macos")'.dependencies]
