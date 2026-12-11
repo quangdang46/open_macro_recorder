@@ -6068,13 +6068,14 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 }
 
 /// EMF+ subset (MS-EMFPLUS) rasterized inside an EMF: the
-/// header, solid brush/pen objects (64-slot object table,
-/// continued objects reassembled), Clear, FillRects /
+/// header, solid brush/pen and path objects (64-slot object
+/// table, continued objects reassembled), Clear, FillRects /
 /// DrawRects / FillEllipse / DrawEllipse / DrawLines /
-/// FillPolygon with solid opaque colours, world/page
-/// transforms, rect clipping, Save/Restore, and the inert
-/// property records. Anything else — text, images, paths,
-/// regions, gradient/hatch/texture brushes, dashed or
+/// FillPolygon / FillPath / DrawPath with solid opaque
+/// colours, world/page transforms, rect clipping,
+/// Save/Restore, and the inert property records. Anything
+/// else — text, images, regions, gradient/hatch/texture
+/// brushes, dashed or
 /// otherwise optional pen data, alpha below 255, containers,
 /// multi-format sections — fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
@@ -6087,6 +6088,11 @@ enum EmfPlusObject {
         color: [u8; 3],
         width: f64,
         unit: u32,
+    },
+    Path {
+        points: Vec<(f64, f64)>,
+        types: Vec<u8>,
+        winding: bool,
     },
     Unsupported,
 }
@@ -6251,7 +6257,10 @@ impl EmfPlusState {
     /// device colour/width. A world-unit width scales with
     /// the transform; other units convert at the header DPI.
     fn pen(&self, flags: u16, m: [f64; 6]) -> Option<([u8; 3], i64)> {
-        let id = (flags & 0xFF) as usize;
+        self.pen_by_id((flags & 0xFF) as usize, m)
+    }
+
+    fn pen_by_id(&self, id: usize, m: [f64; 6]) -> Option<([u8; 3], i64)> {
         if id > 63 {
             return None;
         }
@@ -6395,6 +6404,89 @@ impl EmfPlusState {
         Some(MetafileGeom::Polygons(vec![poly]))
     }
 
+    /// Device figures of the path object named by a
+    /// FillPath/DrawPath record's low flag byte, plus its
+    /// winding fill mode. Point types (PathPointType): low
+    /// three bits 0 start / 1 line / 3 bezier (in threes from
+    /// the current point), 0x80 closes the subpath; the dash
+    /// (0x10) and marker (0x20) bits do not move geometry.
+    /// Anything else fails cleanly.
+    fn path_figures(&self, flags: u16, m: [f64; 6]) -> Option<(Vec<MetafilePathFigure>, bool)> {
+        let id = (flags & 0xFF) as usize;
+        if id > 63 {
+            return None;
+        }
+        let (points, types, winding) = match self.objects.get(id)? {
+            Some(EmfPlusObject::Path {
+                points,
+                types,
+                winding,
+            }) => (points, types, *winding),
+            _ => return None,
+        };
+        let device = points
+            .iter()
+            .map(|&(x, y)| Self::point(m, x, y))
+            .collect::<Option<Vec<_>>>()?;
+        let mut figures: Vec<MetafilePathFigure> = Vec::new();
+        let mut current: Option<MetafilePathFigure> = None;
+        let mut i = 0;
+        while i < types.len() {
+            let kind = types[i];
+            if kind & 0x40 != 0 {
+                return None;
+            }
+            match kind & 0x07 {
+                0 => {
+                    if let Some(figure) = current.take() {
+                        figures.push(figure);
+                    }
+                    current = Some(MetafilePathFigure {
+                        points: vec![device[i]],
+                        closed: kind & 0x80 != 0,
+                    });
+                    i += 1;
+                }
+                1 => {
+                    let figure = current.as_mut()?;
+                    figure.points.push(device[i]);
+                    if kind & 0x80 != 0 {
+                        figure.closed = true;
+                        figures.push(current.take()?);
+                    }
+                    i += 1;
+                }
+                3 => {
+                    if kind & 0x80 != 0
+                        || i + 2 >= types.len()
+                        || types[i + 1] & 0x47 != 3
+                        || types[i + 2] & 0x07 != 3
+                    {
+                        return None;
+                    }
+                    let figure = current.as_mut()?;
+                    let from = *figure.points.last()?;
+                    figure.points.extend(flatten_bezier(
+                        from,
+                        device[i],
+                        device[i + 1],
+                        device[i + 2],
+                    ));
+                    if types[i + 2] & 0x80 != 0 {
+                        figure.closed = true;
+                        figures.push(current.take()?);
+                    }
+                    i += 3;
+                }
+                _ => return None,
+            }
+        }
+        if let Some(figure) = current.take() {
+            figures.push(figure);
+        }
+        Some((figures, winding))
+    }
+
     fn object(&mut self, object_type: u32, data: &[u8]) -> Option<EmfPlusObject> {
         // Every graphics object starts with a version dword.
         rd_u32(data, 0)?;
@@ -6428,6 +6520,54 @@ impl EmfPlusState {
                         width,
                         unit,
                     }
+                }
+            }
+            // EmfPlusPath: version, PathPointCount,
+            // PathPointFlags, PathPoints, PathPointTypes.
+            // Flags: C 0x4000 compressed i16 points, F 0x2000
+            // winding fill (clear: alternate), R 0x1000 RLE
+            // point types (unsupported: stored, fails if used),
+            // P 0x0800 relative i8 points; otherwise float
+            // points. Unknown flag bits fail cleanly.
+            3 => {
+                let count = rd_u32(data, 4)? as usize;
+                let flags = rd_u32(data, 8)?;
+                if count > 0x100000 || flags & !0x7800 != 0 {
+                    return None;
+                }
+                if flags & 0x1000 != 0 {
+                    return Some(EmfPlusObject::Unsupported);
+                }
+                let per = if flags & 0x0800 != 0 {
+                    2
+                } else if flags & 0x4000 != 0 {
+                    4
+                } else {
+                    8
+                };
+                let types_at = 12usize.checked_add(count.checked_mul(per)?)?;
+                if data.len() < types_at.checked_add(count)? {
+                    return None;
+                }
+                let mut points = Vec::with_capacity(count);
+                let mut at = (0.0f64, 0.0f64);
+                for i in 0..count {
+                    let o = 12 + i * per;
+                    let point = match per {
+                        8 => (emf_plus_f32(data, o)?, emf_plus_f32(data, o + 4)?),
+                        4 => (rd_i16(data, o)? as f64, rd_i16(data, o + 2)? as f64),
+                        _ => {
+                            at.0 += *data.get(o)? as i8 as f64;
+                            at.1 += *data.get(o + 1)? as i8 as f64;
+                            at
+                        }
+                    };
+                    points.push(point);
+                }
+                EmfPlusObject::Path {
+                    points,
+                    types: data[types_at..types_at + count].to_vec(),
+                    winding: flags & 0x2000 != 0,
                 }
             }
             _ => EmfPlusObject::Unsupported,
@@ -6589,6 +6729,37 @@ impl EmfPlusState {
                         let rect = Self::rects(flags, body, 1)?[0];
                         draws.push(self.shape(Self::rect_geom(m, rect, true)?, None, Some(pen)));
                     }
+                }
+                // EmfPlusFillPath: path id in the low flag
+                // byte, S flag + BrushId as FillRects. Figures
+                // close implicitly; the path's winding flag
+                // picks the fill rule.
+                0x4014 => {
+                    if flags & !0x80FF != 0 {
+                        return None;
+                    }
+                    let color = self.brush(flags, rd_u32(body, 0)?)?;
+                    let m = self.xform()?;
+                    let (figures, winding) = self.path_figures(flags, m)?;
+                    let mut draw = self.shape(MetafileGeom::Path(figures), Some(color), None);
+                    if winding {
+                        if let MetafileDraw::Shape(shape) = &mut draw {
+                            shape.polyfill = 2; // WINDING
+                        }
+                    }
+                    draws.push(draw);
+                }
+                // EmfPlusDrawPath: path id in the low flag
+                // byte, PenId (object-table index) in the body.
+                // Open figures stay open.
+                0x4015 => {
+                    if flags & !0x00FF != 0 {
+                        return None;
+                    }
+                    let m = self.xform()?;
+                    let pen = self.pen_by_id(rd_u32(body, 0)? as usize, m)?;
+                    let (figures, _) = self.path_figures(flags, m)?;
+                    draws.push(self.shape(MetafileGeom::Path(figures), None, Some(pen)));
                 }
                 // Property records: rendering origin, anti-alias,
                 // text hint/contrast, interpolation, pixel
@@ -10490,6 +10661,188 @@ mod tests {
                 s.extend_from_slice(&fill_rects);
                 s
             },
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&bad);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ path objects (ENG-4): EmfPlusPath (float,
+    /// compressed i16, and relative i8 point forms; start /
+    /// line / bezier / close-subpath point types) filled by
+    /// EmfPlusFillPath (inline or object brush, alternate vs
+    /// winding fill) and stroked by EmfPlusDrawPath (object
+    /// pen), under the world transform and rect clip. RLE
+    /// point types and alpha brushes fail cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_path() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        // Path object `id`: version, count, point flags, the
+        // point bytes, then one type byte per point (padded).
+        let path = |id: u16, flags: u32, points: &[u8], types: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, types.len() as u32, flags]);
+            data.extend_from_slice(points);
+            data.extend_from_slice(types);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            plus(0x4008, 0x0300 | id, &data)
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        // Float rect path 2 (0,0)-(2,2) closed, filled inline
+        // (17,34,51); compressed open line path 3 (3,0)->(3,2)
+        // stroked by pen object 1 (200,0,0), endpoint excluded.
+        let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+        pen_data.extend_from_slice(&floats(&[1.0]));
+        pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&plus(0x4008, 0x0201, &pen_data));
+        stream.extend_from_slice(&path(
+            2,
+            0,
+            &floats(&[0.0, 0.0, 2.0, 0.0, 2.0, 2.0, 0.0, 2.0]),
+            &[0, 1, 1, 0x81],
+        ));
+        let mut compressed = Vec::new();
+        for n in [3i16, 0, 3, 2] {
+            compressed.extend_from_slice(&n.to_le_bytes());
+        }
+        stream.extend_from_slice(&path(3, 0x4000, &compressed, &[0, 1]));
+        // FillPath: S flag + path id 2, inline ARGB brush.
+        stream.extend_from_slice(&plus(0x4014, 0x8002, &dwords(&[0xFF11_2233])));
+        // DrawPath: path id 3 in flags, pen id 1 in the body.
+        stream.extend_from_slice(&plus(0x4015, 3, &dwords(&[1])));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 0, 0), [17, 34, 51]);
+        assert_eq!(px(&decoded, 1, 1), [17, 34, 51]);
+        assert_eq!(px(&decoded, 2, 0), [255, 255, 255]);
+        assert_eq!(px(&decoded, 3, 0), [200, 0, 0]);
+        assert_eq!(px(&decoded, 3, 1), [200, 0, 0]);
+        assert_eq!(px(&decoded, 3, 2), [255, 255, 255]); // open end
+                                                         // Relative i8 rect path at (1,1) size 2x1, filled with
+                                                         // brush object 0 (0,200,0).
+        let relative: Vec<u8> = [1i8, 1, 2, 0, 0, 1, -2, 0]
+            .iter()
+            .map(|n| *n as u8)
+            .collect();
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&plus(
+            0x4008,
+            0x0100,
+            &dwords(&[0xDBC0_1002, 0, 0xFF00_C800]),
+        ));
+        stream.extend_from_slice(&path(2, 0x0800, &relative, &[0, 1, 1, 0x81]));
+        stream.extend_from_slice(&plus(0x4014, 2, &dwords(&[0])));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 1, 1), [0, 200, 0]);
+        assert_eq!(px(&decoded, 2, 1), [0, 200, 0]);
+        assert_eq!(px(&decoded, 0, 1), [255, 255, 255]);
+        assert_eq!(px(&decoded, 1, 2), [255, 255, 255]);
+        // Bezier figure (0,2) c(0,0) c(3,0) (3,2), implicitly
+        // closed by the fill: the bulge covers (1,1), not (0,0).
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&path(
+            2,
+            0,
+            &floats(&[0.0, 2.0, 0.0, 0.0, 3.0, 0.0, 3.0, 2.0]),
+            &[0, 3, 3, 3],
+        ));
+        stream.extend_from_slice(&plus(0x4014, 0x8002, &dwords(&[0xFF00_00C8])));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 1, 1), [0, 0, 200]);
+        assert_eq!(px(&decoded, 0, 0), [255, 255, 255]);
+        // A square wound twice: alternate fill leaves the
+        // centre empty, the winding flag (0x2000) fills it.
+        let twice = floats(&[
+            0.0, 0.0, 3.0, 0.0, 3.0, 3.0, 0.0, 3.0, 0.0, 0.0, 3.0, 0.0, 3.0, 3.0, 0.0, 3.0, 0.0,
+            0.0,
+        ]);
+        for (flags, centre) in [(0u32, [255, 255, 255]), (0x2000, [17, 34, 51])] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&path(2, flags, &twice, &[0, 1, 1, 1, 1, 1, 1, 1, 0x81]));
+            stream.extend_from_slice(&plus(0x4014, 0x8002, &dwords(&[0xFF11_2233])));
+            let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+            assert_eq!(px(&decoded, 1, 1), centre, "flags {flags:#x}");
+        }
+        // World translate + rect clip apply to FillPath: the
+        // 2x2 rect at the origin moves to x=1..3, clipped to
+        // x<2, so only column 1 paints.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&path(
+            2,
+            0,
+            &floats(&[0.0, 0.0, 2.0, 0.0, 2.0, 2.0, 0.0, 2.0]),
+            &[0, 1, 1, 0x81],
+        ));
+        stream.extend_from_slice(&plus(0x402A, 0, &floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0])));
+        stream.extend_from_slice(&plus(0x4032, 0, &floats(&[-1.0, 0.0, 2.0, 3.0])));
+        stream.extend_from_slice(&plus(0x4014, 0x8002, &dwords(&[0xFF11_2233])));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 1, 0), [17, 34, 51]);
+        assert_eq!(px(&decoded, 2, 0), [255, 255, 255]); // clipped
+        assert_eq!(px(&decoded, 0, 0), [255, 255, 255]); // translated
+                                                         // Outside the subset: RLE point types, an alpha inline
+                                                         // brush, and a path id naming no path object all fail.
+        for bad in [
+            {
+                let mut s = path(2, 0x1000, &floats(&[0.0, 0.0, 1.0, 0.0]), &[0, 1]);
+                s.extend_from_slice(&plus(0x4014, 0x8002, &dwords(&[0xFF11_2233])));
+                s
+            },
+            {
+                let mut s = path(
+                    2,
+                    0,
+                    &floats(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0]),
+                    &[0, 1, 0x81],
+                );
+                s.extend_from_slice(&plus(0x4014, 0x8002, &dwords(&[0x8011_2233])));
+                s
+            },
+            plus(0x4014, 0x8002, &dwords(&[0xFF11_2233])),
         ] {
             let mut stream = header.clone();
             stream.extend_from_slice(&bad);
