@@ -4,6 +4,7 @@
 //! `SearchBitmap` plus the cursor-to-match formula shared by FIND IMAGE and
 //! IF IMAGE. All coordinates are global screen pixels, top-left origin.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::{
@@ -588,6 +589,7 @@ impl MetafilePattern {
             x,
             y,
         )
+        .map(|(color, _)| color)
         .unwrap_or([0, 0, 0])
     }
 }
@@ -1686,6 +1688,9 @@ fn composite_metafile_draws(
 enum MetafilePen {
     Solid {
         color: [u8; 3],
+        /// Source-over alpha (EMF+ pen colour); 255 for
+        /// every GDI pen, which is always opaque.
+        alpha: u8,
         width: i64,
         dash: Arc<[i64]>,
         widen: MetafilePenWiden,
@@ -1728,6 +1733,9 @@ impl MetafilePenWiden {
 enum MetafileBrush {
     Solid {
         color: [u8; 3],
+        /// Source-over alpha (EMF+ solid brush colour);
+        /// 255 for every GDI brush, which is opaque.
+        alpha: u8,
     },
     /// BS_HATCHED: foreground colour plus an HS_* hatch style
     /// (0..=5). The background is the DC bk colour under OPAQUE
@@ -1937,16 +1945,16 @@ fn brush_pixel(
     org: (i64, i64),
     x: i64,
     y: i64,
-) -> Option<[u8; 3]> {
+) -> Option<([u8; 3], u8)> {
     match brush {
-        MetafileBrush::Solid { color } => Some(*color),
+        MetafileBrush::Solid { color, alpha } => Some((*color, *alpha)),
         MetafileBrush::Hatched { color, hatch } => {
             if hatch_on(*hatch, org, x, y) {
-                Some(*color)
+                Some((*color, 255))
             } else if bk_mode == 1 {
                 None // TRANSPARENT: background untouched
             } else {
-                Some(bk_color) // OPAQUE
+                Some((bk_color, 255)) // OPAQUE
             }
         }
         MetafileBrush::Pattern { img, mono } => {
@@ -1965,9 +1973,9 @@ fn brush_pixel(
             ];
             if *mono {
                 // 0 bit = text colour, 1 bit = bk colour.
-                Some(if rgb[0] == 0 { text_color } else { bk_color })
+                Some((if rgb[0] == 0 { text_color } else { bk_color }, 255))
             } else {
-                Some(rgb)
+                Some((rgb, 255))
             }
         }
         MetafileBrush::LinearGradient {
@@ -2040,23 +2048,23 @@ fn brush_pixel(
             if let Some(blend) = blend {
                 // The factor is the percentage of the
                 // ending colour (SetBlend semantics).
-                return Some(lerp(*start, *end, segment(blend)));
+                return Some((lerp(*start, *end, segment(blend)), 255));
             }
             let mut prev = stops[0];
             for &next in &stops[1..] {
                 if t <= next.0 {
                     if next.0 <= prev.0 {
-                        return Some(next.1);
+                        return Some((next.1, 255));
                     }
                     let u = ((t - prev.0) / (next.0 - prev.0)).clamp(0.0, 1.0);
-                    return Some(lerp(prev.1, next.1, u));
+                    return Some((lerp(prev.1, next.1, u), 255));
                 }
                 prev = next;
             }
-            Some(prev.1)
+            Some((prev.1, 255))
         }
         MetafileBrush::HatchPlus { style, fore, back } => {
-            Some(hatch_plus_pixel(*style, *fore, *back, org, x, y))
+            Some((hatch_plus_pixel(*style, *fore, *back, org, x, y), 255))
         }
         MetafileBrush::Null | MetafileBrush::Unsupported => None,
     }
@@ -2446,6 +2454,7 @@ fn metafile_pen(
         0 | 6 => match metafile_color(colorref, palette) {
             Some(color) => MetafilePen::Solid {
                 color,
+                alpha: 255,
                 width: width.max(1),
                 dash: Arc::default(),
                 widen,
@@ -2460,6 +2469,7 @@ fn metafile_pen(
             // CreatePen: width <= 1 keeps the dash.
             Some(color) if geometric || width <= 1 => MetafilePen::Solid {
                 color,
+                alpha: 255,
                 width: width.max(1),
                 dash,
                 widen,
@@ -2468,6 +2478,7 @@ fn metafile_pen(
             // a wide cosmetic ExtCreatePen pen is invalid.
             Some(color) if !device_width => MetafilePen::Solid {
                 color,
+                alpha: 255,
                 width,
                 dash: Arc::default(),
                 widen,
@@ -2488,7 +2499,7 @@ fn metafile_brush(
     match style {
         // BS_SOLID / BS_HATCHED (HS_* hatch 0..=5).
         0 | 2 if style == 0 || hatch <= 5 => match metafile_color(colorref, palette) {
-            Some(color) if style == 0 => MetafileBrush::Solid { color },
+            Some(color) if style == 0 => MetafileBrush::Solid { color, alpha: 255 },
             Some(color) => MetafileBrush::Hatched { color, hatch },
             None => MetafileBrush::Unsupported,
         },
@@ -2510,7 +2521,10 @@ fn metafile_brush(
 /// or SetDC*Color record; its recorder synthesises ordinary
 /// META_CREATEBRUSHINDIRECT/META_CREATEPENINDIRECT objects.
 fn stock_brush(index: u32, dc_brush_color: [u8; 3]) -> Option<MetafileBrush> {
-    let gray = |v: u8| MetafileBrush::Solid { color: [v, v, v] };
+    let gray = |v: u8| MetafileBrush::Solid {
+        color: [v, v, v],
+        alpha: 255,
+    };
     Some(match index {
         0 => gray(255), // WHITE_BRUSH
         1 => gray(192), // LTGRAY_BRUSH
@@ -2520,6 +2534,7 @@ fn stock_brush(index: u32, dc_brush_color: [u8; 3]) -> Option<MetafileBrush> {
         5 => MetafileBrush::Null,
         18 => MetafileBrush::Solid {
             color: dc_brush_color,
+            alpha: 255,
         },
         _ => return None,
     })
@@ -2861,12 +2876,14 @@ impl Default for MetafileDc {
         Self {
             pen: MetafilePen::Solid {
                 color: [0, 0, 0],
+                alpha: 255,
                 width: 1,
                 dash: Arc::default(),
                 widen: MetafilePenWiden::COSMETIC,
             },
             brush: MetafileBrush::Solid {
                 color: [255, 255, 255],
+                alpha: 255,
             },
             bk_color: [255, 255, 255],
             text_color: [0, 0, 0],
@@ -3099,6 +3116,7 @@ impl MetafileState {
             19 => {
                 self.dc.pen = MetafilePen::Solid {
                     color: self.dc.dc_pen_color,
+                    alpha: 255,
                     width: 1,
                     dash: Arc::default(),
                     widen: MetafilePenWiden::COSMETIC,
@@ -3107,6 +3125,7 @@ impl MetafileState {
             6 => {
                 self.dc.pen = MetafilePen::Solid {
                     color: [255, 255, 255],
+                    alpha: 255,
                     width: 1,
                     dash: Arc::default(),
                     widen: MetafilePenWiden::COSMETIC,
@@ -3115,6 +3134,7 @@ impl MetafileState {
             7 => {
                 self.dc.pen = MetafilePen::Solid {
                     color: [0, 0, 0],
+                    alpha: 255,
                     width: 1,
                     dash: Arc::default(),
                     widen: MetafilePenWiden::COSMETIC,
@@ -3566,6 +3586,7 @@ impl MetafileState {
         Some(match &self.dc.pen {
             MetafilePen::Solid {
                 color,
+                alpha,
                 width,
                 dash,
                 widen,
@@ -3595,6 +3616,7 @@ impl MetafileState {
                 };
                 MetafilePen::Solid {
                     color: *color,
+                    alpha: *alpha,
                     width: device_width,
                     dash,
                     widen: *widen,
@@ -3763,6 +3785,7 @@ impl MetafileState {
             geom: MetafileGeom::Rect(rect.0, rect.1, rect.2, rect.3).transformed(xform)?,
             fill: MetafileBrush::Solid {
                 color: self.dc.bk_color,
+                alpha: 255,
             },
             pen: MetafilePen::Null,
             rop2: self.dc.rop2,
@@ -4434,6 +4457,7 @@ fn apply_rop2(rop2: u32, pen: u8, dest: u8) -> u8 {
 #[derive(Clone, Copy)]
 struct MetafilePenPaint<'a> {
     color: [u8; 3],
+    alpha: u8,
     width: i64,
     dash: &'a [i64],
     bk_color: [u8; 3],
@@ -4450,10 +4474,38 @@ struct MetafileCanvas<'a> {
     ch: i64,
     /// Clip snapshot of the shape being rasterized.
     clip: Option<&'a MetafileClip>,
+    /// Pixels already composited by this shape's alpha
+    /// pen: a wide pen's overlapping stamps (and outline
+    /// joints) cover a pixel once in GDI+, so the
+    /// source-over blend must not apply twice.
+    pen_seen: HashSet<(i64, i64)>,
+}
+
+/// Source-over blend of a solid EMF+ colour over the
+/// opaque canvas (CompositingMode.SourceOver, the GDI+
+/// default): `src*a/255 + dst*(255-a)/255` per channel,
+/// the non-premultiplied ARGB colour scaled by its alpha
+/// at composite time. Rounding is to nearest, as the
+/// AlphaBlend path does; GDI+'s exact rounding is
+/// unverified (DOC-20).
+fn blend_over(dst: &mut [u8], color: [u8; 3], alpha: u8) {
+    let a = alpha as u32;
+    for c in 0..3 {
+        dst[c] = ((color[c] as u32 * a + dst[c] as u32 * (255 - a) + 127) / 255) as u8;
+    }
 }
 
 impl MetafileCanvas<'_> {
     fn plot(&mut self, x: i64, y: i64, color: [u8; 3], rop2: u32) {
+        self.plot_alpha(x, y, color, 255, rop2);
+    }
+
+    /// Pen plot with source-over alpha: below 255 the
+    /// colour blends over the canvas (ROP2 is COPYPEN for
+    /// every EMF+ shape, the only alpha source) once per
+    /// pixel per shape (see `pen_seen`); alpha 0 paints
+    /// nothing.
+    fn plot_alpha(&mut self, x: i64, y: i64, color: [u8; 3], alpha: u8, rop2: u32) {
         if x < self.cx || y < self.cy || x >= self.cx + self.cw || y >= self.cy + self.ch {
             return;
         }
@@ -4462,13 +4514,20 @@ impl MetafileCanvas<'_> {
                 return;
             }
         }
+        if alpha < 255 && !self.pen_seen.insert((x, y)) {
+            return;
+        }
         let d = (((y - self.cy) * self.cw + (x - self.cx)) * 3) as usize;
-        for c in 0..3 {
-            self.rgb24[d + c] = apply_rop2(rop2, color[c], self.rgb24[d + c]);
+        if alpha == 255 {
+            for c in 0..3 {
+                self.rgb24[d + c] = apply_rop2(rop2, color[c], self.rgb24[d + c]);
+            }
+        } else if alpha > 0 {
+            blend_over(&mut self.rgb24[d..d + 3], color, alpha);
         }
     }
 
-    fn fill_span(&mut self, y: i64, x0: i64, x1: i64, color: [u8; 3]) {
+    fn fill_span(&mut self, y: i64, x0: i64, x1: i64, color: [u8; 3], alpha: u8) {
         if y < self.cy || y >= self.cy + self.ch {
             return;
         }
@@ -4481,19 +4540,23 @@ impl MetafileCanvas<'_> {
                 }
             }
             let d = (((y - self.cy) * self.cw + (x - self.cx)) * 3) as usize;
-            self.rgb24[d..d + 3].copy_from_slice(&color);
+            if alpha == 255 {
+                self.rgb24[d..d + 3].copy_from_slice(&color);
+            } else if alpha > 0 {
+                blend_over(&mut self.rgb24[d..d + 3], color, alpha);
+            }
         }
     }
 
     /// Square pen stamp centred on (x, y). The stamp range is
     /// intersected with the canvas, so a hostile pen width
     /// cannot force unbounded work.
-    fn stamp(&mut self, x: i64, y: i64, width: i64, color: [u8; 3], rop2: u32) {
+    fn stamp(&mut self, x: i64, y: i64, width: i64, color: [u8; 3], alpha: u8, rop2: u32) {
         let lo = -(width / 2);
         let hi = lo + width;
         for sy in (y + lo).max(self.cy)..(y + hi).min(self.cy + self.ch) {
             for sx in (x + lo).max(self.cx)..(x + hi).min(self.cx + self.cw) {
-                self.plot(sx, sy, color, rop2);
+                self.plot_alpha(sx, sy, color, alpha, rop2);
             }
         }
     }
@@ -4526,14 +4589,14 @@ impl MetafileCanvas<'_> {
         *phase += seg_len;
         let stamp_at = |cv: &mut Self, x: i64, y: i64, distance: f64| {
             if paint.dash.is_empty() {
-                cv.stamp(x, y, width, color, rop2);
+                cv.stamp(x, y, width, color, paint.alpha, rop2);
                 return;
             }
             if seg_len == 0.0 {
                 if dash_on(paint.dash, distance) {
-                    cv.stamp(x, y, width, color, rop2);
+                    cv.stamp(x, y, width, color, paint.alpha, rop2);
                 } else if paint.bk_mode == 2 {
-                    cv.stamp(x, y, width, paint.bk_color, rop2);
+                    cv.stamp(x, y, width, paint.bk_color, 255, rop2);
                 }
                 return;
             }
@@ -4550,7 +4613,7 @@ impl MetafileCanvas<'_> {
                 for sx in (x + lo).max(cv.cx)..(x + hi).min(cv.cx + cv.cw) {
                     let at = distance + (sx - x) as f64 * ux + (sy - y) as f64 * uy;
                     if dash_on(paint.dash, at) {
-                        cv.plot(sx, sy, color, rop2);
+                        cv.plot_alpha(sx, sy, color, paint.alpha, rop2);
                     } else if paint.bk_mode == 2 {
                         cv.plot(sx, sy, paint.bk_color, rop2);
                     }
@@ -4631,7 +4694,7 @@ impl MetafileCanvas<'_> {
     /// not square-stamp shaped.
     fn dash_plot(&mut self, x: i64, y: i64, paint: MetafilePenPaint<'_>, distance: f64) {
         if dash_on(paint.dash, distance) {
-            self.plot(x, y, paint.color, paint.rop2);
+            self.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
         } else if paint.bk_mode == 2 {
             self.plot(x, y, paint.bk_color, paint.rop2);
         }
@@ -5314,6 +5377,7 @@ fn rasterize_metafile_shape(
         cw: canvas.2,
         ch: canvas.3,
         clip: shape.clip.as_ref(),
+        pen_seen: HashSet::new(),
     };
     let has_fill = matches!(
         shape.fill,
@@ -5336,9 +5400,14 @@ fn rasterize_metafile_shape(
     };
     let pen = match &shape.pen {
         MetafilePen::Solid {
-            color, width, dash, ..
+            color,
+            alpha,
+            width,
+            dash,
+            ..
         } => Some(MetafilePenPaint {
             color: *color,
+            alpha: *alpha,
             width: *width,
             dash,
             bk_color: shape.bk_color,
@@ -5354,8 +5423,8 @@ fn rasterize_metafile_shape(
                 let (t, b) = (*t.min(b), *t.max(b));
                 for y in t.max(cv.cy)..b.min(cv.cy + cv.ch) {
                     for x in l.max(cv.cx)..r.min(cv.cx + cv.cw) {
-                        if let Some(color) = fill_at(x, y) {
-                            cv.fill_span(y, x, x + 1, color);
+                        if let Some((color, alpha)) = fill_at(x, y) {
+                            cv.fill_span(y, x, x + 1, color, alpha);
                         }
                     }
                 }
@@ -5379,8 +5448,8 @@ fn rasterize_metafile_shape(
                 for y in t.max(cv.cy)..b.min(cv.cy + cv.ch) {
                     for x in l.max(cv.cx)..r.min(cv.cx + cv.cw) {
                         if ellipse_contains(l, t, r, b, x, y) {
-                            if let Some(color) = fill_at(x, y) {
-                                cv.fill_span(y, x, x + 1, color);
+                            if let Some((color, alpha)) = fill_at(x, y) {
+                                cv.fill_span(y, x, x + 1, color, alpha);
                             }
                         }
                     }
@@ -5403,7 +5472,7 @@ fn rasterize_metafile_shape(
                             && !ellipse_contains(l + width, t + width, r - width, b - width, x, y)
                         {
                             match &arc_len {
-                                None => cv.plot(x, y, paint.color, shape.rop2),
+                                None => cv.plot_alpha(x, y, paint.color, paint.alpha, shape.rop2),
                                 Some(arc_len) => {
                                     let (cx, cy) = ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0);
                                     let theta = ((y as f64 + 0.5 - cy) / ((b - t) as f64 / 2.0))
@@ -5425,8 +5494,8 @@ fn rasterize_metafile_shape(
                 for y in t.max(cv.cy)..b.min(cv.cy + cv.ch) {
                     for x in l.max(cv.cx)..r.min(cv.cx + cv.cw) {
                         if roundrect_contains(l, t, r, b, *cx, *cy, x, y) {
-                            if let Some(color) = fill_at(x, y) {
-                                cv.fill_span(y, x, x + 1, color);
+                            if let Some((color, alpha)) = fill_at(x, y) {
+                                cv.fill_span(y, x, x + 1, color, alpha);
                             }
                         }
                     }
@@ -5458,7 +5527,7 @@ fn rasterize_metafile_shape(
                             )
                         {
                             match &corner {
-                                None => cv.plot(x, y, paint.color, shape.rop2),
+                                None => cv.plot_alpha(x, y, paint.color, paint.alpha, shape.rop2),
                                 Some(corner) => {
                                     let distance =
                                         roundrect_dash_distance(corner, l, t, r, b, *cx, *cy, x, y);
@@ -5482,8 +5551,8 @@ fn rasterize_metafile_shape(
                 )?;
                 for (y, x0, x1) in spans {
                     for fx in x0..x1 {
-                        if let Some(color) = fill_at(fx, y) {
-                            cv.fill_span(y, fx, fx + 1, color);
+                        if let Some((color, alpha)) = fill_at(fx, y) {
+                            cv.fill_span(y, fx, fx + 1, color, alpha);
                         }
                     }
                 }
@@ -5509,8 +5578,8 @@ fn rasterize_metafile_shape(
                 )?;
                 for (y, x0, x1) in spans {
                     for fx in x0..x1 {
-                        if let Some(color) = fill_at(fx, y) {
-                            cv.fill_span(y, fx, fx + 1, color);
+                        if let Some((color, alpha)) = fill_at(fx, y) {
+                            cv.fill_span(y, fx, fx + 1, color, alpha);
                         }
                     }
                 }
@@ -5557,8 +5626,8 @@ fn rasterize_metafile_shape(
                                 }
                             };
                             if inside {
-                                if let Some(color) = fill_at(x, y) {
-                                    cv.fill_span(y, x, x + 1, color);
+                                if let Some((color, alpha)) = fill_at(x, y) {
+                                    cv.fill_span(y, x, x + 1, color, alpha);
                                 }
                             }
                         }
@@ -5590,7 +5659,7 @@ fn rasterize_metafile_shape(
                             && arc.angle_in_sweep(arc.pixel_angle(x, y))
                         {
                             match &arc_len {
-                                None => cv.plot(x, y, paint.color, shape.rop2),
+                                None => cv.plot_alpha(x, y, paint.color, paint.alpha, shape.rop2),
                                 Some(arc_len) => {
                                     let theta = arc.pixel_angle(x, y);
                                     let delta = if arc.sweep >= 0.0 {
@@ -5653,8 +5722,8 @@ fn rasterize_metafile_shape(
                     }
                     match *op {
                         MetafileRegionOp::Fill => {
-                            if let Some(color) = fill_at(x, y) {
-                                cv.fill_span(y, x, x + 1, color);
+                            if let Some((color, alpha)) = fill_at(x, y) {
+                                cv.fill_span(y, x, x + 1, color, alpha);
                             }
                         }
                         // R2_NOT inverts regardless of the colour.
@@ -5697,8 +5766,8 @@ fn rasterize_metafile_shape(
                                 }),
                             };
                             if !interior {
-                                if let Some(color) = fill_at(x, y) {
-                                    cv.fill_span(y, x, x + 1, color);
+                                if let Some((color, alpha)) = fill_at(x, y) {
+                                    cv.fill_span(y, x, x + 1, color, alpha);
                                 }
                             }
                         }
@@ -6361,8 +6430,11 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// FillPath /
 /// DrawPath / FillClosedCurve /
 /// DrawClosedCurve / DrawCurve / DrawBeziers (cardinal
-/// splines flattened through their Bezier form) with solid
-/// opaque colours, world/page transforms, rect, path and
+/// splines flattened through their Bezier form), solid
+/// brush/pen colours at any alpha composited source-over
+/// onto the opaque canvas (CompositingMode SourceCopy
+/// overwrites instead; hatch/gradient colours and Clear
+/// stay opaque-only), world/page transforms, rect, path and
 /// region clipping
 /// (every CombineMode), Save/Restore, graphics containers
 /// (BeginContainer/BeginContainerNoParams/EndContainer:
@@ -6372,8 +6444,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// else — text, images, texture/path-gradient
 /// brushes, non-default optional pen data (caps, join,
 /// transform, alignment, compound/custom caps, non-zero
-/// dash offset), alpha below 255,
-/// multi-format sections — fails the decode cleanly rather
+/// dash offset), alpha in a hatch/gradient colour or
+/// Clear, multi-format sections — fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
 /// and pixel-offset modes are accepted but not reproduced:
 /// edges take the same pixel-centre rule as the GDI subset.
@@ -6381,7 +6453,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 enum EmfPlusObject {
     Brush(EmfPlusBrush),
     Pen {
-        color: [u8; 3],
+        /// Embedded solid brush colour and its alpha.
+        color: ([u8; 3], u8),
         width: f64,
         unit: u32,
         /// Dash on/off run lengths as multiples of the pen
@@ -6403,7 +6476,7 @@ enum EmfPlusObject {
 /// effect at each fill.
 #[derive(Clone)]
 enum EmfPlusBrush {
-    Solid([u8; 3]),
+    Solid(([u8; 3], u8)),
     Hatch {
         style: u32,
         fore: [u8; 3],
@@ -6457,6 +6530,11 @@ struct EmfPlusGraphics {
     /// device-space anchor of hatch patterns, (0, 0) by
     /// default, saved/restored with the graphics state.
     origin: (i64, i64),
+    /// CompositingMode SourceCopy (EmfPlusSetCompositingMode
+    /// 1): solid colours overwrite instead of blending,
+    /// saved/restored with the graphics state. The default
+    /// SourceOver (0) blends by the colour's alpha.
+    compositing_copy: bool,
 }
 
 impl Default for EmfPlusGraphics {
@@ -6467,6 +6545,7 @@ impl Default for EmfPlusGraphics {
             page_scale: 1.0,
             clip: None,
             origin: (0, 0),
+            compositing_copy: false,
         }
     }
 }
@@ -6502,14 +6581,22 @@ struct EmfPlusState {
     canvas: (i64, i64, i64, i64),
 }
 
-fn emf_plus_argb(value: u32) -> Option<[u8; 3]> {
-    // EmfPlusARGB is AARRGGBB; only opaque colours are
-    // reproduced, alpha would need compositing the shape
-    // rasterizer does not do.
-    if value >> 24 != 0xFF {
-        return None;
-    }
-    Some([(value >> 16) as u8, (value >> 8) as u8, value as u8])
+/// EmfPlusARGB is AARRGGBB, a non-premultiplied colour
+/// with its alpha; solid brush/pen colours composite
+/// source-over at draw time (see `blend_over`).
+fn emf_plus_argb(value: u32) -> ([u8; 3], u8) {
+    (
+        [(value >> 16) as u8, (value >> 8) as u8, value as u8],
+        (value >> 24) as u8,
+    )
+}
+
+/// ARGB colour for the opaque-only consumers (hatch and
+/// linear-gradient brushes, Clear): an alpha below 255
+/// stays unsupported and fails cleanly if used.
+fn emf_plus_argb_opaque(value: u32) -> Option<[u8; 3]> {
+    let (color, alpha) = emf_plus_argb(value);
+    (alpha == 0xFF).then_some(color)
 }
 
 fn emf_plus_f32(b: &[u8], off: usize) -> Option<f64> {
@@ -6624,14 +6711,15 @@ impl EmfPlusState {
         &self,
         geom: MetafileGeom,
         fill: Option<MetafileBrush>,
-        pen: Option<([u8; 3], i64, Arc<[i64]>)>,
+        pen: Option<(([u8; 3], u8), i64, Arc<[i64]>)>,
     ) -> MetafileDraw {
         MetafileDraw::Shape(MetafileShape {
             geom,
             fill: fill.unwrap_or(MetafileBrush::Null),
             pen: match pen {
-                Some((color, width, dash)) => MetafilePen::Solid {
+                Some(((color, alpha), width, dash)) => MetafilePen::Solid {
                     color,
+                    alpha,
                     width,
                     dash,
                     widen: MetafilePenWiden::COSMETIC,
@@ -6656,17 +6744,25 @@ impl EmfPlusState {
     /// transform `m` in effect for the fill, into the
     /// device-space coefficients `brush_pixel` samples.
     fn brush(&self, flags: u16, brush_id: u32, m: [f64; 6]) -> Option<MetafileBrush> {
+        // SourceCopy overwrites the canvas, which on the
+        // opaque raster is an alpha-255 fill.
+        let copy = self.graphics().compositing_copy;
         if flags & 0x8000 != 0 {
+            let (color, alpha) = emf_plus_argb(brush_id);
             return Some(MetafileBrush::Solid {
-                color: emf_plus_argb(brush_id)?,
+                color,
+                alpha: if copy { 255 } else { alpha },
             });
         }
         if brush_id > 63 {
             return None;
         }
         match self.objects.get(brush_id as usize)? {
-            Some(EmfPlusObject::Brush(EmfPlusBrush::Solid(color))) => {
-                Some(MetafileBrush::Solid { color: *color })
+            Some(EmfPlusObject::Brush(EmfPlusBrush::Solid((color, alpha)))) => {
+                Some(MetafileBrush::Solid {
+                    color: *color,
+                    alpha: if copy { 255 } else { *alpha },
+                })
             }
             // A hatch pattern is device-space: it resolves
             // against the rendering origin at fill time
@@ -6744,11 +6840,11 @@ impl EmfPlusState {
     /// Pen named by a draw record's low flag byte, as a
     /// device colour/width. A world-unit width scales with
     /// the transform; other units convert at the header DPI.
-    fn pen(&self, flags: u16, m: [f64; 6]) -> Option<([u8; 3], i64, Arc<[i64]>)> {
+    fn pen(&self, flags: u16, m: [f64; 6]) -> Option<(([u8; 3], u8), i64, Arc<[i64]>)> {
         self.pen_by_id((flags & 0xFF) as usize, m)
     }
 
-    fn pen_by_id(&self, id: usize, m: [f64; 6]) -> Option<([u8; 3], i64, Arc<[i64]>)> {
+    fn pen_by_id(&self, id: usize, m: [f64; 6]) -> Option<(([u8; 3], u8), i64, Arc<[i64]>)> {
         if id > 63 {
             return None;
         }
@@ -6783,7 +6879,13 @@ impl EmfPlusState {
                     }
                     runs.push(device_run as i64);
                 }
-                Some((*color, (device as i64).max(1), Arc::from(runs)))
+                let (rgb, alpha) = *color;
+                let alpha = if self.graphics().compositing_copy {
+                    255
+                } else {
+                    alpha
+                };
+                Some(((rgb, alpha), (device as i64).max(1), Arc::from(runs)))
             }
             _ => None,
         }
@@ -7486,8 +7588,8 @@ impl EmfPlusState {
         // requires; they must still be present.
         rd_u32(data, 40)?;
         rd_u32(data, 44)?;
-        let start = emf_plus_argb(rd_u32(data, 32)?)?;
-        let end = emf_plus_argb(rd_u32(data, 36)?)?;
+        let start = emf_plus_argb_opaque(rd_u32(data, 32)?)?;
+        let end = emf_plus_argb_opaque(rd_u32(data, 36)?)?;
         let mut off = 48usize;
         let transform = if flags & 0x02 != 0 {
             let mut matrix = [0.0f64; 6];
@@ -7527,7 +7629,7 @@ impl EmfPlusState {
             if flags & 0x04 != 0 {
                 let mut preset = Vec::with_capacity(count);
                 for (i, &position) in positions.iter().enumerate() {
-                    preset.push((position, emf_plus_argb(rd_u32(data, off + i * 4)?)?));
+                    preset.push((position, emf_plus_argb_opaque(rd_u32(data, off + i * 4)?)?));
                 }
                 stops = preset;
             } else {
@@ -7572,8 +7674,8 @@ impl EmfPlusState {
         }
         Some(EmfPlusBrush::Hatch {
             style,
-            fore: emf_plus_argb(rd_u32(data, 12)?)?,
-            back: emf_plus_argb(rd_u32(data, 16)?)?,
+            fore: emf_plus_argb_opaque(rd_u32(data, 12)?)?,
+            back: emf_plus_argb_opaque(rd_u32(data, 16)?)?,
         })
     }
 
@@ -7595,8 +7697,8 @@ impl EmfPlusState {
     /// zero dash offset, centre alignment), which the
     /// rasterizer already draws; anything else — compound
     /// lines, custom caps, a non-zero dash offset (its
-    /// unit is unverified), an odd custom pattern, an
-    /// alpha colour, a non-solid embedded brush — returns
+    /// unit is unverified), an odd custom pattern, a
+    /// non-solid embedded brush — returns
     /// `None`, stored unsupported and failing cleanly if
     /// the pen is used.
     fn pen_object(&self, data: &[u8]) -> Option<EmfPlusObject> {
@@ -7703,7 +7805,7 @@ impl EmfPlusState {
             return None; // embedded brush must be solid
         }
         Some(EmfPlusObject::Pen {
-            color: emf_plus_argb(rd_u32(data, off + 4)?)?,
+            color: emf_plus_argb(rd_u32(data, off + 4)?),
             width,
             unit,
             dash,
@@ -7720,7 +7822,7 @@ impl EmfPlusState {
             // its optional data); texture/path-gradient
             // brushes stay unsupported.
             1 => match rd_u32(data, 4)? {
-                0 => EmfPlusObject::Brush(EmfPlusBrush::Solid(emf_plus_argb(rd_u32(data, 8)?)?)),
+                0 => EmfPlusObject::Brush(EmfPlusBrush::Solid(emf_plus_argb(rd_u32(data, 8)?))),
                 1 => Self::hatch_brush(data)
                     .map(EmfPlusObject::Brush)
                     .unwrap_or(EmfPlusObject::Unsupported),
@@ -7835,11 +7937,11 @@ impl EmfPlusState {
                 }
                 // EmfPlusClear: fill the whole canvas.
                 0x4009 => {
-                    let color = emf_plus_argb(rd_u32(body, 0)?)?;
+                    let color = emf_plus_argb_opaque(rd_u32(body, 0)?)?;
                     let (cx, cy, cw, ch) = self.canvas;
                     let mut draw = self.shape(
                         MetafileGeom::Rect(cx, cy, cx + cw, cy + ch),
-                        Some(MetafileBrush::Solid { color }),
+                        Some(MetafileBrush::Solid { color, alpha: 255 }),
                         None,
                     );
                     if let MetafileDraw::Shape(shape) = &mut draw {
@@ -8134,11 +8236,15 @@ impl EmfPlusState {
                 // hint/contrast, interpolation, pixel offset,
                 // compositing quality are accepted (see the
                 // subset note); compositing mode must be
-                // SourceOver (0) or SourceCopy (1), which agree
-                // for opaque colours.
+                // SourceOver (0) or SourceCopy (1) and is
+                // tracked, as it decides whether an alpha
+                // solid colour blends or overwrites.
                 0x401E..=0x4024 => {
-                    if kind == 0x4023 && flags & 0xFF > 1 {
-                        return None;
+                    if kind == 0x4023 {
+                        if flags & 0xFF > 1 {
+                            return None;
+                        }
+                        self.graphics_mut().compositing_copy = flags & 0xFF == 1;
                     }
                 }
                 // EmfPlusSave / EmfPlusRestore: the stack id is
@@ -8201,6 +8307,9 @@ impl EmfPlusState {
                         page_scale: 1.0,
                         clip: None,
                         origin: (0, 0),
+                        // A container inherits the
+                        // compositing mode.
+                        compositing_copy: self.graphics().compositing_copy,
                     };
                     self.begin_container(rd_u32(body, 32)?, level)?;
                 }
@@ -8213,7 +8322,11 @@ impl EmfPlusState {
                     if body.len() != 4 {
                         return None;
                     }
-                    self.begin_container(rd_u32(body, 0)?, EmfPlusGraphics::default())?;
+                    let level = EmfPlusGraphics {
+                        compositing_copy: self.graphics().compositing_copy,
+                        ..EmfPlusGraphics::default()
+                    };
+                    self.begin_container(rd_u32(body, 0)?, level)?;
                 }
                 // EmfPlusEndContainer: StackIndex of the
                 // container to close; flags must be ignored.
@@ -11970,8 +12083,8 @@ mod tests {
     /// the EMF header canvas; the GDI fallback records of a
     /// dual metafile are not played over the EMF+ content
     /// (only GDI records after EmfPlusGetDC are), and records
-    /// or objects outside the subset (text, alpha, a
-    /// degenerate gradient brush) fail the decode cleanly
+    /// or objects outside the subset (text, a degenerate
+    /// gradient brush) fail the decode cleanly
     /// (AC27).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus() {
@@ -12117,28 +12230,134 @@ mod tests {
         records.extend_from_slice(&gdi_rect);
         let decoded = decode_to_rgb24(&wrap_emf(&records)).unwrap();
         assert_eq!(&decoded.rgb24[15..18], &[255, 255, 255]); // GDI fill
-                                                              // Outside the subset: DrawString, an alpha fill, and
-                                                              // a gradient brush object used by a fill all fail
-                                                              // cleanly instead of drawing something wrong.
-        for bad in [
-            plus(0x401C, 0, &dwords(&[0, 0, 0, 0])),
-            plus(0x400A, 0xC000, &{
-                let mut d = dwords(&[0x8011_2233, 1]);
-                for n in [0i16, 0, 1, 1] {
-                    d.extend_from_slice(&n.to_le_bytes());
-                }
-                d
-            }),
-            {
-                let mut s = plus(
-                    0x4008,
-                    0x0100,
-                    &dwords(&[0xDBC0_1002, 4, 0, 0, 0, 0, 0, 0, 0, 0]),
-                );
-                s.extend_from_slice(&fill_rects);
-                s
-            },
-        ] {
+                                                              // Outside the subset: DrawString and a gradient
+                                                              // brush object used by a fill fail cleanly
+                                                              // instead of drawing something wrong.
+        for bad in [plus(0x401C, 0, &dwords(&[0, 0, 0, 0])), {
+            let mut s = plus(
+                0x4008,
+                0x0100,
+                &dwords(&[0xDBC0_1002, 4, 0, 0, 0, 0, 0, 0, 0, 0]),
+            );
+            s.extend_from_slice(&fill_rects);
+            s
+        }] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&bad);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ alpha compositing (ENG-4): a solid brush/pen
+    /// colour below alpha 255 (inline, brush object, pen
+    /// embedded brush) composites source-over onto the
+    /// opaque canvas, `src*a/255 + dst*(255-a)/255` per
+    /// channel rounded to nearest; stacked alpha fills
+    /// blend in record order, alpha 0 paints nothing, a
+    /// wide alpha pen blends each covered pixel once
+    /// despite overlapping stamps, and
+    /// CompositingMode SourceCopy overwrites instead.
+    /// Alpha in Clear or a hatch colour stays unsupported
+    /// and fails cleanly (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_alpha() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        // FillRects one compressed rect, inline ARGB (S flag)
+        // or brush object 0.
+        let fill = |argb: Option<u32>, rect: [i16; 4]| {
+            let mut data = dwords(&[argb.unwrap_or(0), 1]);
+            for n in rect {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, if argb.is_some() { 0xC000 } else { 0x4000 }, &data)
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let mut stream = header.clone();
+        stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]))); // Clear white
+                                                                             // Brush object 0: alpha-128 red; pen object 1: width
+                                                                             // 3, alpha-128 black.
+        stream.extend_from_slice(&plus(
+            0x4008,
+            0x0100,
+            &dwords(&[0xDBC0_1002, 0, 0x80C8_0000]),
+        ));
+        let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+        pen_data.extend_from_slice(&floats(&[3.0]));
+        pen_data.extend_from_slice(&dwords(&[0, 0x8000_0000]));
+        stream.extend_from_slice(&plus(0x4008, 0x0201, &pen_data));
+        stream.extend_from_slice(&fill(Some(0x8000_0000), [0, 0, 1, 1])); // inline alpha black
+        stream.extend_from_slice(&fill(None, [1, 0, 1, 1])); // brush-object alpha red
+        stream.extend_from_slice(&fill(Some(0x8000_00C8), [1, 0, 1, 1])); // alpha blue over it
+        stream.extend_from_slice(&fill(Some(0x0000_C800), [2, 0, 1, 1])); // alpha 0: nothing
+                                                                          // Wide alpha pen along the bottom row: overlapping
+                                                                          // stamps must blend each pixel only once.
+        let mut lines = dwords(&[2]);
+        lines.extend_from_slice(&floats(&[0.0, 2.0, 3.0, 2.0]));
+        stream.extend_from_slice(&plus(0x400D, 0x0001, &lines));
+        // SourceCopy overwrites; back to SourceOver blends.
+        stream.extend_from_slice(&plus(0x4023, 1, &[]));
+        stream.extend_from_slice(&fill(Some(0x8000_0000), [3, 0, 1, 1]));
+        stream.extend_from_slice(&plus(0x4023, 0, &[]));
+        stream.extend_from_slice(&fill(Some(0x80FF_FFFF), [3, 0, 1, 1]));
+        stream.extend_from_slice(&plus(0x4002, 0, &[]));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        let px = |x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [decoded.rgb24[i], decoded.rgb24[i + 1], decoded.rgb24[i + 2]]
+        };
+        // (0*128 + 255*127 + 127) / 255 = 127.
+        assert_eq!(px(0, 0), [127, 127, 127]); // inline alpha fill
+                                               // Red over white, then blue over that, in order.
+        assert_eq!(px(1, 0), [113, 63, 164]); // stacked alpha fills
+        assert_eq!(px(2, 0), [255, 255, 255]); // alpha 0
+        assert_eq!(px(1, 1), [127, 127, 127]); // wide alpha pen, once
+        assert_eq!(px(1, 2), [127, 127, 127]);
+        // SourceCopy wrote black, then SourceOver alpha
+        // white blended over it: 128, not white.
+        assert_eq!(px(3, 0), [128, 128, 128]);
+        // Outside the subset: alpha Clear and an alpha hatch
+        // colour fail cleanly instead of drawing wrong.
+        for bad in [plus(0x4009, 0, &dwords(&[0x80FF_FFFF])), {
+            let mut s = plus(
+                0x4008,
+                0x0100,
+                &dwords(&[0xDBC0_1002, 1, 0, 0x8000_0000, 0xFFFF_FFFF]),
+            );
+            s.extend_from_slice(&fill(None, [0, 0, 1, 1]));
+            s
+        }] {
             let mut stream = header.clone();
             stream.extend_from_slice(&bad);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
@@ -12268,7 +12487,7 @@ mod tests {
         );
         // Unsupported optional data fails cleanly: non-zero
         // DashOffset, round DashedLineCap, bevel Join, an
-        // odd custom pattern, an alpha colour.
+        // odd custom pattern.
         let mut optional = dwords(&[1]);
         optional.extend_from_slice(&floats(&[1.0]));
         assert_eq!(row(0xA0, 1.0, &optional, 0xFFC8_0000), None);
@@ -12277,7 +12496,6 @@ mod tests {
         let mut optional = dwords(&[5, 3]);
         optional.extend_from_slice(&floats(&[2.0, 1.0, 1.0]));
         assert_eq!(row(0x120, 1.0, &optional, 0xFFC8_0000), None);
-        assert_eq!(row(0x20, 1.0, &dwords(&[1]), 0x80C8_0000), None);
     }
 
     /// EMF+ linear gradient brush (ENG-4): BrushType 4 with
@@ -12748,7 +12966,7 @@ mod tests {
     /// EmfPlusFillPath (inline or object brush, alternate vs
     /// winding fill) and stroked by EmfPlusDrawPath (object
     /// pen), under the world transform and rect clip. RLE
-    /// point types and alpha brushes fail cleanly.
+    /// point types fail cleanly.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_path() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -12898,22 +13116,12 @@ mod tests {
         assert_eq!(px(&decoded, 1, 0), [17, 34, 51]);
         assert_eq!(px(&decoded, 2, 0), [255, 255, 255]); // clipped
         assert_eq!(px(&decoded, 0, 0), [255, 255, 255]); // translated
-                                                         // Outside the subset: RLE point types, an alpha inline
-                                                         // brush, and a path id naming no path object all fail.
+                                                         // Outside the subset: RLE point types and a path
+                                                         // id naming no path object fail.
         for bad in [
             {
                 let mut s = path(2, 0x1000, &floats(&[0.0, 0.0, 1.0, 0.0]), &[0, 1]);
                 s.extend_from_slice(&plus(0x4014, 0x8002, &dwords(&[0xFF11_2233])));
-                s
-            },
-            {
-                let mut s = path(
-                    2,
-                    0,
-                    &floats(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0]),
-                    &[0, 1, 0x81],
-                );
-                s.extend_from_slice(&plus(0x4014, 0x8002, &dwords(&[0x8011_2233])));
                 s
             },
             plus(0x4014, 0x8002, &dwords(&[0xFF11_2233])),
@@ -13428,7 +13636,7 @@ mod tests {
     /// (0x4034, combine mode in flag bits 8..11, region id in
     /// the low byte, no body). Path nodes, unknown node types,
     /// a node-count mismatch, missing region objects, unknown
-    /// combine modes/flag bits and alpha brushes fail cleanly.
+    /// combine modes/flag bits fail cleanly.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_region() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -13620,7 +13828,7 @@ mod tests {
         // PathLength runs past the region object, an unknown
         // node type, a node-count mismatch, a missing region
         // object, an unknown combine mode, an unknown
-        // FillRegion flag bit and an alpha brush all fail
+        // FillRegion flag bit all fail
         // cleanly. (Valid path nodes: see the path-region
         // test below.)
         let path_node = dwords(&[0x1000_0001, 400, 0xDBC0_1002, 0, 0]);
@@ -13643,11 +13851,6 @@ mod tests {
             {
                 let mut s = left.clone();
                 s.extend_from_slice(&plus(0x4013, 0xC002, &dwords(&[0xFF00_00C8])));
-                s
-            },
-            {
-                let mut s = left.clone();
-                s.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0x8000_00C8])));
                 s
             },
         ] {
