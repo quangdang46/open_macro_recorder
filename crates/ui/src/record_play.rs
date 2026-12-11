@@ -689,6 +689,28 @@ impl Inner {
     }
 
     fn dispatch_hotkey(&self, action: HotkeyAction) {
+        // AL17 (DOC-17): the recording chords arm BEFORE the platform
+        // input tap installs — macOS tap setup takes ~5 s, and the
+        // hotkey tap must stay OLDER than the recorder tap so the trim
+        // sees the triggering key events. A chord pressed in that
+        // window must be ignored, not queued against the newborn
+        // session: an abort would merge 0 commands over a cleared
+        // Replace doc, and a RECORD press would pause-toggle a session
+        // that hasn't recorded anything yet. C# registers the chords
+        // only after the hooks install, so a press in the window is
+        // never seen there either. `record_starting` covers the whole
+        // start critical section (tap install included); `play_hotkey`
+        // already guards the same window, and StepPlayback can't fire
+        // here — the main hotkeys are unregistered before the
+        // recording chords arm.
+        if self.record_start_in_progress()
+            && matches!(
+                action,
+                HotkeyAction::AbortRecording | HotkeyAction::RecordToggle
+            )
+        {
+            return;
+        }
         match action {
             HotkeyAction::PlayAll => self.play_hotkey(),
             HotkeyAction::RecordToggle => self.record_hotkey(),
@@ -2785,6 +2807,39 @@ mod tests {
         assert!(app.main_window_visible());
         assert!(!app.record_strip_visible());
         assert!(!app.record_state().paused);
+    }
+
+    #[test]
+    fn hotkey_actions_ignored_while_record_start_in_progress() {
+        // AL17 (DOC-17): the recording chords arm BEFORE the platform
+        // input tap installs (macOS tap setup takes ~5 s). A chord
+        // pressed in that window must be ignored, not queued against
+        // the newborn session — an abort would merge 0 commands over
+        // the cleared Replace doc, a RECORD press would pause-toggle a
+        // session that hasn't recorded anything yet. `with_record_starting`
+        // stands in for the start critical section here (tap install
+        // included); the mock fires the chords synchronously.
+        let (app, host) = test_app();
+        assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
+        assert!(app.is_recording());
+        let abort_vk = Settings::default().abort_rec_key;
+        let record_vk = Settings::default().record_key;
+        app.inner.with_record_starting(|| {
+            assert!(host.press_registered_hotkey(abort_vk));
+            assert!(app.is_recording());
+            assert_eq!(app.command_count(), 0);
+            assert!(host.press_registered_hotkey(record_vk));
+            assert!(app.is_recording());
+            assert!(!app.record_state().paused);
+        });
+        // Control: once the start section has closed, the same chords
+        // act — RECORD pauses/resumes, abort finishes the session.
+        assert!(host.press_registered_hotkey(record_vk));
+        assert!(app.record_state().paused);
+        assert!(host.press_registered_hotkey(record_vk));
+        assert!(!app.record_state().paused);
+        assert!(host.press_registered_hotkey(abort_vk));
+        assert!(!app.is_recording());
     }
 
     #[test]
