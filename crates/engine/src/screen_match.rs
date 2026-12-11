@@ -533,6 +533,10 @@ struct MetafileBlit {
     /// Current brush paint, the pattern pixel source for
     /// pattern-dependent ROPs (unused otherwise).
     pattern: MetafilePattern,
+    /// Stretch-blit mode snapshot at record time
+    /// (BLACKONWHITE 1, WHITEONBLACK 2, COLORONCOLOR 3,
+    /// HALFTONE 4).
+    stretch_mode: u32,
     /// Clip snapshot at record time (device coords).
     clip: Option<MetafileClip>,
 }
@@ -1183,6 +1187,93 @@ fn metafile_dummy_img() -> Rgb24Image {
     }
 }
 
+/// Source-pixel span one dest pixel covers on one axis under
+/// a filtering stretch mode: `(start, end, lo, hi)` with
+/// start..=end the image pixels the continuous footprint
+/// `[lo, hi)` overlaps (clamped to the image; `None` when it
+/// misses entirely). An axis that does not shrink keeps the
+/// single nearest pixel, as GDI eliminates no pixels there.
+fn metafile_stretch_axis(
+    src_o: i64,
+    src_s: i64,
+    dest_o: i64,
+    dest_s: i64,
+    d: i64,
+    img_len: i64,
+) -> Option<(i64, i64, f64, f64)> {
+    if src_s.abs() <= dest_s {
+        let c = src_o + (((d - dest_o) * 2 + 1) * src_s).div_euclid(2 * dest_s);
+        if c < 0 || c >= img_len {
+            return None;
+        }
+        return Some((c, c, c as f64, c as f64 + 1.0));
+    }
+    let a = src_o as f64 + (d - dest_o) as f64 * src_s as f64 / dest_s as f64;
+    let b = src_o as f64 + (d - dest_o + 1) as f64 * src_s as f64 / dest_s as f64;
+    let (lo, hi) = (a.min(b), a.max(b));
+    let start = (lo.floor() as i64).max(0);
+    let end = (hi.ceil() as i64 - 1).min(img_len - 1);
+    if start > end {
+        return None;
+    }
+    Some((start, end, lo, hi))
+}
+
+/// Filtered source pixel (and per-pixel alpha, when the blit
+/// carries an alpha plane) for dest pixel `(dx, dy)` under
+/// BLACKONWHITE (1: bitwise AND of the footprint, preserving
+/// black), WHITEONBLACK (2: OR, preserving white), or
+/// HALFTONE (4: area-weighted average of the footprint — an
+/// approximation of GDI's halftone blocks, exact for whole
+/// pixel ratios). `None` when the footprint misses the image.
+fn metafile_stretch_pixel(b: &MetafileBlit, dx: i64, dy: i64) -> Option<([u8; 3], Option<u8>)> {
+    let (x0, x1, xlo, xhi) =
+        metafile_stretch_axis(b.src.0, b.src.2, b.dest.0, b.dest.2, dx, b.img.width as i64)?;
+    let (y0, y1, ylo, yhi) = metafile_stretch_axis(
+        b.src.1,
+        b.src.3,
+        b.dest.1,
+        b.dest.3,
+        dy,
+        b.img.height as i64,
+    )?;
+    let mut and = [255u8; 3];
+    let mut or = [0u8; 3];
+    let (mut and_a, mut or_a) = (255u8, 0u8);
+    let mut sum = [0f64; 3];
+    let (mut sum_a, mut wsum) = (0f64, 0f64);
+    for sy in y0..=y1 {
+        let wy = (yhi.min(sy as f64 + 1.0) - ylo.max(sy as f64)).max(0.0);
+        for sx in x0..=x1 {
+            let wx = (xhi.min(sx as f64 + 1.0) - xlo.max(sx as f64)).max(0.0);
+            let w = wx * wy;
+            let idx = (sy * b.img.width as i64 + sx) as usize;
+            for c in 0..3 {
+                let v = b.img.rgb24[idx * 3 + c];
+                and[c] &= v;
+                or[c] |= v;
+                sum[c] += v as f64 * w;
+            }
+            if let Some(plane) = &b.alpha {
+                let a = plane[idx];
+                and_a &= a;
+                or_a |= a;
+                sum_a += a as f64 * w;
+            }
+            wsum += w;
+        }
+    }
+    let avg = |s: f64| (s / wsum + 0.5).floor().clamp(0.0, 255.0) as u8;
+    Some(match b.stretch_mode {
+        1 => (and, b.alpha.as_ref().map(|_| and_a)),
+        2 => (or, b.alpha.as_ref().map(|_| or_a)),
+        _ => (
+            [avg(sum[0]), avg(sum[1]), avg(sum[2])],
+            b.alpha.as_ref().map(|_| avg(sum_a)),
+        ),
+    })
+}
+
 /// Composite drawing operations, in record order, onto a black
 /// canvas. `canvas` is (x, y, w, h) in destination coordinates
 /// (EMF header bounds, WMF placeable frame); without it the
@@ -1190,8 +1281,9 @@ fn metafile_dummy_img() -> Rgb24Image {
 /// `expand_canvas` (WMF placeable frame) drawing outside the
 /// frame grows the canvas instead of clipping, matching the
 /// lenient stance elsewhere; EMF keeps its strict bounds.
-/// Blit scaling is nearest-neighbour; GDI's stretch mode
-/// (halftone etc.) is not reproduced.
+/// Blit scaling follows the DC stretch mode snapshotted into
+/// each blit (see [`metafile_stretch_pixel`]); COLORONCOLOR
+/// and PlgBlt sample nearest-neighbour.
 fn composite_metafile_draws(
     draws: Vec<MetafileDraw>,
     canvas: Option<(i64, i64, i64, i64)>,
@@ -1284,6 +1376,27 @@ fn composite_metafile_draws(
             }
             _ => false,
         };
+        // Filtering stretch modes visit the whole source
+        // footprint per dest pixel; cap that work so a hostile
+        // shrink ratio cannot force unbounded filtering (the
+        // decode fails cleanly instead).
+        if !no_source && b.plg.is_none() && matches!(b.stretch_mode, 1 | 2 | 4) {
+            let fx = if b.src.2.abs() > b.dest.2 {
+                b.src.2.abs() / b.dest.2 + 2
+            } else {
+                1
+            };
+            let fy = if b.src.3.abs() > b.dest.3 {
+                b.src.3.abs() / b.dest.3 + 2
+            } else {
+                1
+            };
+            let visits =
+                (dx1 - dx0).max(0) as i128 * (dy1 - dy0).max(0) as i128 * fx as i128 * fy as i128;
+            if visits > 1 << 28 {
+                return None;
+            }
+        }
         for dy in dy0..dy1 {
             for dx in dx0..dx1 {
                 if let Some(clip) = &b.clip {
@@ -1332,16 +1445,34 @@ fn composite_metafile_draws(
                 if b.plg.is_some() && mask_bit == Some(false) {
                     continue;
                 }
-                if !no_source
-                    && (sx < 0 || sx >= b.img.width as i64 || sy < 0 || sy >= b.img.height as i64)
-                {
-                    continue;
-                }
-                let s_idx = (sy.clamp(0, b.img.height as i64 - 1) * b.img.width as i64
-                    + sx.clamp(0, b.img.width as i64 - 1)) as usize;
-                let s = s_idx * 3;
                 let d = (((dy - cy) * cw + (dx - cx)) * 3) as usize;
-                let src_px = [b.img.rgb24[s], b.img.rgb24[s + 1], b.img.rgb24[s + 2]];
+                // Filtering stretch modes combine the whole
+                // source footprint; COLORONCOLOR, PlgBlt, and
+                // source-free ROPs take the nearest pixel.
+                let (src_px, src_alpha) =
+                    if !no_source && b.plg.is_none() && matches!(b.stretch_mode, 1 | 2 | 4) {
+                        match metafile_stretch_pixel(b, dx, dy) {
+                            Some(v) => v,
+                            None => continue,
+                        }
+                    } else {
+                        if !no_source
+                            && (sx < 0
+                                || sx >= b.img.width as i64
+                                || sy < 0
+                                || sy >= b.img.height as i64)
+                        {
+                            continue;
+                        }
+                        let s_idx = (sy.clamp(0, b.img.height as i64 - 1) * b.img.width as i64
+                            + sx.clamp(0, b.img.width as i64 - 1))
+                            as usize;
+                        let s = s_idx * 3;
+                        (
+                            [b.img.rgb24[s], b.img.rgb24[s + 1], b.img.rgb24[s + 2]],
+                            b.alpha.as_ref().map(|plane| plane[s_idx]),
+                        )
+                    };
                 match b.op {
                     MetafileOp::Rop(rop) => {
                         let pattern = b.pattern.pixel(dx, dy);
@@ -1379,7 +1510,7 @@ fn composite_metafile_draws(
                         // Premultiplied source: colour already
                         // scaled by its alpha; the constant alpha
                         // scales colour and alpha alike.
-                        let alpha = b.alpha.as_ref().map_or(255, |plane| plane[s_idx]) as u32;
+                        let alpha = src_alpha.unwrap_or(255) as u32;
                         let sca = sca as u32;
                         let eff = (alpha * sca + 127) / 255;
                         for c in 0..3 {
@@ -2075,6 +2206,9 @@ struct MetafileDc {
     bk_mode: u32,
     rop2: u32,
     polyfill: u32,
+    /// Stretch-blit mode (SetStretchBltMode); the GDI default
+    /// is BLACKONWHITE (1). Saved/restored with the DC.
+    stretch_mode: u32,
     /// AD_COUNTERCLOCKWISE (1, the GDI default) or AD_CLOCKWISE
     /// (2); validated when an arc/pie/chord is drawn.
     arc_direction: u32,
@@ -2119,6 +2253,7 @@ impl Default for MetafileDc {
             bk_mode: 2,       // OPAQUE
             rop2: 13,         // R2_COPYPEN
             polyfill: 1,      // ALTERNATE
+            stretch_mode: 1,  // BLACKONWHITE (GDI default)
             arc_direction: 1, // AD_COUNTERCLOCKWISE
             miter_limit: 10.0,
             cur: (0, 0),
@@ -4865,11 +5000,20 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // EMR_EOF
             14 => break,
             // State records that cannot draw on their own:
-            // SETMAPPERFLAGS, SETSTRETCHBLTMODE, SETTEXTALIGN,
+            // SETMAPPERFLAGS, SETTEXTALIGN,
             // SETCOLORADJUSTMENT, REALIZEPALETTE, SETICMMODE,
             // SETCOLORSPACE, DELETECOLORSPACE, SETICMPROFILEA/W,
             // SETTEXTJUSTIFICATION, COLORMATCHTOTARGETW.
-            16 | 21 | 22 | 23 | 52 | 98 | 100 | 101 | 112 | 113 | 119 | 120 => {}
+            16 | 22 | 23 | 52 | 98 | 100 | 101 | 112 | 113 | 119 | 120 => {}
+            // EMR_SETSTRETCHBLTMODE: iMode. An out-of-range
+            // mode is a failed SetStretchBltMode call and
+            // leaves the mode unchanged.
+            21 => {
+                let mode = rd_u32(rec, 8)?;
+                if (1..=4).contains(&mode) {
+                    state.dc.stretch_mode = mode;
+                }
+            }
             // EMR_SETMITERLIMIT: eMiterLimit (FLOAT). Below
             // 1.0 SetMiterLimit fails and the limit is kept.
             58 => {
@@ -5766,6 +5910,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     alpha,
                     plg: None,
                     pattern,
+                    stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
                 }));
             }
@@ -5921,6 +6066,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     alpha: None,
                     plg,
                     pattern,
+                    stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
                 }));
             }
@@ -5969,6 +6115,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                             alpha: None,
                             plg: None,
                             pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
+                            stretch_mode: state.dc.stretch_mode,
                             clip: state.effective_clip()?,
                         }));
                     }
@@ -6016,6 +6163,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     alpha: None,
                     plg: None,
                     pattern: state.pattern_for(rop, xform)?,
+                    stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
                 }));
             }
@@ -6144,10 +6292,17 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // META_EOF
             0x0000 => break,
             // State records that cannot draw on their own:
-            // SETRELABS, SETSTRETCHBLTMODE, SETTEXTCHAREXTRA,
-            // SETTEXTALIGN, SETTEXTJUSTIFICATION,
-            // REALIZEPALETTE.
-            0x0035 | 0x0105 | 0x0107 | 0x0108 | 0x012E | 0x020A | 0x0235 => {}
+            // SETRELABS, SETTEXTCHAREXTRA, SETTEXTALIGN,
+            // SETTEXTJUSTIFICATION, REALIZEPALETTE.
+            0x0035 | 0x0105 | 0x0108 | 0x012E | 0x020A | 0x0235 => {}
+            // META_SETSTRETCHBLTMODE: mode word; out of range
+            // is a failed call, mode unchanged (as EMF).
+            0x0107 => {
+                let mode = rd_u16(rec, 6)? as u32;
+                if (1..=4).contains(&mode) {
+                    state.dc.stretch_mode = mode;
+                }
+            }
             // META_SELECTPALETTE: palette object index.
             0x0234 => state.select_palette(rd_u16(rec, 6)? as usize)?,
             // META_SETPALENTRIES / META_ANIMATEPALETTE: start,
@@ -6422,6 +6577,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     alpha: None,
                     plg: None,
                     pattern: state.pattern_for(rop, xform)?,
+                    stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
                 }));
             }
@@ -6500,6 +6656,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     alpha: None,
                     plg: None,
                     pattern: state.pattern_for(rop, xform)?,
+                    stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
                 }));
             }
@@ -6528,6 +6685,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     alpha: None,
                     plg: None,
                     pattern: state.pattern_for(rop, xform)?,
+                    stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
                 }));
             }
@@ -6558,6 +6716,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     alpha: None,
                     plg: None,
                     pattern: state.pattern_for(rop, xform)?,
+                    stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
                 }));
             }
@@ -6588,6 +6747,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                             alpha: None,
                             plg: None,
                             pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
+                            stretch_mode: state.dc.stretch_mode,
                             clip: state.effective_clip()?,
                         }));
                     }
@@ -7979,6 +8139,100 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (4, 2));
         let row = vec![10, 20, 30, 10, 20, 30, 200, 100, 50, 200, 100, 50];
         assert_eq!(decoded.rgb24, [row.clone(), row].concat());
+    }
+
+    /// Stretch-blit mode (META_SETSTRETCHBLTMODE /
+    /// EMR_SETSTRETCHBLTMODE) filters a shrinking blit as in
+    /// GDI: BLACKONWHITE ANDs the eliminated pixels,
+    /// WHITEONBLACK ORs them, COLORONCOLOR deletes them
+    /// (nearest), HALFTONE averages them. The GDI default is
+    /// BLACKONWHITE. An out-of-range mode is a failed call and
+    /// leaves the mode unchanged; SaveDC/RestoreDC restore it.
+    #[test]
+    fn decode_to_rgb24_metafile_stretch_mode_filtering() {
+        // 4x1 24bpp DIB: black, white, (200,100,50), (10,20,30).
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes());
+        dib.extend_from_slice(&4i32.to_le_bytes());
+        dib.extend_from_slice(&1i32.to_le_bytes());
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&24u16.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(&12u32.to_le_bytes());
+        for _ in 0..4 {
+            dib.extend_from_slice(&0u32.to_le_bytes());
+        }
+        // BGR row: black, white, (50,100,200), (30,20,10).
+        dib.extend_from_slice(&[0, 0, 0, 255, 255, 255, 50, 100, 200, 30, 20, 10]);
+        // META_STRETCHDIB src (0,0,4,1) -> dest (0,0,2,1).
+        let blit = {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+            p.extend_from_slice(&0u16.to_le_bytes()); // DIB_RGB_COLORS
+            for n in [1i16, 4, 0, 0, 1, 2, 0, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p.extend_from_slice(&dib);
+            wmf_record(0x0F43, &p)
+        };
+        let set_mode = |mode: i16| wmf_record(0x0107, &mode.to_le_bytes());
+        let decode = |records: &[u8]| {
+            let decoded = decode_to_rgb24(&wrap_wmf(records)).unwrap();
+            assert_eq!((decoded.width, decoded.height), (2, 1));
+            decoded.rgb24
+        };
+        // Default BLACKONWHITE: AND of each eliminated pair.
+        assert_eq!(decode(&blit), vec![0, 0, 0, 8, 4, 18]);
+        for (mode, want) in [
+            (1i16, vec![0, 0, 0, 8, 4, 18]),        // BLACKONWHITE
+            (2, vec![255, 255, 255, 202, 116, 62]), // WHITEONBLACK
+            (3, vec![255, 255, 255, 10, 20, 30]),   // COLORONCOLOR
+            (4, vec![128, 128, 128, 105, 60, 40]),  // HALFTONE
+        ] {
+            let mut records = set_mode(mode);
+            records.extend_from_slice(&blit);
+            assert_eq!(decode(&records), want, "mode {mode}");
+        }
+        // Out-of-range mode leaves COLORONCOLOR in place.
+        let mut records = set_mode(3);
+        records.extend_from_slice(&set_mode(99));
+        records.extend_from_slice(&blit);
+        assert_eq!(decode(&records), vec![255, 255, 255, 10, 20, 30]);
+        // SaveDC/RestoreDC restore the mode: HALFTONE inside,
+        // default BLACKONWHITE after restore.
+        let mut records = wmf_record(0x001E, &[]); // SAVEDC
+        records.extend_from_slice(&set_mode(4));
+        records.extend_from_slice(&wmf_record(0x0127, &(-1i16).to_le_bytes()));
+        records.extend_from_slice(&blit);
+        assert_eq!(decode(&records), vec![0, 0, 0, 8, 4, 18]);
+        // EMF EMR_SETSTRETCHBLTMODE (21) + EMR_STRETCHDIBITS
+        // shrinking the same DIB to dest (1,1) 2x1 in the 4x3
+        // header canvas.
+        let (bmi, bits) = dib.split_at(40);
+        let mut emf_blit = Vec::new();
+        emf_blit.extend_from_slice(&81u32.to_le_bytes());
+        emf_blit.extend_from_slice(&((80 + dib.len()) as u32).to_le_bytes());
+        for n in [1i32, 1, 2, 1, 1, 1, 0, 0, 4, 1] {
+            emf_blit.extend_from_slice(&n.to_le_bytes());
+        }
+        emf_blit.extend_from_slice(&80u32.to_le_bytes());
+        emf_blit.extend_from_slice(&(bmi.len() as u32).to_le_bytes());
+        emf_blit.extend_from_slice(&((80 + bmi.len()) as u32).to_le_bytes());
+        emf_blit.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+        emf_blit.extend_from_slice(&0u32.to_le_bytes());
+        emf_blit.extend_from_slice(&0x00CC_0020u32.to_le_bytes());
+        for n in [2i32, 1] {
+            emf_blit.extend_from_slice(&n.to_le_bytes());
+        }
+        emf_blit.extend_from_slice(bmi);
+        emf_blit.extend_from_slice(bits);
+        let mut records = Vec::new();
+        records.extend_from_slice(&21u32.to_le_bytes());
+        records.extend_from_slice(&12u32.to_le_bytes());
+        records.extend_from_slice(&4u32.to_le_bytes()); // HALFTONE
+        records.extend_from_slice(&emf_blit);
+        let decoded = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+        assert_eq!(&decoded.rgb24[15..21], &[128, 128, 128, 105, 60, 40]);
     }
 
     /// GDI+ sizes a placeable WMF from its header frame:
