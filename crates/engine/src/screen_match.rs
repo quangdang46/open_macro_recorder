@@ -1753,21 +1753,28 @@ struct MetafilePenStyle {
     /// state the orientation; DOC-20).
     compound: Arc<[f64]>,
     /// Filled adjustable-arrow custom caps (cap value 4
-    /// internally) as device-pixel (width, height): the
-    /// EmfPlusCustomLineCapArrowData Width/Height scaled
-    /// by the pen width and WidthScale (MS-EMFPLUS
+    /// internally) as device-pixel (width, height,
+    /// middle inset): the EmfPlusCustomLineCapArrowData
+    /// Width/Height scaled by the pen width and
+    /// WidthScale (MS-EMFPLUS
     /// EmfPlusCustomLineCapArrowData; Microsoft Learn
     /// CustomLineCap.WidthScale). The arrow base sits at
     /// the line endpoint and its vertex Height past it
     /// along the outward direction, as the triangle cap's
     /// base is the last point of the line (Microsoft
-    /// Learn LineCap). Only FillState filled with
-    /// MiddleInset 0 is reproduced; the unfilled outline
-    /// (its stroke width/join) and a non-zero MiddleInset
-    /// (MS-EMFPLUS says pixels, Microsoft Learn
-    /// AdjustableArrowCap says units) stay unsupported.
-    custom_start: Option<(f64, f64)>,
-    custom_end: Option<(f64, f64)>,
+    /// Learn LineCap), and the base midpoint shifts
+    /// toward the vertex by the MiddleInset (Microsoft
+    /// Learn AdjustableArrowCap: the inset is in the
+    /// same units as the height -- compared against it
+    /// directly, at or past it the cap does not appear,
+    /// and a negative inset of the height's magnitude
+    /// makes a diamond -- so it scales with the height;
+    /// MS-EMFPLUS's "pixels" for the field is the
+    /// scaled result). Only FillState filled is
+    /// reproduced; the unfilled outline (its stroke
+    /// width/join) stays unsupported.
+    custom_start: Option<(f64, f64, f64)>,
+    custom_end: Option<(f64, f64, f64)>,
     /// Anisotropic EMF+ pen tip (Pen.Transform with a
     /// non-similarity matrix): the tip matrix scaled by
     /// the exact nominal device width, so a straight
@@ -5156,9 +5163,10 @@ struct MetafileCapCut {
     half: f64,
     lo: f64,
     hi: f64,
-    /// Device (width, height) of a filled adjustable
-    /// arrow custom cap (cap 4); `None` otherwise.
-    arrow: Option<(f64, f64)>,
+    /// Device (width, height, middle inset) of a filled
+    /// adjustable arrow custom cap (cap 4); `None`
+    /// otherwise.
+    arrow: Option<(f64, f64, f64)>,
 }
 
 impl MetafileCapCut {
@@ -5167,9 +5175,6 @@ impl MetafileCapCut {
     /// endpoint.
     fn contains(&self, dx: f64, dy: f64) -> bool {
         let s = dx * self.outward.0 + dy * self.outward.1;
-        if s <= 0.0 {
-            return false;
-        }
         // Perpendicular offset measured to the right of
         // travel (the outward axis flips at the start), so
         // the cap spans the stamp's `lo..=hi` rows at both
@@ -5178,20 +5183,50 @@ impl MetafileCapCut {
         if self.start {
             t = -t;
         }
-        if self.cap != 4 && (t < self.lo || t > self.hi) {
+        let raw_t = t;
+        let t = t - (self.lo + self.hi) / 2.0;
+        if self.cap == 4 {
+            // Filled arrow: the quadrilateral of the two
+            // base corners (the arrow width apart at the
+            // endpoint), the base midpoint shifted toward
+            // the vertex by the middle inset (negative:
+            // away from it, a diamond reaching back over
+            // the line), and the vertex its height past
+            // the endpoint. An inset at or past the
+            // height makes the cap not appear at all
+            // (Microsoft Learn AdjustableArrowCap).
+            let Some((width, height, inset)) = self.arrow else {
+                return false;
+            };
+            if inset >= height {
+                // No cap shape; the line still ends at
+                // its endpoint, whose body rows the cap
+                // extension paints (the segment stamp
+                // stops short of it at an even width).
+                return s == 0.0 && raw_t >= self.lo && raw_t <= self.hi;
+            }
+            let half = width / 2.0;
+            // Split along the midpoint-to-vertex diagonal
+            // (inside the quadrilateral whether the inset
+            // makes it concave or convex) and test both
+            // triangles, boundary inclusive.
+            let tri = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
+                let cross = |p: (f64, f64), q: (f64, f64)| {
+                    (q.0 - p.0) * (t - p.1) - (q.1 - p.1) * (s - p.0)
+                };
+                let (d1, d2, d3) = (cross(a, b), cross(b, c), cross(c, a));
+                (d1 >= 0.0 && d2 >= 0.0 && d3 >= 0.0) || (d1 <= 0.0 && d2 <= 0.0 && d3 <= 0.0)
+            };
+            let (a, b, c, d) = ((0.0, -half), (inset, 0.0), (0.0, half), (height, 0.0));
+            return tri(a, b, d) || tri(b, c, d);
+        }
+        if s <= 0.0 || raw_t < self.lo || raw_t > self.hi {
             return false;
         }
-        let t = t - (self.lo + self.hi) / 2.0;
         match self.cap {
             1 => s <= self.half,
             2 => s * s + t * t <= self.half * self.half,
             3 => s <= self.half - t.abs(),
-            // Filled arrow: base of the arrow width at
-            // the endpoint, vertex its height past it.
-            4 => match self.arrow {
-                Some((width, height)) => s <= height && t.abs() <= width / 2.0 * (1.0 - s / height),
-                None => false,
-            },
             _ => false,
         }
     }
@@ -5204,7 +5239,7 @@ impl MetafileCapCut {
     fn reach(&self) -> i64 {
         let arrow = self
             .arrow
-            .map(|(width, height)| (width / 2.0).max(height))
+            .map(|(width, height, inset)| (width / 2.0).max(height).max(inset.abs()))
             .unwrap_or(0.0);
         self.half.max(arrow).ceil() as i64 + 1
     }
@@ -8813,10 +8848,10 @@ enum EmfPlusObject {
         /// Compound-line fractions (empty for a plain pen).
         compound: Arc<[f64]>,
         /// Filled adjustable-arrow custom caps as
-        /// (width, height) multiples of the pen width
-        /// (Width/Height already scaled by WidthScale).
-        custom_start: Option<(f64, f64)>,
-        custom_end: Option<(f64, f64)>,
+        /// (width, height, middle inset) multiples of
+        /// the pen width (already scaled by WidthScale).
+        custom_start: Option<(f64, f64, f64)>,
+        custom_end: Option<(f64, f64, f64)>,
         /// Anisotropic pen-transform matrix (m11/m12/m21/
         /// m22, translation ignored), unscaled; a
         /// similarity transform folds into `width` instead
@@ -9425,15 +9460,17 @@ impl EmfPlusState {
                 // pen width (see the style field doc), so
                 // they resolve with the dash multiplier; a
                 // hostile size fails cleanly.
-                let arrow = |cap: &Option<(f64, f64)>| match cap {
+                let arrow = |cap: &Option<(f64, f64, f64)>| match cap {
                     None => Some(None),
-                    Some((w, h)) => {
-                        let (w, h) = (w * multiplier, h * multiplier);
+                    Some((w, h, inset)) => {
+                        let (w, h, inset) = (w * multiplier, h * multiplier, inset * multiplier);
                         (w.is_finite()
                             && h.is_finite()
+                            && inset.is_finite()
                             && w <= 0x10000 as f64
-                            && h <= 0x10000 as f64)
-                            .then_some(Some((w, h)))
+                            && h <= 0x10000 as f64
+                            && inset.abs() <= 0x10000 as f64)
+                            .then_some(Some((w, h, inset)))
                     }
                 };
                 let custom_start = arrow(custom_start)?;
@@ -11012,11 +11049,10 @@ impl EmfPlusState {
     /// multiples of the line width, which the tip
     /// makes direction-dependent and unpinned,
     /// DOC-20);
-    /// a filled adjustable-arrow custom cap with
-    /// MiddleInset 0 (centre alignment, no compound
-    /// line; the Default fill/stroke-path custom cap,
-    /// an unfilled arrow and a non-zero MiddleInset stay
-    /// unsupported), and anything else — the wider-than-the-line anchor caps
+    /// a filled adjustable-arrow custom cap (centre
+    /// alignment, no compound line; the Default
+    /// fill/stroke-path custom cap and an unfilled
+    /// arrow stay unsupported), and anything else — the wider-than-the-line anchor caps
     /// (round/diamond/arrow, whose size the spec leaves
     /// at SHOULD), NoAnchor, an unknown cap/join/
     /// alignment/dashed-line cap, a non-positive miter
@@ -11216,15 +11252,15 @@ impl EmfPlusState {
         // (MS-EMFPLUS EmfPlusPenOptionalData order): a
         // size dword then an EmfPlusCustomLineCap object
         // (version, CustomLineCapDataType, data). Only
-        // the AdjustableArrow type (1) filled with
-        // MiddleInset 0 is reproduced (see the style
-        // field doc); the Default type (fill/stroke
-        // paths, whose coordinate origin/scale the
-        // official sources do not pin), an unfilled
-        // arrow and a non-zero MiddleInset fail cleanly.
+        // the AdjustableArrow type (1) filled is
+        // reproduced (see the style field doc); the
+        // Default type (fill/stroke paths, whose
+        // coordinate origin/scale the official sources
+        // do not pin) and an unfilled arrow fail
+        // cleanly.
         // A custom cap does not combine with a non-centre
         // alignment or a compound line in this subset.
-        let mut custom_cap = |present: bool| -> Option<Option<(f64, f64)>> {
+        let mut custom_cap = |present: bool| -> Option<Option<(f64, f64, f64)>> {
             if !present {
                 return Some(None);
             }
@@ -11259,7 +11295,7 @@ impl EmfPlusState {
             ];
             if !(0.0 < width && width <= 1.0e6)
                 || !(0.0 < height && height <= 1.0e6)
-                || middle_inset != 0.0
+                || middle_inset.abs() > 1.0e6
                 || filled == 0
                 || !(0.0 < miter_limit && miter_limit <= 1.0e6)
                 || !(0.0 < width_scale && width_scale <= 1.0e6)
@@ -11268,7 +11304,11 @@ impl EmfPlusState {
                 return None;
             }
             off += 4 + size;
-            Some(Some((width * width_scale, height * width_scale)))
+            Some(Some((
+                width * width_scale,
+                height * width_scale,
+                middle_inset * width_scale,
+            )))
         };
         let custom_start = custom_cap(flags & 0x800 != 0)?;
         let custom_end = custom_cap(flags & 0x1000 != 0)?;
@@ -17178,14 +17218,86 @@ mod tests {
             ),
             (red, red, green, green)
         );
+        // MiddleInset shifts the base midpoint toward
+        // the vertex by that many of the same units as
+        // Width/Height (Microsoft Learn
+        // AdjustableArrowCap), so it scales by the pen
+        // width and WidthScale like them. Inset 1 at
+        // pen width 2 is 2 device units into the 6x4
+        // arrow: at x 11 (1 past the endpoint) only the
+        // outer rows 4/7 paint and the centre rows 5/6
+        // are the V notch; at x 12 the midpoint row
+        // range closes up (rows 4..7); x 13 rows 5/6.
+        // An unscaled 1-pixel inset would paint the
+        // centre rows at x 11.
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&arrow(1, 3.0, 2.0, 1.0, 1, 1.0));
+        let img = draw(0x1004, 2.0, &optional, &east2).unwrap();
+        assert_eq!(
+            (
+                px(&img, 11, 4),
+                px(&img, 11, 5),
+                px(&img, 11, 6),
+                px(&img, 11, 7),
+                px(&img, 12, 4),
+                px(&img, 12, 5),
+                px(&img, 13, 5),
+                px(&img, 13, 7),
+                px(&img, 14, 6)
+            ),
+            (red, green, green, red, red, red, red, green, green)
+        );
+        // WidthScale scales the inset too: Width 1.5,
+        // Height 1, MiddleInset 0.5, WidthScale 2 at pen
+        // width 2 is the same arrow with the same notch.
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&arrow(1, 1.5, 1.0, 0.5, 1, 2.0));
+        let img = draw(0x1004, 2.0, &optional, &east2).unwrap();
+        assert_eq!(
+            (px(&img, 11, 4), px(&img, 11, 5), px(&img, 12, 5)),
+            (red, green, red)
+        );
+        // A negative MiddleInset shifts the midpoint
+        // away from the vertex: inset -1 (2 device
+        // units back) makes the diamond reach x 8 on
+        // the centre rows and paint rows 4/7 at x 9,
+        // wider than the body, while the forward half
+        // is the plain triangle.
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&arrow(1, 3.0, 2.0, -1.0, 1, 1.0));
+        let img = draw(0x1004, 2.0, &optional, &east2).unwrap();
+        assert_eq!(
+            (
+                px(&img, 8, 5),
+                px(&img, 8, 4),
+                px(&img, 9, 4),
+                px(&img, 9, 7),
+                px(&img, 11, 4),
+                px(&img, 13, 5),
+                px(&img, 14, 6)
+            ),
+            (red, green, red, red, red, red, green)
+        );
+        // A MiddleInset at or past the height makes
+        // the cap not appear at all: the line just ends
+        // at its endpoint.
+        for inset in [2.0, 3.0] {
+            let mut optional = dwords(&[0xFF]);
+            optional.extend_from_slice(&arrow(1, 3.0, 2.0, inset, 1, 1.0));
+            let img = draw(0x1004, 2.0, &optional, &east2).unwrap();
+            assert_eq!(
+                (px(&img, 10, 5), px(&img, 11, 5), px(&img, 11, 4)),
+                (red, green, green),
+                "inset {inset}"
+            );
+        }
         // Still unsupported, failing cleanly: the
         // Default (fill/stroke path) custom cap, an
-        // unfilled arrow, a non-zero MiddleInset, and
-        // custom data under a non-Custom EndCap field.
+        // unfilled arrow, and custom data under a
+        // non-Custom EndCap field.
         for (cap_field, data) in [
             (0xFF, arrow(0, 3.0, 2.0, 0.0, 1, 1.0)),
             (0xFF, arrow(1, 3.0, 2.0, 0.0, 0, 1.0)),
-            (0xFF, arrow(1, 3.0, 2.0, 1.0, 1, 1.0)),
             (0, arrow(1, 3.0, 2.0, 0.0, 1, 1.0)),
         ] {
             let mut optional = dwords(&[cap_field]);
