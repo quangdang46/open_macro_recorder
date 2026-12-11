@@ -7707,7 +7707,8 @@ impl MetafileMapping {
 /// EMR_COMMENT_WINDOWS_METAFILE is inert archival data with
 /// no output rectangle; an EMR_COMMENT_MULTIFORMATS comment
 /// plays its embedded-EMF definition into OutputRect; an
-/// EPS-only one fails), EMF+ records/objects
+/// EPS-only one is inert, as on a non-PostScript playback
+/// DC), EMF+ records/objects
 /// outside that subset,
 /// anisotropic (elliptical) pen widths — fails
 /// the decode rather than returning a partial
@@ -7837,12 +7838,24 @@ fn emf_empty_text_rects(rec: &[u8], kind: u32) -> Option<Vec<(i64, i64, i64, i64
 /// under the current mapping/clip, even when an EPS
 /// definition (EPS_SIGNATURE, Version 1) is preferred first
 /// — multiple definitions exist so a playback that cannot
-/// use one format falls back to another, and PostScript is
-/// only rendered by a supporting printer driver. EPS-only,
-/// an unknown signature, a degenerate OutputRect, or a
-/// malformed format table (count, alignment, offset/size
-/// outside the record) fails the decode cleanly.
-fn emf_multiformats_draw(data: &[u8], state: &MetafileState) -> Option<MetafileDraw> {
+/// use one format falls back to another. On playback the
+/// first format Windows recognizes is used (MS-EMF
+/// Appendix A <61>), and Windows does not parse the
+/// PostScript in an EpsData object (2.2.6): it is handed
+/// off to the graphics printer driver only if that driver
+/// supports PostScript printing (<45>). This decoder
+/// rasterizes for screen matching — the memory-DC side of
+/// the C# `Image.FromStream` needle decode — where no
+/// PostScript driver exists, so a well-formed EPS-only
+/// record is inert (`Some(None)`: no draw, playback of the
+/// surrounding records continues, and an EPS-only metafile
+/// still yields no image because nothing draws) rather
+/// than failing the whole decode. The EpsData blob itself
+/// is not parsed, matching <45>. An unknown signature, a
+/// degenerate OutputRect, or a malformed format table
+/// (count, alignment, offset/size outside the record)
+/// still fails the decode cleanly.
+fn emf_multiformats_draw(data: &[u8], state: &MetafileState) -> Option<Option<MetafileDraw>> {
     const MAX_MULTIFORMAT_BYTES: usize = 1 << 26;
     let rect = (
         rd_i32(data, 8)? as i64,
@@ -7887,8 +7900,12 @@ fn emf_multiformats_draw(data: &[u8], state: &MetafileState) -> Option<MetafileD
             _ => return None,
         }
     }
+    let Some(embedded) = embedded else {
+        // EPS-only: inert on this playback DC (see above).
+        return Some(None);
+    };
     let _depth = metafile_depth_guard()?;
-    let img = decode_emf_to_rgb24(embedded?)?;
+    let img = decode_emf_to_rgb24(embedded)?;
     if img.width <= 0
         || img.height <= 0
         || img.width as i64 * img.height as i64 > LENIENT_BMP_MAX_PIXELS
@@ -7898,7 +7915,7 @@ fn emf_multiformats_draw(data: &[u8], state: &MetafileState) -> Option<MetafileD
     let src = (0, 0, img.width as i64, img.height as i64);
     let xform = state.dc.mapping.xform()?;
     let (dest, affine) = xform.blit_dest((rect.0, rect.1, w, h), true)?;
-    Some(MetafileDraw::Blit(MetafileBlit {
+    Some(Some(MetafileDraw::Blit(MetafileBlit {
         img,
         src,
         dest,
@@ -7909,7 +7926,7 @@ fn emf_multiformats_draw(data: &[u8], state: &MetafileState) -> Option<MetafileD
         pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
         stretch_mode: state.dc.stretch_mode,
         clip: state.effective_clip()?,
-    }))
+    })))
 }
 
 /// Whether an EMR_COMMENT_WINDOWS_METAFILE public comment
@@ -12161,7 +12178,9 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     match rd_u32(data, 4) {
                         Some(2 | 3 | 0x40 | 0x80) => {}
                         Some(0x4000_0004) => {
-                            draws.push(emf_multiformats_draw(data, &state)?);
+                            if let Some(draw) = emf_multiformats_draw(data, &state)? {
+                                draws.push(draw);
+                            }
                         }
                         Some(0x8000_0001) if emf_windows_metafile_comment_valid(data) => {}
                         _ => return None,
@@ -14848,13 +14867,31 @@ mod tests {
     /// EMR_COMMENT_MULTIFORMATS (MS-EMF 2.3.3.4.3): the
     /// embedded-EMF definition (ENHMETA_SIGNATURE) plays into
     /// OutputRect even when an EPS definition is preferred
-    /// first; EPS-only, unknown signatures and malformed
-    /// format tables fail cleanly. The EMF+ MultiFormat
-    /// records (0x4005..0x4007) are reserved and fail too.
+    /// first. A well-formed EPS-only record is inert, as on
+    /// a non-PostScript playback DC (MS-EMF Appendix A
+    /// <45>/<61>): surrounding records still draw, and an
+    /// EPS-only metafile yields no image. Unknown
+    /// signatures and malformed format tables fail cleanly.
+    /// The EMF+ MultiFormat records (0x4005..0x4007) are
+    /// reserved and fail too. A standalone EPS stream also
+    /// fails: GDI+ has no EPS codec (no EPS entry in
+    /// System.Drawing.Imaging.ImageFormat), so the C#
+    /// `Image.FromStream` needle decode rejects it too.
     #[test]
     fn decode_to_rgb24_metafile_multiformats() {
         let embedded = wrap_emf(&emf_stretch_dibits(&dib_2x1()));
-        let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%EOF\n".to_vec();
+        // EpsData object (MS-EMF 2.2.6): SizeData, Version 1,
+        // three Point28_4 corners of the output parallelogram
+        // (28.4 fixed point), then the PostScript data.
+        let ps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%EOF\n";
+        let mut eps = Vec::new();
+        eps.extend_from_slice(&((32 + ps.len()) as u32).to_le_bytes());
+        eps.extend_from_slice(&1u32.to_le_bytes());
+        for (x, y) in [(0i32, 0i32), (4 << 4, 0), (0, 3 << 4)] {
+            eps.extend_from_slice(&x.to_le_bytes());
+            eps.extend_from_slice(&y.to_le_bytes());
+        }
+        eps.extend_from_slice(ps);
         // formats: (signature, version, blob); blobs follow the
         // header, padded to a dword boundary, offData measured
         // from the CommentIdentifier.
@@ -14904,10 +14941,31 @@ mod tests {
         let mut want = vec![0u8; 4 * 3 * 3];
         want[(2 * 4 + 2) * 3..(2 * 4 + 2) * 3 + 6].copy_from_slice(&[10, 20, 30, 200, 100, 50]);
         assert_eq!(decode_to_rgb24(&wrap_emf(&rec)).unwrap().rgb24, want);
-        // EPS-only, unknown signature, empty/degenerate rect,
-        // zero formats, and a truncated format table all fail.
+        // EPS-only alone draws nothing, so no image; with a
+        // drawing record around it (either order) that record
+        // still plays and the EPS area stays untouched.
+        let rec = multiformats([0, 0, 4, 3], &[(EPS, 1, &eps)]);
+        assert!(decode_to_rgb24(&wrap_emf(&rec)).is_none());
+        let blit = emf_stretch_dibits(&dib_2x1());
+        let mut mixed = rec.clone();
+        mixed.extend_from_slice(&blit);
+        assert_eq!(decode_to_rgb24(&wrap_emf(&mixed)).unwrap().rgb24, {
+            let mut want = vec![0u8; 4 * 3 * 3];
+            want[15..21].copy_from_slice(&[10, 20, 30, 200, 100, 50]);
+            want
+        });
+        let mut mixed = blit;
+        mixed.extend_from_slice(&rec);
+        assert_eq!(decode_to_rgb24(&wrap_emf(&mixed)).unwrap().rgb24, {
+            let mut want = vec![0u8; 4 * 3 * 3];
+            want[15..21].copy_from_slice(&[10, 20, 30, 200, 100, 50]);
+            want
+        });
+        // A standalone EPS stream has no GDI+ codec.
+        assert!(decode_to_rgb24(ps).is_none());
+        // Unknown signature, empty/degenerate rect, zero
+        // formats, and a truncated format table all fail.
         for rec in [
-            multiformats([0, 0, 4, 3], &[(EPS, 1, &eps)]),
             multiformats([0, 0, 4, 3], &[(0x1234_5678, 0, &embedded)]),
             multiformats([0, 0, 0, 3], &[(ENHMETA, 0, &embedded)]),
             multiformats([4, 3, 0, 0], &[(ENHMETA, 0, &embedded)]),
