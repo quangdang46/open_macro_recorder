@@ -8062,8 +8062,10 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// dashed-line caps and compound lines on straight
 /// figures; a similarity pen transform scaling the
 /// effective width and an anisotropic/sheared one
-/// stroking straight figures at the elliptical tip's
-/// support width and the ellipse/arc/pie ring
+/// stroking straight and flattened curved figures
+/// (closed curve/curve/beziers/path) segment by
+/// segment at the elliptical tip's support width and
+/// the ellipse/arc/pie ring
 /// with its inner ellipse shrunk by the tip's axis
 /// support thicknesses (flat caps, centre alignment,
 /// solid, miter join), custom caps only at GDI+
@@ -8097,8 +8099,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// path-gradient brushes outside that subset (tiling
 /// WrapMode, differing surrounding colours, centre
 /// outside the boundary), anchor/custom pen caps, an
-/// anisotropic/sheared pen transform outside the
-/// straight/circular-outline subset, compound lines on a
+/// anisotropic/sheared pen transform combined with
+/// dash/caps/compound/alignment/a non-miter join (or
+/// a turn past the miter limit), compound lines on a
 /// curved outline at least the smaller diameter wide or
 /// with a non-centre alignment, caps on a
 /// connecting-line arc outline or under a pen at least
@@ -10259,8 +10262,9 @@ impl EmfPlusState {
     /// translation ignored, as Pen.Transform defines the
     /// pen tip), scaling the effective width, and for an
     /// anisotropic/sheared matrix (a truly elliptical
-    /// tip) on straight figures and the circular
-    /// outline (ellipse/arc/pie), each segment
+    /// tip) on straight and flattened curved figures
+    /// and the circular outline (ellipse/arc/pie),
+    /// each segment
     /// stroking at the tip's support width perpendicular
     /// to it — flat caps, centre alignment, no dash or
     /// compound line, miter join (their width-relative
@@ -10849,18 +10853,10 @@ impl EmfPlusState {
                         return None;
                     }
                     let m = self.xform()?;
+                    // An anisotropic tip strokes the
+                    // flattened figures segment by segment
+                    // at each segment's support width.
                     let pen = self.pen_by_id(rd_u32(body, 0)? as usize, m)?;
-                    if pen.3.tip.is_some() {
-                        // Straight figures only: a path with
-                        // bezier point types is curved.
-                        if let Some(Some(EmfPlusObject::Path { types, .. })) =
-                            self.objects.get((flags & 0xFF) as usize)
-                        {
-                            if types.iter().any(|kind| kind & 0x07 == 3) {
-                                return None;
-                            }
-                        }
-                    }
                     let (figures, _) = self.path_figures(flags, m)?;
                     draws.push(self.shape(MetafileGeom::Path(figures), None, Some(pen)));
                 }
@@ -10904,18 +10900,31 @@ impl EmfPlusState {
                         return None;
                     }
                     let m = self.xform()?;
+                    // An anisotropic tip strokes the
+                    // flattened curve segment by segment
+                    // at each segment's support width.
                     let pen = self.pen(flags, m)?;
-                    if pen.3.tip.is_some() {
-                        // An anisotropic tip on a curved
-                        // figure is not reproduced (AC27).
-                        return None;
-                    }
                     let points = Self::device_points(
                         m,
                         Self::points(flags, body.get(8..)?, count, 0x48FF)?,
                     )?;
-                    let line = Self::cardinal_line(&points, tension, true, 0, count)?;
-                    draws.push(self.shape(MetafileGeom::Lines(vec![line]), None, Some(pen)));
+                    let mut line = Self::cardinal_line(&points, tension, true, 0, count)?;
+                    // A closed figure, not an open line
+                    // returning to its start: stroke it
+                    // closed so no line cap cuts the seam
+                    // (the flattened line ends where it
+                    // began; drop the duplicate point).
+                    if line.len() > 1 && line.first() == line.last() {
+                        line.pop();
+                    }
+                    draws.push(self.shape(
+                        MetafileGeom::Path(vec![MetafilePathFigure {
+                            points: line,
+                            closed: true,
+                        }]),
+                        None,
+                        Some(pen),
+                    ));
                 }
                 // EmfPlusDrawCurve: Tension, Offset,
                 // NumSegments, Count, PointData; pen in
@@ -10933,12 +10942,10 @@ impl EmfPlusState {
                         return None;
                     }
                     let m = self.xform()?;
+                    // An anisotropic tip strokes the
+                    // flattened curve segment by segment
+                    // at each segment's support width.
                     let pen = self.pen(flags, m)?;
-                    if pen.3.tip.is_some() {
-                        // An anisotropic tip on a curved
-                        // figure is not reproduced (AC27).
-                        return None;
-                    }
                     let points = Self::device_points(
                         m,
                         Self::points(flags, body.get(16..)?, count, 0x40FF)?,
@@ -10961,12 +10968,10 @@ impl EmfPlusState {
                         return None;
                     }
                     let m = self.xform()?;
+                    // An anisotropic tip strokes the
+                    // flattened curve segment by segment
+                    // at each segment's support width.
                     let pen = self.pen(flags, m)?;
-                    if pen.3.tip.is_some() {
-                        // An anisotropic tip on a curved
-                        // figure is not reproduced (AC27).
-                        return None;
-                    }
                     let points = Self::device_points(
                         m,
                         Self::points(flags, body.get(4..)?, count, 0x48FF)?,
@@ -17524,11 +17529,12 @@ mod tests {
     /// stamp. The subset is flat caps, centre alignment,
     /// no dash/compound, miter join within its limit,
     /// straight figures (DrawLines/DrawRects/line-only
-    /// DrawPath; ellipse/arc/pie have the fixture
-    /// below), and a uniform positive world scale (the
+    /// DrawPath; ellipse/arc/pie and the flattened
+    /// curved figures have the fixtures below), and a
+    /// uniform positive world scale (the
     /// scalar commutes with the tip matrix, so the
     /// composition order cannot matter); anything else —
-    /// other curved figures, dash/caps/compound/alignment/join
+    /// dash/caps/compound/alignment/join
     /// combinations, a rotated/anisotropic world transform,
     /// a singular or huge matrix, the zero-width hairline —
     /// fails cleanly if used (AC27).
@@ -17730,8 +17736,8 @@ mod tests {
             (green, red, red, green)
         );
         // A line-only DrawPath strokes like DrawLines
-        // (vertical effective width 4); a bezier path is a
-        // curved figure and fails cleanly.
+        // (vertical effective width 4); a bezier path is
+        // covered by the curved-figure fixture below.
         let path = |points: &[(f32, f32)], types: &[u8]| {
             let mut data = dwords(&[0xDBC0_1002, types.len() as u32, 0]);
             for (x, y) in points {
@@ -17761,34 +17767,6 @@ mod tests {
             ),
             (green, red, red, green)
         );
-        assert!(draw(
-            0x01,
-            2.0,
-            &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
-            &path(
-                &[(2.0, 6.0), (5.0, 1.0), (11.0, 11.0), (14.0, 6.0)],
-                &[0, 3, 3, 3]
-            ),
-        )
-        .is_none());
-        // Outside the subset, clean failure: the other
-        // curved figures (closed curve, beziers; ellipse
-        // and arc have their own fixture below).
-        let mut closed_curve = dwords(&[3]);
-        // Tension first, then count, then points.
-        let mut cc = floats(&[0.5]);
-        cc.extend_from_slice(&closed_curve);
-        for (x, y) in [(2.0, 2.0), (13.0, 2.0), (8.0, 10.0)] {
-            cc.extend_from_slice(&floats(&[x, y]));
-        }
-        closed_curve = cc;
-        let mut beziers = dwords(&[4]);
-        for (x, y) in [(2.0, 6.0), (5.0, 1.0), (11.0, 11.0), (14.0, 6.0)] {
-            beziers.extend_from_slice(&floats(&[x, y]));
-        }
-        for record in [plus(0x4017, 0, &closed_curve), plus(0x4019, 0, &beziers)] {
-            assert!(draw(0x01, 2.0, &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]), &record).is_none());
-        }
         // Dash, square caps, compound, non-centre alignment
         // and a bevel join combined with an anisotropic tip
         // fail cleanly (their width-relative semantics under
@@ -17853,9 +17831,8 @@ mod tests {
     /// straight-figure one (flat caps, centre alignment,
     /// solid, miter join, uniform positive world scale)
     /// plus positive inner radii; a tip at least a radius
-    /// thick on either axis, and the other curved figures
-    /// (closed curve/curve/beziers/bezier path), still
-    /// fail cleanly (AC27). Pie closing segments
+    /// thick on either axis still fails cleanly (AC27).
+    /// Pie closing segments
     /// stroke through `segment` at their support width.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic_ellipse_arc() {
@@ -18003,11 +17980,163 @@ mod tests {
         );
         // A tip at least a radius thick on either axis
         // (side thickness 6 >= rx 5, top thickness 8 >=
-        // ry 4) fails cleanly, as do the other curved
-        // figures under an anisotropic tip.
+        // ry 4) fails cleanly.
         assert!(draw(2.0, [3.0, 0.0, 0.0, 1.0, 0.0, 0.0], &ellipse).is_none());
         assert!(draw(2.0, [1.0, 0.0, 0.0, 4.0, 0.0, 0.0], &ellipse).is_none());
         assert!(draw(2.0, [3.0, 0.0, 0.0, 1.0, 0.0, 0.0], &arc).is_none());
+    }
+
+    /// EMF+ pen transform, anisotropic curved figures
+    /// (ENG-4): Pen.Transform defines an elliptical tip
+    /// obtained by applying the matrix to the default
+    /// circular tip, translation ignored (Microsoft Learn
+    /// Pen.Transform). DrawBeziers, DrawCurve,
+    /// DrawClosedCurve and a bezier DrawPath flatten to a
+    /// polyline (as for a circular tip), and each
+    /// flattened segment strokes at the tip's support
+    /// width perpendicular to it — the same model as the
+    /// straight figures, so a near-vertical stretch of
+    /// curve paints wider under diag(2, 1) than a
+    /// near-horizontal one. The subset is the
+    /// straight-figure one (flat caps, centre alignment,
+    /// solid, miter join within its limit — a cusp past
+    /// the limit still fails cleanly in `polyline`,
+    /// uniform positive world scale); the exact GDI+
+    /// offset-curve edge between flattened segments is a
+    /// residual (DOC-20), as for the ellipse ring.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic_curves() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+        let draw = |record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, 0x01, 0]);
+            pen_data.extend_from_slice(&floats(&[2.0]));
+            pen_data.extend_from_slice(&floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        let points = |pts: &[(f32, f32)]| {
+            let mut data = Vec::new();
+            for (x, y) in pts {
+                data.extend_from_slice(&floats(&[*x, *y]));
+            }
+            data
+        };
+        // Arch bezier (2,10) c(2,2) c(14,2) (14,10): the
+        // near-vertical start strokes at effective width
+        // 4 (its stamp reaches x=0 on row 9, cut by the
+        // flat cap below y=10), the horizontal-tangent
+        // top at (8,4) at effective width 2 (rows 3..4,
+        // the arch interior below stays green).
+        let arch = [(2.0, 10.0), (2.0, 2.0), (14.0, 2.0), (14.0, 10.0)];
+        let mut beziers = dwords(&[4]);
+        beziers.extend_from_slice(&points(&arch));
+        let img = draw(&plus(0x4019, 0, &beziers)).unwrap();
+        assert_eq!(
+            (
+                px(&img, 0, 9),
+                px(&img, 0, 11),
+                px(&img, 8, 2),
+                px(&img, 8, 3),
+                px(&img, 8, 4),
+                px(&img, 8, 5),
+            ),
+            (red, green, green, red, red, green)
+        );
+        // A vertical bezier strokes at effective width 4
+        // throughout (cols 6..9).
+        let mut beziers = dwords(&[4]);
+        beziers.extend_from_slice(&points(&[(8.0, 1.0), (8.0, 4.0), (8.0, 8.0), (8.0, 11.0)]));
+        let img = draw(&plus(0x4019, 0, &beziers)).unwrap();
+        assert_eq!(
+            (
+                px(&img, 5, 6),
+                px(&img, 6, 6),
+                px(&img, 9, 6),
+                px(&img, 10, 6)
+            ),
+            (green, red, red, green)
+        );
+        // The same arch as a bezier DrawPath figure.
+        let mut data = dwords(&[0xDBC0_1002, 4, 0]);
+        data.extend_from_slice(&points(&arch));
+        data.extend_from_slice(&[0, 3, 3, 3]);
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        let mut record = plus(0x4008, 0x0301, &data);
+        record.extend_from_slice(&plus(0x4015, 1, &dwords(&[0])));
+        let img = draw(&record).unwrap();
+        assert_eq!(
+            (px(&img, 0, 9), px(&img, 8, 3), px(&img, 8, 5)),
+            (red, red, green)
+        );
+        // DrawCurve through (2,10) (8,2) (14,10) and
+        // DrawClosedCurve through (2,2) (13,2) (8,10)
+        // both stroke instead of failing cleanly; the
+        // curve's top point paints.
+        let mut curve = floats(&[0.5]);
+        curve.extend_from_slice(&[0, 0, 0, 0]); // offset
+        curve.extend_from_slice(&2i32.to_le_bytes()); // segments
+        curve.extend_from_slice(&dwords(&[3]));
+        curve.extend_from_slice(&points(&[(2.0, 10.0), (8.0, 2.0), (14.0, 10.0)]));
+        let img = draw(&plus(0x4018, 0, &curve)).unwrap();
+        assert_eq!(px(&img, 8, 2), red);
+        let mut closed = floats(&[0.5]);
+        closed.extend_from_slice(&dwords(&[3]));
+        closed.extend_from_slice(&points(&[(2.0, 2.0), (13.0, 2.0), (8.0, 10.0)]));
+        let img = draw(&plus(0x4017, 0, &closed)).unwrap();
+        // The closed curve's top segment bulges to y=1
+        // between its y=2 endpoints (neighbour tangents),
+        // stroking there at effective width 2 (rows 0..1).
+        assert_eq!((px(&img, 7, 1), px(&img, 7, 2)), (red, green));
     }
 
     /// EMF+ linear gradient brush (ENG-4): BrushType 4 with
