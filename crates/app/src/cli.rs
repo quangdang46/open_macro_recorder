@@ -309,7 +309,9 @@ fn play_text_headless_platform(
     // Same headless-fallback caveat as `play_payload_impl`: on OSes
     // where `create_host()` is `HeadlessHost` every OS service the
     // macro uses is a no-op, so the run exits 0 having done nothing.
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    // Linux is excluded since ENG-10: `create_host()` is the real X11
+    // `LinuxHost`, which warns itself when no DISPLAY is usable.
+    #[cfg(all(not(target_os = "macos"), not(windows), not(target_os = "linux")))]
     eprintln!(
         "openrecorder: warning: no OS backend on this platform — \
          input, screen, window and clipboard commands will be no-ops"

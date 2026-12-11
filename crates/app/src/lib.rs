@@ -645,8 +645,10 @@ fn play_payload_impl(
     // screen capture, window ops and clipboard are all trait-default
     // no-ops, so a compiled exe/`--play` run "succeeds" having done
     // nothing. The original never shipped on these OSes, so this is a
-    // port-extension warning, not a C# behavior.
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    // port-extension warning, not a C# behavior. Linux is excluded
+    // since ENG-10: `create_host()` is the real X11 `LinuxHost`,
+    // which warns itself when no DISPLAY is usable.
+    #[cfg(all(not(target_os = "macos"), not(windows), not(target_os = "linux")))]
     eprintln!(
         "openrecorder-run: warning: no OS backend on this platform — \
          input, screen, window and clipboard commands will be no-ops"

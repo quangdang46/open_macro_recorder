@@ -4,9 +4,13 @@
 //! - [`HeadlessHost`]: `--play` / scheduled-run backend (C# `HeadlessHost.cs`).
 //! - [`MacosHost`]: real macOS backend (input inject, hotkeys, capture,
 //!   windows, clipboard — port of `MacOSBackend.cs`).
+//! - `LinuxHost` (Linux only): X11 input/clipboard/screen geometry
+//!   over `HeadlessHost`'s process/launcher ops (ENG-10).
 //! - [`create_host`]: factory for the real per-OS backend.
 
 mod headless;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 mod mock;
@@ -30,6 +34,8 @@ pub mod windows;
 mod windows_pure;
 
 pub use headless::HeadlessHost;
+#[cfg(target_os = "linux")]
+pub use linux::LinuxHost;
 #[cfg(target_os = "macos")]
 pub use macos::{
     MacInputRecorder, MacOsPlaybackHost, MacosHost, RecordedInputEvent, RecordedMouseButton,
@@ -50,11 +56,21 @@ pub fn create_host() -> Box<dyn PlatformHost> {
     Box::new(MacosHost::new())
 }
 
-/// Factory for OSes without a real backend (Linux et al.) — the
-/// original never shipped there, so any behavior is a port extension;
-/// `HeadlessHost` keeps the UI alive with no-op OS services instead of
-/// aborting at startup.
-#[cfg(all(not(target_os = "macos"), not(windows)))]
+/// Factory for Linux — real X11 backend (ENG-10, `linux.rs`):
+/// input injection, clipboard and screen geometry via enigo/arboard,
+/// process/launcher ops via `HeadlessHost`'s Linux helpers. Without
+/// an X11 `DISPLAY` it degrades to loud no-ops (one stderr warning),
+/// never silent pretend-success.
+#[cfg(target_os = "linux")]
+pub fn create_host() -> Box<dyn PlatformHost> {
+    Box::new(LinuxHost::new())
+}
+
+/// Factory for OSes without a real backend (non-Linux Unix et al.) —
+/// the original never shipped there, so any behavior is a port
+/// extension; `HeadlessHost` keeps the UI alive with no-op OS
+/// services instead of aborting at startup.
+#[cfg(all(not(target_os = "macos"), not(windows), not(target_os = "linux")))]
 pub fn create_host() -> Box<dyn PlatformHost> {
     Box::new(HeadlessHost::new())
 }

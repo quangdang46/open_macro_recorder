@@ -26,6 +26,14 @@ pub struct HeadlessHost {
 impl HeadlessHost {
     pub fn new() -> Self {
         warn_no_os_backend_once();
+        Self::new_without_backend_warning()
+    }
+
+    /// Constructor for `LinuxHost`, which wraps a `HeadlessHost` for
+    /// its process/launcher ops but has its own (accurate) X11
+    /// availability warning — the generic "no OS backend" notice
+    /// would be wrong there.
+    pub(crate) fn new_without_backend_warning() -> Self {
         Self {
             is_stopped_func: None,
         }
@@ -50,16 +58,15 @@ impl HeadlessHost {
 }
 
 /// W10-linux decision (docs/internal notes.md BJ1): the original never
-/// shipped off Windows, so on OSes where `create_host()` falls back to
-/// `HeadlessHost` every OS-effecting `PlatformHost` method is a
-/// trait-default no-op — playback "succeeds" having injected nothing.
-/// Emit ONE stderr notice per process so UI/`--play`/compiled-exe runs
-/// disclose the dead platform instead of looking like they worked.
-/// `--play` (`cli.rs`) and `openrecorder-run` (`app/lib.rs`) already
-/// warn at their entry points; this covers the recorder/launcher UI
-/// construction path (`create_host()` -> `HeadlessHost::new()`).
-/// Port-extension warning — the C# has no equivalent because the
-/// binary cannot run there at all.
+/// shipped off Windows. Since ENG-10, Linux `create_host()` returns
+/// the real X11 `LinuxHost` (which warns itself when no DISPLAY is
+/// usable and constructs its inner `HeadlessHost` without this
+/// notice); this warning now covers direct `HeadlessHost` platform
+/// use and the remaining no-backend OSes, where OS-effecting
+/// `PlatformHost` methods are trait-default no-ops and playback
+/// would otherwise "succeed" having injected nothing. ONE stderr
+/// notice per process. Port-extension warning — the C# has no
+/// equivalent because the binary cannot run there at all.
 #[cfg(all(not(target_os = "macos"), not(windows)))]
 fn warn_no_os_backend_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
