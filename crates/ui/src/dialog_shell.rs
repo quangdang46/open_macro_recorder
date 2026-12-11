@@ -327,22 +327,25 @@ fn modal_dialog_close(ctx: &ShellCtx) {
 // closes. Panic recovery in `handle_menu_outcome` resets the depth
 // outright, mirroring `modal_dialogs_reset`.
 //
-// macOS/Linux keep the documented gap for general dialogs: the only
-// AppKit owner-modal primitive is a sheet (`beginSheet:`), which
-// re-anchors the dialog to the owner's titlebar (undoing the
-// CenterParent placement every dialog here is built around) and
-// needs the dialog's `NSWindow` at close time — the batch-1/3/4 edit
-// openers encapsulate their form and expose only an `on_closed`
-// outcome, so there is no handle to `endSheet:` from `finish_edit`.
-// `NSWindow.ignoresMouseEvents` was rejected: clicks pass THROUGH the
-// owner to whatever is behind it, and keyboard activation
-// (Cmd-` cycling) is unaffected. WelcomeForm keeps its sheet (its
-// form handle is available on every close path). Linux/X11 now gets
-// the real pairing instead — `WM_TRANSIENT_FOR` +
-// `_NET_WM_STATE_MODAL` applied per dialog window by
-// `apply_linux_x11_modality` (the X connection lives in the engine
-// crate, which already carries x11rb); Wayland-native still exposes
-// no client-driven modal/owner-disable at all.
+// macOS general dialogs get a dim overlay child window over the
+// owner instead of a sheet: `beginSheet:` re-anchors the dialog to
+// the owner's titlebar (undoing the CenterParent placement every
+// dialog here is built around) and needs the dialog's `NSWindow` at
+// close time — the batch-1/3/4 edit openers encapsulate their form
+// and expose only an `on_closed` outcome, so there is no handle to
+// `endSheet:` from `finish_edit`. The overlay needs no dialog
+// handle: it is installed/removed by the depth counter below,
+// covers the owner's whole frame (content + traffic lights, so no
+// click/move/minimize/close reaches the owner — unlike
+// `ignoresMouseEvents`, whose clicks pass THROUGH to whatever is
+// behind), moves with the owner as its child window, and sits at
+// the owner's level, below the dialogs' modal-panel level.
+// WelcomeForm keeps its sheet (its form handle is available on
+// every close path). Linux/X11 gets the real pairing instead —
+// `WM_TRANSIENT_FOR` + `_NET_WM_STATE_MODAL` applied per dialog
+// window by `apply_linux_x11_modality` (the X connection lives in
+// the engine crate, which already carries x11rb); Wayland-native
+// still exposes no client-driven modal/owner-disable at all.
 
 thread_local! {
     /// Depth of dialogs currently holding the owner disabled.
@@ -393,11 +396,11 @@ fn owner_disable_acquire(ctx: &ShellCtx) {
 fn owner_disable_release(ctx: &ShellCtx) {
     let (depth, enable_now) = owner_disable_release_depth(owner_disable_depth());
     OWNER_DISABLE_DEPTH.with(|d| d.set(depth));
-    // Only Windows actually disabled the owner, so only Windows gets
-    // the re-enable + foreground restore — on macOS
-    // `foreground_window` would activate/deminiaturize a main window
-    // that was never disabled.
-    #[cfg(windows)]
+    // Only Windows/macOS actually disabled the owner (EnableWindow /
+    // dim overlay), so only they get the re-enable + foreground
+    // restore — on Linux `foreground_window` would surface a main
+    // window the X11 modal transient never disabled this way.
+    #[cfg(any(windows, target_os = "macos"))]
     if enable_now && !welcome_dialog_open() {
         set_owner_window_enabled(ctx, true);
         if let Some(win) = ctx.window.upgrade() {
@@ -407,7 +410,7 @@ fn owner_disable_release(ctx: &ShellCtx) {
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (ctx, enable_now);
     }
@@ -424,15 +427,106 @@ fn owner_disable_reset(ctx: &ShellCtx) {
     }
 }
 
-/// `EnableWindow` on the owner HWND (Windows); no-op elsewhere — see
-/// the module note above for why macOS/Linux have no equivalent here.
+/// `EnableWindow` on the owner HWND (Windows) / dim overlay child
+/// window over the owner (macOS); no-op elsewhere — Linux/X11
+/// modality is per-dialog (`apply_linux_x11_modality`), and
+/// Wayland-native has no client primitive.
 fn set_owner_window_enabled(ctx: &ShellCtx, enabled: bool) {
     #[cfg(windows)]
     set_main_window_enabled(ctx, enabled);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    set_macos_owner_overlay(ctx, enabled);
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (ctx, enabled);
     }
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// The installed owner-dim overlay, if any — retained here for
+    /// exactly the depth counter's outermost acquire..release span.
+    static OWNER_DISABLE_OVERLAY: RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>> =
+        const { RefCell::new(None) };
+}
+
+/// macOS owner-disable (UI-1): install/remove a borderless dim
+/// overlay as a child window covering the owner's whole frame.
+/// The overlay absorbs every mouse event over the owner (content,
+/// traffic lights, titlebar drag — the `EnableWindow(FALSE)`
+/// surface), dims it like a sheet's parent, and moves with the
+/// owner; the dialog itself stays CenterParent-placed at
+/// modal-panel level, above the overlay's owner level. Borderless
+/// windows cannot become key/main by default, so the overlay never
+/// steals keyboard focus from the dialog. Residuals: Cmd-` can
+/// still cycle key status to the owner (dispatch/list input are
+/// already frozen in-process), and an owner resized by keyboard
+/// (Window-menu Zoom) leaves the overlay at the old frame until
+/// the dialog closes. Skipped while the Welcome sheet is up (it
+/// already blocks the owner; an overlay could order above the
+/// sheet) and while the owner is hidden/miniaturized (startup
+/// Trial gate, tray opens — a child of an unmapped owner must not
+/// float on its own).
+#[cfg(target_os = "macos")]
+fn set_macos_owner_overlay(ctx: &ShellCtx, enabled: bool) {
+    use objc2::MainThreadOnly;
+    use objc2_app_kit::{
+        NSBackingStoreType, NSColor, NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode,
+        NSWindowStyleMask,
+    };
+    if enabled {
+        if let Some(overlay) = OWNER_DISABLE_OVERLAY.with(|o| o.borrow_mut().take()) {
+            if let Some(parent) = overlay.parentWindow() {
+                parent.removeChildWindow(&overlay);
+            }
+            overlay.orderOut(None);
+        }
+        return;
+    }
+    if welcome_dialog_open() || OWNER_DISABLE_OVERLAY.with(|o| o.borrow().is_some()) {
+        return;
+    }
+    let Some(owner) = ctx.window.upgrade().and_then(|w| component_ns_window(&w)) else {
+        return;
+    };
+    if !owner.isVisible() || owner.isMiniaturized() {
+        return;
+    }
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    // SAFETY: main thread (every caller is a Slint UI callback,
+    // confirmed by the marker above); the frame/style/backing
+    // arguments are the documented
+    // `initWithContentRect:styleMask:backing:defer:` contract, and
+    // the returned window is retained in `OWNER_DISABLE_OVERLAY`
+    // until the matching release orders it out.
+    let overlay = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            owner.frame(),
+            NSWindowStyleMask::Borderless,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // We own the lifetime via the thread-local retain; AppKit must
+    // not also release it on close.
+    unsafe { overlay.setReleasedWhenClosed(false) };
+    overlay.setOpaque(false);
+    overlay.setBackgroundColor(Some(&NSColor::colorWithCalibratedWhite_alpha(0.0, 0.18)));
+    overlay.setHasShadow(false);
+    overlay.setIgnoresMouseEvents(false);
+    overlay.setLevel(owner.level());
+    overlay.setCollectionBehavior(
+        NSWindowCollectionBehavior::Transient | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    // SAFETY: both windows are live and on the main thread; the
+    // overlay is retained by the thread-local for the whole span
+    // it is the owner's child.
+    unsafe { owner.addChildWindow_ordered(&overlay, NSWindowOrderingMode::Above) };
+    overlay.orderFront(None);
+    OWNER_DISABLE_OVERLAY.with(|o| *o.borrow_mut() = Some(overlay));
 }
 
 /// Linux/X11 owner-modal (UI-1): make the just-shown dialog a modal
@@ -447,7 +541,7 @@ fn set_owner_window_enabled(ctx: &ShellCtx, enabled: bool) {
 /// by the WM, and a hidden owner needs no disabling. Native handles
 /// may not be realised in the same tick as `show()`, so retry like
 /// [`center_dialog_retry`]. No-op off Linux (Windows uses
-/// `EnableWindow`, macOS the Welcome sheet; Wayland-native exposes
+/// `EnableWindow`, macOS the dim overlay; Wayland-native exposes
 /// no client modal primitive, XWayland windows still get this).
 pub fn apply_linux_x11_modality<T: ComponentHandle + 'static>(form: &T) {
     #[cfg(target_os = "linux")]
