@@ -1990,9 +1990,17 @@ fn parse_palette_entries(bytes: &[u8], count: usize) -> Option<MetafilePalette> 
 /// normalised here by duplicating the array). Dashed styles
 /// are cosmetic-only in CreatePen (width > 1 ends up solid),
 /// but a geometric pen keeps its dash at any width, and a
-/// cosmetic ExtCreatePen pen must be width 1. The exact
-/// predefined dash run lengths are the same class of residual
-/// as the ellipse edge rule (AC27).
+/// cosmetic ExtCreatePen pen must be width 1. Predefined
+/// dash runs are the GDI style-unit tables (PS_DASH {6, 2},
+/// PS_DOT {1, 1}, PS_DASHDOT {3, 2, 1, 2}, PS_DASHDOTDOT
+/// {3, 1, 1, 1, 1, 1}) at the display style unit of 3 device
+/// pixels, i.e. 18/6, 3/3, 9/6/3/6, 9/3/3/3/3/3; a cosmetic
+/// PS_USERSTYLE array is likewise in style units (ExtCreatePen
+/// documents style units for cosmetic pens, logical units
+/// for geometric ones), so its entries also scale by 3,
+/// while PS_ALTERNATE ignores the style unit and sets every
+/// other pixel. A geometric pen's runs are logical units,
+/// converted with the mapping at draw time.
 fn metafile_pen(
     style: u32,
     width: i64,
@@ -2029,14 +2037,16 @@ fn metafile_pen(
         return MetafilePen::Unsupported;
     }
     let dash: Arc<[i64]> = match style & 0xF {
-        1 => Arc::from(&[9, 3][..]),             // PS_DASH
+        1 => Arc::from(&[18, 6][..]),            // PS_DASH
         2 => Arc::from(&[3, 3][..]),             // PS_DOT
-        3 => Arc::from(&[9, 3, 3, 3][..]),       // PS_DASHDOT
+        3 => Arc::from(&[9, 6, 3, 6][..]),       // PS_DASHDOT
         4 => Arc::from(&[9, 3, 3, 3, 3, 3][..]), // PS_DASHDOTDOT
         7 => {
             // PS_USERSTYLE: dash/gap lengths as recorded
-            // (logical units geometric, device units cosmetic).
-            let mut runs: Vec<i64> = user_style.iter().map(|&n| n as i64).collect();
+            // (logical units geometric, style units cosmetic,
+            // at 3 device pixels per style unit).
+            let unit = if geometric { 1 } else { 3 };
+            let mut runs: Vec<i64> = user_style.iter().map(|&n| n as i64 * unit).collect();
             if runs.len() % 2 == 1 {
                 let repeat = runs.clone();
                 runs.extend_from_slice(&repeat);
@@ -5264,8 +5274,9 @@ impl MetafileMapping {
 /// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), diagonal EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes, mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
-/// ellipse outlines, hatch phase, and dash run lengths are a
-/// residual. Anything else drawing — text with characters
+/// ellipse outlines, hatch phase, and dash origin on a
+/// closed figure are a residual (predefined dash run lengths
+/// and the cosmetic style unit are reproduced). Anything else drawing — text with characters
 /// (including text recorded into a path), drawing escapes and embedded
 /// EMF/WMF/multiformats comments, EMF+,
 /// rotated/sheared world
@@ -10704,13 +10715,32 @@ mod tests {
             recs.extend_from_slice(&wmf_record(0x0213, &p));
             recs
         };
-        // PS_DASH to x=16 (endpoint excluded): 9 on, 3 gap
-        // (bk green), then on again.
-        let decoded = decode_to_rgb24(&wrap_wmf(&pen_line(1, 1, 2, 16))).unwrap();
-        assert_eq!((decoded.width, decoded.height), (16, 1));
+        // PS_DASH to x=28 (endpoint excluded): the GDI run
+        // lengths are 18 on, 6 gap (bk green), then on again
+        // (style units {6, 2} at the display style unit of 3).
+        let decoded = decode_to_rgb24(&wrap_wmf(&pen_line(1, 1, 2, 28))).unwrap();
+        assert_eq!((decoded.width, decoded.height), (28, 1));
+        let want: Vec<u8> = [vec![red; 18], vec![green; 6], vec![red; 4]]
+            .concat()
+            .concat();
+        assert_eq!(decoded.rgb24, want);
+        // PS_DASHDOT runs 9/6/3/6 and PS_DASHDOTDOT runs
+        // 9/3/3/3/3/3 (style units {3,2,1,2} / {3,1,1,1,1,1}).
+        let decoded = decode_to_rgb24(&wrap_wmf(&pen_line(3, 1, 2, 24))).unwrap();
+        let want: Vec<u8> = [vec![red; 9], vec![green; 6], vec![red; 3], vec![green; 6]]
+            .concat()
+            .concat();
+        assert_eq!(decoded.rgb24, want);
+        let decoded = decode_to_rgb24(&wrap_wmf(&pen_line(4, 1, 2, 24))).unwrap();
         let want: Vec<u8> = [
-            red, red, red, red, red, red, red, red, red, green, green, green, red, red, red, red,
+            vec![red; 9],
+            vec![green; 3],
+            vec![red; 3],
+            vec![green; 3],
+            vec![red; 3],
+            vec![green; 3],
         ]
+        .concat()
         .concat();
         assert_eq!(decoded.rgb24, want);
         // PS_DOT under TRANSPARENT: 3 on, 3 untouched, 3 on.
@@ -10721,10 +10751,10 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap_wmf(&pen_line(1, 2, 2, 4))).unwrap();
         assert!(decoded.rgb24.chunks_exact(3).all(|px| px == red));
 
-        // Polyline (0,0)-(6,0)-(6,6) with PS_DASH: the phase
+        // Polyline (0,0)-(16,0)-(16,6) with PS_DASH: the phase
         // continues around the corner, so the vertical run is
-        // on for distances 6,7,8 (y=0,1,2) and in the gap for
-        // distances 9,10,11 (y=3,4,5, bk green).
+        // on for distances 16,17 (y=0,1) and in the gap for
+        // distances 18.. (y=2..5, bk green).
         let mut recs = wmf_record(0x0201, &0x0000_FF00u32.to_le_bytes());
         let mut p = Vec::new();
         p.extend_from_slice(&1u16.to_le_bytes()); // PS_DASH
@@ -10735,17 +10765,17 @@ mod tests {
         recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
         let mut p = Vec::new();
         p.extend_from_slice(&3i16.to_le_bytes()); // count
-        for n in [0i16, 0, 6, 0, 6, 6] {
+        for n in [0i16, 0, 16, 0, 16, 6] {
             p.extend_from_slice(&n.to_le_bytes());
         }
         recs.extend_from_slice(&wmf_record(0x0325, &p)); // META_POLYLINE
         let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
-        assert_eq!((decoded.width, decoded.height), (7, 6));
-        let px = |x: usize, y: usize| &decoded.rgb24[(y * 7 + x) * 3..(y * 7 + x) * 3 + 3];
-        assert_eq!(px(5, 0), red);
-        assert_eq!(px(6, 2), red);
-        assert_eq!(px(6, 3), green);
-        assert_eq!(px(6, 5), green);
+        assert_eq!((decoded.width, decoded.height), (17, 6));
+        let px = |x: usize, y: usize| &decoded.rgb24[(y * 17 + x) * 3..(y * 17 + x) * 3 + 3];
+        assert_eq!(px(15, 0), red);
+        assert_eq!(px(16, 1), red);
+        assert_eq!(px(16, 2), green);
+        assert_eq!(px(16, 5), green);
     }
 
     /// Dashed pens on curved outlines: the dash phase is the
@@ -10754,9 +10784,9 @@ mod tests {
     /// roundrect from the left-middle clockwise), gaps paint
     /// the bk colour under OPAQUE, and a pie/chord closing
     /// outline continues the phase after the arc. PS_DASH runs
-    /// are [9, 3]; the circle r=10 has quarter circumference
+    /// are [18, 6]; the circle r=10 has quarter circumference
     /// 15.71, so e.g. the ellipse top pixel (10,0) sits at arc
-    /// length 47.65 (47.65 mod 12 = 11.65, in the gap) while
+    /// length 47.65 (47.65 mod 24 = 23.65, in the gap) while
     /// (19,10) at 0.53 is on.
     #[test]
     fn decode_to_rgb24_metafile_dashed_curved_pen() {
@@ -10800,7 +10830,7 @@ mod tests {
         let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 20, 20), 96, &recs)).unwrap();
         assert_eq!(px(&img, 19, 10), red);
         assert_eq!(px(&img, 19, 9), red);
-        assert_eq!(px(&img, 18, 5), green); // arc length 57.96, gap
+        assert_eq!(px(&img, 18, 5), red); // arc length 57.96 mod 24 = 9.96, on
         assert_eq!(px(&img, 10, 0), green); // 47.65, gap
         assert_eq!(px(&img, 0, 9), red); // 31.94, on
         assert_eq!(px(&img, 9, 19), red); // 16.23, on
@@ -10814,13 +10844,13 @@ mod tests {
             let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 20, 20), 96, &recs)).unwrap();
             assert_eq!(px(&img, 19, 9), red, "{function:#x}"); // 0.53 on
             assert_eq!(px(&img, 18, 5), red, "{function:#x}"); // 4.87 on
-            assert_eq!(px(&img, 14, 1), green, "{function:#x}"); // 10.84 gap
+            assert_eq!(px(&img, 14, 1), red, "{function:#x}"); // 10.84 on
             assert_eq!(px(&img, 10, 0), red, "{function:#x}"); // 15.18 on
             if function == 0x0830 {
                 // Chord (10,0)->(20,10) continues at phase 15.71:
-                // (13,3) is 19.95 on, (14,4) 21.36 gap, (16,6)
+                // (13,3) is 19.95 gap, (14,4) 21.36 gap, (16,6)
                 // 24.19 on again.
-                assert_eq!(px(&img, 13, 3), red);
+                assert_eq!(px(&img, 13, 3), green);
                 assert_eq!(px(&img, 14, 4), green);
                 assert_eq!(px(&img, 15, 5), green);
                 assert_eq!(px(&img, 16, 6), red);
@@ -10830,11 +10860,11 @@ mod tests {
                 // (10,0)->(10,10) at phase 15.71, so (10,6) is
                 // 21.71 gap and (10,9) 24.71 on; centre->start
                 // (10,10)->(20,10) follows at 25.71, so (17,10)
-                // is 32.71 on and (18,10) 33.71 gap.
+                // is 32.71 on and (18,10) 33.71 on.
                 assert_eq!(px(&img, 10, 6), green);
                 assert_eq!(px(&img, 10, 9), red);
                 assert_eq!(px(&img, 17, 10), red);
-                assert_eq!(px(&img, 18, 10), green);
+                assert_eq!(px(&img, 18, 10), red);
             }
         }
 
@@ -10858,8 +10888,9 @@ mod tests {
         // EMF: wide geometric PS_DASH (width 3) and cosmetic
         // PS_USERSTYLE [2, 1] on the same r=10 ellipse. The
         // wide ring's top column is all bk green (the dash end
-        // cuts across the ring width); the userstyle runs make
-        // (18,5) on (57.96 mod 3 = 0.96) where PS_DASH gaps.
+        // cuts across the ring width); the userstyle runs are
+        // [6, 3] device pixels (style units), making (18,5)
+        // on (57.96 mod 9 = 3.96).
         let emf_ellipse = |style: u32, width: u32, entries: &[u32]| {
             let emf_rec = |kind: u32, params: &[u8]| {
                 let mut v = Vec::new();
@@ -10901,8 +10932,9 @@ mod tests {
         assert_eq!(px(&img, 18, 5), red);
     }
 
-    /// PS_USERSTYLE style arrays (cosmetic entries in device
-    /// units, geometric entries in logical units, an odd count
+    /// PS_USERSTYLE style arrays (cosmetic entries in style
+    /// units of 3 device pixels, geometric entries in logical
+    /// units, an odd count
     /// reversing dash/gap on each repeat) and wide geometric
     /// predefined dashed pens, drawn along straight segments
     /// with the pen width honoured. Malformed style arrays
@@ -10984,15 +11016,19 @@ mod tests {
                 .map(|px| [px[0], px[1], px[2]])
                 .collect()
         };
-        // Cosmetic PS_USERSTYLE [2, 1]: 2 on, 1 bk gap, repeat.
-        let decoded = decode_to_rgb24(&wrap(&pen_line(7, 1, &[2, 1], 7))).unwrap();
+        // Cosmetic PS_USERSTYLE [2, 1]: style units, so 6 on,
+        // 3 bk gap, repeat.
+        let decoded = decode_to_rgb24(&wrap(&pen_line(7, 1, &[2, 1], 10))).unwrap();
         assert_eq!(
-            row(&decoded, 1)[..7],
-            [red, red, green, red, red, green, red]
+            row(&decoded, 1)[..10],
+            [red, red, red, red, red, red, green, green, green, red]
         );
-        // Odd count [2]: the repeat reverses, so 2 on, 2 gap.
-        let decoded = decode_to_rgb24(&wrap(&pen_line(7, 1, &[2], 6))).unwrap();
-        assert_eq!(row(&decoded, 1)[..6], [red, red, green, green, red, red]);
+        // Odd count [2]: the repeat reverses, so 6 on, 6 gap.
+        let decoded = decode_to_rgb24(&wrap(&pen_line(7, 1, &[2], 13))).unwrap();
+        assert_eq!(
+            row(&decoded, 1)[..13],
+            [red, red, red, red, red, red, green, green, green, green, green, green, red]
+        );
         // Geometric PS_USERSTYLE width 3, entries [4, 2]: the
         // dash runs along the segment and all three stamp rows
         // share the pattern.
@@ -11004,14 +11040,15 @@ mod tests {
                 "row {y}"
             );
         }
-        // Wide geometric PS_DASH width 3: predefined runs, width
-        // honoured (previously Unsupported).
-        let decoded = decode_to_rgb24(&wrap(&pen_line(0x1_0000 | 1, 3, &[], 16))).unwrap();
+        // Wide geometric PS_DASHDOT width 3: predefined runs
+        // 9/6/3/6 in logical units, width honoured (previously
+        // Unsupported).
+        let decoded = decode_to_rgb24(&wrap(&pen_line(0x1_0000 | 3, 3, &[], 16))).unwrap();
         assert_eq!(
             row(&decoded, 1)[..16],
             [
-                red, red, red, red, red, red, red, red, red, green, green, green, red, red, red,
-                red
+                red, red, red, red, red, red, red, red, red, green, green, green, green, green,
+                green, red
             ]
         );
         assert_eq!(row(&decoded, 0)[..16], row(&decoded, 1)[..16]);
