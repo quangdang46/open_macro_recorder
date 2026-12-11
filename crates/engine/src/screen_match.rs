@@ -4947,6 +4947,9 @@ struct MetafilePenPaint<'a> {
     width: i64,
     dash: &'a [i64],
     style: MetafilePenStyle,
+    /// GDI geometric-pen cap/join (PS_JOIN_*), for the
+    /// arc-outline join cuts; cosmetic for an EMF+ pen.
+    widen: MetafilePenWiden,
     bk_color: [u8; 3],
     bk_mode: u32,
     rop2: u32,
@@ -5027,6 +5030,58 @@ impl MetafileJoinCut {
             _ => rel.0 * self.plane.0 + rel.1 * self.plane.1 > self.limit,
         }
     }
+}
+
+/// Bevel/round join cut at one vertex of an arc outline
+/// (pie/chord/connecting-line arc), where the incoming
+/// segment direction `u` meets the outgoing `w` (unit
+/// vectors; for the arc itself its endpoint tangent).
+/// Microsoft Learn LineJoin specifies how consecutive
+/// line or curve segments in a figure join: Bevel (1)
+/// produces a diagonal corner -- the plane through both
+/// outer wall corners, each half the pen width from the
+/// vertex -- and Round (2) a circular arc between the
+/// lines, the disc of radius half the width centred on
+/// the vertex. The same cut the polyline stroke builds
+/// for an isotropic pen; `None` for a collinear vertex,
+/// which has no outer corner to cut.
+fn arc_join_cut(
+    vertex: (f64, f64),
+    u: (f64, f64),
+    w: (f64, f64),
+    join: u32,
+    half: f64,
+) -> Option<MetafileJoinCut> {
+    let cross = u.0 * w.1 - u.1 * w.0;
+    if cross.abs() < 1e-9 {
+        return None;
+    }
+    // The outer wall is on the left of travel when the
+    // figure turns right (cross > 0 in device
+    // coordinates), and vice versa, as in `polyline`.
+    let side = cross.signum();
+    let normals = [(side * u.1, -side * u.0), (side * w.1, -side * w.0)];
+    let sum = (normals[0].0 + normals[1].0, normals[0].1 + normals[1].1);
+    let len = sum.0.hypot(sum.1);
+    if len < 1e-9 {
+        return None;
+    }
+    let bisector = (sum.0 / len, sum.1 / len);
+    let cos_half = ((1.0 + u.0 * w.0 + u.1 * w.1) / 2.0).max(0.0).sqrt();
+    let (plane, limit) = if join == 1 {
+        (bisector, half * cos_half)
+    } else {
+        (bisector, half)
+    };
+    Some(MetafileJoinCut {
+        vertex,
+        dirs: [u, w],
+        bisector,
+        plane,
+        mode: join,
+        limit,
+        tip_inv: None,
+    })
 }
 
 /// End-cap cut of one open polyline figure under an
@@ -6653,6 +6708,7 @@ fn rasterize_metafile_shape(
             width,
             dash,
             style,
+            widen,
             ..
         } => Some(MetafilePenPaint {
             color: *color,
@@ -6660,6 +6716,7 @@ fn rasterize_metafile_shape(
             width: *width,
             dash,
             style: style.clone(),
+            widen: *widen,
             bk_color: shape.bk_color,
             bk_mode: shape.bk_mode,
             rop2: shape.rop2,
@@ -7050,8 +7107,26 @@ fn rasterize_metafile_shape(
                 }
             }
             if let Some(paint) = pen {
-                // A non-miter join is not reproduced on
-                // an arc/pie/chord outline. PenAlignment
+                // A bevel/round join (Microsoft Learn
+                // LineJoin: how consecutive line or curve
+                // segments in a figure join; Bevel a
+                // diagonal corner, Round a circular arc
+                // between the lines) cuts the outer corner
+                // at every vertex of the outline -- the
+                // pie's arc/radius and radius/radius
+                // vertices (Graphics.DrawPie: an arc and
+                // the two radial lines), the chord's
+                // arc/chord vertices, and a connecting
+                // line's junction with the arc tangent --
+                // through `arc_join_cut`, for an EMF+ pen
+                // at centre alignment with no anisotropic
+                // tip or compound line, and for a GDI
+                // geometric pen's PS_JOIN_BEVEL/ROUND. An
+                // open arc has no vertex, so the join is
+                // a no-op there. A miter-clipped join, and
+                // a bevel/round join with a non-centre
+                // alignment, a tip or a compound line,
+                // still fail cleanly. PenAlignment
                 // (MS-EMFPLUS: the pen inside/outside/to
                 // the left/right of the theoretical line,
                 // distributing its width orthogonal to
@@ -7129,6 +7204,23 @@ fn rasterize_metafile_shape(
                 // extension paints only the line stripes.
                 let caps = paint.style.start_cap != 0 || paint.style.end_cap != 0;
                 let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
+                // The effective bevel/round join: an EMF+
+                // pen's LineJoinType, or a GDI geometric
+                // pen's PS_JOIN_* (round 0, bevel 1, miter
+                // 2) mapped onto it. A CreatePen pen keeps
+                // the square-stamp stroke (AC27 residual).
+                let emf_plus_pen = paint.style.miter_limit.is_finite();
+                let join = if emf_plus_pen {
+                    paint.style.join
+                } else if paint.widen.geometric {
+                    match paint.widen.join {
+                        0 => 2,
+                        1 => 1,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
                 // The ring lies outside the outline under
                 // Outset on a closed pie/chord, and under
                 // Left/Right on the travel side that is
@@ -7150,7 +7242,13 @@ fn rasterize_metafile_shape(
                     || (paint.style.tip.is_none()
                         && !paint.style.compound.is_empty()
                         && paint.width >= (r - l).min(b - t))
-                    || paint.style.join != 0
+                    || (emf_plus_pen
+                        && (join == 3
+                            || (matches!(join, 1 | 2)
+                                && (paint.style.alignment != 0
+                                    || paint.style.tip.is_some()
+                                    || !paint.style.compound.is_empty()
+                                    || arc.sweep == 0.0 && arc.kind != MetafileArcKind::Arc))))
                     || (dash_cap_on && (paint.width >= (r - l).min(b - t) || arc.sweep == 0.0))
                     || (caps
                         && (arc.connect.is_some()
@@ -7182,6 +7280,76 @@ fn rasterize_metafile_shape(
                 };
                 let start_px = arc.endpoint_px(arc.start);
                 let end_px = arc.endpoint_px(arc.start + arc.sweep);
+                // Bevel/round join cuts at the outline's
+                // vertices (see above), in travel order:
+                // a connecting line meets the arc tangent
+                // at the start point; a pie's arc meets
+                // the end radius, the radii meet at the
+                // centre, and the start radius meets the
+                // arc tangent; a chord's arc meets the
+                // chord at both ends. The tangent is the
+                // normalised derivative of the parametric
+                // point, flipped for a counterclockwise
+                // sweep, as for the line caps below. A
+                // full sweep has no closing vertex and an
+                // open arc none at all.
+                let saved_join_cuts = std::mem::take(&mut cv.join_cuts);
+                if matches!(join, 1 | 2) && arc.sweep != 0.0 {
+                    let (cx, cy, erx, ery) = arc.centre_radii();
+                    let tangent = |angle: f64| {
+                        let deriv = (-erx * angle.sin(), ery * angle.cos());
+                        let norm = deriv.0.hypot(deriv.1);
+                        let unit = (deriv.0 / norm, deriv.1 / norm);
+                        if arc.sweep >= 0.0 {
+                            unit
+                        } else {
+                            (-unit.0, -unit.1)
+                        }
+                    };
+                    let dir = |a: (i64, i64), b: (i64, i64)| {
+                        let d = ((b.0 - a.0) as f64, (b.1 - a.1) as f64);
+                        let len = d.0.hypot(d.1);
+                        (len > 0.0).then(|| (d.0 / len, d.1 / len))
+                    };
+                    let half = width as f64 / 2.0;
+                    let mut cut = |vertex: (i64, i64),
+                                   u: Option<(f64, f64)>,
+                                   w: Option<(f64, f64)>| {
+                        if let (Some(u), Some(w)) = (u, w) {
+                            if let Some(cut) =
+                                arc_join_cut((vertex.0 as f64, vertex.1 as f64), u, w, join, half)
+                            {
+                                cv.join_cuts.push(cut);
+                            }
+                        }
+                    };
+                    if let Some(from) = arc.connect {
+                        cut(start_px, dir(from, start_px), Some(tangent(arc.start)));
+                    }
+                    if arc.sweep.abs() < std::f64::consts::TAU {
+                        let centre_px = (cx.floor() as i64, cy.floor() as i64);
+                        match arc.kind {
+                            MetafileArcKind::Pie => {
+                                cut(
+                                    end_px,
+                                    Some(tangent(arc.start + arc.sweep)),
+                                    dir(end_px, centre_px),
+                                );
+                                cut(centre_px, dir(end_px, centre_px), dir(centre_px, start_px));
+                                cut(start_px, dir(centre_px, start_px), Some(tangent(arc.start)));
+                            }
+                            MetafileArcKind::Chord => {
+                                cut(
+                                    end_px,
+                                    Some(tangent(arc.start + arc.sweep)),
+                                    dir(end_px, start_px),
+                                );
+                                cut(start_px, dir(end_px, start_px), Some(tangent(arc.start)));
+                            }
+                            MetafileArcKind::Arc => {}
+                        }
+                    }
+                }
                 // One dash phase for the whole figure: an
                 // ArcTo/AngleArc connecting line runs into the
                 // arc, and a pie/chord closing outline continues
@@ -7428,6 +7596,7 @@ fn rasterize_metafile_shape(
                         MetafileArcKind::Arc => {}
                     }
                 }
+                cv.join_cuts = saved_join_cuts;
                 // Line-cap extensions of an open arc (see
                 // the subset check above; a pie/chord is a
                 // closed figure, so its caps paint nothing,
@@ -16501,6 +16670,75 @@ mod tests {
         let pie = plus(0x4011, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
         let img = aligned(1, &pie);
         assert_eq!((px(&img, 7, 5), px(&img, 7, 7)), (green, red));
+        // Bevel/round join on a pie outline (Microsoft
+        // Learn LineJoin: how consecutive line or curve
+        // segments in a figure join, Bevel a diagonal
+        // corner, Round a circular arc between the lines;
+        // Graphics.DrawPie: an arc and the two radial
+        // lines). Pie (1,0,10,10) start 0 sweep 90, width
+        // 5: vertices at the start point (11,5), the
+        // centre (6,5) and the end point (6,10), each a
+        // right-angle turn. Miter keeps the outer corner
+        // pixels (12,3), (4,3) and (4,11); bevel cuts all
+        // three (past the diagonal through the outer wall
+        // corners) while keeping the pixels inside the
+        // diagonal, (12,4), (4,4), (5,3), (4,10) and
+        // (5,11); round keeps the corners, which lie
+        // inside the disc of radius 2.5. Cutting only the
+        // centre vertex, or no vertex, keeps (12,3)/(4,11)
+        // under bevel.
+        let pie = plus(0x4011, 0, &floats(&[0.0, 90.0, 1.0, 0.0, 10.0, 10.0]));
+        let img = draw(0x08, 5.0, &dwords(&[0]), &pie).unwrap();
+        assert_eq!(
+            (px(&img, 12, 3), px(&img, 4, 3), px(&img, 4, 11)),
+            (red, red, red)
+        );
+        let img = draw(0x08, 5.0, &dwords(&[1]), &pie).unwrap();
+        assert_eq!(
+            (
+                px(&img, 12, 3),
+                px(&img, 12, 4),
+                px(&img, 4, 3),
+                px(&img, 4, 4),
+                px(&img, 5, 3),
+                px(&img, 4, 11),
+                px(&img, 4, 10),
+                px(&img, 5, 11),
+            ),
+            (green, red, green, red, red, green, red, red)
+        );
+        let img = draw(0x08, 5.0, &dwords(&[2]), &pie).unwrap();
+        assert_eq!(
+            (px(&img, 12, 3), px(&img, 4, 3), px(&img, 4, 11)),
+            (red, red, red)
+        );
+        // Width 6 separates bevel from round at the
+        // centre vertex: (3,3) and (4,2) lie inside the
+        // round disc of radius 3 but past the bevel
+        // diagonal, and (3,2) past both.
+        let img = draw(0x08, 6.0, &dwords(&[1]), &pie).unwrap();
+        assert_eq!(
+            (px(&img, 3, 2), px(&img, 3, 3), px(&img, 4, 2)),
+            (green, green, green)
+        );
+        let img = draw(0x08, 6.0, &dwords(&[2]), &pie).unwrap();
+        assert_eq!(
+            (px(&img, 3, 2), px(&img, 3, 3), px(&img, 4, 2)),
+            (green, red, red)
+        );
+        // An open arc has no vertex, so a bevel join is a
+        // no-op on its ring and paints no corner pixel.
+        let arc = plus(0x4012, 0, &floats(&[0.0, 90.0, 1.0, 0.0, 10.0, 10.0]));
+        let img = draw(0x08, 4.0, &dwords(&[1]), &arc).unwrap();
+        assert_eq!((px(&img, 9, 8), px(&img, 12, 3)), (red, green));
+        // A miter-clipped join on a pie and a bevel join
+        // with a non-centre alignment or a compound line
+        // still fail cleanly.
+        assert!(draw(0x08, 4.0, &dwords(&[3]), &pie).is_none());
+        assert!(draw(0x208, 4.0, &dwords(&[1, 1]), &pie).is_none());
+        let mut optional = dwords(&[1, 2]);
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        assert!(draw(0x408, 4.0, &optional, &pie).is_none());
         // Malformed / unsupported optional data fails
         // cleanly: unknown Join or PenAlignment, a
         // non-positive MiterLimit, an infinite DashOffset,
@@ -19770,8 +20008,8 @@ mod tests {
     /// semi-axes 4 and 2. A miter-clipped join (its
     /// clipped distance is a multiple of the line
     /// width), caps with a bevel/round join, a
-    /// bevel/round join on an arc outline and a miter
-    /// join past its limit (the limit ratio's line
+    /// bevel/round join on an arc outline under the tip
+    /// and a miter join past its limit (the limit ratio's line
     /// width is direction-dependent) still fail
     /// cleanly.
     #[test]
@@ -20009,7 +20247,8 @@ mod tests {
         // a multiple of the line width, which the tip
         // makes direction-dependent), a square cap with
         // a bevel or round join, and a bevel or round
-        // join on an arc outline still fail cleanly.
+        // join on an arc outline under the tip still
+        // fail cleanly.
         assert!(draw(0x09, &dwords(&[3]), &ell).is_none());
         assert!(draw(0x0B, &dwords(&[1, 1]), &ell).is_none());
         assert!(draw(0x0B, &dwords(&[1, 2]), &ell).is_none());
@@ -26476,6 +26715,58 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
         assert_eq!(px(&decoded, 1, 1), blue);
         assert_eq!(px(&decoded, 2, 2), red);
+
+        // PS_JOIN_BEVEL/ROUND on a chord and a connecting
+        // line (Microsoft Learn ExtCreatePen: the join is
+        // specified for geometric pens, PS_JOIN_BEVEL
+        // joins are beveled, PS_JOIN_ROUND joins are
+        // round). Chord (1,1)-(7,7) east to south
+        // clockwise, width 6 black pen: at the start
+        // vertex (7,4) the chord meets the arc tangent,
+        // and the outer corner pixels (8,2) and (7,2)
+        // paint under PS_JOIN_MITER and PS_JOIN_ROUND
+        // (inside the disc of radius 3) but are cut by
+        // the PS_JOIN_BEVEL diagonal; (8,4) paints under
+        // every join.
+        let black = [0, 0, 0];
+        for (join, corner, edge) in [
+            (0x2000u32, &black, &black),
+            (0x1000, &blue, &blue),
+            (0x0000, &black, &black),
+        ] {
+            let mut recs = bg();
+            recs.extend_from_slice(&ext_pen(3, 0x1_0000 | 0x200 | join, 6));
+            recs.extend_from_slice(&emf_rec(57, &i32s(&[2]))); // AD_CLOCKWISE
+            recs.extend_from_slice(&emf_rec(46, &i32s(&[1, 1, 7, 7, 7, 4, 4, 7]))); // CHORD
+            let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+            assert_eq!(px(&decoded, 8, 2), *corner, "chord join {join:#x} corner");
+            assert_eq!(px(&decoded, 7, 2), *edge, "chord join {join:#x} edge");
+            assert_eq!(px(&decoded, 8, 4), black, "chord join {join:#x} body");
+        }
+        // AngleArc centre (4,4) radius 3 from east
+        // counterclockwise, connecting line from (0,4),
+        // width 6: at the arc start (7,4) the line meets
+        // the arc tangent, and the outer corner pixel
+        // (8,6) paints under PS_JOIN_MITER and
+        // PS_JOIN_ROUND (inside the disc of radius 3)
+        // but is cut by the PS_JOIN_BEVEL diagonal.
+        for (join, corner) in [(0x2000u32, &black), (0x1000, &blue), (0x0000, &black)] {
+            let mut recs = bg();
+            recs.extend_from_slice(&ext_pen(3, 0x1_0000 | 0x200 | join, 6));
+            recs.extend_from_slice(&emf_rec(27, &i32s(&[0, 4]))); // MOVETOEX
+            let mut q = i32s(&[4, 4, 3]);
+            q.extend_from_slice(&0f32.to_le_bytes());
+            q.extend_from_slice(&90f32.to_le_bytes());
+            recs.extend_from_slice(&emf_rec(41, &q)); // ANGLEARC
+            let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+            assert_eq!(
+                px(&decoded, 8, 6),
+                *corner,
+                "anglearc join {join:#x} corner"
+            );
+            assert_eq!(px(&decoded, 8, 4), black, "anglearc join {join:#x} body");
+            assert_eq!(px(&decoded, 7, 5), black, "anglearc join {join:#x} body");
+        }
 
         // A CreatePen pen wider than 1 widens too (round caps):
         // width 3 on (2,4)-(6,4) covers rows 3..6 at x=4.
