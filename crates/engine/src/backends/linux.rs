@@ -9,10 +9,15 @@
 //! `GetImage` on the root window for capture). On a Wayland session
 //! it reaches XWayland clients only — native Wayland windows cannot
 //! be injected into or read without the portal/libei path, which
-//! stays out of scope (docs/internal notes.md B1/BJ1). With no
-//! `DISPLAY` (headless `--play`, cron, CI) every X11 operation
-//! degrades to the previous no-op behaviour, but LOUDLY: one stderr
-//! warning per process, never a silent pretend-success.
+//! stays out of scope (docs/internal notes.md B1/BJ1). The session is
+//! classified up front ([`linux_session`]: X11 / Wayland+XWayland /
+//! Wayland-native / headless) and every degraded or partial mode
+//! says so once on stderr at first backend use — in particular a
+//! Wayland+XWayland session, where X11 calls *succeed* but only see
+//! XWayland clients, is no longer silent. With no `DISPLAY`
+//! (headless `--play`, cron, CI, Wayland without XWayland) every
+//! X11 operation degrades to the previous no-op behaviour, loudly,
+//! never a silent pretend-success.
 //!
 //! Input recording / global hotkeys / `watch_any_input` are real
 //! X11 implementations (XInput2 raw events + `XGrabKey`, below), and
@@ -101,6 +106,7 @@ impl LinuxHost {
     fn with_clipboard<T>(&self, f: impl FnOnce(&mut arboard::Clipboard) -> T) -> Option<T> {
         let mut slot = self.clipboard.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
+            warn_session_once();
             *slot = Some(match arboard::Clipboard::new() {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -199,15 +205,12 @@ fn intern_atoms(conn: &RustConnection) -> Option<Atoms> {
 
 fn connect_x11() -> Option<X11Capture> {
     if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
-        warn_once(
-            "openrecorder: warning: no X11 DISPLAY — Linux input injection, \
-             cursor, screen-size and screen-capture commands will be no-ops \
-             (Wayland-native windows are not reachable; see internal notes BJ1)",
-        );
+        warn_session_once();
         return None;
     }
     match x11rb::connect(None) {
         Ok((conn, screen_num)) => {
+            warn_session_once();
             let atoms = intern_atoms(&conn);
             Some(X11Capture {
                 conn,
@@ -217,8 +220,9 @@ fn connect_x11() -> Option<X11Capture> {
         }
         Err(e) => {
             warn_once(&format!(
-                "openrecorder: warning: cannot connect to X11 display ({e}) — \
-                 Linux screen-capture commands will be no-ops"
+                "openrecorder: warning: cannot connect to X11 display ({e}){} — \
+                 Linux screen-capture commands will be no-ops",
+                xwayland_hint()
             ));
             None
         }
@@ -897,6 +901,125 @@ fn warn_once(msg: &str) {
     ONCE.call_once(|| eprintln!("{msg}"));
 }
 
+/// What kind of graphical session this process is in, as far as the
+/// X11-only Linux backend is concerned. The distinction that matters
+/// most is [`LinuxSession::WaylandXWayland`]: `DISPLAY` is set and
+/// every X11 call succeeds, yet recording, hotkeys, injection,
+/// capture and window ops only ever see XWayland clients — without
+/// an explicit diagnostic that partial function reads as random
+/// macro failure against native Wayland apps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinuxSession {
+    /// Real X11 session (or X forwarding): full backend.
+    X11,
+    /// Wayland compositor with XWayland: backend works, but only
+    /// against XWayland clients.
+    WaylandXWayland,
+    /// Wayland compositor without XWayland (`DISPLAY` unset): the
+    /// GUI can still run natively, the backend cannot do anything.
+    WaylandNative,
+    /// No display server at all (cron, CI, ssh without forwarding).
+    Headless,
+}
+
+/// Classify the session from the three environment variables every
+/// Linux desktop sets. Pure so the matrix is unit-testable without
+/// mutating process env. An explicit `XDG_SESSION_TYPE` wins over a
+/// stray `WAYLAND_DISPLAY` (nested compositors and forwarded
+/// sessions leak both ways); otherwise `WAYLAND_DISPLAY` presence
+/// decides. Empty/whitespace values count as unset — a blank
+/// `DISPLAY` is how broken launchers present, and X11 connect
+/// would fail on it anyway.
+pub fn classify_linux_session(
+    xdg_session_type: Option<&str>,
+    wayland_display: Option<&str>,
+    display: Option<&str>,
+) -> LinuxSession {
+    let present = |v: Option<&str>| v.is_some_and(|s| !s.trim().is_empty());
+    let wayland = match xdg_session_type
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("wayland") => true,
+        Some("x11") => false,
+        _ => present(wayland_display),
+    };
+    match (wayland, present(display)) {
+        (false, true) => LinuxSession::X11,
+        (true, true) => LinuxSession::WaylandXWayland,
+        (true, false) => LinuxSession::WaylandNative,
+        (false, false) => LinuxSession::Headless,
+    }
+}
+
+/// [`classify_linux_session`] over the live process environment.
+pub fn linux_session() -> LinuxSession {
+    classify_linux_session(
+        std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+        std::env::var("DISPLAY").ok().as_deref(),
+    )
+}
+
+/// The one-time stderr diagnostic for a session, or `None` when the
+/// backend is fully functional (real X11). Wording names what does
+/// and does not work plus the remedy, instead of the old generic
+/// "no X11 DISPLAY" that conflated Wayland-native with headless
+/// and said nothing at all under XWayland.
+pub fn linux_session_diagnostic(session: LinuxSession) -> Option<&'static str> {
+    Some(match session {
+        LinuxSession::X11 => return None,
+        LinuxSession::WaylandXWayland => {
+            "openrecorder: warning: Wayland session with XWayland — the Linux \
+             backend is X11-only and reaches XWayland clients only: recording, \
+             global hotkeys, input injection/blocking, screen capture, window \
+             operations and clipboard do not see native Wayland windows \
+             (recording/hotkeys only fire while an XWayland client is focused; \
+             capture contains XWayland content only). Use an X11 session for \
+             full function; native Wayland needs portal/libei support, which \
+             is not implemented (see internal notes B1/BJ1)"
+        }
+        LinuxSession::WaylandNative => {
+            "openrecorder: warning: native Wayland session without XWayland \
+             (no X11 DISPLAY) — Linux input injection, recording, global \
+             hotkeys, screen capture, window operations, clipboard and dialog \
+             modality are unavailable; the GUI itself still runs. Enable \
+             XWayland or use an X11 session; native Wayland needs portal/libei \
+             support, which is not implemented (see internal notes B1/BJ1)"
+        }
+        LinuxSession::Headless => {
+            "openrecorder: warning: no X11 DISPLAY — Linux input injection, \
+             cursor, screen-size, screen-capture, recording, hotkey, window \
+             and clipboard commands will be no-ops (headless session; see \
+             internal notes BJ1)"
+        }
+    })
+}
+
+/// Print [`linux_session_diagnostic`] for the live session, once
+/// per process. Deliberately a separate `Once` from [`warn_once`]:
+/// a clipboard or connect failure must not suppress the session
+/// diagnostic, nor the other way round.
+/// Suffix for connect-failure warnings when `DISPLAY` was supposed
+/// to be XWayland — the usual cause is the compositor's XWayland
+/// having exited, which the raw connect error does not suggest.
+fn xwayland_hint() -> &'static str {
+    if linux_session() == LinuxSession::WaylandXWayland {
+        " (DISPLAY points at XWayland, which may have exited)"
+    } else {
+        ""
+    }
+}
+
+fn warn_session_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Some(msg) = linux_session_diagnostic(linux_session()) {
+            eprintln!("{msg}");
+        }
+    });
+}
+
 /// `_NET_WM_STATE` list with `modal` appended iff absent — the
 /// property merge [`linux_x11_set_modal_dialog`] applies so a state
 /// the WM already recorded (maximized, above, …) is never clobbered.
@@ -930,6 +1053,9 @@ pub fn linux_x11_set_modal_dialog(dialog: u32, owner: u32) -> bool {
         return false;
     }
     if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+        // Wayland-native/headless: no modal primitive, but say why
+        // once instead of silently leaving every dialog modeless.
+        warn_session_once();
         return false;
     }
     let Ok((conn, screen_num)) = x11rb::connect(None) else {
@@ -1013,19 +1139,19 @@ pub fn linux_x11_set_modal_dialog(dialog: u32, owner: u32) -> bool {
 
 fn connect_enigo() -> Option<Enigo> {
     if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
-        warn_once(
-            "openrecorder: warning: no X11 DISPLAY — Linux input injection, \
-             cursor, screen-size and screen-capture commands will be no-ops \
-             (Wayland-native windows are not reachable; see internal notes BJ1)",
-        );
+        warn_session_once();
         return None;
     }
     match Enigo::new(&Settings::default()) {
-        Ok(e) => Some(e),
+        Ok(e) => {
+            warn_session_once();
+            Some(e)
+        }
         Err(e) => {
             warn_once(&format!(
-                "openrecorder: warning: cannot connect to X11 display ({e:?}) — \
-                 Linux input injection, cursor and screen-size commands will be no-ops"
+                "openrecorder: warning: cannot connect to X11 display ({e:?}){} — \
+                 Linux input injection, cursor and screen-size commands will be no-ops",
+                xwayland_hint()
             ));
             None
         }
@@ -1473,16 +1599,14 @@ impl Keymap {
     }
 }
 
-fn display_unavailable(what: &str) -> bool {
-    if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
-        warn_once(&format!(
-            "openrecorder: warning: no X11 DISPLAY — Linux {what} unavailable \
-             (Wayland-native windows are not reachable; see internal notes BJ1)"
-        ));
-        true
-    } else {
-        false
-    }
+/// `true` when there is no X11 display to record/grab/block
+/// through. Either way the session diagnostic fires once: without
+/// `DISPLAY` it explains the unavailability (Wayland-native vs
+/// headless), with one it still warns under XWayland, where these
+/// paths succeed but only observe XWayland clients.
+fn display_unavailable(_what: &str) -> bool {
+    warn_session_once();
+    std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty())
 }
 
 /// RAII global-input recorder: XInput2 raw events on a dedicated
@@ -2611,6 +2735,67 @@ mod tests {
         assert_eq!(merge_modal_state(&[], 7), vec![7]);
         assert_eq!(merge_modal_state(&[3, 5], 7), vec![3, 5, 7]);
         assert_eq!(merge_modal_state(&[7, 3], 7), vec![7, 3]);
+    }
+
+    #[test]
+    fn linux_session_classification_matrix() {
+        use LinuxSession::*;
+        // (XDG_SESSION_TYPE, WAYLAND_DISPLAY, DISPLAY) -> session.
+        let cases = [
+            // Real desktops.
+            ((Some("x11"), None, Some(":0")), X11),
+            (
+                (Some("wayland"), Some("wayland-1"), Some(":0")),
+                WaylandXWayland,
+            ),
+            ((Some("wayland"), Some("wayland-1"), None), WaylandNative),
+            // No session manager hints: WAYLAND_DISPLAY decides.
+            ((None, None, Some(":0")), X11),
+            ((None, Some("wayland-0"), Some(":1")), WaylandXWayland),
+            ((None, Some("wayland-0"), None), WaylandNative),
+            ((None, None, None), Headless),
+            // tty/unspecified (cron, ssh, nested compositor).
+            ((Some("tty"), None, None), Headless),
+            ((Some("tty"), None, Some("localhost:10.0")), X11),
+            ((Some("tty"), Some("wayland-0"), None), WaylandNative),
+            // Explicit session type beats a leaked WAYLAND_DISPLAY,
+            // and a Wayland session without WAYLAND_DISPLAY exported
+            // (some compositors) is still Wayland.
+            ((Some("x11"), Some("wayland-1"), Some(":0")), X11),
+            ((Some("wayland"), None, Some(":0")), WaylandXWayland),
+            ((Some("wayland"), None, None), WaylandNative),
+            // Case/whitespace/empty values from broken launchers.
+            ((Some(" Wayland "), Some(""), Some(" ")), WaylandNative),
+            ((Some("X11"), None, Some("")), Headless),
+            ((None, Some(""), Some(":0")), X11),
+        ];
+        for ((xdg, wayland, display), want) in cases {
+            assert_eq!(
+                classify_linux_session(xdg, wayland, display),
+                want,
+                "xdg={xdg:?} wayland={wayland:?} display={display:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_session_diagnostics_name_the_limitation() {
+        // Full function stays silent; every degraded/partial mode
+        // explains itself and points at the divergence record.
+        assert_eq!(linux_session_diagnostic(LinuxSession::X11), None);
+        let xwayland = linux_session_diagnostic(LinuxSession::WaylandXWayland).unwrap();
+        assert!(xwayland.contains("XWayland clients only"), "{xwayland}");
+        assert!(xwayland.contains("native Wayland"), "{xwayland}");
+        let native = linux_session_diagnostic(LinuxSession::WaylandNative).unwrap();
+        assert!(native.contains("without XWayland"), "{native}");
+        assert!(native.contains("Enable XWayland"), "{native}");
+        let headless = linux_session_diagnostic(LinuxSession::Headless).unwrap();
+        assert!(headless.contains("headless"), "{headless}");
+        // Wayland-native must not be conflated with headless.
+        assert_ne!(native, headless);
+        for msg in [xwayland, native, headless] {
+            assert!(msg.contains("internal notes"), "{msg}");
+        }
     }
 
     #[test]
