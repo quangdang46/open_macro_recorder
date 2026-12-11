@@ -435,6 +435,8 @@ struct MetafileBlit {
     /// Current brush paint, the pattern pixel source for
     /// pattern-dependent ROPs (unused otherwise).
     pattern: MetafilePattern,
+    /// Clip snapshot at record time (device coords).
+    clip: Option<MetafileClip>,
 }
 
 /// Brush paint snapshot for a pattern-dependent ROP: the brush
@@ -731,6 +733,11 @@ fn composite_metafile_draws(
                 continue;
             }
             for dx in dx0..dx1 {
+                if let Some(clip) = &b.clip {
+                    if !clip_contains(clip, dx, dy) {
+                        continue;
+                    }
+                }
                 let sx = b.src.0 + (((dx - b.dest.0) * 2 + 1) * b.src.2).div_euclid(2 * b.dest.2);
                 if !no_source && (sx < 0 || sx >= b.img.width as i64) {
                     continue;
@@ -961,6 +968,87 @@ fn metafile_brush(style: u32, colorref: u32, hatch: u32) -> MetafileBrush {
     }
 }
 
+/// Clip region as a union of rects `(left, top, right, bottom)`
+/// (right/bottom exclusive) in device coordinates. `None` in
+/// the DC means no clip region (drawing unbounded); an empty
+/// vec is an empty clip (nothing draws). Rect-list algebra
+/// covers IntersectClipRect / ExcludeClipRect / OffsetClipRgn
+/// and EMR_EXTSELECTCLIPRGN combine modes; path clipping and
+/// region objects are not reproduced and fail the decode.
+type MetafileClip = Vec<(i64, i64, i64, i64)>;
+
+/// Stand-in for the unbounded region an exclude/combine starts
+/// from; far outside any i32 record coordinate, small enough
+/// that bounds arithmetic cannot overflow.
+const CLIP_INF: i64 = 1 << 40;
+
+/// Hostile-record cap on clip rects; past it the decode fails
+/// rather than doing unbounded region algebra.
+const MAX_CLIP_RECTS: usize = 4096;
+
+fn clip_unbounded(bound: Option<(i64, i64, i64, i64)>) -> MetafileClip {
+    // The initial clip region is the playback surface: finite
+    // for EMF (header-bounds canvas), unbounded for WMF (no
+    // pixel-space canvas in the header). The distinction is
+    // observable when OffsetClipRgn shifts a region derived
+    // from excluding part of the surface.
+    vec![bound.unwrap_or((-CLIP_INF, -CLIP_INF, CLIP_INF, CLIP_INF))]
+}
+
+fn clip_contains(clip: &[(i64, i64, i64, i64)], x: i64, y: i64) -> bool {
+    clip.iter()
+        .any(|&(l, t, r, b)| x >= l && x < r && y >= t && y < b)
+}
+
+fn clip_rect_intersect(
+    a: (i64, i64, i64, i64),
+    b: (i64, i64, i64, i64),
+) -> Option<(i64, i64, i64, i64)> {
+    let r = (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
+    (r.2 > r.0 && r.3 > r.1).then_some(r)
+}
+
+/// `rects` minus one hole rect, splitting overlapped rects
+/// into at most four strips each.
+fn clip_subtract(rects: MetafileClip, hole: (i64, i64, i64, i64)) -> Option<MetafileClip> {
+    if hole.2 <= hole.0 || hole.3 <= hole.1 {
+        return Some(rects);
+    }
+    let mut out = Vec::new();
+    for a in rects {
+        if clip_rect_intersect(a, hole).is_none() {
+            out.push(a);
+            continue;
+        }
+        let strips = [
+            (a.0, a.1, hole.0, a.3),                         // left
+            (hole.2, a.1, a.2, a.3),                         // right
+            (a.0.max(hole.0), a.1, a.2.min(hole.2), hole.1), // top
+            (a.0.max(hole.0), hole.3, a.2.min(hole.2), a.3), // bottom
+        ];
+        out.extend(strips.into_iter().filter(|r| r.2 > r.0 && r.3 > r.1));
+        if out.len() > MAX_CLIP_RECTS {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn clip_intersect_lists(a: &MetafileClip, b: &MetafileClip) -> Option<MetafileClip> {
+    let mut out = Vec::new();
+    for &ra in a {
+        for &rb in b {
+            if let Some(r) = clip_rect_intersect(ra, rb) {
+                out.push(r);
+                if out.len() > MAX_CLIP_RECTS {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Device-context state the vector subset tracks. Defaults are
 /// the GDI defaults: black solid pen, white solid brush, white
 /// background colour, black text colour, OPAQUE bk mode,
@@ -988,6 +1076,9 @@ struct MetafileDc {
     /// A bitmap/region is selected: drawing would go somewhere
     /// other than the canvas, or be clipped by the region.
     blocked: bool,
+    /// Current clip region in device coordinates (see
+    /// [`MetafileClip`]); saved/restored with the DC.
+    clip: Option<MetafileClip>,
 }
 
 impl Default for MetafileDc {
@@ -1010,6 +1101,7 @@ impl Default for MetafileDc {
             cur: (0, 0),
             brush_org: (0, 0),
             blocked: false,
+            clip: None,
         }
     }
 }
@@ -1020,6 +1112,10 @@ struct MetafileState {
     dc: MetafileDc,
     saved: Vec<MetafileDc>,
     objects: Vec<Option<MetafileObject>>,
+    /// Playback-surface rect bounding the initial clip region
+    /// (EMF header canvas; `None` for WMF). Surface property,
+    /// not DC state: SaveDC/RestoreDC do not touch it.
+    clip_bound: Option<(i64, i64, i64, i64)>,
 }
 
 impl MetafileState {
@@ -1116,6 +1212,96 @@ impl MetafileState {
         Some(())
     }
 
+    /// IntersectClipRect: clip := clip ∩ rect (device coords).
+    fn clip_intersect_rect(&mut self, rect: (i64, i64, i64, i64)) -> Option<()> {
+        let cur = self
+            .dc
+            .clip
+            .take()
+            .unwrap_or_else(|| clip_unbounded(self.clip_bound));
+        self.dc.clip = Some(clip_intersect_lists(&cur, &vec![rect])?);
+        Some(())
+    }
+
+    /// ExcludeClipRect: clip := clip \ rect (device coords).
+    fn clip_exclude_rect(&mut self, rect: (i64, i64, i64, i64)) -> Option<()> {
+        let cur = self
+            .dc
+            .clip
+            .take()
+            .unwrap_or_else(|| clip_unbounded(self.clip_bound));
+        self.dc.clip = Some(clip_subtract(cur, rect)?);
+        Some(())
+    }
+
+    /// OffsetClipRgn: translate the clip; no clip is a no-op.
+    fn clip_offset(&mut self, dx: i64, dy: i64) {
+        if let Some(clip) = &mut self.dc.clip {
+            for r in clip.iter_mut() {
+                r.0 = r.0.saturating_add(dx).clamp(-CLIP_INF, CLIP_INF);
+                r.2 = r.2.saturating_add(dx).clamp(-CLIP_INF, CLIP_INF);
+                r.1 = r.1.saturating_add(dy).clamp(-CLIP_INF, CLIP_INF);
+                r.3 = r.3.saturating_add(dy).clamp(-CLIP_INF, CLIP_INF);
+            }
+            clip.retain(|r| r.2 > r.0 && r.3 > r.1);
+        }
+    }
+
+    /// EMR_EXTSELECTCLIPRGN combine: `region` (device coords)
+    /// combined with the current clip by RGN_AND/OR/XOR/DIFF/
+    /// COPY (1..=5). An unbounded current clip participates as
+    /// the infinite region.
+    fn clip_combine(&mut self, mode: u32, region: MetafileClip) -> Option<()> {
+        if region.len() > MAX_CLIP_RECTS {
+            return None;
+        }
+        let cur = self
+            .dc
+            .clip
+            .take()
+            .unwrap_or_else(|| clip_unbounded(self.clip_bound));
+        let out = match mode {
+            1 => clip_intersect_lists(&cur, &region)?, // RGN_AND
+            2 => {
+                // RGN_OR
+                let mut out = cur;
+                out.extend(region);
+                if out.len() > MAX_CLIP_RECTS {
+                    return None;
+                }
+                out
+            }
+            3 => {
+                // RGN_XOR: (cur \ region) ∪ (region \ cur)
+                let mut a = cur.clone();
+                for &hole in &region {
+                    a = clip_subtract(a, hole)?;
+                }
+                let mut b = region;
+                for &hole in &cur {
+                    b = clip_subtract(b, hole)?;
+                }
+                a.extend(b);
+                if a.len() > MAX_CLIP_RECTS {
+                    return None;
+                }
+                a
+            }
+            4 => {
+                // RGN_DIFF
+                let mut out = cur;
+                for &hole in &region {
+                    out = clip_subtract(out, hole)?;
+                }
+                out
+            }
+            5 => region, // RGN_COPY
+            _ => return None,
+        };
+        self.dc.clip = Some(out);
+        Some(())
+    }
+
     fn ensure_drawable(&self) -> Option<()> {
         if self.dc.blocked {
             None
@@ -1181,6 +1367,7 @@ impl MetafileState {
                 self.dc.brush_org.0 + offset.0,
                 self.dc.brush_org.1 + offset.1,
             ),
+            clip: self.dc.clip.clone(),
         })
     }
 
@@ -1525,6 +1712,8 @@ struct MetafileShape {
     bk_color: [u8; 3],
     bk_mode: u32,
     brush_org: (i64, i64),
+    /// Clip snapshot at record time (device coords).
+    clip: Option<MetafileClip>,
 }
 
 /// One drawing operation, in record order: DIB blits and vector
@@ -1536,6 +1725,29 @@ enum MetafileDraw {
 
 impl MetafileDraw {
     fn bounds(&self) -> (i64, i64, i64, i64) {
+        let base = self.unclipped_bounds();
+        // A clipped draw cannot paint outside its clip's
+        // bounding box, so it must not inflate the WMF canvas
+        // union; a fully clipped draw contributes nothing.
+        let clip = match self {
+            Self::Blit(b) => &b.clip,
+            Self::Shape(s) => &s.clip,
+        };
+        let Some(clip) = clip else { return base };
+        if clip.is_empty() || base.2 <= 0 || base.3 <= 0 {
+            return (0, 0, 0, 0);
+        }
+        let bbox = clip.iter().fold(
+            (i64::MAX, i64::MAX, i64::MIN, i64::MIN),
+            |(l, t, r, b), c| (l.min(c.0), t.min(c.1), r.max(c.2), b.max(c.3)),
+        );
+        match clip_rect_intersect((base.0, base.1, base.0 + base.2, base.1 + base.3), bbox) {
+            Some((l, t, r, b)) => (l, t, r - l, b - t),
+            None => (0, 0, 0, 0),
+        }
+    }
+
+    fn unclipped_bounds(&self) -> (i64, i64, i64, i64) {
         match self {
             Self::Blit(b) => {
                 let (x, y, w, h) = b.dest;
@@ -1667,12 +1879,19 @@ struct MetafileCanvas<'a> {
     cy: i64,
     cw: i64,
     ch: i64,
+    /// Clip snapshot of the shape being rasterized.
+    clip: Option<&'a [(i64, i64, i64, i64)]>,
 }
 
 impl MetafileCanvas<'_> {
     fn plot(&mut self, x: i64, y: i64, color: [u8; 3], rop2: u32) {
         if x < self.cx || y < self.cy || x >= self.cx + self.cw || y >= self.cy + self.ch {
             return;
+        }
+        if let Some(clip) = self.clip {
+            if !clip_contains(clip, x, y) {
+                return;
+            }
         }
         let d = (((y - self.cy) * self.cw + (x - self.cx)) * 3) as usize;
         for c in 0..3 {
@@ -1687,6 +1906,11 @@ impl MetafileCanvas<'_> {
         let x0 = x0.max(self.cx);
         let x1 = x1.min(self.cx + self.cw);
         for x in x0..x1 {
+            if let Some(clip) = self.clip {
+                if !clip_contains(clip, x, y) {
+                    continue;
+                }
+            }
             let d = (((y - self.cy) * self.cw + (x - self.cx)) * 3) as usize;
             self.rgb24[d..d + 3].copy_from_slice(&color);
         }
@@ -1852,6 +2076,7 @@ fn rasterize_metafile_shape(
         cy: canvas.1,
         cw: canvas.2,
         ch: canvas.3,
+        clip: shape.clip.as_deref(),
     };
     let has_fill = matches!(
         shape.fill,
@@ -2170,12 +2395,13 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, and WMF PatBlt. Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, WMF PatBlt, and rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines, hatch phase, and dash run lengths are a
-/// residual. Anything else drawing — text, paths, regions,
-/// clipping, escapes, EMF+, pattern brushes, user-style or wide
+/// residual. Anything else drawing — text, paths, region
+/// objects, path clipping (EMR_SELECTCLIPPATH), escapes, EMF+,
+/// pattern brushes, user-style or wide
 /// geometric dashed pens, dashed pens on curved outlines,
 /// per-pixel-alpha,
 /// palette-index colours, partial-scanline bands, scaled
@@ -2213,6 +2439,9 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     );
     let mut mapping = MetafileMapping::default();
     let mut state = MetafileState::default();
+    if canvas.2 > 0 && canvas.3 > 0 {
+        state.clip_bound = Some((canvas.0, canvas.1, canvas.0 + canvas.2, canvas.1 + canvas.3));
+    }
     let mut draws: Vec<MetafileDraw> = Vec::new();
     let mut off = header_size;
     while off + 8 <= encoded.len() {
@@ -2325,6 +2554,69 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }
             13 => {
                 state.dc.brush_org = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64);
+            }
+
+            // EMR_OFFSETCLIPRGN / EMR_EXCLUDECLIPRECT /
+            // EMR_INTERSECTCLIPRECT: clip rects are logical and
+            // convert with the current identity-scale mapping,
+            // then stay in device coordinates (later mapping
+            // changes do not move them, as in GDI).
+            // EMR_SELECTCLIPPATH (67) and EMR_SETMETARGN (28)
+            // stay unsupported below.
+            26 => {
+                mapping.dest_offset()?;
+                state.clip_offset(rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64);
+            }
+            29 | 30 => {
+                let (ox, oy) = mapping.dest_offset()?;
+                let rect = (
+                    rd_i32(rec, 8)? as i64 + ox,
+                    rd_i32(rec, 12)? as i64 + oy,
+                    rd_i32(rec, 16)? as i64 + ox,
+                    rd_i32(rec, 20)? as i64 + oy,
+                );
+                if kind == 29 {
+                    state.clip_exclude_rect(rect)?;
+                } else {
+                    state.clip_intersect_rect(rect)?;
+                }
+            }
+            // EMR_EXTSELECTCLIPRGN: cbRgnData, iMode, then
+            // RGNDATA (32-byte header + RECT list). Empty data
+            // with RGN_COPY removes the clip region.
+            75 => {
+                let cb = rd_u32(rec, 8)? as usize;
+                let mode = rd_u32(rec, 12)?;
+                if cb == 0 {
+                    if mode != 5 {
+                        return None;
+                    }
+                    state.dc.clip = None;
+                } else {
+                    let data = rec.get(16..16usize.checked_add(cb)?)?;
+                    if data.len() < 32 || rd_u32(data, 0)? < 32 || rd_u32(data, 4)? != 1 {
+                        return None; // not RDH_RECTANGLES region data
+                    }
+                    let count = rd_u32(data, 8)? as usize;
+                    if count > MAX_CLIP_RECTS
+                        || data.len() < 32usize.checked_add(count.checked_mul(16)?)?
+                    {
+                        return None;
+                    }
+                    let (ox, oy) = mapping.dest_offset()?;
+                    let region: MetafileClip = (0..count)
+                        .map(|i| {
+                            let o = 32 + i * 16;
+                            Some((
+                                rd_i32(data, o)? as i64 + ox,
+                                rd_i32(data, o + 4)? as i64 + oy,
+                                rd_i32(data, o + 8)? as i64 + ox,
+                                rd_i32(data, o + 12)? as i64 + oy,
+                            ))
+                        })
+                        .collect::<Option<_>>()?;
+                    state.clip_combine(mode, region)?;
+                }
             }
             // EMR_MOVETOEX / EMR_LINETO
             27 => {
@@ -2644,6 +2936,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     dest,
                     op,
                     pattern,
+                    clip: state.dc.clip.clone(),
                 }));
             }
             // EMR_SETDIBITSTODEVICE (80): xDest, yDest, xSrc, ySrc,
@@ -2690,6 +2983,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     ),
                     op: MetafileOp::Rop(ROP_SRCCOPY),
                     pattern: state.pattern_for(ROP_SRCCOPY, (ox, oy))?,
+                    clip: state.dc.clip.clone(),
                 }));
             }
             // EMR_STRETCHDIBITS (81)
@@ -2729,6 +3023,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     ),
                     op: MetafileOp::Rop(rop),
                     pattern: state.pattern_for(rop, (ox, oy))?,
+                    clip: state.dc.clip.clone(),
                 }));
             }
             // Any other record draws, clips, or escapes in ways
@@ -2820,6 +3115,25 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             0x0209 => {
                 if let Some(color) = metafile_color(rd_u32(rec, 6)?) {
                     state.dc.text_color = color;
+                }
+            }
+
+            // META_OFFSETCLIPRGN: params (yOffset, xOffset).
+            // META_EXCLUDECLIPRECT / META_INTERSECTCLIPRECT:
+            // (bottom, right, top, left). As in EMF, clip rects
+            // convert with the current mapping and then stay in
+            // device coordinates.
+            0x0220 => {
+                mapping.dest_offset()?;
+                state.clip_offset(p(1)?, p(0)?);
+            }
+            0x0415 | 0x0416 => {
+                let (ox, oy) = mapping.dest_offset()?;
+                let rect = (p(3)? + ox, p(2)? + oy, p(1)? + ox, p(0)? + oy);
+                if function == 0x0415 {
+                    state.clip_exclude_rect(rect)?;
+                } else {
+                    state.clip_intersect_rect(rect)?;
                 }
             }
             // META_MOVETO / META_LINETO: params are (y, x).
@@ -2934,6 +3248,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     dest: (p(5)? + offset.0, p(4)? + offset.1, p(3)?, p(2)?),
                     op: MetafileOp::Rop(rop),
                     pattern: state.pattern_for(rop, offset)?,
+                    clip: state.dc.clip.clone(),
                 }));
             }
             // META_SETMAPMODE: identity-scale modes only (see EMF).
@@ -2983,6 +3298,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     dest: (p(10)? + ox, p(9)? + oy, p(8)?, p(7)?),
                     op: MetafileOp::Rop(rop),
                     pattern: state.pattern_for(rop, (ox, oy))?,
+                    clip: state.dc.clip.clone(),
                 }));
             }
             // META_DIBSTRETCHBLT: rop, srcH, srcW, ySrc, xSrc,
@@ -3007,6 +3323,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     dest: (p(9)? + ox, p(8)? + oy, p(7)?, p(6)?),
                     op: MetafileOp::Rop(rop),
                     pattern: state.pattern_for(rop, (ox, oy))?,
+                    clip: state.dc.clip.clone(),
                 }));
             }
             // META_DIBBITBLT: rop, ySrc, xSrc, height, width,
@@ -3033,6 +3350,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     dest: (p(7)? + ox, p(6)? + oy, p(5)?, p(4)?),
                     op: MetafileOp::Rop(rop),
                     pattern: state.pattern_for(rop, (ox, oy))?,
+                    clip: state.dc.clip.clone(),
                 }));
             }
             // META_SETDIBTODEV: usage, numscans, startscan, srcY,
@@ -3063,6 +3381,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     dest: (p(8)? + ox, p(7)? + oy, cx, cy),
                     op: MetafileOp::Rop(ROP_SRCCOPY),
                     pattern: state.pattern_for(ROP_SRCCOPY, (ox, oy))?,
+                    clip: state.dc.clip.clone(),
                 }));
             }
             // Any other record draws, clips, or escapes in ways
@@ -5429,6 +5748,203 @@ mod tests {
         recs.extend_from_slice(&emf_rec(54, &p)); // LINETO
         let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
         assert_eq!(decoded.rgb24, want);
+    }
+
+    /// Rect clipping (ENG-4): WMF META_INTERSECTCLIPRECT /
+    /// META_EXCLUDECLIPRECT / META_OFFSETCLIPRGN bound later
+    /// drawing, SaveDC/RestoreDC save and restore the clip, and
+    /// pixels outside the clip stay untouched. Clip rect params
+    /// are (bottom, right, top, left); offset params are (y, x).
+    #[test]
+    fn decode_to_rgb24_wmf_rect_clipping() {
+        let rect = |l: i16, t: i16, r: i16, b: i16| {
+            let mut p = Vec::new();
+            for n in [b, r, t, l] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            wmf_record(0x041B, &p) // META_RECTANGLE
+        };
+        let clip_rect = |function: u16, l: i16, t: i16, r: i16, b: i16| {
+            let mut p = Vec::new();
+            for n in [b, r, t, l] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            wmf_record(function, &p)
+        };
+        let blue = [0, 0, 255];
+        let red = [255, 0, 0];
+        let green = [0, 255, 0];
+        // Blue background, red rect clipped to (1,1)-(3,2) inside a
+        // saved DC, then (clip restored away) a green rect with
+        // the left half excluded.
+        let mut recs = wmf_solid_brush(0, 0x00FF_0000); // blue
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x00FF_0000));
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        recs.extend_from_slice(&wmf_record(0x001E, &[])); // SAVEDC
+        recs.extend_from_slice(&clip_rect(0x0416, 1, 1, 3, 2)); // INTERSECTCLIPRECT
+        recs.extend_from_slice(&wmf_solid_brush(2, 0x0000_00FF)); // red
+        recs.extend_from_slice(&wmf_solid_pen(3, 1, 0x0000_00FF));
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        recs.extend_from_slice(&wmf_record(0x0127, &(-1i16).to_le_bytes())); // RESTOREDC
+        recs.extend_from_slice(&clip_rect(0x0415, 0, 0, 2, 3)); // EXCLUDECLIPRECT
+        recs.extend_from_slice(&wmf_solid_brush(4, 0x0000_FF00)); // green
+        recs.extend_from_slice(&wmf_solid_pen(5, 1, 0x0000_FF00));
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let want: Vec<u8> = [
+            blue, blue, green, green, //
+            blue, red, green, green, //
+            blue, blue, green, green,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // OFFSETCLIPRGN moves the clip; PatBlt honours it too.
+        let mut recs = wmf_solid_brush(0, 0x00FF_0000); // blue
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x00FF_0000));
+        recs.extend_from_slice(&rect(0, 0, 4, 1));
+        recs.extend_from_slice(&clip_rect(0x0416, 0, 0, 2, 1));
+        let mut p = Vec::new();
+        for n in [0i16, 2] {
+            p.extend_from_slice(&n.to_le_bytes()); // yOffset, xOffset
+        }
+        recs.extend_from_slice(&wmf_record(0x0220, &p)); // OFFSETCLIPRGN
+        recs.extend_from_slice(&wmf_solid_brush(2, 0x0000_00FF)); // red
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00F0_0021u32.to_le_bytes()); // PATCOPY
+        for n in [1i16, 4, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes()); // height, width, y, x
+        }
+        recs.extend_from_slice(&wmf_record(0x0225, &p)); // PATBLT
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(decoded.rgb24, [blue, blue, red, red].concat());
+
+        // Intersecting disjoint rects empties the clip: the red
+        // rect draws nothing over the blue background.
+        let mut recs = wmf_solid_brush(0, 0x00FF_0000);
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x00FF_0000));
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        recs.extend_from_slice(&clip_rect(0x0416, 0, 0, 2, 2));
+        recs.extend_from_slice(&clip_rect(0x0416, 3, 3, 4, 4));
+        recs.extend_from_slice(&wmf_solid_brush(2, 0x0000_00FF));
+        recs.extend_from_slice(&wmf_solid_pen(3, 1, 0x0000_00FF));
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(decoded.rgb24, [blue; 12].concat());
+    }
+
+    /// Rect/region clipping (ENG-4): EMF EMR_EXCLUDECLIPRECT /
+    /// EMR_INTERSECTCLIPRECT / EMR_OFFSETCLIPRGN and
+    /// EMR_EXTSELECTCLIPRGN (rect-list region data, RGN_COPY
+    /// replace and empty-data removal) bound shapes and blits;
+    /// EMR_SELECTCLIPPATH and malformed region data still fail
+    /// the decode cleanly.
+    #[test]
+    fn decode_to_rgb24_emf_rect_region_clipping() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let i32s = |ns: &[i32]| {
+            let mut p = Vec::new();
+            for n in ns {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p
+        };
+        // Solid brush+pen of one colour, created at `handle` /
+        // `handle + 1` and selected.
+        let paint = |handle: u32, colorref: u32| {
+            let mut v = Vec::new();
+            let mut p = i32s(&[handle as i32, 0]);
+            p.extend_from_slice(&colorref.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes()); // hatch
+            v.extend_from_slice(&emf_rec(39, &p)); // CREATEBRUSHINDIRECT
+            v.extend_from_slice(&emf_rec(37, &i32s(&[handle as i32]))); // SELECTOBJECT
+            let mut p = i32s(&[(handle + 1) as i32, 0, 1, 0]);
+            p.extend_from_slice(&colorref.to_le_bytes());
+            v.extend_from_slice(&emf_rec(38, &p)); // CREATEPEN
+            v.extend_from_slice(&emf_rec(37, &i32s(&[(handle + 1) as i32])));
+            v
+        };
+        let rect = |l: i32, t: i32, r: i32, b: i32| emf_rec(43, &i32s(&[l, t, r, b]));
+        let blue = [0, 0, 255];
+        let red = [255, 0, 0];
+        let green = [0, 255, 0];
+        let white = [255, 255, 255];
+        let black = [0, 0, 0];
+
+        let mut recs = Vec::new();
+        // Exclude the left half, fill red: right half only.
+        recs.extend_from_slice(&emf_rec(29, &i32s(&[0, 0, 2, 3]))); // EXCLUDECLIPRECT
+        recs.extend_from_slice(&paint(1, 0x0000_00FF));
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        // Saved DC: intersect with the top row, fill green.
+        recs.extend_from_slice(&emf_rec(33, &[])); // SAVEDC
+        recs.extend_from_slice(&emf_rec(30, &i32s(&[0, 0, 4, 1]))); // INTERSECTCLIPRECT
+        recs.extend_from_slice(&paint(3, 0x0000_FF00));
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        // Restore (clip back to right half), offset it to the
+        // left half, fill blue.
+        recs.extend_from_slice(&emf_rec(34, &i32s(&[-1]))); // RESTOREDC
+        recs.extend_from_slice(&emf_rec(26, &i32s(&[-2, 0]))); // OFFSETCLIPRGN
+        recs.extend_from_slice(&paint(5, 0x00FF_0000));
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        // EXTSELECTCLIPRGN RGN_COPY with one rect (1,1)-(3,2),
+        // fill white.
+        let mut p = Vec::new();
+        p.extend_from_slice(&48u32.to_le_bytes()); // cbRgnData
+        p.extend_from_slice(&5u32.to_le_bytes()); // RGN_COPY
+        p.extend_from_slice(&32u32.to_le_bytes()); // RGNDATAHEADER dwSize
+        p.extend_from_slice(&1u32.to_le_bytes()); // iType RDH_RECTANGLES
+        p.extend_from_slice(&1u32.to_le_bytes()); // nCount
+        p.extend_from_slice(&16u32.to_le_bytes()); // nRgnSize
+        p.extend_from_slice(&i32s(&[1, 1, 3, 2])); // rcBound
+        p.extend_from_slice(&i32s(&[1, 1, 3, 2])); // the rect
+        recs.extend_from_slice(&emf_rec(75, &p));
+        recs.extend_from_slice(&paint(7, 0x00FF_FFFF));
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        // Empty region data with RGN_COPY removes the clip.
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_le_bytes()); // cbRgnData
+        p.extend_from_slice(&5u32.to_le_bytes()); // RGN_COPY
+        recs.extend_from_slice(&emf_rec(75, &p));
+        recs.extend_from_slice(&paint(9, 0x0000_0000));
+        recs.extend_from_slice(&rect(0, 0, 1, 1));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let want: Vec<u8> = [
+            black, blue, green, green, //
+            blue, white, white, red, //
+            blue, blue, red, red,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // A DIB blit honours the clip: only the right pixel of
+        // the 2x1 blit at (1,1) survives clip (2,0)-(4,3).
+        let mut recs = emf_rec(30, &i32s(&[2, 0, 4, 3]));
+        recs.extend_from_slice(&emf_stretch_dibits(&dib_2x1()));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let mut want = vec![0u8; 4 * 3 * 3];
+        want[18..21].copy_from_slice(&[200, 100, 50]);
+        assert_eq!(decoded.rgb24, want);
+
+        // EMR_SELECTCLIPPATH (path clipping) is not reproduced.
+        let mut recs = emf_rec(67, &i32s(&[5])); // RGN_COPY
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        // EXTSELECTCLIPRGN with an unknown combine mode fails.
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&99u32.to_le_bytes());
+        let mut recs = emf_rec(75, &p);
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
     }
 
     #[test]
