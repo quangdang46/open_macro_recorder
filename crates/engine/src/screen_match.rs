@@ -2348,9 +2348,10 @@ impl Default for MetafileDc {
 
 /// Device width of a pen under `xform`: a device-width
 /// (stock / PS_COSMETIC) pen is unscaled; a logical width
-/// scales, and an anisotropic scale (elliptical pen) is not
-/// reproduced. `None` xform (unreproduced mapping) only
-/// passes for a device-width pen.
+/// scales by the transform's uniform scale, and a transform
+/// without one (anisotropic or sheared — an elliptical pen)
+/// is not reproduced. `None` xform (unreproduced mapping)
+/// only passes for a device-width pen.
 fn pen_device_width(
     width: i64,
     widen: MetafilePenWiden,
@@ -2359,11 +2360,8 @@ fn pen_device_width(
     if widen.device_width {
         return Some(width.max(1));
     }
-    let xform = xform?;
-    if (xform.sx.abs() - xform.sy.abs()).abs() > 1e-9 * xform.sx.abs().max(xform.sy.abs()) {
-        return None;
-    }
-    MetafileXform::coord(width.max(1) as f64 * xform.sx.abs()).map(|w| w.max(1))
+    let scale = xform?.similarity_scale()?;
+    MetafileXform::coord(width.max(1) as f64 * scale).map(|w| w.max(1))
 }
 
 /// DC state plus the metafile object table and saved-DC stack.
@@ -2973,9 +2971,9 @@ impl MetafileState {
             } => {
                 let device_width = pen_device_width(*width, *widen, xform)?;
                 let dash = if widen.geometric && !dash.is_empty() {
-                    // pen_device_width already required an
-                    // isotropic scale for a logical width.
-                    let scale = xform?.sx.abs();
+                    // pen_device_width already required a
+                    // uniform scale for a logical width.
+                    let scale = xform?.similarity_scale()?;
                     if (scale - 1.0).abs() < 1e-12 {
                         dash.clone()
                     } else {
@@ -3061,7 +3059,22 @@ impl MetafileState {
                 return None;
             }
         }
-        if matches!(geom, MetafileGeom::Polygons(_))
+        // A rect-like shape under a rotated/sheared transform
+        // fills as a polygon, so the polyfill rule must be a
+        // reproduced one there too.
+        let fills_as_polygon = matches!(geom, MetafileGeom::Polygons(_))
+            || (!xform.is_diagonal()
+                && matches!(
+                    geom,
+                    MetafileGeom::Rect(..)
+                        | MetafileGeom::Ellipse(..)
+                        | MetafileGeom::RoundRect(..)
+                        | MetafileGeom::Arc(MetafileArc {
+                            kind: MetafileArcKind::Pie | MetafileArcKind::Chord,
+                            ..
+                        })
+                ));
+        if fills_as_polygon
             && matches!(
                 self.dc.brush,
                 MetafileBrush::Solid { .. }
@@ -3406,9 +3419,18 @@ enum MetafileGeom {
 
 impl MetafileGeom {
     /// Logical geometry to device geometry under `xform`.
-    /// Rect-like bounds normalize under mirroring; an arc's
-    /// parametric angles mirror with the axes (sweep flips
-    /// sign when exactly one axis mirrors).
+    /// Diagonal: rect-like bounds normalize under mirroring;
+    /// an arc's parametric angles mirror with the axes (sweep
+    /// flips sign when exactly one axis mirrors).
+    /// Rotated/sheared: points convert through the full
+    /// affine; a rect becomes its corner polygon, and
+    /// ellipse/roundrect/arc outlines are sampled in logical
+    /// space (about one sample per device pixel of arc,
+    /// capped) and converted, so fills are the polygon
+    /// pixel-centre rule and strokes the sampled polyline —
+    /// an approximation of GDI's transformed conic, where
+    /// the decode previously failed outright. Region rect
+    /// lists have no rotated form and fail.
     fn transformed(self, xform: MetafileXform) -> Option<Self> {
         let pt = |p: (i64, i64)| xform.point(p);
         let pts = |groups: Vec<Vec<(i64, i64)>>| -> Option<Vec<Vec<(i64, i64)>>> {
@@ -3417,6 +3439,108 @@ impl MetafileGeom {
                 .map(|g| g.into_iter().map(pt).collect())
                 .collect()
         };
+        if !xform.is_diagonal() {
+            // Sampled boundary of the ellipse in `rect` over
+            // the parametric range start..start+sweep,
+            // converted to device points.
+            let sample_arc = |arc: &MetafileArc| -> Option<Vec<(i64, i64)>> {
+                let (_, _, rx, ry) = arc.centre_radii();
+                let steps = ((arc.sweep.abs() * rx.max(ry) * xform.max_scale()).ceil() as i64)
+                    .clamp(8, 2048);
+                (0..=steps)
+                    .map(|i| {
+                        xform.point_f64(
+                            arc.point_at(arc.start + arc.sweep * i as f64 / steps as f64),
+                        )
+                    })
+                    .collect()
+            };
+            return Some(match self {
+                Self::Rect(l, t, r, b) => {
+                    if r <= l || b <= t {
+                        Self::Polygons(Vec::new())
+                    } else {
+                        Self::Polygons(pts(vec![vec![(l, t), (r, t), (r, b), (l, b)]])?)
+                    }
+                }
+                Self::Region(rects, op) => Self::Region(
+                    rects
+                        .into_iter()
+                        .map(|r| xform.rect(r))
+                        .collect::<Option<_>>()?,
+                    op,
+                ),
+                Self::Ellipse(l, t, r, b) => {
+                    let arc = MetafileArc {
+                        rect: (l, t, r, b),
+                        start: 0.0,
+                        sweep: std::f64::consts::TAU,
+                        kind: MetafileArcKind::Arc,
+                        connect: None,
+                    };
+                    let (_, _, rx, ry) = arc.centre_radii();
+                    if rx <= 0.0 || ry <= 0.0 {
+                        Self::Polygons(Vec::new())
+                    } else {
+                        let mut points = sample_arc(&arc)?;
+                        points.pop(); // last point repeats the first
+                        Self::Polygons(vec![points])
+                    }
+                }
+                Self::RoundRect(l, t, r, b, cx, cy) => {
+                    if r <= l || b <= t {
+                        Self::Polygons(Vec::new())
+                    } else {
+                        Self::Polygons(pts(vec![flatten_roundrect(l, t, r, b, cx, cy)])?)
+                    }
+                }
+                Self::Polygons(polys) => Self::Polygons(pts(polys)?),
+                Self::Lines(lines) => Self::Lines(pts(lines)?),
+                Self::Path(figures) => Self::Path(
+                    figures
+                        .into_iter()
+                        .map(|figure| {
+                            Some(MetafilePathFigure {
+                                points: figure.points.into_iter().map(pt).collect::<Option<_>>()?,
+                                closed: figure.closed,
+                            })
+                        })
+                        .collect::<Option<_>>()?,
+                ),
+                Self::Pixel(x, y, color) => {
+                    let (x, y) = pt((x, y))?;
+                    Self::Pixel(x, y, color)
+                }
+                Self::Arc(arc) => {
+                    let (cx, cy, rx, ry) = arc.centre_radii();
+                    if rx <= 0.0 || ry <= 0.0 {
+                        // Degenerate ellipse: GDI draws nothing.
+                        match arc.kind {
+                            MetafileArcKind::Arc => Self::Lines(Vec::new()),
+                            _ => Self::Polygons(Vec::new()),
+                        }
+                    } else {
+                        let points = sample_arc(&arc)?;
+                        match arc.kind {
+                            MetafileArcKind::Arc => {
+                                let mut line = Vec::new();
+                                if let Some(from) = arc.connect {
+                                    line.push(pt(from)?);
+                                }
+                                line.extend(points);
+                                Self::Lines(vec![line])
+                            }
+                            MetafileArcKind::Pie => {
+                                let mut polygon = vec![xform.point_f64((cx, cy))?];
+                                polygon.extend(points);
+                                Self::Polygons(vec![polygon])
+                            }
+                            MetafileArcKind::Chord => Self::Polygons(vec![points]),
+                        }
+                    }
+                }
+            });
+        }
         Some(match self {
             Self::Rect(l, t, r, b) => {
                 let (l, t, r, b) = xform.rect((l, t, r, b))?;
@@ -3461,7 +3585,7 @@ impl MetafileGeom {
                     Some(p) => Some(pt(p)?),
                     None => None,
                 };
-                let (gx, gy) = (xform.sx.signum(), xform.sy.signum());
+                let (gx, gy) = (xform.a.signum(), xform.d.signum());
                 arc.start = (gy * arc.start.sin()).atan2(gx * arc.start.cos());
                 arc.sweep *= gx * gy;
                 Self::Arc(arc)
@@ -4983,22 +5107,34 @@ fn rasterize_metafile_shape(
     Some(())
 }
 
-/// Axis-aligned logical-to-device transform
-/// `device = (x*sx + tx, y*sy + ty)` with nonzero scales
-/// (negative scales mirror). Coordinates round to the nearest
-/// device pixel, as LPtoDP does.
+/// Logical-to-device affine transform
+/// `device = (a*x + c*y + tx, b*x + d*y + ty)` (the XFORM
+/// convention: eM11=a, eM12=b, eM21=c, eM22=d), composed
+/// from the world transform under the diagonal page mapping.
+/// Coordinates round to the nearest device pixel, as LPtoDP
+/// does. A diagonal transform (b = c = 0, negative scales
+/// mirror) keeps every consumer; a rotated/sheared one
+/// converts point/line/polygon/path geometry and rect-like
+/// shapes (as polygons) but not the consumers whose device
+/// form is an axis-aligned rect — DIB blit dest rects, clip
+/// and region rect lists, frame stroke sizes — which fail
+/// the decode cleanly instead of returning wrong pixels.
 #[derive(Clone, Copy)]
 struct MetafileXform {
-    sx: f64,
-    sy: f64,
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
     tx: f64,
     ty: f64,
 }
 
 impl MetafileXform {
     const IDENTITY: Self = Self {
-        sx: 1.0,
-        sy: 1.0,
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
         tx: 0.0,
         ty: 0.0,
     };
@@ -5008,17 +5144,52 @@ impl MetafileXform {
         (r.is_finite() && r.abs() <= (1i64 << 40) as f64).then_some(r as i64)
     }
 
-    fn point(&self, (x, y): (i64, i64)) -> Option<(i64, i64)> {
+    fn is_diagonal(&self) -> bool {
+        self.b == 0.0 && self.c == 0.0
+    }
+
+    fn point_f64(&self, (x, y): (f64, f64)) -> Option<(i64, i64)> {
         Some((
-            Self::coord(x as f64 * self.sx + self.tx)?,
-            Self::coord(y as f64 * self.sy + self.ty)?,
+            Self::coord(x * self.a + y * self.c + self.tx)?,
+            Self::coord(x * self.b + y * self.d + self.ty)?,
         ))
+    }
+
+    fn point(&self, (x, y): (i64, i64)) -> Option<(i64, i64)> {
+        self.point_f64((x as f64, y as f64))
+    }
+
+    /// Uniform scale of a similarity transform (rotation /
+    /// mirroring plus one scale: the x and y basis images
+    /// orthogonal and equal in length), or `None` for an
+    /// anisotropic/sheared one, whose logical pen width has
+    /// no single device width (an elliptical pen).
+    fn similarity_scale(&self) -> Option<f64> {
+        let (nx, ny) = (
+            self.a * self.a + self.b * self.b,
+            self.c * self.c + self.d * self.d,
+        );
+        let tol = 1e-9 * nx.max(ny);
+        if nx == 0.0 || (nx - ny).abs() > tol || (self.a * self.c + self.b * self.d).abs() > tol {
+            return None;
+        }
+        Some(nx.sqrt())
+    }
+
+    /// Upper bound on the length scale, for sizing curve
+    /// sampling in device pixels.
+    fn max_scale(&self) -> f64 {
+        (self.a * self.a + self.b * self.b + self.c * self.c + self.d * self.d).sqrt()
     }
 
     /// Logical rect (right/bottom exclusive) to device rect,
     /// normalized so left <= right and top <= bottom even
-    /// under a mirroring scale.
+    /// under a mirroring scale. Diagonal transforms only: a
+    /// rotated rect is not a device rect.
     fn rect(&self, (l, t, r, b): (i64, i64, i64, i64)) -> Option<(i64, i64, i64, i64)> {
+        if !self.is_diagonal() {
+            return None;
+        }
         let (x0, y0) = self.point((l, t))?;
         let (x1, y1) = self.point((r, b))?;
         Some((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)))
@@ -5027,18 +5198,27 @@ impl MetafileXform {
     /// Logical dest rect `(x, y, w, h)` to a signed device
     /// dest rect: a mirroring scale (or negative logical
     /// size) keeps the size signed so the blit compositor
-    /// flips the source, as GDI mirroring does.
+    /// flips the source, as GDI mirroring does. Diagonal
+    /// transforms only: a rotated blit dest is a
+    /// parallelogram the blit compositor does not reproduce.
     fn dest_rect(&self, (x, y, w, h): (i64, i64, i64, i64)) -> Option<(i64, i64, i64, i64)> {
+        if !self.is_diagonal() {
+            return None;
+        }
         let (x0, y0) = self.point((x, y))?;
         let (x1, y1) = self.point((x.checked_add(w)?, y.checked_add(h)?))?;
         Some((x0, y0, x1 - x0, y1 - y0))
     }
 
     /// Device size of a logical size (frame-region stroke).
+    /// Diagonal transforms only.
     fn size(&self, (w, h): (i64, i64)) -> Option<(i64, i64)> {
+        if !self.is_diagonal() {
+            return None;
+        }
         Some((
-            Self::coord(w as f64 * self.sx.abs())?,
-            Self::coord(h as f64 * self.sy.abs())?,
+            Self::coord(w as f64 * self.a.abs())?,
+            Self::coord(h as f64 * self.d.abs())?,
         ))
     }
 }
@@ -5053,14 +5233,16 @@ impl MetafileXform {
 /// window/viewport extents, MM_ISOTROPIC with the viewport
 /// extent adjusted at set time to the smaller axis scale
 /// (as GDI does, so the adjusted extent is what a later
-/// mode switch or Scale*Ext sees), and a diagonal world
-/// transform (scale/translate, incl. mirroring) composed
+/// mode switch or Scale*Ext sees), and a world transform
+/// (scale/translate/mirroring, rotation, shear) composed
 /// under the page mapping. The window/viewport origins
-/// apply in every mode. Anything else — a rotated/sheared
-/// world transform — yields no transform and fails the
-/// decode when actually drawn under, rather than returning
-/// wrong pixels; setting such a state and then replacing
-/// it before drawing is fine. Approximations vs GDI: the
+/// apply in every mode. A rotated/sheared world transform
+/// converts vector geometry through the full affine; the
+/// rect-shaped consumers (blits, clip/region rects) fail
+/// the decode when drawn under it rather than returning
+/// wrong pixels, and setting such a state and then
+/// replacing it before drawing is fine. Approximations vs
+/// GDI: the
 /// adjusted viewport extent is kept fractional (GDI stores
 /// integer extents, so its adjustment rounds), and with
 /// only one extent ever set the page scale stays identity
@@ -5205,9 +5387,6 @@ impl MetafileMapping {
     /// scale stays identity (the recorder sets both when it
     /// scales); the origins always apply.
     fn xform(&self) -> Option<MetafileXform> {
-        if self.world[1] != 0.0 || self.world[2] != 0.0 {
-            return None; // rotated/sheared world transform
-        }
         let (px, py) = match self.mode {
             1 => (1.0, 1.0), // MM_TEXT ignores the extents
             // Fixed metric modes ignore the extents too: the
@@ -5229,15 +5408,20 @@ impl MetafileMapping {
         // MM_ISOTROPIC extents were adjusted to equal axis
         // scales at set time (fix_isotropic), so px/py here
         // already share a magnitude when both extents are set.
+        // The world transform applies first (XFORM row-vector
+        // form), then the diagonal page mapping: device_x =
+        // viewport_org.x + (x*eM11 + y*eM21 + eDx -
+        // window_org.x) * px, and likewise for y.
         let xform = MetafileXform {
-            sx: self.world[0] * px,
-            sy: self.world[3] * py,
+            a: self.world[0] * px,
+            b: self.world[1] * py,
+            c: self.world[2] * px,
+            d: self.world[3] * py,
             tx: self.viewport_org.0 as f64 + (self.world[4] - self.window_org.0 as f64) * px,
             ty: self.viewport_org.1 as f64 + (self.world[5] - self.window_org.1 as f64) * py,
         };
-        (xform.sx != 0.0
-            && xform.sy != 0.0
-            && [xform.sx, xform.sy, xform.tx, xform.ty]
+        (xform.a * xform.d - xform.b * xform.c != 0.0
+            && [xform.a, xform.b, xform.c, xform.d, xform.tx, xform.ty]
                 .iter()
                 .all(|v| v.is_finite()))
         .then_some(xform)
@@ -5277,7 +5461,7 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), diagonal EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes, mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit, clip/region rect, or frame stroke under a rotated/sheared transform still fails, its device form not being an axis-aligned rect), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines and dash origin on a
@@ -5286,8 +5470,8 @@ impl MetafileMapping {
 /// within the 8x8 cell are reproduced). Anything else drawing — text with characters
 /// (including text recorded into a path), drawing escapes and embedded
 /// EMF/WMF/multiformats comments, EMF+,
-/// rotated/sheared world
-/// transforms, anisotropic (elliptical) pen widths — fails
+/// blits/clip/region rects under a rotated/sheared world
+/// transform, anisotropic (elliptical) pen widths — fails
 /// the decode rather than returning a partial
 /// image (AC27 residual). A malformed/truncated tail after at
 /// least one complete drawing operation is tolerated, matching
@@ -5905,6 +6089,9 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         MetafileGeom::RoundRect(l, t, r, b, cx, cy) => {
                             flatten_roundrect(l, t, r, b, cx, cy)
                         }
+                        // Rotated/sheared: already a sampled
+                        // device polygon.
+                        MetafileGeom::Polygons(mut polys) => polys.pop().unwrap_or_default(),
                         _ => return None,
                     };
                     state.path_add_figure(points, true)?;
@@ -5939,18 +6126,26 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 )?;
                 let xform = state.dc.mapping.xform()?;
                 if state.path_open() {
-                    let MetafileGeom::Arc(arc) = geom.transformed(xform)? else {
-                        return None;
+                    let points = match geom.transformed(xform)? {
+                        MetafileGeom::Arc(arc) => {
+                            let mut points = Vec::new();
+                            if let Some(from) = arc.connect {
+                                points.push(from);
+                            }
+                            if arc.kind == MetafileArcKind::Pie {
+                                let (cx, cy, _, _) = arc.centre_radii();
+                                points.push((cx.round() as i64, cy.round() as i64));
+                            }
+                            points.extend(flatten_arc(&arc));
+                            points
+                        }
+                        // Rotated/sheared: already sampled
+                        // device points (connect/centre
+                        // included).
+                        MetafileGeom::Polygons(mut polys) => polys.pop().unwrap_or_default(),
+                        MetafileGeom::Lines(mut lines) => lines.pop().unwrap_or_default(),
+                        _ => return None,
                     };
-                    let mut points = Vec::new();
-                    if let Some(from) = arc.connect {
-                        points.push(from);
-                    }
-                    if arc.kind == MetafileArcKind::Pie {
-                        let (cx, cy, _, _) = arc.centre_radii();
-                        points.push((cx.round() as i64, cy.round() as i64));
-                    }
-                    points.extend(flatten_arc(&arc));
                     if kind == 55 {
                         // ArcTo continues the current figure.
                         let cur = state.dc.cur;
@@ -5958,7 +6153,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                             state.path_line_to(point, xform.point(cur)?, cur)?;
                         }
                     } else {
-                        let closed = arc.kind != MetafileArcKind::Arc;
+                        let closed = arc_kind != MetafileArcKind::Arc;
                         state.path_add_figure(points, closed)?;
                     }
                 } else {
@@ -5982,14 +6177,20 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 )?;
                 let xform = state.dc.mapping.xform()?;
                 if state.path_open() {
-                    let MetafileGeom::Arc(arc) = geom.transformed(xform)? else {
-                        return None;
+                    let points = match geom.transformed(xform)? {
+                        MetafileGeom::Arc(arc) => {
+                            let mut points = Vec::new();
+                            if let Some(from) = arc.connect {
+                                points.push(from);
+                            }
+                            points.extend(flatten_arc(&arc));
+                            points
+                        }
+                        // Rotated/sheared: already sampled
+                        // device points (connect included).
+                        MetafileGeom::Lines(mut lines) => lines.pop().unwrap_or_default(),
+                        _ => return None,
                     };
-                    let mut points = Vec::new();
-                    if let Some(from) = arc.connect {
-                        points.push(from);
-                    }
-                    points.extend(flatten_arc(&arc));
                     // AngleArc continues the current figure.
                     let cur = state.dc.cur;
                     for point in points {
@@ -12335,7 +12536,9 @@ mod tests {
     /// MM_TEXT ignores extents; SaveDC/RestoreDC restore the
     /// mapping; MM_ISOTROPIC adjusts the viewport extent to
     /// the smaller axis scale at set time; fixed metric
-    /// modes scale at 96 dpi with y up; rotation still fails.
+    /// modes scale at 96 dpi with y up; rotated/sheared world
+    /// transforms convert vector geometry, while blits and
+    /// clip rects under them still fail cleanly.
     #[test]
     fn decode_to_rgb24_metafile_scaled_mapping() {
         let red = [255, 0, 0];
@@ -12656,10 +12859,105 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (2, 1));
         assert!(decoded.rgb24.chunks_exact(3).all(|px| px == red));
 
-        // Rotation (off-diagonal world transform) still fails
-        // cleanly when drawn under.
+        // Rotated/sheared world transforms rasterize vector
+        // geometry through the full affine (MS-EMF XFORM:
+        // x' = x*eM11 + y*eM21 + eDx, y' = x*eM12 + y*eM22 +
+        // eDy). Rotate 90 degrees with eDx=2: the rect
+        // (0,0)-(2,1) lands on device x=1..2, y=0..2.
         let mut recs = emf_brush_pen();
-        recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]));
+        recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 2.0, 0.0]));
+        recs.extend_from_slice(&emf_rect(0, 0, 2, 1));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black, red, black, black, black, red, black, black, black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // Shear x' = x + y/2: the rect (0,0)-(3,2) becomes a
+        // parallelogram, row 0 spanning x=0..3 and row 1
+        // x=1..4 (pixel-centre sampling).
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]));
+        recs.extend_from_slice(&emf_rect(0, 0, 3, 2));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            red, red, red, black, black, red, red, red, black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // A rotated line: MoveTo (0,0) LineTo (0,2) under the
+        // 90-degree rotation is the device segment (2,0)-(0,0),
+        // endpoint excluded.
+        let white = [255, 255, 255];
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&emf_rec(37, &0x8000_0006u32.to_le_bytes())); // WHITE_PEN
+        recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 2.0, 0.0]));
+        let mut p = Vec::new();
+        for n in [0i32, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(27, &p)); // MOVETOEX
+        let mut p = Vec::new();
+        for n in [0i32, 2] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(54, &p)); // LINETO
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black, white, white, black, black, black, black, black, black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // A rotated polygon: triangle (0,0),(2,0),(0,1) under
+        // the same rotation has device vertices (2,0),(2,2),
+        // (1,0); only pixel (1,0) has its centre inside.
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 2.0, 0.0]));
+        let mut p = Vec::new();
+        for n in [0i32, 0, 2, 1] {
+            p.extend_from_slice(&n.to_le_bytes()); // rclBounds
+        }
+        p.extend_from_slice(&3u32.to_le_bytes());
+        for n in [0i32, 0, 2, 0, 0, 1] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(3, &p)); // POLYGON
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black, red, black, black, black, black, black, black, black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // A rotated ellipse: (0,0)-(2,1) under the rotation is
+        // the device ellipse centred (1.5,1) with radii
+        // (0.5,1), filling exactly column x=1, rows 0..2.
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 2.0, 0.0]));
+        let mut p = Vec::new();
+        for n in [0i32, 0, 2, 1] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(42, &p)); // ELLIPSE
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black, red, black, black, black, red, black, black, black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // What rotation does not reproduce still fails cleanly:
+        // a DIB blit (its dest rect would rotate) and a clip
+        // rect (the clip algebra is rect lists).
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 2.0, 0.0]));
+        recs.extend_from_slice(&emf_stretch_dibits(&dib_2x1()));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 2.0, 0.0]));
+        let mut p = Vec::new();
+        for n in [0i32, 0, 2, 2] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(30, &p)); // INTERSECTCLIPRECT
         recs.extend_from_slice(&emf_rect(0, 0, 2, 1));
         assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
 
