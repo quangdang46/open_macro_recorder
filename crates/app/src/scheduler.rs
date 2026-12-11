@@ -28,8 +28,12 @@
 //!   /rl HIGHEST /it` — the xplat argument strings (lowercase `/sc`,
 //!   `/sd yyyy/MM/dd`) plus `/rl HIGHEST` and `/it`, matching the
 //!   original WinForms `RunLevel.Highest` + `LogonType.InteractiveToken`
-//!   (xplat itself drops both; we follow the original reference). Two
-//!   deviations from the xplat `WriteSchtasks` shell-out, both toward
+//!   (xplat itself drops both; we follow the original reference).
+//!   `schtasks` has no description flag, so the original's
+//!   `RegistrationInfo.Description` ("Launch macro - <file>") is
+//!   applied afterwards with a best-effort `powershell
+//!   Set-ScheduledTask` call ([`powershell_set_description_args`]).
+//!   Two deviations from the xplat `WriteSchtasks` shell-out, both toward
 //!   the original's `RegisterTaskDefinition` semantics (b2q):
 //!   `apply_all` skips entries whose recorded spec fingerprint
 //!   (`scheduled.applied.json` sidecar) is unchanged — no per-launch
@@ -756,6 +760,15 @@ impl ScheduledMacros {
     /// Returns the child's exit status when the runner can report one
     /// ([`CommandRunner::try_run_argv`]); `None` means "unknown" and
     /// the caller treats it like the C# `Run` swallow — `Applied`.
+    ///
+    /// `schtasks /create` has no description flag, so the original's
+    /// `RegistrationInfo.Description` is applied afterwards with a
+    /// best-effort `powershell Set-ScheduledTask` call (see
+    /// [`powershell_set_description_args`]) whenever the create did
+    /// not definitively fail — a missing/blocked PowerShell must never
+    /// fail an otherwise-registered task, and the description is
+    /// cosmetic. `apply_all` dedups on the spec fingerprint, so this
+    /// second call only runs when the entry actually (re-)applies.
     fn write_schtasks(
         &self,
         m: &ScheduledMacro,
@@ -764,7 +777,12 @@ impl ScheduledMacros {
         env: &SchedulerEnv,
     ) -> Option<bool> {
         let args = schtasks_create_argv(m, &env.exe, hh, mm);
-        env.runner.try_run_argv("schtasks", &args)
+        let status = env.runner.try_run_argv("schtasks", &args);
+        if status != Some(false) {
+            env.runner
+                .run_argv("powershell", &powershell_set_description_args(m));
+        }
+        status
     }
 
     // ---------------- Linux: crontab ----------------
@@ -1616,8 +1634,10 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
     // The original WinForms `ScheduleForm` also sets
     // `RegistrationInfo.Description = "Launch macro - <file>"` —
     // schtasks `/create` has NO description option (`/d` is the day(s)
-    // parameter, already used by Weekly/Monthly), so that field stays
-    // lost exactly like the xplat reference (docs/internal notes.md I22e).
+    // parameter, already used by Weekly/Monthly), so the description
+    // is stamped afterwards by [`write_schtasks`] via a best-effort
+    // `powershell Set-ScheduledTask` call
+    // ([`powershell_set_description_args`], internal notes.md I22(e)).
     // `/it` = InteractiveToken (run only while the user is logged on),
     // the schtasks spelling of the original's
     // `taskDefinition.Principal.LogonType = TaskLogonType.InteractiveToken`.
@@ -1671,6 +1691,46 @@ pub fn schtasks_create_args(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
 /// Delete args — C# `Remove` Windows branch.
 pub fn schtasks_delete_args(m: &ScheduledMacro) -> String {
     format!("/delete /tn \"{}\" /f", task_name(m))
+}
+
+/// C# `RegistrationInfo.Description` value — `ScheduleForm` sets
+/// `"Launch macro - <file>"` on the `TaskService` registration
+/// (internal notes.md I22(e), DEFECT-INDEX M2).
+pub fn schtasks_description(m: &ScheduledMacro) -> String {
+    format!("Launch macro - {}", m.file)
+}
+
+/// PowerShell single-quoted literal: `'` is escaped by doubling
+/// (`''`), which PowerShell treats as one literal quote inside a
+/// `'...'` string. Task names and file paths can both contain quotes
+/// (a `.mcr` basename with an apostrophe, a path under `O'Brien/`).
+fn ps_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// `powershell` argv that stamps the C# description onto an
+/// already-registered task — `schtasks /create` has NO description
+/// option (`/d` is the day(s) parameter), so the description is
+/// applied afterwards with the TaskScheduler cmdlet instead of an
+/// `/xml` import (which would have to reproduce the whole trigger +
+/// principal + repetition definition). Direct-spawn argv form (no
+/// shell): the `-Command` string reaches PowerShell verbatim.
+/// `-NoProfile -NonInteractive` keeps it from hanging on profile
+/// prompts; `-Command` strings are not subject to the execution
+/// policy. Best-effort only — a missing/blocked PowerShell leaves
+/// the task registered without a description, exactly the old
+/// behaviour.
+pub fn powershell_set_description_args(m: &ScheduledMacro) -> Vec<String> {
+    vec![
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-Command".to_string(),
+        format!(
+            "Set-ScheduledTask -TaskName {} -Description {}",
+            ps_single_quote(&task_name(m)),
+            ps_single_quote(&schtasks_description(m)),
+        ),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -2280,6 +2340,110 @@ mod tests {
             schtasks_delete_args(&entry(Frequency::Daily)),
             "/delete /tn \"test.mcr - Macro\" /f"
         );
+    }
+
+    // ---------- task Description (DOC-8 / I22(e) / DEFECT-INDEX M2) ----------
+
+    /// Runner that records calls like [`Rec`] but reports a failed
+    /// `schtasks /create` (`Some(false)`) from `try_run_argv` — the
+    /// status channel only affects the Windows branch, but
+    /// [`write_schtasks`] itself is platform-independent, so this
+    /// runs on every platform (unlike the `cfg(windows)` `StatusRec`).
+    #[derive(Clone, Default)]
+    struct FailRec {
+        rec: Rec,
+    }
+
+    impl FailRec {
+        fn calls(&self) -> Vec<(String, String)> {
+            self.rec.calls()
+        }
+    }
+
+    impl CommandRunner for FailRec {
+        fn run(&self, program: &str, args: &str) {
+            self.rec.run(program, args);
+        }
+
+        fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
+            self.run_argv(program, args);
+            Some(false)
+        }
+    }
+
+    #[test]
+    fn schtasks_description_is_launch_macro_plus_file() {
+        assert_eq!(
+            schtasks_description(&entry(Frequency::Daily)),
+            "Launch macro - /tmp/macros/test.mcr"
+        );
+    }
+
+    #[test]
+    fn powershell_set_description_args_quote_correctly() {
+        let args = powershell_set_description_args(&entry(Frequency::Daily));
+        assert_eq!(args[0], "-NoProfile");
+        assert_eq!(args[1], "-NonInteractive");
+        assert_eq!(args[2], "-Command");
+        assert_eq!(
+            args[3],
+            "Set-ScheduledTask -TaskName 'test.mcr - Macro' \
+             -Description 'Launch macro - /tmp/macros/test.mcr'"
+        );
+    }
+
+    #[test]
+    fn powershell_set_description_escapes_single_quotes() {
+        let mut m = entry(Frequency::Daily);
+        m.file = "/tmp/O'Brien's/test's.mcr".into();
+        let args = powershell_set_description_args(&m);
+        // PowerShell '' doubling inside a '...' literal, in both the
+        // task name (from the basename) and the description (full path).
+        assert!(
+            args[3].contains("-TaskName 'test''s.mcr - Macro'"),
+            "{}",
+            args[3]
+        );
+        assert!(
+            args[3].contains("-Description 'Launch macro - /tmp/O''Brien''s/test''s.mcr'"),
+            "{}",
+            args[3]
+        );
+    }
+
+    #[test]
+    fn write_schtasks_sets_description_after_create() {
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), tmpdir("desc").join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(tmpdir("desc").join("scheduled.json"));
+        let status = store.write_schtasks(&entry(Frequency::Daily), 14, 30, &env);
+        // The default runner reports no status (the C# Run swallow).
+        assert_eq!(status, None);
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0].0, "schtasks");
+        assert!(calls[0].1.starts_with("/create /tn"), "{}", calls[0].1);
+        assert_eq!(calls[1].0, "powershell");
+        assert!(calls[1].1.contains("Set-ScheduledTask"), "{}", calls[1].1);
+        assert!(
+            calls[1].1.contains("Launch macro - /tmp/macros/test.mcr"),
+            "{}",
+            calls[1].1
+        );
+    }
+
+    #[test]
+    fn write_schtasks_failure_skips_description() {
+        let rec = FailRec::default();
+        let env = test_env(rec.clone(), tmpdir("descfail").join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(tmpdir("descfail").join("scheduled.json"));
+        let status = store.write_schtasks(&entry(Frequency::Daily), 14, 30, &env);
+        assert_eq!(status, Some(false));
+        // Only the failed create was attempted — no point stamping a
+        // description onto a task that was never registered.
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, "schtasks");
     }
 
     // ---------- backend dispatch (mocked runner, platform-gated) ----------
