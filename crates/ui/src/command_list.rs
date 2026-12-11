@@ -740,6 +740,138 @@ mod tests {
         assert_eq!(indents, vec![0, 0, 1, 0, 0]);
     }
 
+    fn indents_of(coll: &MacroCommandsCollection) -> Vec<i32> {
+        rows_from_collection(coll)
+            .iter()
+            .map(|r| r.indent)
+            .collect()
+    }
+
+    #[test]
+    fn indent_drag_carries_indent_with_row() {
+        // w2 F1 (STALE at audit HEAD): C# `listCommands_DragDrop`
+        // re-inserts a `Clone()` of the dragged item, and `Clone()`
+        // carries `IndentCount` — the stored indent TRAVELS with the
+        // row; no `RedrawListViewIndent` runs. A structural recompute
+        // would show 0 for the moved row.
+        let mut coll = MacroCommandsCollection::new();
+        add(
+            &mut coll,
+            IfMessageCommand {
+                message_text: "q".into(),
+            },
+        );
+        add(&mut coll, delay(100));
+        add(&mut coll, EndIfCommand);
+        assert_eq!(indents_of(&coll), vec![0, 1, 0]);
+
+        // Drag DELAY (index 1) to after END IF (post-removal index 2),
+        // mirroring `reorder_drag`: note first, then remove + insert.
+        let dragged = coll.get(1).cloned().unwrap();
+        indent_note_move(&coll, 1, 2);
+        coll.remove_at(1);
+        coll.insert_at(2, dragged);
+        // Structural indents for [IF, END IF, DELAY] would be [0, 0, 0];
+        // the dragged row keeps its stored 1 like the C# clone.
+        assert_eq!(indents_of(&coll), vec![0, 0, 1]);
+    }
+
+    #[test]
+    fn indent_move_selected_resets_neighbour_to_zero() {
+        // w2 F1 (STALE at audit HEAD): C# `MoveSelected` re-`Insert`s
+        // the swapped neighbour as a NEW `ListViewItem` — `IndentCount`
+        // defaults to 0 (never copied) — and never calls
+        // `RedrawListViewIndent`, so every other stored indent stays
+        // put (stale).
+        let mut coll = MacroCommandsCollection::new();
+        add(
+            &mut coll,
+            IfMessageCommand {
+                message_text: "q".into(),
+            },
+        );
+        add(&mut coll, delay(100));
+        add(&mut coll, EndIfCommand);
+        add(&mut coll, CommentCommand { text: "z".into() });
+        assert_eq!(indents_of(&coll), vec![0, 1, 0, 0]);
+
+        // Move DELAY (index 1) down one: the neighbour END IF (index 2)
+        // is re-inserted at index 1 with indent 0, mirroring
+        // `move_selected` (delta +1: boundary 2, insert_at 1).
+        let neighbour = coll.get(2).cloned().unwrap();
+        indent_note_move_selected(&coll, 2, 1);
+        coll.remove_at(2);
+        coll.insert_at(1, neighbour);
+        // [IF, END IF, DELAY, COMMENT]: structural would be [0, 0, 0, 0];
+        // the re-inserted neighbour shows 0 while DELAY keeps its stale 1.
+        assert_eq!(indents_of(&coll), vec![0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn indent_plain_insert_keeps_followers_stale() {
+        // w2 F1 (STALE at audit HEAD): C# `AddNewCommandToList` sets the
+        // inserted row's `IndentCount` from the PREVIOUS item's stored
+        // value (+1 when that item is IF/REPEAT/END IF/END REPEAT) and
+        // only runs `RedrawListViewIndent` when the NEW command is a
+        // flow type — a plain insert leaves followers (and their stale
+        // indents) alone.
+        let mut coll = MacroCommandsCollection::new();
+        add(
+            &mut coll,
+            IfMessageCommand {
+                message_text: "q".into(),
+            },
+        );
+        add(&mut coll, delay(100));
+        add(&mut coll, EndIfCommand);
+        // First make DELAY stale: drag it past END IF (keeps indent 1).
+        let dragged = coll.get(1).cloned().unwrap();
+        indent_note_move(&coll, 1, 2);
+        coll.remove_at(1);
+        coll.insert_at(2, dragged);
+        assert_eq!(indents_of(&coll), vec![0, 0, 1]);
+
+        // Insert a plain COMMENT after IF (num = 1): fresh item, then
+        // the insert rule gives it prev(0) + 1 (prev is IF); no redraw.
+        let comment = Arc::new(Mutex::new(CommentCommand { text: "n".into() }));
+        indent_note_insert(&coll, 1, std::slice::from_ref(&comment));
+        coll.insert_at(1, comment);
+        indent_apply_insert_rule(&coll, 1, Some(1), false);
+        // [IF, COMMENT, END IF, DELAY]: structural would be [0, 1, 0, 0];
+        // DELAY keeps its stale 1.
+        assert_eq!(indents_of(&coll), vec![0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn indent_flow_insert_redraws_from_insert_index() {
+        // Same stale setup as `indent_plain_insert_keeps_followers_stale`,
+        // but the new command is a flow type, so `RedrawListViewIndent(num)`
+        // runs and heals the stale tail.
+        let mut coll = MacroCommandsCollection::new();
+        add(
+            &mut coll,
+            IfMessageCommand {
+                message_text: "q".into(),
+            },
+        );
+        add(&mut coll, delay(100));
+        add(&mut coll, EndIfCommand);
+        let dragged = coll.get(1).cloned().unwrap();
+        indent_note_move(&coll, 1, 2);
+        coll.remove_at(1);
+        coll.insert_at(2, dragged);
+        assert_eq!(indents_of(&coll), vec![0, 0, 1]);
+
+        // Insert END IF after IF (num = 1): the rule sets it to
+        // prev(0) + 1, then the flow-type redraw from 1 recomputes the
+        // tail from the stored indent of row 0.
+        let endif = Arc::new(Mutex::new(EndIfCommand));
+        indent_note_insert(&coll, 1, std::slice::from_ref(&endif));
+        coll.insert_at(1, endif);
+        indent_apply_insert_rule(&coll, 1, Some(1), true);
+        assert_eq!(indents_of(&coll), vec![0, 0, 0, 0]);
+    }
+
     #[test]
     fn describe_parts_fill_columns_2_to_4() {
         let mut coll = MacroCommandsCollection::new();
