@@ -3116,6 +3116,35 @@ impl MetafileState {
         }))
     }
 
+    /// Build the ETO_OPAQUE rectangle fill of a zero-character
+    /// text record: the bk colour over the logical rect,
+    /// honouring the clip and ROP2 as text output does. The
+    /// pen and brush cannot affect it.
+    fn opaque_text_rect(
+        &self,
+        rect: (i64, i64, i64, i64),
+        xform: MetafileXform,
+    ) -> Option<MetafileDraw> {
+        self.ensure_drawable()?;
+        if !(1..=16).contains(&self.dc.rop2) {
+            return None;
+        }
+        Some(MetafileDraw::Shape(MetafileShape {
+            geom: MetafileGeom::Rect(rect.0, rect.1, rect.2, rect.3).transformed(xform)?,
+            fill: MetafileBrush::Solid {
+                color: self.dc.bk_color,
+            },
+            pen: MetafilePen::Null,
+            rop2: self.dc.rop2,
+            polyfill: self.dc.polyfill,
+            bk_color: self.dc.bk_color,
+            text_color: self.dc.text_color,
+            bk_mode: self.dc.bk_mode,
+            brush_org: (0, 0),
+            clip: self.effective_clip()?,
+        }))
+    }
+
     /// Build a path draw (FillPath / StrokePath /
     /// StrokeAndFillPath, and pen-only PolyBezier/PolyDraw
     /// outside a bracket). Figures are already in device
@@ -5221,7 +5250,10 @@ impl MetafileMapping {
 /// and 1 bits with the bk colour; colour patterns tile their
 /// own pixels from the brush origin)
 /// and selection (incl. EMF stock objects, DC_BRUSH/DC_PEN
-/// painting with the DC brush/pen colours), SaveDC/RestoreDC,
+/// painting with the DC brush/pen colours; font creation/
+/// selection and font-mapper state are inert, and a
+/// zero-character text record only fills its ETO_OPAQUE
+/// rectangle with the bk colour), SaveDC/RestoreDC,
 /// bk/text colour, bk mode (hatched background and dashed-pen
 /// gaps), brush origin, ROP2, polyfill mode, MoveTo/LineTo/
 /// Polyline/PolylineTo, Rectangle/Ellipse/RoundRect, Polygon/
@@ -5233,8 +5265,8 @@ impl MetafileMapping {
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines, hatch phase, and dash run lengths are a
-/// residual. Anything else drawing — text (including text
-/// recorded into a path), drawing escapes and embedded
+/// residual. Anything else drawing — text with characters
+/// (including text recorded into a path), drawing escapes and embedded
 /// EMF/WMF/multiformats comments, EMF+,
 /// rotated/sheared world
 /// transforms, anisotropic (elliptical) pen widths — fails
@@ -5244,6 +5276,83 @@ impl MetafileMapping {
 /// the lenient BMP/PNG paths.
 fn decode_metafile_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     decode_emf_to_rgb24(encoded).or_else(|| decode_wmf_to_rgb24(encoded))
+}
+
+/// Opaque rectangles of an EMF text record that draws no
+/// glyphs. Text itself is not reproduced (AC27), so a record
+/// with any characters fails the decode; a zero-character
+/// record (the ETO_OPAQUE background-fill idiom, or a plain
+/// no-op) yields its ETO_OPAQUE rects in logical coordinates.
+/// ETO_NO_RECT (0x100) omits the rectangle from EMRTEXT /
+/// EMR_SMALLTEXTOUT, so opaque-without-rect is malformed.
+fn emf_empty_text_rects(rec: &[u8], kind: u32) -> Option<Vec<(i64, i64, i64, i64)>> {
+    const ETO_OPAQUE: u32 = 0x2;
+    const ETO_NO_RECT: u32 = 0x100;
+    // One EMRTEXT at `off`: (chars, options, rect, byte size).
+    let emr_text = |off: usize| -> Option<(u32, u32, Option<(i64, i64, i64, i64)>, usize)> {
+        let chars = rd_u32(rec, off + 8)?;
+        let options = rd_u32(rec, off + 16)?;
+        if options & ETO_NO_RECT != 0 {
+            return Some((chars, options, None, 24));
+        }
+        let rect = (
+            rd_i32(rec, off + 20)? as i64,
+            rd_i32(rec, off + 24)? as i64,
+            rd_i32(rec, off + 28)? as i64,
+            rd_i32(rec, off + 32)? as i64,
+        );
+        Some((chars, options, Some(rect), 40))
+    };
+    let mut rects = Vec::new();
+    let mut take = |chars: u32, options: u32, rect: Option<(i64, i64, i64, i64)>| {
+        if chars > 0 {
+            return None; // glyphs are not reproduced
+        }
+        if options & ETO_OPAQUE != 0 {
+            rects.push(rect?);
+        }
+        Some(())
+    };
+    match kind {
+        // EMR_EXTTEXTOUTA/W: bounds, mode, scales, EMRTEXT.
+        83 | 84 => {
+            let (chars, options, rect, _) = emr_text(36)?;
+            take(chars, options, rect)?;
+        }
+        // EMR_POLYTEXTOUTA/W: bounds, mode, scales, cStrings,
+        // then that many EMRTEXTs back to back.
+        96 | 97 => {
+            let count = rd_u32(rec, 36)? as usize;
+            if count > 4096 {
+                return None; // hostile string count
+            }
+            let mut off = 40usize;
+            for _ in 0..count {
+                let (chars, options, rect, size) = emr_text(off)?;
+                take(chars, options, rect)?;
+                off = off.checked_add(size)?;
+            }
+        }
+        // EMR_SMALLTEXTOUT: x, y, nChars, fOptions, mode,
+        // scales, then the rect unless ETO_NO_RECT.
+        108 => {
+            let chars = rd_u32(rec, 16)?;
+            let options = rd_u32(rec, 20)?;
+            let rect = if options & ETO_NO_RECT != 0 {
+                None
+            } else {
+                Some((
+                    rd_i32(rec, 36)? as i64,
+                    rd_i32(rec, 40)? as i64,
+                    rd_i32(rec, 44)? as i64,
+                    rd_i32(rec, 48)? as i64,
+                ))
+            };
+            take(chars, options, rect)?;
+        }
+        _ => return None,
+    }
+    Some(rects)
 }
 
 /// RGNDATA rect list (32-byte header + RECTs) converted to
@@ -5396,9 +5505,12 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // State records that cannot draw on their own:
             // SETMAPPERFLAGS, SETTEXTALIGN,
             // SETCOLORADJUSTMENT, REALIZEPALETTE, SETICMMODE,
-            // SETCOLORSPACE, DELETECOLORSPACE, SETICMPROFILEA/W,
-            // SETTEXTJUSTIFICATION, COLORMATCHTOTARGETW.
-            16 | 22 | 23 | 52 | 98 | 100 | 101 | 112 | 113 | 119 | 120 => {}
+            // SETCOLORSPACE, DELETECOLORSPACE, PIXELFORMAT,
+            // FORCEUFIMAPPING, SETICMPROFILEA/W, SETLINKEDUFIS,
+            // SETTEXTJUSTIFICATION, COLORMATCHTOTARGETW. (Font
+            // mapping state only matters for text, which fails
+            // below when it has characters.)
+            16 | 22 | 23 | 52 | 98 | 100 | 101 | 104 | 109 | 112 | 113 | 119 | 120 => {}
             // EMR_SETSTRETCHBLTMODE: iMode. An out-of-range
             // mode is a failed SetStretchBltMode call and
             // leaves the mode unchanged.
@@ -6139,6 +6251,22 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     state.dc.mapping.modify_world(m, rd_u32(rec, 32)?);
                 }
             }
+            // Text records: EXTTEXTOUTA/W, POLYTEXTOUTA/W,
+            // SMALLTEXTOUT. Glyphs are not reproduced, so any
+            // characters fail the decode (including text into
+            // a path bracket); a zero-character record only
+            // fills its ETO_OPAQUE rectangle(s) with the bk
+            // colour, and inside a path bracket it adds no
+            // figure and fills nothing.
+            83 | 84 | 96 | 97 | 108 => {
+                let rects = emf_empty_text_rects(rec, kind)?;
+                if !state.path_open() && !rects.is_empty() {
+                    let xform = state.dc.mapping.xform()?;
+                    for rect in rects {
+                        draws.push(state.opaque_text_rect(rect, xform)?);
+                    }
+                }
+            }
             // EMR_GDICOMMENT: plain/private comments and the
             // EMFSPOOL font-definition form (identifier 0) are
             // inert, but an EMF+ payload draws vector content,
@@ -6685,9 +6813,11 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // META_EOF
             0x0000 => break,
             // State records that cannot draw on their own:
-            // SETRELABS, SETTEXTCHAREXTRA, SETTEXTALIGN,
-            // SETTEXTJUSTIFICATION, REALIZEPALETTE.
-            0x0035 | 0x0105 | 0x0108 | 0x012E | 0x020A | 0x0235 => {}
+            // REALIZEPALETTE, SETRELABS, SETTEXTCHAREXTRA,
+            // SETTEXTALIGN, SETTEXTJUSTIFICATION,
+            // SETMAPPERFLAGS (font mapper; text with characters
+            // fails below).
+            0x0035 | 0x0105 | 0x0108 | 0x012E | 0x020A | 0x0231 => {}
             // META_SETSTRETCHBLTMODE: mode word; out of range
             // is a failed call, mode unchanged (as EMF).
             0x0107 => {
@@ -7148,6 +7278,29 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                             clip: state.effective_clip()?,
                         }));
                     }
+                }
+            }
+            // META_TEXTOUT: count, string, y, x. Glyphs are
+            // not reproduced; a zero count draws nothing.
+            0x0521 => {
+                if p(0)? != 0 || rec.len() < 12 {
+                    return None;
+                }
+            }
+            // META_EXTTEXTOUT: y, x, count, options, then the
+            // rectangle (left, top, right, bottom) when
+            // ETO_CLIPPED/ETO_OPAQUE is set, then the string.
+            // A zero count only fills the ETO_OPAQUE rectangle
+            // with the bk colour, as in EMF.
+            0x0A32 => {
+                if p(2)? != 0 {
+                    return None;
+                }
+                let options = rd_u16(rec, 12)?;
+                if options & 0x2 != 0 {
+                    let rect = (p(4)?, p(5)?, p(6)?, p(7)?);
+                    let xform = state.dc.mapping.xform()?;
+                    draws.push(state.opaque_text_rect(rect, xform)?);
                 }
             }
             // Any other record draws, clips, or escapes in ways
@@ -8809,13 +8962,13 @@ mod tests {
     /// DIB blit.
     #[test]
     fn decode_to_rgb24_rejects_vector_wmf() {
-        // META_TEXTOUT (0x0A32): count, string, y, x.
+        // META_EXTTEXTOUT (0x0A32): y, x, count, options,
+        // string — one character.
         let mut p = Vec::new();
-        p.extend_from_slice(&1i16.to_le_bytes());
-        p.extend_from_slice(b"A\0");
-        for n in [0i16, 0] {
+        for n in [0i16, 0, 1, 0] {
             p.extend_from_slice(&n.to_le_bytes());
         }
+        p.extend_from_slice(b"A\0");
         let text = wmf_record(0x0A32, &p);
         assert!(decode_to_rgb24(&wrap_wmf(&text)).is_none());
         let mut mixed = wmf_stretch_dib(&dib_2x1(), 2, 1);
@@ -8918,6 +9071,203 @@ mod tests {
         assert!(decode_to_rgb24(&wmf[..30]).is_none());
         let emf = wrap_emf(&emf_stretch_dibits(&dib_2x1()));
         assert!(decode_to_rgb24(&emf[..60]).is_none());
+    }
+
+    /// Text/font records (ENG-4): font creation/selection and
+    /// font-mapper state cannot draw, so they must not fail a
+    /// metafile that otherwise rasterizes; a text record with
+    /// zero characters draws no glyphs (only its ETO_OPAQUE
+    /// rectangle fills, with the bk colour); any record with
+    /// actual characters still fails cleanly, including inside
+    /// a path bracket.
+    #[test]
+    fn decode_to_rgb24_metafile_text_records() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        fn u32s(ns: &[u32]) -> Vec<u8> {
+            ns.iter().flat_map(|n| n.to_le_bytes()).collect()
+        }
+        // EMRTEXT: ref, nChars, offString, fOptions, rcl, offDx.
+        fn emr_text(n: u32, options: u32, rect: (i32, i32, i32, i32)) -> Vec<u8> {
+            let mut p = u32s(&[0, 0, n, 0, options]);
+            for v in [rect.0, rect.1, rect.2, rect.3] {
+                p.extend_from_slice(&v.to_le_bytes());
+            }
+            p.extend_from_slice(&0u32.to_le_bytes()); // offDx
+            p
+        }
+        // EMR_EXTTEXTOUTA/W: bounds, mode, scales, EMRTEXT, string.
+        fn ext_text(kind: u32, n: u32, options: u32, rect: (i32, i32, i32, i32)) -> Vec<u8> {
+            let mut p = Vec::new();
+            for v in [0i32, 0, 3, 2] {
+                p.extend_from_slice(&v.to_le_bytes());
+            }
+            p.extend_from_slice(&1u32.to_le_bytes()); // GM_COMPATIBLE
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            p.extend_from_slice(&emr_text(n, options, rect));
+            let bytes = if kind == 84 { n * 2 } else { n } as usize;
+            p.resize(p.len() + bytes.div_ceil(4) * 4, b'A');
+            emf_rec(kind, &p)
+        }
+        // EMR_POLYTEXTOUTA/W: bounds, mode, scales, cStrings,
+        // EMRTEXTs, strings.
+        fn poly_text(kind: u32, texts: &[(u32, u32, (i32, i32, i32, i32))]) -> Vec<u8> {
+            let mut p = Vec::new();
+            for v in [0i32, 0, 3, 2] {
+                p.extend_from_slice(&v.to_le_bytes());
+            }
+            p.extend_from_slice(&1u32.to_le_bytes());
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            p.extend_from_slice(&(texts.len() as u32).to_le_bytes());
+            for &(n, options, rect) in texts {
+                p.extend_from_slice(&emr_text(n, options, rect));
+            }
+            let chars: u32 = texts.iter().map(|t| t.0).sum();
+            let bytes = if kind == 97 { chars * 2 } else { chars } as usize;
+            p.resize(p.len() + bytes.div_ceil(4) * 4, b'A');
+            emf_rec(kind, &p)
+        }
+        // EMR_SMALLTEXTOUT: x, y, nChars, fOptions, mode,
+        // scales, rcl (absent under ETO_NO_RECT), string.
+        fn small_text(n: u32, options: u32, rect: (i32, i32, i32, i32)) -> Vec<u8> {
+            let mut p = u32s(&[0, 0, n, options, 1]);
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            if options & 0x100 == 0 {
+                for v in [rect.0, rect.1, rect.2, rect.3] {
+                    p.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            p.resize(p.len() + (n as usize).div_ceil(4) * 4, b'A');
+            emf_rec(108, &p)
+        }
+        let px = |img: &Rgb24Image, x: i32, y: i32| {
+            let at = ((y * img.width + x) * 3) as usize;
+            [img.rgb24[at], img.rgb24[at + 1], img.rgb24[at + 2]]
+        };
+        const OPAQUE: u32 = 0x2;
+        const CLIPPED: u32 = 0x4;
+
+        // Font create/select/delete + font-mapper state + a blit
+        // decodes exactly like the blit alone.
+        let mut recs = Vec::new();
+        let mut font = u32s(&[1]);
+        font.resize(4 + 92, 0); // ihFont + LOGFONTW
+        recs.extend_from_slice(&emf_rec(82, &font)); // EXTCREATEFONTINDIRECTW
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[1]))); // SELECTOBJECT font
+        recs.extend_from_slice(&emf_rec(109, &[0u8; 8])); // FORCEUFIMAPPING
+        recs.extend_from_slice(&emf_rec(119, &u32s(&[0]))); // SETLINKEDUFIS
+        recs.extend_from_slice(&emf_rec(104, &[0u8; 40])); // PIXELFORMAT
+        recs.extend_from_slice(&emf_rec(40, &u32s(&[1]))); // DELETEOBJECT font
+        recs.extend_from_slice(&emf_stretch_dibits(&dib_2x1()));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&decoded, 1, 1), [10, 20, 30]);
+        assert_eq!(px(&decoded, 2, 1), [200, 100, 50]);
+
+        // Zero-character text: only ETO_OPAQUE rectangles fill,
+        // with the bk colour (red here).
+        let mut recs = emf_rec(25, &u32s(&[0x0000_00FF])); // SETBKCOLOR red
+        recs.extend_from_slice(&ext_text(83, 0, OPAQUE, (0, 0, 2, 1)));
+        recs.extend_from_slice(&poly_text(
+            97,
+            &[(0, 0, (0, 0, 0, 0)), (0, OPAQUE, (2, 1, 4, 2))],
+        ));
+        recs.extend_from_slice(&small_text(0, OPAQUE, (0, 2, 1, 3)));
+        recs.extend_from_slice(&small_text(0, 0x100, (0, 0, 4, 3))); // ETO_NO_RECT
+        recs.extend_from_slice(&ext_text(84, 0, CLIPPED, (0, 0, 4, 3)));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        for (x, y) in [(0, 0), (1, 0), (2, 1), (3, 1), (0, 2)] {
+            assert_eq!(px(&decoded, x, y), [255, 0, 0], "opaque at {x},{y}");
+        }
+        for (x, y) in [(2, 0), (0, 1), (1, 2), (3, 2)] {
+            assert_eq!(px(&decoded, x, y), [0, 0, 0], "bare at {x},{y}");
+        }
+
+        // Empty text inside a path bracket adds no figure and
+        // does not fill its opaque rectangle.
+        let mut recs = emf_rec(25, &u32s(&[0x0000_00FF]));
+        recs.extend_from_slice(&emf_rec(59, &[])); // BEGINPATH
+        recs.extend_from_slice(&ext_text(84, 0, OPAQUE, (0, 0, 4, 3)));
+        recs.extend_from_slice(&emf_rec(60, &[])); // ENDPATH
+        recs.extend_from_slice(&emf_stretch_dibits(&dib_2x1()));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&decoded, 0, 0), [0, 0, 0]);
+        assert_eq!(px(&decoded, 1, 1), [10, 20, 30]);
+
+        // Any actual characters fail cleanly in every form,
+        // mixed after a supported blit and inside a path.
+        for text in [
+            ext_text(83, 1, 0, (0, 0, 0, 0)),
+            ext_text(84, 1, OPAQUE, (0, 0, 4, 3)),
+            poly_text(96, &[(0, OPAQUE, (0, 0, 2, 1)), (1, 0, (0, 0, 0, 0))]),
+            poly_text(97, &[(1, 0, (0, 0, 0, 0))]),
+            small_text(1, 0, (0, 0, 0, 0)),
+            small_text(1, 0x100, (0, 0, 0, 0)),
+        ] {
+            let mut mixed = emf_stretch_dibits(&dib_2x1());
+            mixed.extend_from_slice(&text);
+            assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+        }
+        let mut recs = emf_rec(59, &[]);
+        recs.extend_from_slice(&ext_text(84, 1, 0, (0, 0, 0, 0)));
+        recs.extend_from_slice(&emf_rec(60, &[]));
+        recs.extend_from_slice(&emf_stretch_dibits(&dib_2x1()));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        // Malformed: opaque with ETO_NO_RECT, truncated EMRTEXT.
+        let bad = ext_text(84, 0, OPAQUE | 0x100, (0, 0, 2, 1));
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        let truncated = emf_rec(84, &[0u8; 20]);
+        assert!(decode_to_rgb24(&wrap_emf(&truncated)).is_none());
+
+        // WMF: META_SETMAPPERFLAGS + font create/select/delete
+        // around a blit; empty META_TEXTOUT is a no-op; empty
+        // META_EXTTEXTOUT fills its opaque rectangle.
+        let mut recs = wmf_record(0x0231, &1u16.to_le_bytes()); // SETMAPPERFLAGS
+        recs.extend_from_slice(&wmf_record(0x02FB, &[0u8; 50])); // CREATEFONTINDIRECT
+        recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes())); // SELECTOBJECT
+        recs.extend_from_slice(&wmf_record(0x01F0, &0u16.to_le_bytes())); // DELETEOBJECT
+                                                                          // META_TEXTOUT (0x0521): count, string, y, x.
+        recs.extend_from_slice(&wmf_record(0x0521, &[0, 0, 0, 0, 0, 0]));
+        recs.extend_from_slice(&wmf_stretch_dib(&dib_2x1(), 2, 1));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+
+        let mut recs = wmf_record(0x0201, &0x0000_00FFu32.to_le_bytes()); // SETBKCOLOR
+                                                                          // META_EXTTEXTOUT (0x0A32): y, x, count, options, rect
+                                                                          // (left, top, right, bottom), string.
+        let mut p = Vec::new();
+        for n in [0i16, 0, 0, OPAQUE as i16, 0, 0, 1, 1] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x0A32, &p));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(px(&decoded, 0, 0), [255, 0, 0]);
+        assert_eq!(px(&decoded, 1, 0), [0, 0, 0]);
+
+        // WMF text with characters, and the non-record 0x0235,
+        // fail cleanly.
+        let mut p = Vec::new();
+        p.extend_from_slice(&1i16.to_le_bytes());
+        p.extend_from_slice(b"A\0");
+        p.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(decode_to_rgb24(&wrap_wmf(&wmf_record(0x0521, &p))).is_none());
+        let mut p = Vec::new();
+        for n in [0i16, 0, 1, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(b"A\0");
+        assert!(decode_to_rgb24(&wrap_wmf(&wmf_record(0x0A32, &p))).is_none());
+        let mut mixed = wmf_stretch_dib(&dib_2x1(), 2, 1);
+        mixed.extend_from_slice(&wmf_record(0x0235, &0u16.to_le_bytes()));
+        assert!(decode_to_rgb24(&wrap_wmf(&mixed)).is_none());
     }
 
     /// The other two blit forms: WMF META_DIBBITBLT in a
