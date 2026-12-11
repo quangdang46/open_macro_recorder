@@ -6869,8 +6869,10 @@ impl MetafileMapping {
 /// the GDI fallback records of
 /// a dual metafile are suppressed unless an EmfPlusGetDC
 /// record asks for them). Anything else drawing — text with characters
-/// (including text recorded into a path), drawing escapes and embedded
-/// EMF/WMF/multiformats comments, EMF+ records/objects
+/// (including text recorded into a path), drawing escapes, the
+/// embedded-WMF comment (an EMR_COMMENT_MULTIFORMATS comment
+/// plays its embedded-EMF definition into OutputRect; an
+/// EPS-only one fails), EMF+ records/objects
 /// outside that subset,
 /// anisotropic (elliptical) pen widths — fails
 /// the decode rather than returning a partial
@@ -6990,6 +6992,91 @@ fn emf_empty_text_rects(rec: &[u8], kind: u32) -> Option<Vec<(i64, i64, i64, i64
     Some(rects)
 }
 
+/// EMR_COMMENT_MULTIFORMATS (MS-EMF 2.3.3.4.3) as a blit:
+/// OutputRect (logical), CountFormats, then that many
+/// EmrFormat objects (2.2.4: Signature, Version, SizeData,
+/// offData from the CommentIdentifier, dword-aligned) in
+/// order of preference, then the format data. The embedded
+/// EMF definition (ENHMETA_SIGNATURE) is rasterized through
+/// the metafile decoder and blitted SRCCOPY into OutputRect
+/// under the current mapping/clip, even when an EPS
+/// definition (EPS_SIGNATURE, Version 1) is preferred first
+/// — multiple definitions exist so a playback that cannot
+/// use one format falls back to another, and PostScript is
+/// only rendered by a supporting printer driver. EPS-only,
+/// an unknown signature, a degenerate OutputRect, or a
+/// malformed format table (count, alignment, offset/size
+/// outside the record) fails the decode cleanly.
+fn emf_multiformats_draw(data: &[u8], state: &MetafileState) -> Option<MetafileDraw> {
+    const MAX_MULTIFORMAT_BYTES: usize = 1 << 26;
+    let rect = (
+        rd_i32(data, 8)? as i64,
+        rd_i32(data, 12)? as i64,
+        rd_i32(data, 16)? as i64,
+        rd_i32(data, 20)? as i64,
+    );
+    let (w, h) = (rect.2 - rect.0, rect.3 - rect.1);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let count = rd_u32(data, 24)? as usize;
+    if count == 0 || count > 64 {
+        return None;
+    }
+    let header = 28usize.checked_add(count.checked_mul(16)?)?;
+    if data.len() < header {
+        return None;
+    }
+    let mut embedded: Option<&[u8]> = None;
+    for i in 0..count {
+        let o = 28 + i * 16;
+        let (sig, version) = (rd_u32(data, o)?, rd_u32(data, o + 4)?);
+        let (size, off) = (
+            rd_u32(data, o + 8)? as usize,
+            rd_u32(data, o + 12)? as usize,
+        );
+        if size == 0 || size > MAX_MULTIFORMAT_BYTES || off % 4 != 0 || off < header {
+            return None;
+        }
+        let blob = data.get(off..off.checked_add(size)?)?;
+        match sig {
+            // ENHMETA_SIGNATURE " EMF": embedded EMF.
+            0x464D_4520 => {
+                if embedded.is_none() {
+                    embedded = Some(blob);
+                }
+            }
+            // EPS_SIGNATURE "EPSF": Version must be 1; the
+            // PostScript itself is not rendered here.
+            0x4653_5045 if version == 1 => {}
+            _ => return None,
+        }
+    }
+    let _depth = metafile_depth_guard()?;
+    let img = decode_emf_to_rgb24(embedded?)?;
+    if img.width <= 0
+        || img.height <= 0
+        || img.width as i64 * img.height as i64 > LENIENT_BMP_MAX_PIXELS
+    {
+        return None;
+    }
+    let src = (0, 0, img.width as i64, img.height as i64);
+    let xform = state.dc.mapping.xform()?;
+    let (dest, affine) = xform.blit_dest((rect.0, rect.1, w, h), true)?;
+    Some(MetafileDraw::Blit(MetafileBlit {
+        img,
+        src,
+        dest,
+        op: MetafileOp::Rop(ROP_SRCCOPY),
+        mask: None,
+        alpha: None,
+        affine,
+        pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
+        stretch_mode: state.dc.stretch_mode,
+        clip: state.effective_clip()?,
+    }))
+}
+
 /// RGNDATA rect list (32-byte header + RECTs) converted to
 /// a device clip region with the mapping transform (rects,
 /// or polygons under a rotated/sheared transform). Only
@@ -7099,8 +7186,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// path-gradient brushes outside that subset (tiling
 /// WrapMode, differing surrounding colours, centre
 /// outside the boundary), non-default pen caps/dash
-/// caps/transform, compound/custom caps, multi-format
-/// sections —
+/// caps/transform, compound/custom caps, the reserved
+/// MultiFormat records (0x4005..0x4007) —
 /// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
 /// and pixel-offset modes are accepted but not reproduced:
@@ -10965,22 +11052,28 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // EMR_GDICOMMENT: plain/private comments and the
             // EMFSPOOL font-definition form (identifier 0) are
             // inert; an EMF+ payload plays through the EMF+
-            // subset (see EmfPlusState); and the public
-            // comments (CommentIdentifier 0x43494447) that
-            // embed a WMF image (0x80000001) or multiple
-            // formats (0x40000004) draw too; only the
-            // grouping/unicode public comments are skipped,
-            // an unknown public identifier fails cleanly.
+            // subset (see EmfPlusState); of the public
+            // comments (CommentIdentifier 0x43494447) the
+            // grouping/unicode ones are skipped and
+            // EMR_COMMENT_MULTIFORMATS (0x40000004) plays its
+            // embedded-EMF definition into OutputRect (see
+            // emf_multiformats_draw); the embedded-WMF comment
+            // (0x80000001) and an unknown public identifier
+            // fail cleanly.
             70 => {
                 let data_len = rd_u32(rec, 8)? as usize;
                 let data = rec.get(12..12usize.checked_add(data_len)?)?;
                 if data.starts_with(b"EMF+") {
                     emf_plus.play(&data[4..], &mut draws)?;
                 }
-                if rd_u32(data, 0) == Some(0x4349_4447)
-                    && !matches!(rd_u32(data, 4), Some(2 | 3 | 0x40 | 0x80))
-                {
-                    return None;
+                if rd_u32(data, 0) == Some(0x4349_4447) {
+                    match rd_u32(data, 4) {
+                        Some(2 | 3 | 0x40 | 0x80) => {}
+                        Some(0x4000_0004) => {
+                            draws.push(emf_multiformats_draw(data, &state)?);
+                        }
+                        _ => return None,
+                    }
                 }
             }
             // EMR_EXTESCAPE: iEscape, cjIn, data. By intent it
@@ -13635,8 +13728,10 @@ mod tests {
         records.extend_from_slice(&emf_ext_escape(8, &[25, 0, 0, 0]));
         let decoded = decode_to_rgb24(&wrap_emf(&records)).unwrap();
         assert_eq!((decoded.width, decoded.height), (4, 3));
-        // Embedded WMF / multiformats public comments draw, an
-        // unknown public comment may, and DRAWESCAPE (105) /
+        // The embedded-WMF public comment draws, a bare
+        // multiformats comment (no OutputRect/formats) is
+        // malformed, an unknown public comment may draw, and
+        // DRAWESCAPE (105) /
         // NAMEDESCAPE (110) pass arbitrary driver data: all
         // fail cleanly, as does a drawing EXTESCAPE.
         let mut draw_escape = emf_ext_escape(8, &[25, 0, 0, 0]);
@@ -13654,6 +13749,114 @@ mod tests {
             let mut mixed = emf_stretch_dibits(&dib_2x1());
             mixed.extend_from_slice(&escape);
             assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+        }
+    }
+
+    /// EMR_COMMENT_MULTIFORMATS (MS-EMF 2.3.3.4.3): the
+    /// embedded-EMF definition (ENHMETA_SIGNATURE) plays into
+    /// OutputRect even when an EPS definition is preferred
+    /// first; EPS-only, unknown signatures and malformed
+    /// format tables fail cleanly. The EMF+ MultiFormat
+    /// records (0x4005..0x4007) are reserved and fail too.
+    #[test]
+    fn decode_to_rgb24_metafile_multiformats() {
+        let embedded = wrap_emf(&emf_stretch_dibits(&dib_2x1()));
+        let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%EOF\n".to_vec();
+        // formats: (signature, version, blob); blobs follow the
+        // header, padded to a dword boundary, offData measured
+        // from the CommentIdentifier.
+        let multiformats = |rect: [i32; 4], formats: &[(u32, u32, &[u8])]| {
+            let mut data = Vec::new();
+            data.extend_from_slice(&0x4349_4447u32.to_le_bytes());
+            data.extend_from_slice(&0x4000_0004u32.to_le_bytes());
+            for n in rect {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            data.extend_from_slice(&(formats.len() as u32).to_le_bytes());
+            let mut off = 28 + formats.len() * 16;
+            for (sig, version, blob) in formats {
+                for n in [*sig, *version, blob.len() as u32, off as u32] {
+                    data.extend_from_slice(&n.to_le_bytes());
+                }
+                off += (blob.len() + 3) & !3;
+            }
+            for (_, _, blob) in formats {
+                data.extend_from_slice(blob);
+                while data.len() % 4 != 0 {
+                    data.push(0);
+                }
+            }
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        const ENHMETA: u32 = 0x464D_4520;
+        const EPS: u32 = 0x4653_5045;
+        let mut want = vec![0u8; 4 * 3 * 3];
+        want[15..21].copy_from_slice(&[10, 20, 30, 200, 100, 50]);
+        // Embedded EMF alone, OutputRect covering the canvas.
+        let rec = multiformats([0, 0, 4, 3], &[(ENHMETA, 0, &embedded)]);
+        let decoded = decode_to_rgb24(&wrap_emf(&rec)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        assert_eq!(decoded.rgb24, want);
+        // EPS preferred first: the EMF definition still plays.
+        let rec = multiformats([0, 0, 4, 3], &[(EPS, 1, &eps), (ENHMETA, 0, &embedded)]);
+        assert_eq!(decode_to_rgb24(&wrap_emf(&rec)).unwrap().rgb24, want);
+        // OutputRect offset past the canvas edge clips: the
+        // embedded row 1 lands on canvas row 2, columns 2..4.
+        let rec = multiformats([1, 1, 5, 4], &[(ENHMETA, 0, &embedded)]);
+        let mut want = vec![0u8; 4 * 3 * 3];
+        want[(2 * 4 + 2) * 3..(2 * 4 + 2) * 3 + 6].copy_from_slice(&[10, 20, 30, 200, 100, 50]);
+        assert_eq!(decode_to_rgb24(&wrap_emf(&rec)).unwrap().rgb24, want);
+        // EPS-only, unknown signature, empty/degenerate rect,
+        // zero formats, and a truncated format table all fail.
+        for rec in [
+            multiformats([0, 0, 4, 3], &[(EPS, 1, &eps)]),
+            multiformats([0, 0, 4, 3], &[(0x1234_5678, 0, &embedded)]),
+            multiformats([0, 0, 0, 3], &[(ENHMETA, 0, &embedded)]),
+            multiformats([4, 3, 0, 0], &[(ENHMETA, 0, &embedded)]),
+            multiformats([0, 0, 4, 3], &[]),
+        ] {
+            assert!(decode_to_rgb24(&wrap_emf(&rec)).is_none());
+        }
+        // offData into the header, unaligned offData, and
+        // SizeData past the record all fail.
+        let good = multiformats([0, 0, 4, 3], &[(ENHMETA, 0, &embedded)]);
+        for (off, size) in [(8u32, embedded.len() as u32), (45, 8), (44, u32::MAX)] {
+            let mut bad = good.clone();
+            // EmrFormat[0] SizeData/offData in the comment data.
+            bad[12 + 28 + 8..12 + 28 + 12].copy_from_slice(&size.to_le_bytes());
+            bad[12 + 28 + 12..12 + 28 + 16].copy_from_slice(&off.to_le_bytes());
+            assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        }
+        // EMF+ MultiFormatStart/Section/End are reserved
+        // (MS-EMFPLUS RecordType): a stream carrying one fails.
+        let plus = |kind: u16, data: &[u32]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len() * 4) as u32).to_le_bytes());
+            v.extend_from_slice(&((data.len() * 4) as u32).to_le_bytes());
+            for n in data {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        for kind in [0x4005u16, 0x4006, 0x4007] {
+            let mut stream = plus(0x4001, &[0xDBC0_1002, 1, 96, 96]);
+            stream.extend_from_slice(&plus(kind, &[]));
+            stream.extend_from_slice(&plus(0x4002, &[]));
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(&stream);
+            let mut rec = Vec::new();
+            rec.extend_from_slice(&70u32.to_le_bytes());
+            rec.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            rec.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            rec.extend_from_slice(&data);
+            assert!(decode_to_rgb24(&wrap_emf(&rec)).is_none());
         }
     }
 
