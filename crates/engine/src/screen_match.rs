@@ -8021,29 +8021,37 @@ fn rasterize_metafile_shape(
                 // wall corners at half each support width
                 // while the round join keeps the tip
                 // ellipse centred on the offset vertex, as
-                // at centre alignment. A
-                // bevel/round join on the
-                // inside ring (Inset, Right clockwise,
-                // Left counterclockwise, with or without a
-                // tip), a miter join past its limit
-                // on the inside ring or under a tip, and a
-                // miter-clipped join past its limit on the
-                // inside ring or under a tip (within it
-                // the sharp corner stands, as under a
-                // miter join), still
-                // fail cleanly: on the inside ring the
-                // offset arc meets the offset closing line
-                // at a parametric angle far from the
-                // theoretical vertex once the width is
-                // comparable to the radius, and no
-                // official source pins whether the join
-                // is measured at that offset vertex, at
-                // the theoretical vertex, or not at all
-                // (the pen then has no material on the
-                // join's outer side); and a miter limit is
-                // a ratio to the line width, which an
-                // elliptical tip makes direction-dependent
-                // -- DOC-20.
+                // at centre alignment. The same
+                // construction holds on the inside ring of
+                // a pie (Inset, Right clockwise, Left
+                // counterclockwise, with or without a tip
+                // or a compound line): the closing
+                // segments' centrelines shift half their
+                // stroked width into the sector and meet
+                // the ring's centreline ellipse shrunk by
+                // half the width (by the tip's support
+                // thickness on each axis under a tip), and
+                // the bevel diagonal / round disc is
+                // measured from that offset vertex, as the
+                // aligned polyline vertex inside a closed
+                // figure is. At or past the smaller
+                // diameter that centreline ellipse
+                // degenerates (its radii reach zero or
+                // flip), so a bevel/round join there still
+                // fails cleanly, as does one on a chord's
+                // inside ring (EMF+ has no DrawChord
+                // record, so that case cannot arise from
+                // an EMF+ pen). A miter join past its
+                // limit on the inside ring or under a tip,
+                // and a miter-clipped join past its limit
+                // on the inside ring or under a tip
+                // (within it the sharp corner stands, as
+                // under a miter join), still fail cleanly:
+                // a miter limit is a ratio to the line
+                // width, which an elliptical tip makes
+                // direction-dependent, and past the limit
+                // the clipped/beveled fallback's trigger
+                // on the inside ring is unpinned -- DOC-20.
                 // PenAlignment
                 // (MS-EMFPLUS: the pen inside/outside/to
                 // the left/right of the theoretical line,
@@ -8178,13 +8186,13 @@ fn rasterize_metafile_shape(
                         && matches!(join, 1 | 2 | 3)
                         && ((matches!(join, 1 | 2)
                             && paint.style.alignment != 0
-                            && arc.kind != MetafileArcKind::Arc
+                            && arc.kind == MetafileArcKind::Chord
                             && !ring_outside)
                             // A tip or compound join cuts
                             // wherever the plain join does
                             // (centre alignment, or the
-                            // offset vertex on the outside
-                            // ring; an open arc has no
+                            // offset vertex on either ring
+                            // of a pie; an open arc has no
                             // vertex).
                             || arc.sweep == 0.0 && arc.kind != MetafileArcKind::Arc))
                     || (dash_cap_on && arc.sweep == 0.0)
@@ -8268,10 +8276,18 @@ fn rasterize_metafile_shape(
                     // past the DC miter limit (join 3
                     // above, never an EMF+ pen, so never
                     // under a tip).
-                    let aligned_outside = emf_plus_pen
+                    // A pie under a non-centre alignment
+                    // cuts at the offset figure's vertices
+                    // on either ring (see above); a miter
+                    // or miter-clipped join on the inside
+                    // ring keeps the theoretical vertices,
+                    // where within the limit it has no cut
+                    // and past it `miter_cut_unsupported`
+                    // fails the shape cleanly.
+                    let aligned_pie = emf_plus_pen
                         && paint.style.alignment != 0
-                        && arc.kind != MetafileArcKind::Arc
-                        && ring_outside;
+                        && arc.kind == MetafileArcKind::Pie
+                        && (ring_outside || matches!(join, 1 | 2));
                     let miter_cut_unsupported = emf_plus_pen
                         && ((join == 0
                             && ((paint.style.alignment != 0
@@ -8332,6 +8348,14 @@ fn rasterize_metafile_shape(
                                          side: f64,
                                          near: (i64, i64)|
                      -> Option<((f64, f64), (f64, f64))> {
+                        // At or past the smaller diameter
+                        // the inside ring's centreline
+                        // ellipse degenerates and the
+                        // offset vertex is unpinned (see
+                        // above); the caller fails cleanly.
+                        if mid_radii.0 <= 0.0 || mid_radii.1 <= 0.0 {
+                            return None;
+                        }
                         let d = dir(a, b)?;
                         let shift = seg_shift(d);
                         let normal = (side * d.1, -side * d.0);
@@ -8375,7 +8399,7 @@ fn rasterize_metafile_shape(
                     if arc.sweep.abs() < std::f64::consts::TAU {
                         let centre_px = (cx.floor() as i64, cy.floor() as i64);
                         match arc.kind {
-                            MetafileArcKind::Pie if aligned_outside => {
+                            MetafileArcKind::Pie if aligned_pie => {
                                 // The sector is right of
                                 // travel clockwise, left
                                 // counterclockwise, as in
@@ -19241,24 +19265,87 @@ mod tests {
         optional.extend_from_slice(&floats(&[1.2]));
         optional.extend_from_slice(&dwords(&[1]));
         assert!(draw(0x218, 4.0, &optional, &pie).is_none());
-        // A bevel join on the inside ring
-        // (Inset here, or Right on this clockwise pie
-        // under a compound line or under a tip), and a
-        // miter join past its limit under Inset or under
-        // a tip (the limit is a ratio to the line width,
-        // which an elliptical tip makes
-        // direction-dependent) still fail cleanly
-        // (DOC-20, see the arc outline).
-        assert!(draw(0x208, 4.0, &dwords(&[1, 1]), &pie).is_none());
+        // A bevel/round join on the inside ring of a pie
+        // (MS-EMFPLUS PenAlignment 2.1.1.23: Inset
+        // positions the pen on the inside of the
+        // theoretical line, Right to the right of it --
+        // the inside of this clockwise pie; LineJoinType
+        // 2.1.1.19: Bevel a beveled join, Round a rounded
+        // join; Microsoft Learn LineJoin: Bevel a
+        // diagonal corner, Round a circular arc between
+        // the lines) cuts at the offset figure's vertex,
+        // as on the outside ring: the closing radii's
+        // centrelines shift half the width into the
+        // sector and meet at (8, 7) at width 4, where the
+        // stamps paint the corner pixel (6, 5) under a
+        // miter join; bevel cuts it past the diagonal
+        // through the outer wall corners (6, 7)/(8, 5)
+        // while keeping (6, 6)/(7, 5) on the diagonal,
+        // and round cuts it outside the disc of radius 2.
+        // Right strokes the same inside ring as Inset on
+        // this pie, so the images match.
+        let img = draw(0x208, 4.0, &dwords(&[0, 1]), &pie).unwrap();
+        assert_eq!(px(&img, 6, 5), red);
+        for join in [1, 2] {
+            let img = draw(0x208, 4.0, &dwords(&[join, 1]), &pie).unwrap();
+            assert_eq!(
+                (px(&img, 6, 5), px(&img, 6, 6), px(&img, 7, 5)),
+                (green, red, red)
+            );
+            assert_eq!(draw(0x208, 4.0, &dwords(&[join, 4]), &pie).unwrap(), img);
+        }
+        // Width 6 on a radius-10 pie separates bevel from
+        // round at the offset centre vertex (13, 13):
+        // (10, 11) lies inside the round disc of radius 3
+        // but past the bevel diagonal, (11, 11) on the
+        // diagonal, and (10, 10) past both.
+        let pie_big = plus(0x4011, 0, &floats(&[0.0, 90.0, 0.0, 0.0, 20.0, 20.0]));
+        let img = draw(0x208, 6.0, &dwords(&[0, 1]), &pie_big).unwrap();
+        assert_eq!(px(&img, 10, 10), red);
+        let img = draw(0x208, 6.0, &dwords(&[1, 1]), &pie_big).unwrap();
+        assert_eq!(
+            (px(&img, 10, 10), px(&img, 10, 11), px(&img, 11, 11)),
+            (green, green, red)
+        );
+        let img = draw(0x208, 6.0, &dwords(&[2, 1]), &pie_big).unwrap();
+        assert_eq!(
+            (px(&img, 10, 10), px(&img, 10, 11), px(&img, 11, 11)),
+            (green, red, red)
+        );
+        // A compound line or a tip does not move that
+        // boundary, as on the outside ring: compound
+        // {0, 0.5} under Right paints the corner pixel's
+        // stripe under miter and bevel cuts it; under a
+        // tip the bevel image differs from the miter one
+        // and Inset/Right agree.
+        let mut optional = dwords(&[0, 4, 2]);
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        let img = draw(0x608, 4.0, &optional, &pie).unwrap();
+        assert_eq!(px(&img, 6, 5), red);
         let mut optional = dwords(&[1, 4, 2]);
         optional.extend_from_slice(&floats(&[0.0, 0.5]));
-        assert!(draw(0x608, 4.0, &optional, &pie).is_none());
-        let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-        optional.extend_from_slice(&dwords(&[1, 1]));
-        assert!(draw(0x209, 2.0, &optional, &pie).is_none());
-        let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-        optional.extend_from_slice(&dwords(&[1, 4]));
-        assert!(draw(0x209, 2.0, &optional, &pie).is_none());
+        let img = draw(0x608, 4.0, &optional, &pie).unwrap();
+        assert_eq!(px(&img, 6, 5), green);
+        for join in [1, 2] {
+            let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            optional.extend_from_slice(&dwords(&[join, 1]));
+            let img = draw(0x209, 2.0, &optional, &pie).unwrap();
+            let mut miter_optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            miter_optional.extend_from_slice(&dwords(&[0, 1]));
+            assert_ne!(img, draw(0x209, 2.0, &miter_optional, &pie).unwrap());
+            let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            optional.extend_from_slice(&dwords(&[join, 4]));
+            assert_eq!(draw(0x209, 2.0, &optional, &pie).unwrap(), img);
+        }
+        // At or past the smaller diameter the inside
+        // ring's centreline ellipse degenerates, so a
+        // bevel/round join there still fails cleanly
+        // (DOC-20, see the arc outline), as does a miter
+        // join past its limit under Inset or under a tip
+        // (the limit is a ratio to the line width, which
+        // an elliptical tip makes direction-dependent).
+        assert!(draw(0x208, 10.0, &dwords(&[1, 1]), &pie).is_none());
+        assert!(draw(0x208, 12.0, &dwords(&[2, 1]), &pie).is_none());
         let mut optional = dwords(&[0]);
         optional.extend_from_slice(&floats(&[1.2]));
         optional.extend_from_slice(&dwords(&[1]));
