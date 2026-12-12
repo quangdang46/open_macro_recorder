@@ -12174,11 +12174,18 @@ impl EmfPlusState {
 
     /// Device figures of the path object named by a
     /// FillPath/DrawPath record's low flag byte, plus its
-    /// winding fill mode. Point types (PathPointType): low
-    /// three bits 0 start / 1 line / 3 bezier (in threes from
-    /// the current point), 0x80 closes the subpath; the dash
-    /// (0x10) and marker (0x20) bits do not move geometry.
-    /// Anything else fails cleanly.
+    /// winding fill mode. A point-type byte
+    /// (EmfPlusPathPointType, MS-EMFPLUS 2.2.2.31) is a
+    /// 4-bit Flags field over a 4-bit Type field: Type is
+    /// PathPointType (2.1.1.22) 0 start / 1 line / 3
+    /// bezier (in threes from the current point) only, and
+    /// Flags are PathPointTypeFlags (2.1.2.6) dash 0x10 /
+    /// marker 0x20 / close-subpath 0x80 (the 0x40 flag bit
+    /// is undefined). CloseSubpath ends the figure -- on a
+    /// start point it ends a one-point figure, and on a
+    /// bezier control point it is malformed; the dash and
+    /// marker bits do not move geometry. Anything else
+    /// fails cleanly.
     fn path_figures(&self, flags: u16, m: [f64; 6]) -> Option<(Vec<MetafilePathFigure>, bool)> {
         let id = (flags & 0xFF) as usize;
         if id > 63 {
@@ -12215,15 +12222,20 @@ impl EmfPlusState {
             if kind & 0x40 != 0 {
                 return None;
             }
-            match kind & 0x07 {
+            match kind & 0x0F {
                 0 => {
                     if let Some(figure) = current.take() {
                         figures.push(figure);
                     }
-                    current = Some(MetafilePathFigure {
+                    let figure = MetafilePathFigure {
                         points: vec![device[i]],
                         closed: kind & 0x80 != 0,
-                    });
+                    };
+                    if figure.closed {
+                        figures.push(figure);
+                    } else {
+                        current = Some(figure);
+                    }
                     i += 1;
                 }
                 1 => {
@@ -12236,10 +12248,13 @@ impl EmfPlusState {
                     i += 1;
                 }
                 3 => {
+                    // Control points take dash/marker only
+                    // (no close, no reserved flag); the end
+                    // point may also close the subpath.
                     if kind & 0x80 != 0
                         || i + 2 >= types.len()
-                        || types[i + 1] & 0x47 != 3
-                        || types[i + 2] & 0x07 != 3
+                        || types[i + 1] & 0xCF != 3
+                        || types[i + 2] & 0x4F != 3
                     {
                         return None;
                     }
@@ -13385,10 +13400,13 @@ impl EmfPlusState {
                             }
                         }
                         3 => {
+                            // As in `figures_from`: control
+                            // points take dash/marker only,
+                            // the end point may also close.
                             if kind & 0x80 != 0
                                 || i + 2 >= types.len()
-                                || types[i + 1] & 0x4F != 3
-                                || types[i + 2] & 0x0F != 3
+                                || types[i + 1] & 0xCF != 3
+                                || types[i + 2] & 0x4F != 3
                             {
                                 return None;
                             }
@@ -33612,6 +33630,19 @@ mod tests {
                 &[0, 1, 1, 0x81, 0, 0x83, 3, 0x83],
                 false,
             ),
+            // CloseSubpath on the second Bezier control
+            // point, and the undefined 0x40 flag bit on the
+            // Bezier end point (PathPointTypeFlags 2.1.2.6).
+            boundary(
+                &[(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)],
+                &[0, 3, 0x83, 0x83],
+                false,
+            ),
+            boundary(
+                &[(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)],
+                &[0, 3, 3, 0x43],
+                false,
+            ),
             // No figure with area (1-point + 2-point only),
             // and an empty path.
             boundary(
@@ -37703,6 +37734,264 @@ mod tests {
                 "types {types:?}"
             );
         }
+    }
+
+    /// EMF+ path point-type validation (ENG-4): an
+    /// EmfPlusPathPointType byte (MS-EMFPLUS 2.2.2.31) is a
+    /// 4-bit Flags field over a 4-bit Type field. Type is
+    /// PathPointType (2.1.1.22) start 0x00 / line 0x01 /
+    /// Bezier 0x03 only -- so 0x08 and 0x0B are unknown
+    /// types, not start/Bezier with a stray bit. Flags are
+    /// PathPointTypeFlags (2.1.2.6) DashMode 0x01,
+    /// PathMarker 0x02, CloseSubpath 0x08 in the high
+    /// nibble (bytes 0x10/0x20/0x80); the 0x04 flag bit
+    /// (byte 0x40) is undefined. CloseSubpath marks the
+    /// endpoint of a subpath: on a line or a Bezier end
+    /// point it closes and ends the figure, on a start
+    /// point it ends a one-point figure (the next point
+    /// must open a new figure), and on a Bezier control
+    /// point it is malformed. A line/Bezier with no open
+    /// figure and a truncated Bezier triple are malformed.
+    /// Malformed types are inert until the path is used --
+    /// FillPath, DrawPath, SetClipPath, and a region inline
+    /// path via FillRegion/SetClipRegion all fail cleanly,
+    /// even after a valid draw; RLE-expanded types
+    /// (2.2.2.32) validate the same way. Dash/marker bits
+    /// do not move geometry.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_path_point_types() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        // EmfPlusPath data: version, count, point flags,
+        // float points, then the type bytes (padded).
+        let path_data = |count: u32, flags: u32, points: &[(f32, f32)], types: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, count, flags]);
+            for &(x, y) in points {
+                data.extend_from_slice(&floats(&[x, y]));
+            }
+            data.extend_from_slice(types);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            data
+        };
+        let path_obj = |points: &[(f32, f32)], types: &[u8]| {
+            plus(
+                0x4008,
+                0x0302,
+                &path_data(types.len() as u32, 0, points, types),
+            )
+        };
+        // Region object 2 holding one inline path node.
+        let region_obj = |points: &[(f32, f32)], types: &[u8]| {
+            let path = path_data(types.len() as u32, 0, points, types);
+            let mut node = dwords(&[0x1000_0001, path.len() as u32]);
+            node.extend_from_slice(&path);
+            let mut data = dwords(&[0xDBC0_1002, 0]);
+            data.extend_from_slice(&node);
+            plus(0x4008, 0x0402, &data)
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // Pen object 1: width 1, (200,0,0).
+        let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+        pen_data.extend_from_slice(&floats(&[1.0]));
+        pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+        let pen = plus(0x4008, 0x0201, &pen_data);
+        // Fill the whole 4x3 canvas inline (200,0,0).
+        let mut fill_data = dwords(&[0xFFC8_0000, 1]);
+        for n in [0i16, 0, 4, 3] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill_all = plus(0x400A, 0xC000, &fill_data);
+        let scene = |extra: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&pen);
+            stream.extend_from_slice(extra);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let red = [200, 0, 0];
+        let blue = [0, 0, 200];
+        let white = [255, 255, 255];
+        let fill_path = plus(0x4014, 0x8002, &dwords(&[0xFF00_00C8]));
+        let draw_path = plus(0x4015, 2, &dwords(&[1]));
+        let clip_path = plus(0x4033, 2, &[]);
+        let fill_region = plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8]));
+        let clip_region = plus(0x4034, 2, &[]);
+        // Valid dash/marker flags on every point kind: an
+        // asymmetric pentagon (0,0)-(4,0)-(4,1)-(2,3)-(0,3)
+        // with marker start, dash/marker lines, and a
+        // dash+close last line. (3,2) is right of the
+        // (4,1)-(2,3) edge, so it stays white.
+        let pentagon = [(0.0, 0.0), (4.0, 0.0), (4.0, 1.0), (2.0, 3.0), (0.0, 3.0)];
+        let pentagon_types = [0x20, 0x11, 0x31, 0x21, 0x91];
+        for (object, use_records, colour) in [
+            (path_obj(&pentagon, &pentagon_types), vec![&fill_path], blue),
+            (
+                path_obj(&pentagon, &pentagon_types),
+                vec![&clip_path, &fill_all],
+                red,
+            ),
+            (
+                region_obj(&pentagon, &pentagon_types),
+                vec![&fill_region],
+                blue,
+            ),
+            (
+                region_obj(&pentagon, &pentagon_types),
+                vec![&clip_region, &fill_all],
+                red,
+            ),
+        ] {
+            let mut extra = object;
+            for record in use_records {
+                extra.extend_from_slice(record);
+            }
+            let img = scene(&extra).unwrap();
+            assert_eq!(px(&img, 3, 0), colour);
+            assert_eq!(px(&img, 2, 1), colour);
+            assert_eq!(px(&img, 1, 2), colour);
+            assert_eq!(px(&img, 3, 2), white);
+        }
+        // Valid Bezier with dash/marker controls and a
+        // dash+marker+close end, stroked: the closing
+        // segment (3,2)->(0,2) paints the bottom row.
+        let curve = [(0.0, 2.0), (0.0, 0.0), (3.0, 0.0), (3.0, 2.0)];
+        let mut extra = path_obj(&curve, &[0x20, 0x13, 0x23, 0xB3]);
+        extra.extend_from_slice(&draw_path);
+        let img = scene(&extra).unwrap();
+        assert_eq!(px(&img, 0, 2), red);
+        assert_eq!(px(&img, 1, 2), red);
+        assert_eq!(px(&img, 2, 2), red);
+        assert_eq!(px(&img, 3, 0), white);
+        // CloseSubpath on a start point ends a one-point
+        // figure; a following start opens the rect figure.
+        let mut extra = path_obj(
+            &[(3.0, 2.0), (0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)],
+            &[0x80, 0, 1, 1, 0x81],
+        );
+        extra.extend_from_slice(&fill_path);
+        let img = scene(&extra).unwrap();
+        assert_eq!(px(&img, 1, 1), blue);
+        assert_eq!(px(&img, 3, 2), white);
+        assert_eq!(px(&img, 2, 0), white);
+        // An empty path fills/strokes nothing.
+        for use_record in [&fill_path, &draw_path] {
+            let mut extra = path_obj(&[], &[]);
+            extra.extend_from_slice(use_record);
+            let img = scene(&extra).unwrap();
+            assert_eq!(px(&img, 0, 0), white);
+        }
+        // Malformed point types/sequences. Rect points for
+        // the line cases, curve points for the Bezier cases.
+        let rect = [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)];
+        let six = [
+            (0.0, 0.0),
+            (2.0, 0.0),
+            (2.0, 2.0),
+            (0.0, 2.0),
+            (4.0, 0.0),
+            (4.0, 3.0),
+        ];
+        let bad: Vec<(&str, &[(f32, f32)], Vec<u8>)> = vec![
+            ("type 8 at start", &rect, vec![0x08, 1, 1, 0x81]),
+            ("type 2 at start", &rect, vec![0x02, 1, 1, 0x81]),
+            ("reserved flag at start", &rect, vec![0x40, 1, 1, 0x81]),
+            ("line after closed start", &rect, vec![0x80, 1, 1, 0x81]),
+            ("line first", &rect, vec![1, 1, 1, 0x81]),
+            ("type 9 at line", &rect, vec![0, 0x09, 1, 0x81]),
+            ("type 10 at line", &rect, vec![0, 0x0A, 1, 0x81]),
+            ("reserved flag at line", &rect, vec![0, 0x41, 1, 0x81]),
+            ("type 9 with close", &rect, vec![0, 1, 1, 0x89]),
+            ("line after close", &rect, vec![0, 1, 0x81, 1]),
+            ("bezier after close", &six, vec![0, 1, 0x81, 3, 3, 3]),
+            ("bezier first", &curve, vec![3, 3, 3, 3]),
+            ("type 11 at control 1", &curve, vec![0, 0x0B, 3, 3]),
+            ("close at control 1", &curve, vec![0, 0x83, 3, 3]),
+            ("reserved flag at control 1", &curve, vec![0, 0x43, 3, 3]),
+            ("type 11 at control 2", &curve, vec![0, 3, 0x0B, 3]),
+            ("close at control 2", &curve, vec![0, 3, 0x83, 3]),
+            ("reserved flag at control 2", &curve, vec![0, 3, 0x43, 3]),
+            ("type 11 at bezier end", &curve, vec![0, 3, 3, 0x0B]),
+            ("reserved flag at bezier end", &curve, vec![0, 3, 3, 0x43]),
+            ("type 11 with close at end", &curve, vec![0, 3, 3, 0x8B]),
+            ("truncated bezier", &curve[..3], vec![0, 3, 3]),
+        ];
+        for (name, points, types) in &bad {
+            // Inert until used: defining the path or region
+            // object alone still decodes the valid draw.
+            for object in [path_obj(points, types), region_obj(points, types)] {
+                let mut extra = object;
+                extra.extend_from_slice(&fill_all);
+                let img = scene(&extra).unwrap_or_else(|| panic!("inert: {name}"));
+                assert_eq!(px(&img, 3, 2), red, "inert: {name}");
+            }
+            // Every use fails cleanly, even after a valid
+            // draw has already painted.
+            for (object, use_records) in [
+                (path_obj(points, types), vec![&fill_path]),
+                (path_obj(points, types), vec![&draw_path]),
+                (path_obj(points, types), vec![&clip_path, &fill_all]),
+                (region_obj(points, types), vec![&fill_region]),
+                (region_obj(points, types), vec![&clip_region, &fill_all]),
+            ] {
+                let mut extra = fill_all.clone();
+                extra.extend_from_slice(&object);
+                for record in use_records {
+                    extra.extend_from_slice(record);
+                }
+                assert!(scene(&extra).is_none(), "used: {name}");
+            }
+        }
+        // RLE-expanded types validate identically: a run of
+        // two type-9 bytes expands to [0, 9, 9, 0x81].
+        let rle_bad = plus(
+            0x4008,
+            0x0302,
+            &path_data(4, 0x1000, &rect, &[0, 0x42, 0x09, 0x81]),
+        );
+        let mut extra = rle_bad.clone();
+        extra.extend_from_slice(&fill_all);
+        assert!(scene(&extra).is_some(), "inert: RLE type 9");
+        let mut extra = rle_bad;
+        extra.extend_from_slice(&fill_path);
+        assert!(scene(&extra).is_none(), "used: RLE type 9");
     }
 
     /// EMF+ clip path (ENG-4): EmfPlusSetClipPath combines
