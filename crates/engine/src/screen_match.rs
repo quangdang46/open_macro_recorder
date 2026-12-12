@@ -10343,7 +10343,14 @@ fn emf_brush(state: &MetafileState, index: u32) -> Option<MetafileBrush> {
 
 /// Point list of an EMF polygon/polyline/bezier record:
 /// rclBounds, count, then POINTL (or POINTS for the 16-bit
-/// forms) at offset 28.
+/// forms) at offset 28. The Bounds RectL ([MS-WMF]
+/// 2.2.2.19) is not consulted: MS-EMF 2.3.5 calls it only
+/// the bounding rectangle in logical units, with none of
+/// the clip-intersection no-effect wording the bitmap
+/// records carry (2.3.1), so a Bounds that is offset,
+/// empty, inverted, or does not contain the points still
+/// draws the points as recorded (pinned by
+/// decode_to_rgb24_metafile_poly_bounds).
 fn emf_points(rec: &[u8], sixteen: bool) -> Option<Vec<(i64, i64)>> {
     let count = rd_u32(rec, 24)? as usize;
     let point_size = if sixteen { 4 } else { 8 };
@@ -15380,7 +15387,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 state.dc.cur = end_px;
             }
             // EMR_POLYGON / POLYLINE / POLYLINETO (POINTL) and
-            // the 16-bit forms: bounds, count, points. Inside a
+            // the 16-bit forms: bounds (ignored, see
+            // emf_points), count, points. Inside a
             // path bracket they record figures instead of drawing.
             // A polygon/polyline under two points (MS-EMF 2.3.5:
             // a polygon is two or more vertexes) or a
@@ -15437,8 +15445,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
             }
             // EMR_POLYPOLYLINE / POLYPOLYGON and 16-bit forms:
-            // bounds, group count, total points, per-group
-            // counts, then all points.
+            // bounds (ignored, see emf_points), group count,
+            // total points, per-group counts, then all points.
             7 | 8 | 90 | 91 => {
                 let groups = rd_u32(rec, 24)? as usize;
                 let total = rd_u32(rec, 28)? as usize;
@@ -15490,7 +15498,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
             }
             // EMR_POLYBEZIER (2) / EMR_POLYBEZIERTO (5) and the
-            // 16-bit forms (85/88): bounds, count, points in
+            // 16-bit forms (85/88): bounds (ignored, see
+            // emf_points), count, points in
             // groups of three control/end points. Flattened to
             // line segments; pen-only outside a path bracket,
             // recorded into the current figure inside one.
@@ -15546,7 +15555,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
             }
             // EMR_POLYDRAW (56) / EMR_POLYDRAW16 (92, MS-EMF
-            // 2.3.5.20/21): bounds, count, PointL/PointS points,
+            // 2.3.5.20/21): bounds (ignored, see emf_points),
+            // count, PointL/PointS points,
             // then one type byte per point (Point enumeration
             // 2.1.26: PT_CLOSEFIGURE 1, PT_LINETO 2,
             // PT_BEZIERTO 4, PT_MOVETO 6; close may combine
@@ -34982,6 +34992,391 @@ mod tests {
         let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
         assert_eq!((img.width, img.height), (4, 3));
         assert_eq!(img.rgb24, want);
+    }
+
+    /// Poly-record Bounds (MS-EMF 2.3.5: every
+    /// POLYBEZIER/POLYGON/POLYLINE/POLYBEZIERTO/
+    /// POLYLINETO/POLYPOLYLINE/POLYPOLYGON/POLYDRAW
+    /// record and its 16-bit form carries a Bounds RectL
+    /// ([MS-WMF] 2.2.2.19, Left/Top/Right/Bottom) that
+    /// "specifies the bounding rectangle in logical
+    /// units"): the field is a recorded hint only. Unlike
+    /// the bitmap records (2.3.1, e.g.
+    /// EMR_SETDIBITSTODEVICE) and EMR_FRAMERGN
+    /// (2.3.5.11), whose Bounds text adds that an empty
+    /// intersection with the playback clip makes the
+    /// record have no effect, no poly record carries
+    /// clip, containment, or validity wording for
+    /// Bounds, so playback draws the recorded points
+    /// whatever Bounds says -- offset from the geometry,
+    /// disjoint from the canvas or the clip, negative,
+    /// empty, inverted, a single point, or spanning the
+    /// i32 extremes. The DC clip still bounds the
+    /// drawing itself, a degenerate point count is still
+    /// a failed call, and a count past the record body
+    /// is still malformed, Bounds notwithstanding. WMF
+    /// poly records carry no Bounds field. Whether real
+    /// GDI culls a poly record whose Bounds misses the
+    /// clip as an optimisation is not spec-pinned
+    /// (DOC-20).
+    #[test]
+    fn decode_to_rgb24_metafile_poly_bounds() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        fn i32s(ns: &[i32]) -> Vec<u8> {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        }
+        let (red, green, black) = ([255, 0, 0], [0, 255, 0], [0, 0, 0]);
+        // Green pen ih=1 + red brush ih=2, both selected.
+        let mut setup = emf_rec(38, &i32s(&[1, 0, 1, 0, 0x0000_FF00]));
+        setup.extend_from_slice(&emf_rec(37, &i32s(&[1])));
+        setup.extend_from_slice(&emf_rec(39, &i32s(&[2, 0, 0x0000_00FF, 0])));
+        setup.extend_from_slice(&emf_rec(37, &i32s(&[2])));
+        let mut fill_setup = setup.clone();
+        fill_setup.extend_from_slice(&emf_rec(37, &i32s(&[0x8000_0008u32 as i32]))); // NULL_PEN
+        let moveto = |x: i32, y: i32| emf_rec(27, &i32s(&[x, y]));
+        // Bounds, count, points (POINTL, or POINTS when sixteen).
+        fn poly(kind: u32, bounds: [i32; 4], points: &[(i32, i32)]) -> Vec<u8> {
+            let mut ns = bounds.to_vec();
+            ns.push(points.len() as i32);
+            for &(x, y) in points {
+                ns.extend_from_slice(&[x, y]);
+            }
+            emf_rec(kind, &i32s(&ns))
+        }
+        fn poly16(kind: u32, bounds: [i32; 4], points: &[(i16, i16)]) -> Vec<u8> {
+            let mut p = i32s(&bounds);
+            p.extend_from_slice(&i32s(&[points.len() as i32]));
+            for &(x, y) in points {
+                p.extend_from_slice(&x.to_le_bytes());
+                p.extend_from_slice(&y.to_le_bytes());
+            }
+            emf_rec(kind, &p)
+        }
+        // Bounds, group count, total, per-group counts, points.
+        fn polypoly(kind: u32, bounds: [i32; 4], counts: &[i32], points: &[(i32, i32)]) -> Vec<u8> {
+            let mut ns = bounds.to_vec();
+            ns.extend_from_slice(&[counts.len() as i32, points.len() as i32]);
+            ns.extend_from_slice(counts);
+            for &(x, y) in points {
+                ns.extend_from_slice(&[x, y]);
+            }
+            emf_rec(kind, &i32s(&ns))
+        }
+        fn polypoly16(
+            kind: u32,
+            bounds: [i32; 4],
+            counts: &[i32],
+            points: &[(i16, i16)],
+        ) -> Vec<u8> {
+            let mut p = i32s(&bounds);
+            p.extend_from_slice(&i32s(&[counts.len() as i32, points.len() as i32]));
+            p.extend_from_slice(&i32s(counts));
+            for &(x, y) in points {
+                p.extend_from_slice(&x.to_le_bytes());
+                p.extend_from_slice(&y.to_le_bytes());
+            }
+            emf_rec(kind, &p)
+        }
+        // Bounds, count, points, one type byte per point
+        // (padded to a multiple of 4).
+        fn polydraw(kind: u32, bounds: [i32; 4], points: &[(i32, i32)], types: &[u8]) -> Vec<u8> {
+            let mut p = i32s(&bounds);
+            p.extend_from_slice(&i32s(&[points.len() as i32]));
+            for &(x, y) in points {
+                p.extend_from_slice(&i32s(&[x, y]));
+            }
+            p.extend_from_slice(types);
+            while p.len() % 4 != 0 {
+                p.push(0);
+            }
+            emf_rec(kind, &p)
+        }
+        fn polydraw16(kind: u32, bounds: [i32; 4], points: &[(i16, i16)], types: &[u8]) -> Vec<u8> {
+            let mut p = i32s(&bounds);
+            p.extend_from_slice(&i32s(&[points.len() as i32]));
+            for &(x, y) in points {
+                p.extend_from_slice(&x.to_le_bytes());
+                p.extend_from_slice(&y.to_le_bytes());
+            }
+            p.extend_from_slice(types);
+            while p.len() % 4 != 0 {
+                p.push(0);
+            }
+            emf_rec(kind, &p)
+        }
+        // (name, prefix, record from Bounds, suffix, want):
+        // every case draws the same asymmetric pixels on
+        // the 4x3 canvas whatever Bounds says.
+        type Case = (
+            &'static str,
+            Vec<u8>,
+            Box<dyn Fn([i32; 4]) -> Vec<u8>>,
+            Vec<u8>,
+            Vec<u8>,
+        );
+        let fill_want: Vec<u8> = [[black, red, red, red], [black, red, red, red], [black; 4]]
+            .concat()
+            .concat();
+        let ell_want: Vec<u8> = [[black; 4], [black, black, black, green], [green; 4]]
+            .concat()
+            .concat();
+        let row1_want: Vec<u8> = [[black; 4], [green; 4], [black; 4]].concat().concat();
+        let rect_pts = [(1, 0), (4, 0), (4, 2), (1, 2)];
+        let ell_pts = [(0, 2), (3, 2), (3, 0)];
+        let mut cases: Vec<Case> = vec![
+            (
+                "POLYGON",
+                fill_setup.clone(),
+                Box::new(move |b| poly(3, b, &rect_pts)),
+                Vec::new(),
+                fill_want.clone(),
+            ),
+            (
+                "POLYGON16",
+                fill_setup.clone(),
+                Box::new(move |b| poly16(86, b, &[(1, 0), (4, 0), (4, 2), (1, 2)])),
+                Vec::new(),
+                fill_want.clone(),
+            ),
+            (
+                "POLYLINE",
+                setup.clone(),
+                Box::new(move |b| poly(4, b, &ell_pts)),
+                Vec::new(),
+                ell_want.clone(),
+            ),
+            (
+                "POLYLINE16",
+                setup.clone(),
+                Box::new(move |b| poly16(87, b, &[(0, 2), (3, 2), (3, 0)])),
+                Vec::new(),
+                ell_want.clone(),
+            ),
+            (
+                "POLYLINETO",
+                [setup.clone(), moveto(0, 0)].concat(),
+                Box::new(move |b| poly(6, b, &[(2, 0), (2, 2)])),
+                Vec::new(),
+                [
+                    [green, green, green, black],
+                    [black, black, green, black],
+                    [black; 4],
+                ]
+                .concat()
+                .concat(),
+            ),
+            (
+                "POLYLINETO16",
+                [setup.clone(), moveto(0, 0)].concat(),
+                Box::new(move |b| poly16(89, b, &[(2, 0), (2, 2)])),
+                Vec::new(),
+                [
+                    [green, green, green, black],
+                    [black, black, green, black],
+                    [black; 4],
+                ]
+                .concat()
+                .concat(),
+            ),
+            (
+                "POLYBEZIER",
+                setup.clone(),
+                Box::new(move |b| poly(2, b, &[(0, 1), (1, 1), (2, 1), (4, 1)])),
+                Vec::new(),
+                row1_want.clone(),
+            ),
+            (
+                "POLYBEZIER16",
+                setup.clone(),
+                Box::new(move |b| poly16(85, b, &[(0, 1), (1, 1), (2, 1), (4, 1)])),
+                Vec::new(),
+                row1_want.clone(),
+            ),
+            (
+                "POLYBEZIERTO",
+                [setup.clone(), moveto(0, 1)].concat(),
+                Box::new(move |b| poly(5, b, &[(1, 1), (2, 1), (4, 1)])),
+                Vec::new(),
+                row1_want.clone(),
+            ),
+            (
+                "POLYBEZIERTO16",
+                [setup.clone(), moveto(0, 1)].concat(),
+                Box::new(move |b| poly16(88, b, &[(1, 1), (2, 1), (4, 1)])),
+                Vec::new(),
+                row1_want.clone(),
+            ),
+            (
+                "POLYPOLYGON",
+                fill_setup.clone(),
+                Box::new(move |b| {
+                    polypoly(
+                        8,
+                        b,
+                        &[4, 4],
+                        &[
+                            (0, 0),
+                            (2, 0),
+                            (2, 1),
+                            (0, 1),
+                            (3, 1),
+                            (4, 1),
+                            (4, 3),
+                            (3, 3),
+                        ],
+                    )
+                }),
+                Vec::new(),
+                [
+                    [red, red, black, black],
+                    [black, black, black, red],
+                    [black, black, black, red],
+                ]
+                .concat()
+                .concat(),
+            ),
+            (
+                "POLYPOLYGON16",
+                fill_setup.clone(),
+                Box::new(move |b| {
+                    polypoly16(
+                        91,
+                        b,
+                        &[4, 4],
+                        &[
+                            (0, 0),
+                            (2, 0),
+                            (2, 1),
+                            (0, 1),
+                            (3, 1),
+                            (4, 1),
+                            (4, 3),
+                            (3, 3),
+                        ],
+                    )
+                }),
+                Vec::new(),
+                [
+                    [red, red, black, black],
+                    [black, black, black, red],
+                    [black, black, black, red],
+                ]
+                .concat()
+                .concat(),
+            ),
+            (
+                "POLYPOLYLINE",
+                setup.clone(),
+                Box::new(move |b| polypoly(7, b, &[2, 2], &[(0, 0), (3, 0), (1, 2), (4, 2)])),
+                Vec::new(),
+                [
+                    [green, green, green, black],
+                    [black; 4],
+                    [black, green, green, green],
+                ]
+                .concat()
+                .concat(),
+            ),
+            (
+                "POLYPOLYLINE16",
+                setup.clone(),
+                Box::new(move |b| polypoly16(90, b, &[2, 2], &[(0, 0), (3, 0), (1, 2), (4, 2)])),
+                Vec::new(),
+                [
+                    [green, green, green, black],
+                    [black; 4],
+                    [black, green, green, green],
+                ]
+                .concat()
+                .concat(),
+            ),
+            (
+                "POLYDRAW",
+                setup.clone(),
+                Box::new(move |b| polydraw(56, b, &ell_pts, &[6, 2, 2])),
+                Vec::new(),
+                ell_want.clone(),
+            ),
+            (
+                "POLYDRAW16",
+                setup.clone(),
+                Box::new(move |b| polydraw16(92, b, &[(0, 2), (3, 2), (3, 0)], &[6, 2, 2])),
+                Vec::new(),
+                ell_want.clone(),
+            ),
+            // Inside a path bracket the figure is recorded
+            // and filled the same, Bounds notwithstanding.
+            (
+                "POLYGON in path",
+                [setup.clone(), emf_rec(59, &[])].concat(), // BEGINPATH
+                Box::new(move |b| poly(3, b, &rect_pts)),
+                [emf_rec(60, &[]), emf_rec(62, &[])].concat(), // ENDPATH, FILLPATH
+                fill_want.clone(),
+            ),
+            // The DC clip still bounds the drawing: clip
+            // x<2 keeps only the left half of the line,
+            // even when Bounds misses the clip entirely.
+            (
+                "POLYLINE clipped",
+                [setup.clone(), emf_rec(30, &i32s(&[0, 0, 2, 3]))].concat(),
+                Box::new(move |b| poly(4, b, &[(0, 1), (4, 1)])),
+                Vec::new(),
+                [[black; 4], [green, green, black, black], [black; 4]]
+                    .concat()
+                    .concat(),
+            ),
+        ];
+        for (name, prefix, record, suffix, want) in cases.drain(..) {
+            for bounds in [
+                [0, 0, 4, 3],                             // correct
+                [1, 0, 4, 2],                             // tight
+                [0, 0, 1, 3],                             // partial: geometry past it
+                [100, 100, 104, 103],                     // disjoint, past the canvas
+                [-104, -103, -100, -100],                 // disjoint, negative
+                [0, 0, 0, 0],                             // empty
+                [2, 1, 2, 1],                             // a single point
+                [4, 3, 0, 0],                             // inverted
+                [3, 2, 1, 0],                             // inverted, inside
+                [-1, -1, 5, 4],                           // larger than the canvas
+                [i32::MIN, i32::MIN, i32::MAX, i32::MAX], // extremes
+                [i32::MAX, i32::MAX, i32::MIN, i32::MIN], // extremes inverted
+            ] {
+                let mut recs = prefix.clone();
+                recs.extend_from_slice(&record(bounds));
+                recs.extend_from_slice(&suffix);
+                let img = decode_to_rgb24(&wrap_emf(&recs))
+                    .unwrap_or_else(|| panic!("{name} bounds {bounds:?} failed to decode"));
+                assert_eq!((img.width, img.height), (4, 3), "{name} {bounds:?}");
+                assert_eq!(img.rgb24, want, "{name} bounds {bounds:?}");
+            }
+        }
+        // Bounds neither rescues a degenerate count (a
+        // failed call: nothing draws, playback continues
+        // to the LINETO on row 2) nor a count past the
+        // record body (malformed).
+        let mut recs = setup.clone();
+        recs.extend_from_slice(&moveto(0, 2));
+        recs.extend_from_slice(&poly(3, [100, 100, 104, 103], &[(1, 0)]));
+        recs.extend_from_slice(&emf_rec(54, &i32s(&[4, 2]))); // LINETO
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [[black; 4], [black; 4], [green; 4]].concat().concat();
+        assert_eq!(img.rgb24, want);
+        let mut bad = setup;
+        bad.extend_from_slice(&emf_rec(
+            3,
+            &i32s(&[100, 100, 104, 103, 5, 1, 0]), // count 5, one point held
+        ));
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
     }
 
     /// Delete-object semantics (MS-EMF 2.3.8.3 + 3.1.1.1,
