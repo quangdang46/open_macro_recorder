@@ -32113,7 +32113,7 @@ mod tests {
     /// GDI+ colour adjustments (matrix/gamma/threshold/
     /// remap) are not serialised in EMF+ at all. A draw
     /// naming one samples a SrcRect larger than the image
-    /// by the WrapMode (2.1.1.34: Tile/TileFlipX/TileFlipY/
+    /// by the WrapMode (2.1.1.33: Tile/TileFlipX/TileFlipY/
     /// TileFlipXY tile or mirror per axis, Clamp paints the
     /// ClampColor outside the image, alpha source-over);
     /// a SrcRect inside the image draws unadjusted. A
@@ -32277,6 +32277,285 @@ mod tests {
         extra.extend_from_slice(&draw(0, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]));
         assert!(scene(&extra).is_some());
         assert!(with_attrs(0, 0, [0.0, 0.0, 0.0, 2.0], [0.0, 0.0, 2.0, 2.0]).is_none());
+    }
+
+    /// EMF+ image-attributes object exactness (ENG-4,
+    /// MS-EMFPLUS 2.2.1.5 + 2.3.5.1 + 2.3.4.8/2.3.4.9):
+    /// the object is exactly 24 bytes -- Version (an
+    /// EmfPlusGraphicsVersion, 2.2.2.19: signature
+    /// 0xDBC01 over GraphicsVersion 1 or 2), Reserved1
+    /// (MUST be ignored), WrapMode (2.1.1.33, 0..=4),
+    /// ClampColor (the edge colour when WrapMode is
+    /// WrapModeClamp and the SrcRect is larger than the
+    /// image), ObjectClamp (signed, MUST be RectClamp 0
+    /// or BitmapClamp 1; the distinction itself is not
+    /// reproduced, DOC-20), Reserved2 (SHOULD be zero,
+    /// MUST be ignored). A malformed object -- truncated,
+    /// trailing, bad version, WrapMode/ObjectClamp out
+    /// of range -- is inert while no draw names it and
+    /// fails cleanly when a DrawImage or DrawImagePoints
+    /// names it, even with a SrcRect inside the image.
+    /// Replacement by id (3.1.2), a continued object
+    /// (2.3.5.1) and the top object slot 63 behave as
+    /// for every other object type. ImageAttributesID
+    /// is only specified as the index of an *optional*
+    /// attributes object, with no sentinel or range
+    /// stated (2.3.4.8/2.3.4.9), so an id naming no
+    /// attributes object (empty slot, another object
+    /// type, past the table) is treated as no attributes
+    /// -- the SrcRect-inside-the-image rule then applies
+    /// -- pending real GDI+ verification (DOC-20).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_image_attributes_exactness() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize((v.len() + 3) & !3, 0xA5);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| dwords(&ns.iter().map(|n| n.to_bits()).collect::<Vec<_>>());
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Image object 0: 2x2 32bppARGB, asymmetric
+        // (10,20,30) (200,100,50) / (0,255,128)
+        // (90,80,70 at half alpha).
+        let mut image_data = dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]);
+        image_data.extend_from_slice(&dwords(&[
+            0xFF0A_141E,
+            0xFFC8_6432,
+            0xFF00_FF80,
+            0x805A_5046,
+        ]));
+        let image = plus(0x4008, 0x0500, &image_data);
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFF00_0000])));
+            stream.extend_from_slice(&image);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let row = |img: &Rgb24Image, y: usize| {
+            [px(img, 0, y), px(img, 1, y), px(img, 2, y), px(img, 3, y)]
+        };
+        let (a, b, c, d, black) = (
+            [10, 20, 30],
+            [200, 100, 50],
+            [0, 255, 128],
+            [45, 40, 35],
+            [0, 0, 0],
+        );
+        // Attributes data: Version, Reserved1, WrapMode,
+        // ClampColor, ObjectClamp, Reserved2. The baseline
+        // is WrapModeClamp with opaque clamp colour
+        // (1,2,3), so a SrcRect one pixel wider than the
+        // image on each side paints it at both edges.
+        let ver = 0xDBC0_1002u32;
+        let attrs_data = |version: u32, wrap: u32, clamp: u32, object_clamp: u32| {
+            dwords(&[version, 0, wrap, clamp, object_clamp, 0])
+        };
+        let baseline = attrs_data(ver, 4, 0xFF01_0203, 0);
+        let attrs = |id: u16, data: &[u8]| plus(0x4008, 0x0800 | id, data);
+        let draw = |attr: u32, src: [f32; 4], dest: [f32; 4]| {
+            let mut data = dwords(&[attr, 2]);
+            data.extend_from_slice(&floats(&src));
+            data.extend_from_slice(&floats(&dest));
+            plus(0x401A, 0, &data)
+        };
+        let wide = draw(1, [-1.0, 0.0, 4.0, 2.0], [0.0, 0.0, 4.0, 2.0]);
+        let inside = |attr: u32| draw(attr, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]);
+        let points = |attr: u32| {
+            let mut data = dwords(&[attr, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&dwords(&[3]));
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 0.0, 0.0, 2.0]));
+            plus(0x401B, 0, &data)
+        };
+        let clamp_rows = [[[1, 2, 3], a, b, [1, 2, 3]], [[1, 2, 3], c, d, [1, 2, 3]]];
+        // Baseline, graphics version 1, Reserved1/2 junk
+        // and BitmapClamp all paint the same clamp edges.
+        let mut junk = baseline.clone();
+        junk[4..8].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        junk[20..24].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        for (name, data) in [
+            ("baseline", baseline.clone()),
+            ("version 1", attrs_data(0xDBC0_1001, 4, 0xFF01_0203, 0)),
+            ("reserved junk", junk),
+            ("bitmap clamp", attrs_data(ver, 4, 0xFF01_0203, 1)),
+        ] {
+            let img = scene(&[attrs(1, &data), wide.clone()]).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(
+                (row(&img, 0), row(&img, 1)),
+                (clamp_rows[0], clamp_rows[1]),
+                "{name}"
+            );
+            assert_eq!(row(&img, 2), [black; 4], "{name}");
+        }
+        // The top object slot: attributes at id 63 named
+        // by the draw paint the same edges.
+        let img = scene(&[
+            attrs(63, &baseline),
+            draw(63, [-1.0, 0.0, 4.0, 2.0], [0.0, 0.0, 4.0, 2.0]),
+        ])
+        .unwrap();
+        assert_eq!((row(&img, 0), row(&img, 1)), (clamp_rows[0], clamp_rows[1]));
+        // A continued type-8 object (TotalObjectSize 24
+        // across two fragments, split mid-field) paints
+        // the same; a continued malformed one is inert
+        // unnamed and fails named.
+        let fragment = |flags: u16, total: u32, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&0x4008u16.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((16 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&total.to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize((v.len() + 3) & !3, 0xA5);
+            v
+        };
+        let img = scene(&[
+            fragment(0x8801, 24, &baseline[..10]),
+            fragment(0x0801, 24, &baseline[10..]),
+            wide.clone(),
+        ])
+        .unwrap();
+        assert_eq!((row(&img, 0), row(&img, 1)), (clamp_rows[0], clamp_rows[1]));
+        let bad_wrap = attrs_data(ver, 5, 0xFF01_0203, 0);
+        let img = scene(&[
+            fragment(0x8801, 24, &bad_wrap[..10]),
+            fragment(0x0801, 24, &bad_wrap[10..]),
+            inside(0),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), a);
+        assert!(scene(&[
+            fragment(0x8801, 24, &bad_wrap[..10]),
+            fragment(0x0801, 24, &bad_wrap[10..]),
+            inside(1),
+        ])
+        .is_none());
+        // Replacement by id: clamp attributes replaced by
+        // Tile at the same id tile the wide SrcRect
+        // (B A B A / D C D C); a malformed replacement
+        // breaks the named draw, and redefining the
+        // baseline after a malformed object restores it.
+        let img = scene(&[
+            attrs(1, &baseline),
+            attrs(1, &attrs_data(ver, 0, 0, 0)),
+            wide.clone(),
+        ])
+        .unwrap();
+        assert_eq!(row(&img, 0), [b, a, b, a]);
+        assert_eq!(row(&img, 1), [d, c, d, c]);
+        assert!(scene(&[attrs(1, &baseline), attrs(1, &bad_wrap), inside(1)]).is_none());
+        let img = scene(&[attrs(1, &bad_wrap), attrs(1, &baseline), wide.clone()]).unwrap();
+        assert_eq!((row(&img, 0), row(&img, 1)), (clamp_rows[0], clamp_rows[1]));
+        // An id naming no attributes object -- the image
+        // itself, an empty slot, a brush, past the table,
+        // all-ones -- draws unadjusted inside the image
+        // and keeps the inside rule for a wider SrcRect.
+        let brush1 = plus(0x4008, 0x0101, &dwords(&[ver, 0, 0xFFC8_0000]));
+        for (name, records, attr) in [
+            ("image slot", Vec::new(), 0u32),
+            ("empty slot", Vec::new(), 7),
+            ("brush slot", vec![brush1], 1),
+            ("past table", Vec::new(), 64),
+            ("all ones", Vec::new(), u32::MAX),
+        ] {
+            let mut named = records.clone();
+            named.push(inside(attr));
+            let img = scene(&named).unwrap_or_else(|| panic!("{name} inside"));
+            assert_eq!((px(&img, 0, 0), px(&img, 1, 1)), (a, d), "{name} inside");
+            let mut named = records;
+            named.push(draw(attr, [-1.0, 0.0, 4.0, 2.0], [0.0, 0.0, 4.0, 2.0]));
+            assert!(scene(&named).is_none(), "{name} wide");
+        }
+        // ClampColor alpha 0 paints nothing at the edges;
+        // under CompositingMode SourceCopy a half-alpha
+        // clamp colour overwrites instead of blending.
+        let img = scene(&[attrs(1, &attrs_data(ver, 4, 0x00FF_FF00, 0)), wide.clone()]).unwrap();
+        assert_eq!(row(&img, 0), [black, a, b, black]);
+        assert_eq!(row(&img, 1), [black, c, d, black]);
+        let img = scene(&[
+            attrs(1, &attrs_data(ver, 4, 0x80FF_FF00, 0)),
+            plus(0x4023, 1, &[]),
+            wide,
+        ])
+        .unwrap();
+        assert_eq!(row(&img, 0), [[255, 255, 0], a, b, [255, 255, 0]]);
+        assert_eq!(
+            row(&img, 1),
+            [[255, 255, 0], c, [90, 80, 70], [255, 255, 0]]
+        );
+        // Malformed objects: inert unnamed (the inside
+        // draw naming the image slot lands), failing
+        // cleanly when named by DrawImage or
+        // DrawImagePoints, SrcRect inside or not.
+        let mut bad: Vec<(String, Vec<u8>)> = Vec::new();
+        for len in [0usize, 1, 3, 4, 8, 12, 16, 20, 23] {
+            bad.push((format!("truncated {len}"), baseline[..len].to_vec()));
+        }
+        for len in [25usize, 28, 32] {
+            let mut data = baseline.clone();
+            data.resize(len, 0xA5);
+            bad.push((format!("trailing {len}"), data));
+        }
+        for (name, data) in [
+            ("zero version", attrs_data(0, 4, 0xFF01_0203, 0)),
+            ("version 0", attrs_data(0xDBC0_1000, 4, 0xFF01_0203, 0)),
+            ("version 3", attrs_data(0xDBC0_1003, 4, 0xFF01_0203, 0)),
+            ("no signature", attrs_data(0x0000_1002, 4, 0xFF01_0203, 0)),
+            ("signature off", attrs_data(0xDBC1_1002, 4, 0xFF01_0203, 0)),
+            ("wrap 5", bad_wrap),
+            ("wrap -1", attrs_data(ver, u32::MAX, 0xFF01_0203, 0)),
+            ("object clamp 2", attrs_data(ver, 4, 0xFF01_0203, 2)),
+            ("object clamp -1", attrs_data(ver, 4, 0xFF01_0203, u32::MAX)),
+            (
+                "object clamp max",
+                attrs_data(ver, 4, 0xFF01_0203, 0x7FFF_FFFF),
+            ),
+        ] {
+            bad.push((name.to_string(), data));
+        }
+        for (name, data) in &bad {
+            let img = scene(&[attrs(1, data), inside(0)])
+                .unwrap_or_else(|| panic!("{name} unnamed inert"));
+            assert_eq!((px(&img, 0, 0), px(&img, 1, 1)), (a, d), "{name} unnamed");
+            assert!(
+                scene(&[attrs(1, data), inside(1)]).is_none(),
+                "{name} named DrawImage"
+            );
+            assert!(
+                scene(&[attrs(1, data), points(1)]).is_none(),
+                "{name} named DrawImagePoints"
+            );
+        }
     }
 
     /// EMF+ image / image-attributes object exactness
