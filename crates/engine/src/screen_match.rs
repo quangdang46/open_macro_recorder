@@ -10564,7 +10564,7 @@ struct EmfPlusState {
     records_seen: bool,
     ended: bool,
     /// GDI records are being played (after EmfPlusGetDC,
-    /// until the next EMF+ comment); otherwise the GDI
+    /// until the next EMF+ record); otherwise the GDI
     /// records of a dual metafile are the fallback rendering
     /// of the same content and must not draw over the EMF+.
     gdi_play: bool,
@@ -13346,6 +13346,13 @@ impl EmfPlusState {
             }
             let first = !self.records_seen;
             self.records_seen = true;
+            // EmfPlusGetDC (2.3.3.2) enables playback of the
+            // EMF records that follow it; EMF records cease
+            // being processed when the next EMF+ record is
+            // encountered, even one packed into the same
+            // comment. Every record but GetDC therefore
+            // turns GDI playback back off.
+            self.gdi_play = false;
             match kind {
                 // EmfPlusHeader (MS-EMFPLUS 2.3.3.3):
                 // exactly Version, EmfPlusFlags, LogicalDpiX,
@@ -13369,13 +13376,31 @@ impl EmfPlusState {
                         self.dpi = (dpi_x as f64, dpi_y as f64);
                     }
                 }
-                // EmfPlusEndOfFile: the last EMF+ record;
-                // anything after it is malformed framing.
-                0x4002 => self.ended = true,
-                // EmfPlusComment: inert.
+                // EmfPlusEndOfFile (2.3.3.1): the last EMF+
+                // record; anything after it is malformed
+                // framing. Exactly the 12-byte header (Size
+                // 0x0C, DataSize 0); Flags are not used and
+                // MUST be ignored.
+                0x4002 => {
+                    if !body.is_empty() {
+                        return None;
+                    }
+                    self.ended = true;
+                }
+                // EmfPlusComment: inert arbitrary private
+                // data.
                 0x4003 => {}
-                // EmfPlusGetDC: following GDI records play.
-                0x4004 => self.gdi_play = true,
+                // EmfPlusGetDC (2.3.3.2): following GDI
+                // records play, dual or EMF+-only, until the
+                // next EMF+ record. Exactly the 12-byte
+                // header (Size 0x0C, DataSize 0); Flags are
+                // not used and MUST be ignored.
+                0x4004 => {
+                    if !body.is_empty() {
+                        return None;
+                    }
+                    self.gdi_play = true;
+                }
                 // EmfPlusObject: flags hold the continue bit,
                 // the object type (bits 8..14) and the object
                 // id (low byte, 0..63).
@@ -19269,6 +19294,169 @@ mod tests {
         let mut records = comment(&stream);
         records.extend_from_slice(&comment(&fill));
         assert!(decode_to_rgb24(&wrap_emf(&records)).is_none());
+    }
+
+    /// EMF+ EmfPlusEndOfFile / EmfPlusGetDC (ENG-4,
+    /// MS-EMFPLUS 2.3.3.1 / 2.3.3.2; RecordType 2.1.1.1
+    /// puts EmfPlusComment at 0x4003 and EmfPlusGetDC at
+    /// 0x4004): both records are exactly the 12-byte header
+    /// (Size 0x0C, DataSize 0) and their Flags are not used
+    /// and MUST be ignored. EndOfFile specifies the end of
+    /// the EMF+ data, so no EMF+ record may follow it.
+    /// GetDC specifies that subsequent EMF records SHOULD
+    /// be processed, in dual and EMF+-only metafiles alike,
+    /// and EMF records cease being processed when the next
+    /// EMF+ record is encountered -- including one packed
+    /// into the same comment after the GetDC, and
+    /// EndOfFile itself. A body on either record is
+    /// malformed framing and fails cleanly rather than
+    /// ending the stream or enabling GDI playback.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_end_of_file_get_dc() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        // EMR_SETPIXELV (15): point, COLORREF (0x00BBGGRR).
+        let set_pixel = |x: i32, y: i32, color: u32| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&15u32.to_le_bytes());
+            v.extend_from_slice(&20u32.to_le_bytes());
+            v.extend_from_slice(&x.to_le_bytes());
+            v.extend_from_slice(&y.to_le_bytes());
+            v.extend_from_slice(&color.to_le_bytes());
+            v
+        };
+        let header = |dual: u16| plus(0x4001, dual, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Inline FillRects of the compressed rect (0,0,1,2).
+        let mut fill_data = dwords(&[0xFF11_2233, 1]);
+        for n in [0i16, 0, 1, 2] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill = plus(0x400A, 0xC000, &fill_data);
+        let c = [17, 34, 51];
+        let bk = [0, 0, 0];
+        let r = [255, 0, 0];
+        let g = [0, 255, 0];
+        let base: Vec<u8> = [c, bk, bk, bk, c, bk, bk, bk, bk, bk, bk, bk].concat();
+        let with_red: Vec<u8> = [c, bk, bk, bk, c, bk, bk, bk, bk, bk, bk, r].concat();
+        // GetDC enables the following GDI record and
+        // EndOfFile after it ends the stream, whatever
+        // Flags either carries, dual or EMF+-only.
+        for dual in [0u16, 1] {
+            for flags in [0u16, 1, 0x8000, 0xFFFF] {
+                let mut stream = header(dual);
+                stream.extend_from_slice(&fill);
+                stream.extend_from_slice(&plus(0x4004, flags, &[]));
+                let mut records = comment(&stream);
+                records.extend_from_slice(&set_pixel(3, 2, 0x0000_00FF));
+                records.extend_from_slice(&comment(&plus(0x4002, flags, &[])));
+                let img = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+                assert_eq!((img.width, img.height), (4, 3));
+                assert_eq!(img.rgb24, with_red);
+            }
+        }
+        // Repeated GetDC: two in one comment still enable
+        // GDI playback, and a second GetDC after an EMF+
+        // group re-enables it for the next GDI record.
+        let mut stream = header(0);
+        stream.extend_from_slice(&fill);
+        stream.extend_from_slice(&plus(0x4004, 0xFFFF, &[]));
+        stream.extend_from_slice(&plus(0x4004, 0, &[]));
+        let mut records = comment(&stream);
+        records.extend_from_slice(&set_pixel(3, 2, 0x0000_00FF));
+        let img = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+        assert_eq!(img.rgb24, with_red);
+        let mut records = comment(&stream);
+        records.extend_from_slice(&set_pixel(3, 2, 0x0000_00FF));
+        records.extend_from_slice(&comment(&fill));
+        records.extend_from_slice(&set_pixel(2, 0, 0x0000_FF00));
+        records.extend_from_slice(&comment(&plus(0x4004, 0, &[])));
+        records.extend_from_slice(&set_pixel(2, 0, 0x0000_FF00));
+        records.extend_from_slice(&comment(&plus(0x4002, 0, &[])));
+        let img = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+        let want: Vec<u8> = [c, bk, g, bk, c, bk, bk, bk, bk, bk, bk, r].concat();
+        assert_eq!(img.rgb24, want);
+        // The next EMF+ record after GetDC stops GDI
+        // playback, even packed into the same comment: a
+        // drawing record, an EmfPlusComment (0x4003, not
+        // GetDC), and EndOfFile itself. Without GetDC the
+        // GDI record is the suppressed fallback either way.
+        for after in [
+            fill.clone(),
+            plus(0x4003, 0xFFFF, &dwords(&[0xDEAD_BEEF])),
+            plus(0x4002, 0xFFFF, &[]),
+        ] {
+            let mut stream = header(1);
+            stream.extend_from_slice(&fill);
+            stream.extend_from_slice(&plus(0x4004, 0, &[]));
+            stream.extend_from_slice(&after);
+            let mut records = comment(&stream);
+            records.extend_from_slice(&set_pixel(3, 2, 0x0000_00FF));
+            let img = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+            assert_eq!(img.rgb24, base);
+        }
+        let mut stream = header(0);
+        stream.extend_from_slice(&fill);
+        stream.extend_from_slice(&plus(0x4003, 0, &dwords(&[1, 2])));
+        stream.extend_from_slice(&plus(0x4002, 0, &[]));
+        let mut records = comment(&stream);
+        records.extend_from_slice(&set_pixel(3, 2, 0x0000_00FF));
+        let img = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+        assert_eq!(img.rgb24, base);
+        // Malformed: a body on EndOfFile or GetDC, GetDC or
+        // a second EndOfFile after EndOfFile, and either
+        // record before the header (which must be first).
+        for bad in [
+            plus(0x4002, 0, &dwords(&[0])),
+            plus(0x4002, 0xFFFF, &dwords(&[0, 0])),
+            plus(0x4004, 0, &dwords(&[0])),
+            plus(0x4004, 0xFFFF, &dwords(&[0, 0])),
+        ] {
+            let mut stream = header(0);
+            stream.extend_from_slice(&fill);
+            stream.extend_from_slice(&bad);
+            let mut records = comment(&stream);
+            records.extend_from_slice(&set_pixel(3, 2, 0x0000_00FF));
+            assert!(decode_to_rgb24(&wrap_emf(&records)).is_none());
+        }
+        for tail in [plus(0x4004, 0, &[]), plus(0x4002, 0, &[])] {
+            let mut stream = header(0);
+            stream.extend_from_slice(&fill);
+            stream.extend_from_slice(&plus(0x4002, 0, &[]));
+            let mut records = comment(&stream);
+            records.extend_from_slice(&comment(&tail));
+            records.extend_from_slice(&set_pixel(3, 2, 0x0000_00FF));
+            assert!(decode_to_rgb24(&wrap_emf(&records)).is_none());
+        }
+        for first in [plus(0x4004, 0, &[]), plus(0x4002, 0, &[])] {
+            let mut stream = first;
+            stream.extend_from_slice(&header(0));
+            stream.extend_from_slice(&fill);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
     }
 
     /// EMF+ EmfPlusSerializableObject (ENG-4, MS-EMFPLUS
