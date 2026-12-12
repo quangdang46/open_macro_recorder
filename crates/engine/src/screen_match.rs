@@ -10072,11 +10072,16 @@ fn metafile_depth_guard() -> Option<MetafileDepthGuard> {
 fn emf_empty_text_rects(rec: &[u8], kind: u32) -> Option<Vec<(i64, i64, i64, i64)>> {
     const ETO_OPAQUE: u32 = 0x2;
     const ETO_NO_RECT: u32 = 0x100;
-    // One EMRTEXT at `off`: (chars, options, rect, byte size).
+    // One EmrText (MS-EMF 2.2.5) at `off`: Reference, Chars,
+    // offString, Options, the Rectangle (absent only under
+    // ETO_NO_RECT) and offDx -- 24 bytes without the
+    // rectangle, 40 with it; offDx must be present either
+    // way. Returns (chars, options, rect, byte size).
     let emr_text = |off: usize| -> Option<(u32, u32, Option<(i64, i64, i64, i64)>, usize)> {
         let chars = rd_u32(rec, off + 8)?;
         let options = rd_u32(rec, off + 16)?;
         if options & ETO_NO_RECT != 0 {
+            rd_u32(rec, off + 20)?; // offDx
             return Some((chars, options, None, 24));
         }
         let rect = (
@@ -10085,6 +10090,7 @@ fn emf_empty_text_rects(rec: &[u8], kind: u32) -> Option<Vec<(i64, i64, i64, i64
             rd_i32(rec, off + 28)? as i64,
             rd_i32(rec, off + 32)? as i64,
         );
+        rd_u32(rec, off + 36)?; // offDx
         Some((chars, options, Some(rect), 40))
     };
     let mut rects = Vec::new();
@@ -10117,11 +10123,14 @@ fn emf_empty_text_rects(rec: &[u8], kind: u32) -> Option<Vec<(i64, i64, i64, i64
                 off = off.checked_add(size)?;
             }
         }
-        // EMR_SMALLTEXTOUT: x, y, nChars, fOptions, mode,
-        // scales, then the rect unless ETO_NO_RECT.
+        // EMR_SMALLTEXTOUT (MS-EMF 2.3.5.37): x, y, nChars,
+        // fOptions, GraphicsMode, exScale, eyScale, then the
+        // rcl unless ETO_NO_RECT; the mode/scales are part of
+        // the fixed body even when the rect is omitted.
         108 => {
             let chars = rd_u32(rec, 16)?;
             let options = rd_u32(rec, 20)?;
+            rd_u32(rec, 32)?; // eyScale
             let rect = if options & ETO_NO_RECT != 0 {
                 None
             } else {
@@ -14462,8 +14471,17 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             return None;
         }
         match kind {
-            // EMR_EOF
-            14 => break,
+            // EMR_EOF (MS-EMF 2.3.4.1): nPalEntries,
+            // offPalEntries and SizeLast follow Type/Size, so
+            // the fixed body is 20 bytes; the palette fields
+            // and SizeLast do not gate playback, and extra
+            // data past the fixed body is ignored (2.3).
+            14 => {
+                if rec.len() < 20 {
+                    return None;
+                }
+                break;
+            }
             // State records that cannot draw on their own
             // (font/ICM/palette state; text with characters
             // fails below), but whose bodies must still be
@@ -14749,6 +14767,24 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // table slot must exist for SETCOLORSPACE /
             // DELETECOLORSPACE and later indices.
             82 | 99 | 122 => {
+                // The fixed bodies must be present even though
+                // the objects are inert here: EXTCREATEFONT-
+                // INDIRECTW (2.3.7.8) ihFonts + elw, whose
+                // smallest form is the 92-byte LogFont (2.2.13);
+                // CREATECOLORSPACE (2.3.7.2) ihCS + the
+                // 328-byte LogColorSpace ([MS-WMF] 2.2.2.11,
+                // 260-byte filename); CREATECOLORSPACEW as
+                // above. Record truncation (2.3) covers only
+                // unused fields at the end of a record, not
+                // the object definition itself.
+                let minimum = match kind {
+                    82 => 8 + 4 + 92,
+                    99 => 8 + 4 + 328,
+                    _ => 608,
+                };
+                if rec.len() < minimum {
+                    return None;
+                }
                 if kind == 122 {
                     let cb_data = rd_u32(rec, 604)? as usize;
                     if cb_data > rec.len().saturating_sub(608) {
@@ -14757,9 +14793,17 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
                 state.set(rd_u32(rec, 8)? as usize, MetafileObject::Other)?;
             }
-            // EMR_CREATEMONOBRUSH / EMR_CREATEDIBPATTERNBRUSHPT:
-            // pattern brushes tiling from the brush origin.
+            // EMR_CREATEMONOBRUSH / EMR_CREATEDIBPATTERNBRUSHPT
+            // (MS-EMF 2.3.7.5/2.3.7.4): ihBrush, iUsage, offBmi,
+            // cbBmi, offBits, cbBits -- a 32-byte fixed body;
+            // pattern brushes tiling from the brush origin. A
+            // DIB the offsets name but that does not decode
+            // stays an unsupported brush; a body too short to
+            // hold the offsets is malformed.
             93 | 94 => {
+                if rec.len() < 32 {
+                    return None;
+                }
                 state.set(
                     rd_u32(rec, 8)? as usize,
                     MetafileObject::Brush(emf_pattern_brush(
@@ -16517,52 +16561,83 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // which no spec pins for GDI+ playback, so
             // selecting one blocks the DC (fail-clean,
             // DOC-20; see internal notes AC27).
-            0x00F7 => state.alloc(match rec.get(6..).and_then(parse_log_palette) {
-                Some(palette) => MetafileObject::Palette(Arc::new(palette)),
-                None => MetafileObject::Unsupported,
-            }),
-            0x02FB => state.alloc(MetafileObject::Other),
+            // META_CREATEPALETTE: the Palette object's Start
+            // and NumberOfEntries words must be present; a
+            // palette body that then does not parse (version,
+            // entries past the record) stays an unsupported
+            // object, as below. META_CREATEFONTINDIRECT: the
+            // 50-byte Font object must be present, though it
+            // cannot affect the reproduced records.
+            0x00F7 => {
+                if rec.len() < 10 {
+                    return None;
+                }
+                state.alloc(match rec.get(6..).and_then(parse_log_palette) {
+                    Some(palette) => MetafileObject::Palette(Arc::new(palette)),
+                    None => MetafileObject::Unsupported,
+                })
+            }
+            0x02FB => {
+                if rec.len() < 6 + 50 {
+                    return None;
+                }
+                state.alloc(MetafileObject::Other)
+            }
             0x02FD | 0x06FE => state.alloc(MetafileObject::Unsupported),
             // META_DIBCREATEPATTERNBRUSH (MS-WMF 2.3.4.8):
-            // Style, ColorUsage, then Target. BS_PATTERN
+            // Style, ColorUsage, then Target. The two fixed
+            // words must be present; a Target that does not
+            // decode stays an unsupported brush. BS_PATTERN
             // forces DIB_RGB_COLORS regardless of the
             // ColorUsage contents, and its Target may be a
             // Bitmap16 object instead of a DIB; any other
             // style MUST be assumed BS_DIBPATTERNPT, with
             // ColorUsage 0 or 1 (DIB_PAL_COLORS resolves
             // through the palette selected at creation).
-            0x0142 => state.alloc(MetafileObject::Brush(
-                match (rd_u16(rec, 6), rd_u16(rec, 8), rec.get(10..)) {
-                    (Some(style), Some(usage), Some(target)) => {
-                        let pal = if style != 3 && usage == 1 {
-                            Some(state.dc.palette.as_deref())
-                        } else {
-                            None
-                        };
-                        let dib = (style == 3 || usage <= 1)
-                            .then(|| decode_metafile_dib(target, pal))
-                            .flatten()
-                            .map(|img| (img, false));
-                        let decoded = dib.or_else(|| {
-                            (style == 3)
-                                .then(|| wmf_bitmap16(target, target.get(10..).unwrap_or(&[])))
+            0x0142 => {
+                if rec.len() < 10 {
+                    return None;
+                }
+                state.alloc(MetafileObject::Brush(
+                    match (rd_u16(rec, 6), rd_u16(rec, 8), rec.get(10..)) {
+                        (Some(style), Some(usage), Some(target)) => {
+                            let pal = if style != 3 && usage == 1 {
+                                Some(state.dc.palette.as_deref())
+                            } else {
+                                None
+                            };
+                            let dib = (style == 3 || usage <= 1)
+                                .then(|| decode_metafile_dib(target, pal))
                                 .flatten()
-                        });
-                        match decoded {
-                            Some((img, mono)) => MetafileBrush::Pattern {
-                                img: Arc::new(img),
-                                mono,
-                            },
-                            None => MetafileBrush::Unsupported,
+                                .map(|img| (img, false));
+                            let decoded = dib.or_else(|| {
+                                (style == 3)
+                                    .then(|| wmf_bitmap16(target, target.get(10..).unwrap_or(&[])))
+                                    .flatten()
+                            });
+                            match decoded {
+                                Some((img, mono)) => MetafileBrush::Pattern {
+                                    img: Arc::new(img),
+                                    mono,
+                                },
+                                None => MetafileBrush::Unsupported,
+                            }
                         }
-                    }
-                    _ => MetafileBrush::Unsupported,
-                },
-            )),
-            // META_CREATEPATTERNBRUSH: partial Bitmap16,
-            // Reserved, then Pattern (see
-            // `wmf_pattern_brush`).
-            0x01F9 => state.alloc(MetafileObject::Brush(wmf_pattern_brush(rec))),
+                        _ => MetafileBrush::Unsupported,
+                    },
+                ))
+            }
+            // META_CREATEPATTERNBRUSH (MS-WMF 2.3.4.4): partial
+            // Bitmap16 (14 bytes), Reserved (18 bytes), then
+            // Pattern (see `wmf_pattern_brush`); the fixed
+            // 32 parameter bytes must be present, a Pattern
+            // that does not decode stays unsupported.
+            0x01F9 => {
+                if rec.len() < 6 + 32 {
+                    return None;
+                }
+                state.alloc(MetafileObject::Brush(wmf_pattern_brush(rec)))
+            }
             // META_CREATEPENINDIRECT: style, width point, colour.
             0x02FA => state.alloc(MetafileObject::Pen(metafile_pen(
                 rd_u16(rec, 6)? as u32,
@@ -16580,8 +16655,15 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 rd_u16(rec, 12)? as u32,
                 state.dc.palette.as_deref(),
             ))),
-            // META_CREATEREGION: scan-band Region Object.
-            0x06FF => state.alloc(wmf_region_object(rec)),
+            // META_CREATEREGION: scan-band Region Object,
+            // whose 22-byte header must be present; a scan
+            // band that does not parse stays unsupported.
+            0x06FF => {
+                if rec.len() < 6 + 22 {
+                    return None;
+                }
+                state.alloc(wmf_region_object(rec))
+            }
             // META_SELECTOBJECT (MS-WMF 2.3.4.10) /
             // META_DELETEOBJECT. Selecting a region clips to
             // it, converted with the mapping; a palette or a
@@ -17219,20 +17301,24 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     return None;
                 }
             }
-            // META_EXTTEXTOUT: y, x, count, options, then the
-            // rectangle (left, top, right, bottom) when
-            // ETO_CLIPPED/ETO_OPAQUE is set, then the string.
-            // A zero count only fills the ETO_OPAQUE rectangle
-            // with the bk colour, as in EMF.
+            // META_EXTTEXTOUT: y, x, count,
+            // options, then the rectangle (left, top, right,
+            // bottom) when ETO_CLIPPED/ETO_OPAQUE is set, then
+            // the string. A zero count only fills the
+            // ETO_OPAQUE rectangle with the bk colour, as in
+            // EMF; a clipped-only rectangle must still be
+            // present.
             0x0A32 => {
                 if p(2)? != 0 {
                     return None;
                 }
                 let options = rd_u16(rec, 12)?;
-                if options & 0x2 != 0 {
+                if options & 0x6 != 0 {
                     let rect = (p(4)?, p(5)?, p(6)?, p(7)?);
-                    let xform = state.dc.mapping.xform()?;
-                    draws.push(state.opaque_text_rect(rect, xform)?);
+                    if options & 0x2 != 0 {
+                        let xform = state.dc.mapping.xform()?;
+                        draws.push(state.opaque_text_rect(rect, xform)?);
+                    }
                 }
             }
             // Unreachable after the RecordFunction
@@ -32916,7 +33002,9 @@ mod tests {
         recs.extend_from_slice(&emf_rec(37, &u32s(&[3])));
         recs.extend_from_slice(&emf_rec(39, &u32s(&[4, 0, 0x0000_FF00, 0]))); // green ih=4
         recs.extend_from_slice(&emf_rec(40, &u32s(&[4]))); // DELETEOBJECT
-        recs.extend_from_slice(&emf_rec(99, &u32s(&[5]))); // CREATECOLORSPACE
+        let mut colorspace = u32s(&[5]);
+        colorspace.resize(4 + 328, 0); // ihCS + LogColorSpace
+        recs.extend_from_slice(&emf_rec(99, &colorspace)); // CREATECOLORSPACE
         recs.extend_from_slice(&emf_rec(100, &u32s(&[5]))); // SETCOLORSPACE
         recs.extend_from_slice(&emf_rec(43, &u32s(&[0, 0, 3, 3]))); // RECTANGLE
                                                                     // Invalid palette calls: missing, brush, reserved 0
@@ -33193,7 +33281,9 @@ mod tests {
             recs.extend_from_slice(&emf_rec(93, &u32s(&[ih, 0, 0, 0, 0, 0])));
             recs.extend_from_slice(&emf_rec(94, &u32s(&[ih, 0, 0, 0, 0, 0])));
             // CREATECOLORSPACE / EXTCREATEFONTINDIRECTW.
-            recs.extend_from_slice(&emf_rec(99, &u32s(&[ih])));
+            let mut colorspace = u32s(&[ih]);
+            colorspace.resize(4 + 328, 0); // ihCS + LogColorSpace
+            recs.extend_from_slice(&emf_rec(99, &colorspace));
             let mut font = u32s(&[ih]);
             font.resize(4 + 92, 0); // ihFont + LOGFONTW
             recs.extend_from_slice(&emf_rec(82, &font));
@@ -34228,6 +34318,207 @@ mod tests {
         assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &bad)).is_none());
     }
 
+    /// Per-record-type minimum body sizes (MS-EMF 2.3: record
+    /// truncation is allowed only for unused fields at the end
+    /// of a record, extra data MUST be ignored; EMR_EOF 2.3.4.1
+    /// nPalEntries/offPalEntries/SizeLast, EMR_EXTCREATEFONT-
+    /// INDIRECTW 2.3.7.8 ihFonts + elw whose smallest form is
+    /// the 92-byte LogFont 2.2.13, EMR_CREATECOLORSPACE 2.3.7.2
+    /// ihCS + the 328-byte LogColorSpace [MS-WMF] 2.2.2.11,
+    /// EMR_CREATEMONOBRUSH/CREATEDIBPATTERNBRUSHPT 2.3.7.5/4
+    /// ihBrush/iUsage/offBmi/cbBmi/offBits/cbBits, EmrText
+    /// 2.2.5 Reference/Chars/offString/Options/Rectangle
+    /// (optional under ETO_NO_RECT)/offDx, EMR_SMALLTEXTOUT
+    /// 2.3.5.37 through eyScale plus the optional rcl; MS-WMF
+    /// META_CREATEFONTINDIRECT 2.3.4.5 Font object,
+    /// META_CREATEPALETTE Palette object Start/NumberOfEntries,
+    /// META_DIBCREATEPATTERNBRUSH 2.3.4.8 Style/ColorUsage/
+    /// Target, META_CREATEPATTERNBRUSH 2.3.4.4 partial
+    /// Bitmap16 + Reserved + Pattern, META_CREATEREGION Region
+    /// object header, META_EXTTEXTOUT Rectangle present when
+    /// ETO_CLIPPED or ETO_OPAQUE): a record shorter than its
+    /// fixed body is structurally malformed and fails the
+    /// decode, even when the missing fields would not have
+    /// drawn; a body at the minimum (whose content may still
+    /// be an unsupported object) and extra trailing data play
+    /// on.
+    #[test]
+    fn decode_to_rgb24_metafile_minimum_body_sizes() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let u32s = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let (red, green, black) = ([255, 0, 0], [0, 255, 0], [0, 0, 0]);
+        let want: Vec<u8> = [
+            black, black, black, red, //
+            black, black, black, black, //
+            green, black, black, black,
+        ]
+        .concat();
+        // SETPIXELV red at (3,0), green at (0,2).
+        let emf_px = |x: u32, y: u32, colorref: u32| emf_rec(15, &u32s(&[x, y, colorref]));
+        let mut font = u32s(&[3]);
+        font.resize(4 + 92, 0); // ihFonts + LogFont
+        let mut colorspace = u32s(&[4]);
+        colorspace.resize(4 + 328, 0); // ihCS + LogColorSpace
+                                       // EXTTEXTOUTA: bounds, mode, scales, EmrText (24 bytes
+                                       // under ETO_NO_RECT, 40 with the rectangle).
+        let ext_text = |options: u32, emr_text_len: usize| {
+            let mut p = u32s(&[0, 0, 4, 3, 1]);
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            let mut text = u32s(&[0, 0, 0, 0, options]);
+            text.resize(emr_text_len, 0);
+            p.extend_from_slice(&text);
+            emf_rec(83, &p)
+        };
+        // SMALLTEXTOUT: x, y, nChars, fOptions, mode, scales,
+        // then rcl unless ETO_NO_RECT.
+        let small_text = |options: u32, params_len: usize| {
+            let mut p = u32s(&[0, 0, 0, options, 1]);
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            p.resize(params_len, 0);
+            emf_rec(108, &p)
+        };
+        let valid_emf: Vec<Vec<u8>> = vec![
+            emf_rec(82, &font),
+            emf_rec(99, &colorspace),
+            // Empty DIB offsets: unsupported brushes, stored.
+            emf_rec(93, &u32s(&[5, 0, 0, 0, 0, 0])),
+            emf_rec(94, &u32s(&[6, 0, 0, 0, 0, 0])),
+            ext_text(0x100, 24), // ETO_NO_RECT, offDx present
+            ext_text(0x4, 40),   // ETO_CLIPPED, rectangle + offDx
+            small_text(0x100, 28),
+            small_text(0, 44),
+        ];
+        let mut recs = emf_px(3, 0, 0x0000_00FF);
+        for rec in &valid_emf {
+            recs.extend_from_slice(rec);
+        }
+        recs.extend_from_slice(&emf_px(0, 2, 0x0000_FF00));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.rgb24, want);
+        // Every short form fails the whole decode.
+        let mut short_font = u32s(&[3]);
+        short_font.resize(4 + 88, 0);
+        let mut short_colorspace = u32s(&[4]);
+        short_colorspace.resize(4 + 324, 0);
+        for bad in [
+            emf_rec(82, &u32s(&[3])),
+            emf_rec(82, &short_font),
+            emf_rec(99, &u32s(&[4])),
+            emf_rec(99, &short_colorspace),
+            emf_rec(93, &u32s(&[5, 0, 0, 0, 0])), // cbBits missing
+            emf_rec(94, &u32s(&[6, 0, 0, 0, 0])),
+            ext_text(0x100, 20), // offDx missing
+            ext_text(0x4, 36),   // rectangle present, offDx missing
+            small_text(0x100, 16),
+            small_text(0x100, 24), // eyScale missing
+        ] {
+            let mut mixed = emf_px(3, 0, 0x0000_00FF);
+            mixed.extend_from_slice(&bad);
+            mixed.extend_from_slice(&emf_px(0, 2, 0x0000_FF00));
+            assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+        }
+        // EMR_EOF under its 20-byte fixed body is malformed;
+        // extra data past it is ignored.
+        let wrapped = wrap_emf(&recs);
+        let head = &wrapped[..wrapped.len() - 20];
+        for params_len in [0usize, 4, 8] {
+            let mut bad = head.to_vec();
+            bad.extend_from_slice(&emf_rec(14, &vec![0u8; params_len]));
+            assert!(decode_to_rgb24(&bad).is_none());
+        }
+        let mut extra = head.to_vec();
+        extra.extend_from_slice(&emf_rec(14, &[0u8; 16]));
+        assert_eq!(decode_to_rgb24(&extra).unwrap().rgb24, want);
+
+        // WMF: META_SETPIXEL colour, y, x.
+        let wmf_px = |x: i16, y: i16, colorref: u32| {
+            let mut p = colorref.to_le_bytes().to_vec();
+            p.extend_from_slice(&y.to_le_bytes());
+            p.extend_from_slice(&x.to_le_bytes());
+            wmf_record(0x041F, &p)
+        };
+        let mut palette = Vec::new();
+        palette.extend_from_slice(&0x0300u16.to_le_bytes());
+        palette.extend_from_slice(&1u16.to_le_bytes());
+        palette.extend_from_slice(&[10, 20, 30, 0]);
+        // Region object header: nextInChain, ObjectType,
+        // ObjectCount, RegionSize, ScanCount, maxScan, bbox.
+        let mut region = Vec::new();
+        region.extend_from_slice(&0u16.to_le_bytes());
+        region.extend_from_slice(&6u16.to_le_bytes());
+        region.extend_from_slice(&0u32.to_le_bytes());
+        for n in [0i16, 0, 0, 0, 0, 4, 3] {
+            region.extend_from_slice(&n.to_le_bytes());
+        }
+        assert_eq!(region.len(), 22);
+        // META_EXTTEXTOUT: y, x, count, options, rectangle.
+        let wmf_ext_text = |options: i16, with_rect: bool| {
+            let mut p = Vec::new();
+            for n in [0i16, 0, 0, options] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            if with_rect {
+                for n in [0i16, 0, 4, 3] {
+                    p.extend_from_slice(&n.to_le_bytes());
+                }
+            }
+            wmf_record(0x0A32, &p)
+        };
+        let valid_wmf: Vec<Vec<u8>> = vec![
+            wmf_record(0x02FB, &[0u8; 50]), // Font object
+            wmf_record(0x00F7, &palette),
+            // Style + ColorUsage, empty Target: unsupported.
+            wmf_record(0x0142, &[0u8; 4]),
+            // Partial Bitmap16 + Reserved, empty Pattern.
+            wmf_record(0x01F9, &[0u8; 32]),
+            wmf_record(0x06FF, &region),
+            wmf_ext_text(0x4, true), // ETO_CLIPPED with rectangle
+            wmf_ext_text(0, false),
+        ];
+        let mut recs = wmf_px(3, 0, 0x0000_00FF);
+        for rec in &valid_wmf {
+            recs.extend_from_slice(rec);
+        }
+        recs.extend_from_slice(&wmf_px(0, 2, 0x0000_FF00));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.rgb24, want);
+        for bad in [
+            wmf_record(0x02FB, &[]),
+            wmf_record(0x02FB, &[0u8; 48]),
+            wmf_record(0x00F7, &[]),
+            wmf_record(0x00F7, &0x0300u16.to_le_bytes()),
+            wmf_record(0x0142, &[]),
+            wmf_record(0x0142, &[0u8; 2]),  // ColorUsage missing
+            wmf_record(0x01F9, &[0u8; 14]), // Reserved missing
+            wmf_record(0x01F9, &[0u8; 30]),
+            wmf_record(0x06FF, &[]),
+            wmf_record(0x06FF, &region[..20]),
+            wmf_ext_text(0x4, false), // clipped, rectangle missing
+            wmf_ext_text(0x2, false), // opaque, rectangle missing
+        ] {
+            let mut mixed = wmf_px(3, 0, 0x0000_00FF);
+            mixed.extend_from_slice(&bad);
+            mixed.extend_from_slice(&wmf_px(0, 2, 0x0000_FF00));
+            assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &mixed)).is_none());
+        }
+    }
+
     /// Delete-object semantics (MS-EMF 2.3.8.3 + 3.1.1.1,
     /// MS-WMF 2.3.4.7 + 3.1.4.1): deleting the pen or brush
     /// selected into the playback DC restores the default
@@ -34649,7 +34940,7 @@ mod tests {
         let select = |slot: u16| wmf_record(0x012D, &slot.to_le_bytes());
         let delete = |slot: u16| wmf_record(0x01F0, &slot.to_le_bytes());
         let bitmap = || wmf_record(0x06FE, &[]); // CREATEBITMAPINDIRECT
-        let font = || wmf_record(0x02FB, &[]); // CREATEFONTINDIRECT
+        let font = || wmf_record(0x02FB, &[0u8; 50]); // CREATEFONTINDIRECT
         let px = |img: &Rgb24Image, x: usize| {
             let i = x * 3;
             [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
