@@ -4399,6 +4399,83 @@ impl MetafileState {
         }
     }
 
+    /// Bounds cull for the bitmap records (MS-EMF 2.3.1)
+    /// and the region records (EMR_FILLRGN/FRAMERGN/
+    /// INVERTRGN/PAINTRGN): each section states that if
+    /// the intersection of the Bounds rectangle (offset
+    /// 8, inclusive-inclusive logical coordinates) with
+    /// the current clipping region(s) is empty, the
+    /// record has no effect -- even when the destination
+    /// fields or region rects lie inside the clip. With
+    /// no clip set the clipping region is the playback
+    /// surface (the header-bounds canvas). A Bounds that
+    /// overlaps the clip is only a gate: it neither
+    /// clips nor moves the drawing. The device Bounds
+    /// bbox is rounded outward, and a non-rect clip is
+    /// tested by its bbox, so culling happens only when
+    /// the intersection is definitely empty. Callers
+    /// validate the record first, as for a failed call;
+    /// culling only suppresses the draw.
+    fn bounds_culled(&self, rec: &[u8], xform: MetafileXform) -> Option<bool> {
+        let (l, t, r, b) = (
+            rd_i32(rec, 8)? as i64,
+            rd_i32(rec, 12)? as i64,
+            rd_i32(rec, 16)? as i64,
+            rd_i32(rec, 20)? as i64,
+        );
+        if r < l || b < t {
+            return Some(true); // inverted: empty in itself
+        }
+        let corners = [(l, t), (r + 1, t), (l, b + 1), (r + 1, b + 1)]
+            .into_iter()
+            .map(|(x, y)| xform.apply_f64((x as f64, y as f64)))
+            .collect::<Option<Vec<_>>>()?;
+        let dev = (
+            corners
+                .iter()
+                .map(|c| c.0)
+                .fold(f64::INFINITY, f64::min)
+                .floor() as i64,
+            corners
+                .iter()
+                .map(|c| c.1)
+                .fold(f64::INFINITY, f64::min)
+                .floor() as i64,
+            corners
+                .iter()
+                .map(|c| c.0)
+                .fold(f64::NEG_INFINITY, f64::max)
+                .ceil() as i64,
+            corners
+                .iter()
+                .map(|c| c.1)
+                .fold(f64::NEG_INFINITY, f64::max)
+                .ceil() as i64,
+        );
+        // A degenerate transform collapses Bounds to a
+        // point/line; keep it non-empty so it can still
+        // intersect the clip.
+        let dev = (dev.0, dev.1, dev.2.max(dev.0 + 1), dev.3.max(dev.1 + 1));
+        let clip = match self.effective_clip()? {
+            Some(clip) => clip,
+            None => match self.clip_bound {
+                Some(bound) => MetafileClip::Rects(vec![bound]),
+                None => return Some(false),
+            },
+        };
+        Some(match &clip {
+            MetafileClip::Rects(rects) => !rects
+                .iter()
+                .any(|&rect| clip_rect_intersect(dev, rect).is_some()),
+            other => {
+                other.is_empty()
+                    || other
+                        .bbox()
+                        .is_some_and(|bbox| clip_rect_intersect(dev, bbox).is_none())
+            }
+        })
+    }
+
     /// EMR_SETMETARGN: meta := meta ∩ clip, clip := null. The
     /// effective region is unchanged; later clip operations
     /// start from a null clip but stay bounded by the meta.
@@ -15095,7 +15172,9 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     }
                     other => other,
                 };
-                draws.push(state.region_draw(rects, op, brush, Some(xform))?);
+                if !state.bounds_culled(rec, xform)? {
+                    draws.push(state.region_draw(rects, op, brush, Some(xform))?);
+                }
             }
             // EMR_SETMETARGN: fold the clip into the meta region.
             28 => state.set_meta_rgn()?,
@@ -16044,19 +16123,21 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     MetafileOp::Rop(rop) => state.pattern_for(rop, xform)?,
                     _ => state.pattern_for(ROP_SRCCOPY, xform)?,
                 };
-                draws.push(MetafileDraw::Blit(MetafileBlit {
-                    img,
-                    src,
-                    dest,
-                    op,
-                    mask: None,
-                    alpha,
-                    affine,
-                    pattern,
-                    stretch_mode: state.dc.stretch_mode,
-                    clip: state.effective_clip()?,
-                    canvas_source: false,
-                }));
+                if !state.bounds_culled(rec, xform)? {
+                    draws.push(MetafileDraw::Blit(MetafileBlit {
+                        img,
+                        src,
+                        dest,
+                        op,
+                        mask: None,
+                        alpha,
+                        affine,
+                        pattern,
+                        stretch_mode: state.dc.stretch_mode,
+                        clip: state.effective_clip()?,
+                        canvas_source: false,
+                    }));
+                }
             }
             // EMR_MASKBLT (78) / EMR_PLGBLT (79): source DIB plus
             // an optional monochrome mask DIB. MaskBlt applies
@@ -16206,19 +16287,21 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     },
                     xform,
                 )?;
-                draws.push(MetafileDraw::Blit(MetafileBlit {
-                    img,
-                    src,
-                    dest,
-                    op,
-                    mask,
-                    alpha: None,
-                    affine,
-                    pattern,
-                    stretch_mode: state.dc.stretch_mode,
-                    clip: state.effective_clip()?,
-                    canvas_source: false,
-                }));
+                if !state.bounds_culled(rec, xform)? {
+                    draws.push(MetafileDraw::Blit(MetafileBlit {
+                        img,
+                        src,
+                        dest,
+                        op,
+                        mask,
+                        alpha: None,
+                        affine,
+                        pattern,
+                        stretch_mode: state.dc.stretch_mode,
+                        clip: state.effective_clip()?,
+                        canvas_source: false,
+                    }));
+                }
             }
             // EMR_SETDIBITSTODEVICE (80): xDest, yDest, xSrc, ySrc,
             // cxSrc, cySrc, off/cb Bmi, off/cb Bits, UsageSrc,
@@ -16257,19 +16340,21 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     ) {
                         let xform = state.dc.mapping.xform()?;
                         let (dest, affine) = xform.blit_dest(dest, false)?;
-                        draws.push(MetafileDraw::Blit(MetafileBlit {
-                            img: band.img,
-                            src,
-                            dest,
-                            op: MetafileOp::Rop(ROP_SRCCOPY),
-                            mask: None,
-                            alpha: None,
-                            affine,
-                            pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
-                            stretch_mode: state.dc.stretch_mode,
-                            clip: state.effective_clip()?,
-                            canvas_source: false,
-                        }));
+                        if !state.bounds_culled(rec, xform)? {
+                            draws.push(MetafileDraw::Blit(MetafileBlit {
+                                img: band.img,
+                                src,
+                                dest,
+                                op: MetafileOp::Rop(ROP_SRCCOPY),
+                                mask: None,
+                                alpha: None,
+                                affine,
+                                pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
+                                stretch_mode: state.dc.stretch_mode,
+                                clip: state.effective_clip()?,
+                                canvas_source: false,
+                            }));
+                        }
                     }
                 }
             }
@@ -16305,24 +16390,26 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     ),
                     true,
                 )?;
-                draws.push(MetafileDraw::Blit(MetafileBlit {
-                    img,
-                    src: (
-                        rd_i32(rec, 32)? as i64,
-                        rd_i32(rec, 36)? as i64,
-                        rd_i32(rec, 40)? as i64,
-                        rd_i32(rec, 44)? as i64,
-                    ),
-                    dest,
-                    op: MetafileOp::Rop(rop),
-                    mask: None,
-                    alpha: None,
-                    affine,
-                    pattern: state.pattern_for(rop, xform)?,
-                    stretch_mode: state.dc.stretch_mode,
-                    clip: state.effective_clip()?,
-                    canvas_source: false,
-                }));
+                if !state.bounds_culled(rec, xform)? {
+                    draws.push(MetafileDraw::Blit(MetafileBlit {
+                        img,
+                        src: (
+                            rd_i32(rec, 32)? as i64,
+                            rd_i32(rec, 36)? as i64,
+                            rd_i32(rec, 40)? as i64,
+                            rd_i32(rec, 44)? as i64,
+                        ),
+                        dest,
+                        op: MetafileOp::Rop(rop),
+                        mask: None,
+                        alpha: None,
+                        affine,
+                        pattern: state.pattern_for(rop, xform)?,
+                        stretch_mode: state.dc.stretch_mode,
+                        clip: state.effective_clip()?,
+                        canvas_source: false,
+                    }));
+                }
             }
             // Any other record draws, clips, or escapes in ways
             // this subset does not reproduce.
@@ -35377,6 +35464,228 @@ mod tests {
             &i32s(&[100, 100, 104, 103, 5, 1, 0]), // count 5, one point held
         ));
         assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+    }
+
+    /// Bitmap/region-record Bounds (MS-EMF 2.3.1: every
+    /// EMR_ALPHABLEND/BITBLT/MASKBLT/PLGBLT/
+    /// SETDIBITSTODEVICE/STRETCHBLT/STRETCHDIBITS/
+    /// TRANSPARENTBLT record, and 2.3.5.10/11/14 plus
+    /// EMR_INVERTRGN for FILLRGN/FRAMERGN/PAINTRGN/
+    /// INVERTRGN): Bounds is the destination bounding
+    /// rectangle in logical coordinates, and unlike the
+    /// poly records each of these sections adds "If the
+    /// intersection of this rectangle with the current
+    /// clipping region(s) in the playback device context
+    /// is empty, this record has no effect." So a Bounds
+    /// that misses the clip (the header-bounds canvas
+    /// when no clip is set) culls the record even when
+    /// the destination fields / region rects lie inside
+    /// the clip, while a Bounds that merely overlaps the
+    /// clip neither clips nor moves the drawing: the
+    /// destination draws in full, bounded by the DC clip
+    /// alone. Bounds is inclusive-inclusive (a 2x1 dest
+    /// at (1,1) records [1,1,2,1]; a single point is
+    /// non-empty), so only an inverted rectangle is
+    /// empty in itself. EMR_FILLPATH/STROKEPATH/
+    /// STROKEANDFILLPATH (2.3.5.9/39/38) and
+    /// EMR_GRADIENTFILL (2.3.5.12) Bounds carry no such
+    /// sentence and stay hints, as do the poly records.
+    /// WMF bitmap/region records carry no Bounds field.
+    #[test]
+    fn decode_to_rgb24_metafile_bitmap_region_bounds() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        fn i32s(ns: &[i32]) -> Vec<u8> {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        }
+        // Blue canvas, then a red brush ih=3 created and
+        // selected (PAINTRGN paints with it; FILLRGN /
+        // FRAMERGN name it).
+        let mut setup = emf_rec(39, &i32s(&[1, 0, 0x00FF_0000, 0])); // blue brush
+        setup.extend_from_slice(&emf_rec(37, &i32s(&[1])));
+        setup.extend_from_slice(&emf_rec(37, &i32s(&[0x8000_0008u32 as i32]))); // NULL_PEN
+        setup.extend_from_slice(&emf_rec(43, &i32s(&[0, 0, 4, 3]))); // RECTANGLE
+        setup.extend_from_slice(&emf_rec(39, &i32s(&[3, 0, 0x0000_00FF, 0]))); // red
+        setup.extend_from_slice(&emf_rec(37, &i32s(&[3])));
+        let bg: Vec<u8> = [[0, 0, 255]; 12].concat();
+        let dib = dib_2x1();
+        // EMR_BITBLT (100-byte fixed part) dest (1,1) 2x1.
+        let bitblt = {
+            let (bmi, bits) = dib.split_at(40);
+            let mut rec = Vec::new();
+            rec.extend_from_slice(&76u32.to_le_bytes());
+            rec.extend_from_slice(&((100 + dib.len()) as u32).to_le_bytes());
+            rec.extend_from_slice(&i32s(&[1, 1, 2, 1, 1, 1, 2, 1])); // bounds + dest
+            rec.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+            rec.extend_from_slice(&i32s(&[0, 0])); // xSrc, ySrc
+            for f in [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0] {
+                rec.extend_from_slice(&f.to_le_bytes()); // xformSrc
+            }
+            rec.extend_from_slice(&i32s(&[0, 0, 100, 40, 140, bits.len() as i32]));
+            assert_eq!(rec.len(), 100);
+            rec.extend_from_slice(bmi);
+            rec.extend_from_slice(bits);
+            rec
+        };
+        // EMR_SETDIBITSTODEVICE (76-byte fixed part) dest
+        // (1,1), source rect (0,0) 2x1, full band.
+        let setdibits = {
+            let (bmi, bits) = dib.split_at(40);
+            let mut rec = Vec::new();
+            rec.extend_from_slice(&80u32.to_le_bytes());
+            rec.extend_from_slice(&((76 + dib.len()) as u32).to_le_bytes());
+            rec.extend_from_slice(&i32s(&[1, 1, 2, 1])); // bounds
+            rec.extend_from_slice(&i32s(&[1, 1, 0, 0, 2, 1])); // dest/src
+            rec.extend_from_slice(&i32s(&[76, 40, 116, bits.len() as i32, 0, 0, 1]));
+            assert_eq!(rec.len(), 76);
+            rec.extend_from_slice(bmi);
+            rec.extend_from_slice(bits);
+            rec
+        };
+        // Region record over rect (1,1)-(3,2).
+        let region = |kind: u32| {
+            let mut data = i32s(&[32, 1, 1, 16, 1, 1, 3, 2]); // RGNDATA header
+            data.extend_from_slice(&i32s(&[1, 1, 3, 2]));
+            let mut p = i32s(&[1, 1, 2, 1]); // bounds
+            p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            if kind == 71 {
+                p.extend_from_slice(&3u32.to_le_bytes()); // ihBrush
+            } else if kind == 72 {
+                p.extend_from_slice(&3u32.to_le_bytes());
+                p.extend_from_slice(&i32s(&[1, 1])); // szlStroke
+            }
+            p.extend_from_slice(&data);
+            emf_rec(kind, &p)
+        };
+        let blend = u32::from_le_bytes([0, 0, 255, 0]); // SCA 255
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("BITBLT", bitblt),
+            ("STRETCHBLT", emf_blit108(77, 0x00CC_0020, &dib)),
+            ("ALPHABLEND", emf_blit108(114, blend, &dib)),
+            ("TRANSPARENTBLT", emf_blit108(116, 0, &dib)),
+            (
+                "MASKBLT",
+                emf_mask_plg(
+                    78,
+                    0xCCCC_0020,
+                    (1, 1, 2, 1),
+                    [(0, 0); 3],
+                    &dib,
+                    (2, 1),
+                    None,
+                ),
+            ),
+            (
+                "PLGBLT",
+                emf_mask_plg(
+                    79,
+                    0,
+                    (0, 0, 0, 0),
+                    [(1, 1), (3, 1), (1, 2)],
+                    &dib,
+                    (2, 1),
+                    None,
+                ),
+            ),
+            ("SETDIBITSTODEVICE", setdibits),
+            ("STRETCHDIBITS", emf_stretch_dibits(&dib)),
+            ("FILLRGN", region(71)),
+            ("FRAMERGN", region(72)),
+            ("INVERTRGN", region(73)),
+            ("PAINTRGN", region(74)),
+        ];
+        let with_bounds = |rec: &[u8], bounds: [i32; 4]| {
+            let mut rec = rec.to_vec();
+            rec[8..24].copy_from_slice(&i32s(&bounds));
+            rec
+        };
+        let render = |prefix: &[u8], rec: &[u8]| {
+            let mut recs = prefix.to_vec();
+            recs.extend_from_slice(rec);
+            let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+            assert_eq!((img.width, img.height), (4, 3));
+            img.rgb24
+        };
+        // Clip x<2 set after the background: dest pixel
+        // x=1 is inside, x=2 outside.
+        let mut clipped = setup.clone();
+        clipped.extend_from_slice(&emf_rec(30, &i32s(&[0, 0, 2, 3]))); // INTERSECTCLIPRECT
+        for (name, rec) in &cases {
+            let baseline = render(&setup, rec);
+            assert_ne!(baseline, bg, "{name} baseline draws nothing");
+            // Bounds overlapping the canvas: the dest
+            // draws in full, however little of it Bounds
+            // covers (Bounds is a cull gate, not a clip).
+            for bounds in [
+                [1, 1, 2, 1],                             // correct, inclusive
+                [0, 0, 1, 1],                             // partial: dest past it
+                [0, 0, 0, 0],                             // a point, off the dest
+                [2, 1, 2, 1],                             // a point on the dest
+                [-1, -1, 5, 4],                           // larger than the canvas
+                [i32::MIN, i32::MIN, i32::MAX, i32::MAX], // extremes
+            ] {
+                assert_eq!(
+                    render(&setup, &with_bounds(rec, bounds)),
+                    baseline,
+                    "{name} bounds {bounds:?} must draw"
+                );
+            }
+            // Bounds missing the canvas (the default
+            // clip), or empty in itself: no effect, even
+            // though the dest is on the canvas.
+            for bounds in [
+                [10, 10, 12, 11],                         // disjoint, past canvas
+                [-5, -5, -4, -4],                         // disjoint, negative
+                [4, 3, 4, 3],                             // a point just past it
+                [-1, -1, -1, -1],                         // a point just before it
+                [2, 1, 1, 1],                             // inverted x
+                [1, 2, 2, 1],                             // inverted y
+                [i32::MAX, i32::MAX, i32::MAX, i32::MAX], // extreme point
+                [i32::MIN, i32::MIN, i32::MIN, i32::MIN],
+                [i32::MAX, i32::MAX, i32::MIN, i32::MIN], // extremes inverted
+            ] {
+                assert_eq!(
+                    render(&setup, &with_bounds(rec, bounds)),
+                    bg,
+                    "{name} bounds {bounds:?} must be culled"
+                );
+            }
+            // Under an explicit clip: Bounds missing the
+            // clip culls even though dest pixel x=1 is
+            // inside it; Bounds touching the clip draws,
+            // and the clip still cuts the dest at x=2.
+            assert_eq!(
+                render(&clipped, &with_bounds(rec, [3, 0, 3, 2])),
+                bg,
+                "{name} bounds missing the clip must be culled"
+            );
+            let clipped_baseline = render(&clipped, rec);
+            assert_ne!(clipped_baseline, bg, "{name} clipped baseline");
+            assert_eq!(
+                render(&clipped, &with_bounds(rec, [0, 0, 0, 2])),
+                clipped_baseline,
+                "{name} bounds touching the clip must draw clipped"
+            );
+        }
+        // Anchor the BITBLT baseline pixels, and pin the
+        // converse lie: Bounds inside the clip does not
+        // pull a dest outside the clip into view.
+        let baseline = render(&setup, &cases[0].1);
+        let mut want = bg.clone();
+        want[15..21].copy_from_slice(&[10, 20, 30, 200, 100, 50]);
+        assert_eq!(baseline, want);
+        let mut rec = with_bounds(&cases[0].1, [0, 0, 1, 2]);
+        rec[24..28].copy_from_slice(&3i32.to_le_bytes()); // xDest past the clip
+        assert_eq!(render(&clipped, &rec), bg);
     }
 
     /// Delete-object semantics (MS-EMF 2.3.8.3 + 3.1.1.1,
