@@ -10364,6 +10364,19 @@ fn metafile_depth_guard() -> Option<MetafileDepthGuard> {
 /// no-op) yields its ETO_OPAQUE rects in logical coordinates.
 /// ETO_NO_RECT (0x100) omits the rectangle from EMRTEXT /
 /// EMR_SMALLTEXTOUT, so opaque-without-rect is malformed.
+/// The record Bounds at offset 8 is never consulted:
+/// EMR_EXTTEXTOUTA/W (MS-EMF 2.3.5.7/8) say it "is not used
+/// and MUST be ignored on receipt", and EMR_POLYTEXTOUTA/W
+/// (2.3.5.32/33) call it only the bounding rectangle, with
+/// none of the clip-intersection no-effect wording the
+/// bitmap/region records carry -- so a disjoint, empty, or
+/// inverted Bounds neither culls the opaque fill nor
+/// suppresses the glyph/malformed failure (pinned by
+/// decode_to_rgb24_metafile_text_bounds).
+/// EMR_SMALLTEXTOUT (2.3.5.37) has no offset-8 Bounds; its
+/// optional rectangle is the clipping/opaquing rect the
+/// ExtTextOutOptions (2.1.11) govern, like EmrText's
+/// Rectangle (2.2.5).
 fn emf_empty_text_rects(rec: &[u8], kind: u32) -> Option<Vec<(i64, i64, i64, i64)>> {
     const ETO_OPAQUE: u32 = 0x2;
     const ETO_NO_RECT: u32 = 0x100;
@@ -16115,7 +16128,9 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // a path bracket); a zero-character record only
             // fills its ETO_OPAQUE rectangle(s) with the bk
             // colour, and inside a path bracket it adds no
-            // figure and fills nothing.
+            // figure and fills nothing. The EXTTEXT/POLYTEXT
+            // record Bounds is ignored (see
+            // emf_empty_text_rects), never a cull.
             83 | 84 | 96 | 97 | 108 => {
                 let rects = emf_empty_text_rects(rec, kind)?;
                 if !state.path_open() && !rects.is_empty() {
@@ -36371,6 +36386,236 @@ mod tests {
         let img = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
         assert_eq!(px(&img, 0, 1), blue); // clip still excludes x < 2
         assert_eq!(px(&img, 3, 1), red);
+    }
+
+    /// Text-record Bounds (MS-EMF 2.3.5.7/8
+    /// EMR_EXTTEXTOUTA/W, 2.3.5.32/33 EMR_POLYTEXTOUTA/W,
+    /// 2.3.5.37 EMR_SMALLTEXTOUT): the EXTTEXT Bounds RectL
+    /// "is not used and MUST be ignored on receipt" and the
+    /// POLYTEXT Bounds only "specifies the bounding
+    /// rectangle" -- neither carries the clip-intersection
+    /// no-effect sentence of the bitmap records (2.3.1) and
+    /// region records (2.3.5.10/11/14), and POLYTEXT is
+    /// emulated as a series of EXTTEXTOUTW. So Bounds is a
+    /// hint at most: a zero-character record fills its
+    /// ETO_OPAQUE rectangle (EmrText Rectangle, 2.2.5)
+    /// whatever Bounds says -- disjoint from the canvas or
+    /// the clip, negative, empty, inverted, or spanning the
+    /// i32 extremes -- while the DC clip still bounds the
+    /// fill itself. Bounds also suppresses nothing: glyph
+    /// text still fails the decode (glyphs are not
+    /// reproduced) and a malformed body still fails, Bounds
+    /// notwithstanding. EMR_SMALLTEXTOUT has no offset-8
+    /// Bounds; its optional rectangle is the
+    /// clipping/opaquing rect governed by fuOptions
+    /// (ExtTextOutOptions 2.1.11: ETO_OPAQUE fills it,
+    /// ETO_CLIPPED clips to it, ETO_NO_RECT omits it), so it
+    /// fills exactly when ETO_OPAQUE is set, wherever the
+    /// reference point sits. Whether real GDI culls text
+    /// whose Bounds misses the clip as an optimisation is
+    /// not spec-pinned (DOC-20).
+    #[test]
+    fn decode_to_rgb24_metafile_text_bounds() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        fn i32s(ns: &[i32]) -> Vec<u8> {
+            ns.iter().flat_map(|n| n.to_le_bytes()).collect()
+        }
+        fn u32s(ns: &[u32]) -> Vec<u8> {
+            ns.iter().flat_map(|n| n.to_le_bytes()).collect()
+        }
+        // EmrText: Reference, Chars, offString, Options,
+        // Rectangle (absent under ETO_NO_RECT), offDx.
+        fn emr_text(n: u32, options: u32, rect: (i32, i32, i32, i32)) -> Vec<u8> {
+            let mut p = u32s(&[0, 0, n, 0, options]);
+            if options & 0x100 == 0 {
+                p.extend_from_slice(&i32s(&[rect.0, rect.1, rect.2, rect.3]));
+            }
+            p.extend_from_slice(&0u32.to_le_bytes()); // offDx
+            p
+        }
+        fn ext_text(
+            kind: u32,
+            bounds: [i32; 4],
+            n: u32,
+            options: u32,
+            rect: (i32, i32, i32, i32),
+        ) -> Vec<u8> {
+            let mut p = i32s(&bounds);
+            p.extend_from_slice(&u32s(&[1])); // GM_COMPATIBLE
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            p.extend_from_slice(&emr_text(n, options, rect));
+            let bytes = if kind == 84 { n * 2 } else { n } as usize;
+            p.resize(p.len() + bytes.div_ceil(4) * 4, b'A');
+            emf_rec(kind, &p)
+        }
+        fn poly_text(
+            kind: u32,
+            bounds: [i32; 4],
+            count: u32,
+            texts: &[(u32, u32, (i32, i32, i32, i32))],
+        ) -> Vec<u8> {
+            let mut p = i32s(&bounds);
+            p.extend_from_slice(&u32s(&[1])); // GM_COMPATIBLE
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            p.extend_from_slice(&count.to_le_bytes());
+            for &(n, options, rect) in texts {
+                p.extend_from_slice(&emr_text(n, options, rect));
+            }
+            let chars: u32 = texts.iter().map(|t| t.0).sum();
+            let bytes = if kind == 97 { chars * 2 } else { chars } as usize;
+            p.resize(p.len() + bytes.div_ceil(4) * 4, b'A');
+            emf_rec(kind, &p)
+        }
+        // x, y, nChars, fOptions, mode, scales, rcl (absent
+        // under ETO_NO_RECT), string.
+        fn small_text(x: i32, y: i32, n: u32, options: u32, rect: (i32, i32, i32, i32)) -> Vec<u8> {
+            let mut p = i32s(&[x, y]);
+            p.extend_from_slice(&u32s(&[n, options, 1]));
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            p.extend_from_slice(&1.0f32.to_le_bytes());
+            if options & 0x100 == 0 {
+                p.extend_from_slice(&i32s(&[rect.0, rect.1, rect.2, rect.3]));
+            }
+            p.resize(p.len() + (n as usize).div_ceil(4) * 4, b'A');
+            emf_rec(108, &p)
+        }
+        const OPAQUE: u32 = 0x2;
+        const CLIPPED: u32 = 0x4;
+        const NO_RECT: u32 = 0x100;
+        let (red, black) = ([255, 0, 0], [0, 0, 0]);
+        // Red bk colour; the opaque rect (1,0)-(4,2) is the
+        // asymmetric fill every Bounds variant must produce.
+        let setup = emf_rec(25, &u32s(&[0x0000_00FF])); // SETBKCOLOR red
+        let rect = (1, 0, 4, 2);
+        let want: Vec<u8> = [[black, red, red, red], [black, red, red, red], [black; 4]]
+            .concat()
+            .concat();
+        let bounds_variants: [[i32; 4]; 7] = [
+            [10, 10, 12, 11],                         // disjoint, past the canvas
+            [-12, -11, -10, -10],                     // disjoint, negative
+            [3, 2, 0, 0],                             // inverted
+            [2, 2, 2, 2],                             // a single point, off the rect
+            [0, 0, 0, 0],                             // empty corner
+            [3, 2, 9, 9],                             // touches only the rect corner
+            [i32::MIN, i32::MIN, i32::MAX, i32::MAX], // i32 extremes
+        ];
+        for bounds in bounds_variants {
+            for rec in [
+                ext_text(83, bounds, 0, OPAQUE, rect),
+                ext_text(84, bounds, 0, OPAQUE, rect),
+                poly_text(96, bounds, 2, &[(0, 0, (0, 0, 0, 0)), (0, OPAQUE, rect)]),
+                poly_text(97, bounds, 1, &[(0, OPAQUE, rect)]),
+            ] {
+                let img = decode_to_rgb24(&wrap_emf(&[setup.clone(), rec].concat())).unwrap();
+                assert_eq!((img.width, img.height), (4, 3), "bounds {bounds:?}");
+                assert_eq!(img.rgb24, want, "bounds {bounds:?}");
+            }
+        }
+        // The DC clip still bounds the fill itself: clip to
+        // the right half, Bounds disjoint on the left, and
+        // only the clipped part of the opaque rect fills.
+        let mut recs = setup.clone();
+        recs.extend_from_slice(&emf_rec(30, &i32s(&[2, 0, 4, 3]))); // INTERSECTCLIPRECT
+        recs.extend_from_slice(&ext_text(84, [-9, 0, -5, 2], 0, OPAQUE, rect));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let clipped_want: Vec<u8> = [
+            [black, black, red, red],
+            [black, black, red, red],
+            [black; 4],
+        ]
+        .concat()
+        .concat();
+        assert_eq!(img.rgb24, clipped_want);
+        // Clip excluding the opaque rect: Bounds covering the
+        // canvas does not resurrect the fill.
+        let mut recs = setup.clone();
+        recs.extend_from_slice(&emf_rec(30, &i32s(&[0, 0, 1, 3])));
+        recs.extend_from_slice(&poly_text(96, [0, 0, 3, 2], 1, &[(0, OPAQUE, rect)]));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(img.rgb24, [black; 12].concat());
+        // An empty POLYTEXT (cStrings 0) with disjoint Bounds
+        // is a no-op, not malformed; the marker fill draws.
+        let mut recs = setup.clone();
+        recs.extend_from_slice(&poly_text(97, [10, 10, 12, 11], 0, &[]));
+        recs.extend_from_slice(&ext_text(83, [10, 10, 12, 11], 0, OPAQUE, rect));
+        assert_eq!(decode_to_rgb24(&wrap_emf(&recs)).unwrap().rgb24, want);
+        // Inside a path bracket a disjoint-Bounds zero-char
+        // record still fills nothing.
+        let mut recs = setup.clone();
+        recs.extend_from_slice(&emf_rec(59, &[])); // BEGINPATH
+        recs.extend_from_slice(&ext_text(84, [10, 10, 12, 11], 0, OPAQUE, (0, 0, 4, 3)));
+        recs.extend_from_slice(&emf_rec(60, &[])); // ENDPATH
+        recs.extend_from_slice(&emf_stretch_dibits(&dib_2x1()));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(&img.rgb24[3..6], &black);
+        assert_eq!(&img.rgb24[15..21], &[10, 20, 30, 200, 100, 50]);
+
+        // SMALLTEXTOUT: the optional rect is the
+        // opaquing/clipping rect, not a Bounds hint -- it
+        // fills under ETO_OPAQUE wherever the reference
+        // point sits, and not otherwise.
+        let recs = [setup.clone(), small_text(9, 9, 0, OPAQUE, rect)].concat();
+        assert_eq!(decode_to_rgb24(&wrap_emf(&recs)).unwrap().rgb24, want);
+        let recs = [setup.clone(), small_text(9, 9, 0, OPAQUE | CLIPPED, rect)].concat();
+        assert_eq!(decode_to_rgb24(&wrap_emf(&recs)).unwrap().rgb24, want);
+        for options in [0, CLIPPED] {
+            let mut recs = setup.clone();
+            recs.extend_from_slice(&small_text(9, 9, 0, options, rect));
+            recs.extend_from_slice(&small_text(0, 2, 0, OPAQUE, (0, 2, 1, 3)));
+            let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+            let mut marker = [black; 12].concat();
+            marker[24..27].copy_from_slice(&red);
+            assert_eq!(img.rgb24, marker, "options {options:#x}");
+        }
+        // An opaque rect disjoint from the canvas fills
+        // nothing there; playback continues.
+        let mut recs = setup.clone();
+        recs.extend_from_slice(&small_text(0, 0, 0, OPAQUE, (10, 10, 12, 11)));
+        recs.extend_from_slice(&small_text(0, 2, 0, OPAQUE, (0, 2, 1, 3)));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let mut marker = [black; 12].concat();
+        marker[24..27].copy_from_slice(&red);
+        assert_eq!(img.rgb24, marker);
+
+        // Bounds suppresses no failure: glyph text and
+        // malformed bodies fail with disjoint/inverted
+        // Bounds exactly as with covering Bounds.
+        for bounds in [[10, 10, 12, 11], [3, 2, 0, 0]] {
+            for rec in [
+                ext_text(83, bounds, 1, 0, (0, 0, 0, 0)),
+                ext_text(84, bounds, 1, OPAQUE, rect),
+                poly_text(96, bounds, 1, &[(1, 0, (0, 0, 0, 0))]),
+                poly_text(97, bounds, 2, &[(0, OPAQUE, rect), (1, 0, (0, 0, 0, 0))]),
+                ext_text(84, bounds, 0, OPAQUE | NO_RECT, rect),
+                poly_text(97, bounds, 2, &[(0, OPAQUE, rect)]), // cStrings past body
+            ] {
+                let recs = [setup.clone(), rec].concat();
+                assert!(
+                    decode_to_rgb24(&wrap_emf(&recs)).is_none(),
+                    "bounds {bounds:?}"
+                );
+            }
+        }
+        // Truncated EXTTEXT (Bounds + mode/scales only) and
+        // SMALLTEXTOUT glyph/opaque-without-rect failures.
+        let truncated = emf_rec(84, &i32s(&[10, 10, 12, 11, 1, 0, 0]));
+        assert!(decode_to_rgb24(&wrap_emf(&truncated)).is_none());
+        for rec in [
+            small_text(0, 0, 1, OPAQUE | CLIPPED, (10, 10, 12, 11)),
+            small_text(0, 0, 1, NO_RECT, (0, 0, 0, 0)),
+            small_text(0, 0, 0, OPAQUE | NO_RECT, rect),
+        ] {
+            let recs = [setup.clone(), rec].concat();
+            assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        }
     }
 
     /// SaveDC/RestoreDC semantics (MS-EMF 2.3.11 + 2.3.11.6,
