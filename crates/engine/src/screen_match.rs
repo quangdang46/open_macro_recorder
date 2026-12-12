@@ -12333,12 +12333,12 @@ impl EmfPlusState {
                     types.push(byte);
                 }
             }
-            if data.len() - at > 3 {
+            if data.len() != (at + 3) & !3 {
                 return None;
             }
             types
         } else {
-            if data.len() < types_at.checked_add(count)? {
+            if data.len() != (types_at.checked_add(count)? + 3) & !3 {
                 return None;
             }
             data[types_at..types_at + count].to_vec()
@@ -12467,7 +12467,7 @@ impl EmfPlusState {
             }
             off += count * 4;
         }
-        if flags != 0 && off != data.len() {
+        if off != data.len() {
             return None;
         }
         Some(EmfPlusBrush::LinearGradient {
@@ -12637,7 +12637,7 @@ impl EmfPlusState {
             .checked_mul(height as usize - 1)?
             .checked_add(row_bytes)?;
         let available = data.len().checked_sub(pixels_at)?;
-        if available < needed || available > (stride as usize) * height as usize + 3 {
+        if available != (needed + 3) & !3 {
             return None;
         }
         let mut pixels = vec![0u8; (width * height * 4) as usize];
@@ -13075,8 +13075,9 @@ impl EmfPlusState {
         } else {
             None
         };
-        // Trailing alignment padding only.
-        if data.len() - off >= 4 {
+        // Trailing alignment padding only, exactly to a
+        // multiple of four.
+        if data.len() != (off + 3) & !3 {
             return None;
         }
         Some(EmfPlusBrush::PathGradient {
@@ -13103,6 +13104,9 @@ impl EmfPlusState {
     /// `None`, stored
     /// unsupported and failing cleanly if the brush is used.
     fn hatch_brush(data: &[u8]) -> Option<EmfPlusBrush> {
+        if data.len() != 20 {
+            return None;
+        }
         let style = rd_u32(data, 8)?;
         if style > 52 {
             return None;
@@ -13526,8 +13530,8 @@ impl EmfPlusState {
             // arms), as without a tip.
             return None;
         }
-        if rd_u32(data, off)? != 0 {
-            return None; // embedded brush must be solid
+        if rd_u32(data, off)? != 0 || off + 8 != data.len() {
+            return None; // embedded brush must be solid and end the object
         }
         Some(EmfPlusObject::Pen {
             color: emf_plus_argb(rd_u32(data, off + 4)?),
@@ -13569,7 +13573,9 @@ impl EmfPlusState {
             // gradient (4) are reproduced, including
             // their optional data.
             1 => match rd_u32(data, 4)? {
-                0 => EmfPlusObject::Brush(EmfPlusBrush::Solid(emf_plus_argb(rd_u32(data, 8)?))),
+                0 if data.len() == 12 => {
+                    EmfPlusObject::Brush(EmfPlusBrush::Solid(emf_plus_argb(rd_u32(data, 8)?)))
+                }
                 1 => Self::hatch_brush(data)
                     .map(EmfPlusObject::Brush)
                     .unwrap_or(EmfPlusObject::Unsupported),
@@ -13634,7 +13640,7 @@ impl EmfPlusState {
                     && rd_u32(data, 12).is_some_and(|style| style & !0xF == 0)
                     && rd_u32(data, 20).is_some_and(|length| {
                         let name = 24usize.saturating_add(2 * length as usize);
-                        name <= data.len() && data.len() - name < 4
+                        data.len() == (name + 3) & !3
                     });
                 if well_formed {
                     EmfPlusObject::Font
@@ -13685,8 +13691,7 @@ impl EmfPlusState {
                             let end = 60usize
                                 .saturating_add(4 * tabs as usize)
                                 .saturating_add(8 * ranges as usize);
-                            end <= data.len()
-                                && data.len() - end < 4
+                            data.len() == (end + 3) & !3
                                 && (0..tabs as usize)
                                     .all(|i| emf_plus_f32(data, 60 + 4 * i).is_some())
                         }
@@ -34256,6 +34261,294 @@ mod tests {
             fill(0xFFC8_0000, [0, 0, 1, 1]),
             plus(0x401C, 3, &long),
             fill(0xFF00_00C8, [1, 1, 1, 1]),
+        ])
+        .is_none());
+    }
+
+    /// EMF+ object-data exactness (ENG-4): an EmfPlusObject
+    /// record's DataSize is the 32-bit-aligned size of the
+    /// object data (MS-EMFPLUS 2.3.5.1), and each object
+    /// type's layout (2.2.1) ends at a fixed size or at its
+    /// variable fields plus AlignmentPadding to a multiple
+    /// of four -- solid/hatch/linear-gradient/texture
+    /// brush, pen (embedded solid brush last), path,
+    /// region, image, font, string format and image
+    /// attributes alike. Trailing bytes past that end, or a
+    /// truncated object, must not paint from the valid
+    /// prefix: the object is malformed and using it (or, for
+    /// path/region, defining it) fails the whole decode. A
+    /// continued object split across records still paints.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_object_datasize() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize((v.len() + 3) & !3, 0xA5);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])));
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, blue, white) = ([200, 0, 0], [0, 0, 200], [255, 255, 255]);
+        let ver = 0xDBC0_1002u32;
+        // FillRects with brush object 0 over (0,0,2,2).
+        let mut fill_brush = dwords(&[0, 1]);
+        fill_brush.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+        let fill_brush = plus(0x400A, 0, &fill_brush);
+        let mut linear = dwords(&[ver, 4, 0, 0]);
+        linear.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0]));
+        linear.extend_from_slice(&dwords(&[0xFFC8_0000, 0xFF00_00C8, 0, 0]));
+        let mut texture = dwords(&[ver, 2, 0, 0, ver, 1, 1, 1, 4, 0x0026_200A, 0, 0xFF00_00C8]);
+        texture.truncate(48);
+        let mut pen = dwords(&[ver, 0, 0, 0]);
+        pen.extend_from_slice(&floats(&[1.0]));
+        pen.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+        let mut path = dwords(&[ver, 4, 0]);
+        path.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 0.0, 2.0, 2.0, 0.0, 2.0]));
+        path.extend_from_slice(&[0, 1, 1, 0x81]);
+        let mut region = dwords(&[ver, 0, 0x1000_0000]);
+        region.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+        let image = dwords(&[ver, 1, 1, 1, 4, 0x0026_200A, 0, 0xFF00_00C8]);
+        let mut font = dwords(&[ver]);
+        font.extend_from_slice(&floats(&[12.0]));
+        font.extend_from_slice(&dwords(&[3, 1, 0, 5]));
+        for c in "Arial".encode_utf16() {
+            font.extend_from_slice(&c.to_le_bytes());
+        }
+        font.extend_from_slice(&[0, 0]);
+        let mut format = dwords(&[ver, 0, 0, 0, 0, 0, 0]);
+        format.extend_from_slice(&floats(&[0.0]));
+        format.extend_from_slice(&dwords(&[0]));
+        format.extend_from_slice(&floats(&[0.0, 0.0, 1.03]));
+        format.extend_from_slice(&dwords(&[0, 1, 1]));
+        format.extend_from_slice(&floats(&[4.0]));
+        format.extend_from_slice(&dwords(&[0, 0]));
+        let attributes = dwords(&[ver, 0, 0, 0xFF00_0000, 0, 0]);
+        // Zero-character DrawString naming font/format ids
+        // in the flags/data; the suffix fill must land.
+        let mut string = dwords(&[0xFF00_00C8, 1, 0]);
+        string.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+        let string_font0 = plus(0x401C, 0x8000, &string);
+        let mut string1 = dwords(&[0xFF00_00C8, 0, 0]);
+        string1.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+        let string_format0 = plus(0x401C, 0x8001, &string1);
+        let mut fill_inline = dwords(&[0xFF00_00C8, 1]);
+        fill_inline.extend_from_slice(&floats(&[2.0, 1.0, 1.0, 1.0]));
+        let fill_inline = plus(0x400A, 0x8000, &fill_inline);
+        let mut draw_image = dwords(&[0, 2]);
+        draw_image.extend_from_slice(&floats(&[0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 2.0, 2.0]));
+        // (name, object flags, exact object data, extra
+        // objects, use records, painted pixel, colour).
+        let cases: Vec<(
+            &str,
+            u16,
+            Vec<u8>,
+            Vec<Vec<u8>>,
+            Vec<Vec<u8>>,
+            (usize, usize),
+            [u8; 3],
+        )> = vec![
+            (
+                "solid brush",
+                0x0100,
+                dwords(&[ver, 0, 0xFF00_00C8]),
+                vec![],
+                vec![fill_brush.clone()],
+                (1, 1),
+                blue,
+            ),
+            (
+                "hatch brush",
+                0x0100,
+                dwords(&[ver, 1, 0, 0xFFC8_0000, 0xFF00_00C8]),
+                vec![],
+                vec![fill_brush.clone()],
+                (0, 0),
+                red,
+            ),
+            (
+                "linear brush",
+                0x0100,
+                linear,
+                vec![],
+                vec![fill_brush.clone()],
+                (0, 1),
+                [175, 0, 25],
+            ),
+            (
+                "texture brush",
+                0x0100,
+                texture,
+                vec![],
+                vec![fill_brush.clone()],
+                (1, 1),
+                blue,
+            ),
+            (
+                "pen",
+                0x0200,
+                pen,
+                vec![],
+                vec![plus(0x400D, 0, &{
+                    let mut d = dwords(&[2]);
+                    d.extend_from_slice(&floats(&[0.0, 1.0, 3.0, 1.0]));
+                    d
+                })],
+                (1, 1),
+                red,
+            ),
+            (
+                "path",
+                0x0300,
+                path,
+                vec![],
+                vec![plus(0x4014, 0x8000, &dwords(&[0xFF00_00C8]))],
+                (1, 1),
+                blue,
+            ),
+            (
+                "region",
+                0x0400,
+                region,
+                vec![],
+                vec![plus(0x4013, 0x8000, &dwords(&[0xFFC8_0000]))],
+                (1, 1),
+                red,
+            ),
+            (
+                "image",
+                0x0500,
+                image.clone(),
+                vec![],
+                vec![plus(0x401A, 0, &draw_image)],
+                (1, 1),
+                blue,
+            ),
+            (
+                "font",
+                0x0600,
+                font,
+                vec![plus(0x4008, 0x0701, &format)],
+                vec![string_font0, fill_inline.clone()],
+                (2, 1),
+                blue,
+            ),
+            (
+                "string format",
+                0x0700,
+                format.clone(),
+                vec![plus(0x4008, 0x0601, &{
+                    let mut f = dwords(&[ver]);
+                    f.extend_from_slice(&floats(&[12.0]));
+                    f.extend_from_slice(&dwords(&[3, 1, 0, 5]));
+                    for c in "Arial".encode_utf16() {
+                        f.extend_from_slice(&c.to_le_bytes());
+                    }
+                    f.extend_from_slice(&[0, 0]);
+                    f
+                })],
+                vec![string_format0, fill_inline.clone()],
+                (2, 1),
+                blue,
+            ),
+            (
+                "image attributes",
+                0x0800,
+                attributes,
+                vec![plus(0x4008, 0x0501, &image)],
+                vec![plus(0x401A, 1, &draw_image)],
+                (1, 1),
+                blue,
+            ),
+        ];
+        for (name, flags, data, extra, uses, (x, y), colour) in &cases {
+            let mut records = vec![plus(0x4008, *flags, data)];
+            records.extend(extra.iter().cloned());
+            records.extend(uses.iter().cloned());
+            let img = scene(&records).unwrap_or_else(|| panic!("{name} exact object"));
+            assert_eq!(px(&img, *x, *y), *colour, "{name} painted");
+            assert_eq!(px(&img, 3, 2), white, "{name} SE corner");
+            for extra_bytes in [1usize, 4, 8] {
+                let mut long = data.clone();
+                long.extend_from_slice(&[0xA5; 8][..extra_bytes]);
+                let mut records = vec![plus(0x4008, *flags, &long)];
+                records.extend(extra.iter().cloned());
+                records.extend(uses.iter().cloned());
+                assert!(
+                    scene(&records).is_none(),
+                    "{name} trailing {extra_bytes} bytes"
+                );
+            }
+            let mut records = vec![plus(0x4008, *flags, &data[..data.len() - 1])];
+            records.extend(extra.iter().cloned());
+            records.extend(uses.iter().cloned());
+            assert!(scene(&records).is_none(), "{name} truncated");
+        }
+        // A continued solid brush (TotalObjectSize across
+        // two fragments) paints; the same framing with
+        // trailing bytes inside the total does not.
+        let fragment = |flags: u16, total: u32, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&0x4008u16.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((16 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&total.to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize((v.len() + 3) & !3, 0xA5);
+            v
+        };
+        let solid = dwords(&[ver, 0, 0xFF00_00C8]);
+        let img = scene(&[
+            fragment(0x8100, 12, &solid[..8]),
+            fragment(0x0100, 12, &solid[8..]),
+            fill_brush.clone(),
+        ])
+        .expect("continued exact brush");
+        assert_eq!(px(&img, 1, 1), blue);
+        let mut long = solid.clone();
+        long.extend_from_slice(&[0xA5; 4]);
+        assert!(scene(&[
+            fragment(0x8100, 16, &long[..8]),
+            fragment(0x0100, 16, &long[8..]),
+            fill_brush,
         ])
         .is_none());
     }
