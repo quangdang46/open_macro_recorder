@@ -13312,6 +13312,14 @@ impl EmfPlusState {
     /// Play one EMR_GDICOMMENT EMF+ payload (the bytes after
     /// the "EMF+" identifier), appending draws in order.
     fn play(&mut self, data: &[u8], draws: &mut Vec<MetafileDraw>) -> Option<()> {
+        // EMR_COMMENT_EMFPLUS (MS-EMF 2.3.3.2) holds one
+        // or more EMF+ records after the identifier, so
+        // an empty payload is malformed framing, not an
+        // inert comment that ends GetDC scope or marks
+        // EMF+ content as seen.
+        if data.is_empty() {
+            return None;
+        }
         self.seen = true;
         self.gdi_play = false;
         let mut off = 0usize;
@@ -13362,6 +13370,15 @@ impl EmfPlusState {
             // comment. Every record but GetDC therefore
             // turns GDI playback back off.
             self.gdi_play = false;
+            // A continued object (2.3.5.1) continues in
+            // the next EmfPlusObject record, so any other
+            // EMF+ record interleaved between fragments --
+            // a comment, a drawing record, GetDC,
+            // EndOfFile -- is malformed framing rather
+            // than a pause in the reassembly.
+            if self.pending.is_some() && kind != 0x4008 {
+                return None;
+            }
             match kind {
                 // EmfPlusHeader (MS-EMFPLUS 2.3.3.3):
                 // exactly Version, EmfPlusFlags, LogicalDpiX,
@@ -13438,6 +13455,16 @@ impl EmfPlusState {
                         }
                         entry.3.extend_from_slice(body);
                         if entry.3.len() > total {
+                            return None;
+                        }
+                        // The C bit (2.3.5.1) is never set
+                        // in the final fragment and says the
+                        // definition continues in the next
+                        // record, so it must agree with the
+                        // byte count: set exactly while
+                        // fewer than TotalObjectSize bytes
+                        // have been read.
+                        if (flags & 0x8000 != 0) != (entry.3.len() < total) {
                             return None;
                         }
                         if entry.3.len() == total {
@@ -15270,9 +15297,11 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }
             // EMR_GDICOMMENT: plain/private comments and the
             // EMFSPOOL font-definition form (identifier 0) are
-            // inert; an EMF+ payload plays through the EMF+
-            // subset (see EmfPlusState); of the public
-            // comments (CommentIdentifier 0x43494447) the
+            // inert; an EMF+ payload (which must hold one
+            // or more EMF+ records, MS-EMF 2.3.3.2) plays
+            // through the EMF+ subset (see EmfPlusState);
+            // of the public comments (CommentIdentifier
+            // 0x43494447) the
             // grouping/unicode ones are skipped,
             // EMR_COMMENT_MULTIFORMATS (0x40000004) plays its
             // embedded-EMF definition into OutputRect (see
@@ -19640,6 +19669,253 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// EMF+ continued objects (ENG-4, MS-EMFPLUS 2.3.5.1)
+    /// and empty EMF+ comment payloads (MS-EMF 2.3.3.2):
+    /// EmfPlusObject is 0x4008, Flags carry the C continue
+    /// bit, the 7-bit ObjectType and an ObjectID of 0..=63;
+    /// C says the definition continues in the next
+    /// EmfPlusObject record and is never set in the final
+    /// record, and every fragment of a continued object
+    /// carries TotalObjectSize before its DataSize, with
+    /// the next record no longer part of the object once
+    /// TotalObjectSize bytes have been read. An
+    /// EMR_COMMENT_EMFPLUS payload holds one or more EMF+
+    /// records after the "EMF+" identifier, so a payload
+    /// of the identifier alone is malformed, while a
+    /// comment too short to hold an identifier is a plain
+    /// EMR_COMMENT (MS-EMF 2.3.3) and stays inert.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_continued_object() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            while v.len() % 4 != 0 {
+                v.push(0);
+            }
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        // One continued-object fragment: TotalObjectSize
+        // sits between Size and DataSize.
+        let frag = |flags: u16, total: u32, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&0x4008u16.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((16 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&total.to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        // A raw EMR_GDICOMMENT whose DataSize is exactly
+        // the data given, padded to a multiple of 4.
+        let raw_comment = |data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + ((data.len() + 3) & !3)) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            while v.len() % 4 != 0 {
+                v.push(0);
+            }
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let eof = plus(0x4002, 0, &[]);
+        // Solid brush object 0, ARGB (17,34,51), 12 bytes.
+        let brush_data = dwords(&[0xDBC0_1002, 0, 0xFF11_2233]);
+        // FillRects of the compressed rect (1,0,2,2) with
+        // brush object 0.
+        let mut fill_data = dwords(&[0, 1]);
+        for n in [1i16, 0, 2, 2] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill = plus(0x400A, 0x4000, &fill_data);
+        let c = [17, 34, 51];
+        let bk = [0, 0, 0];
+        let want: Vec<u8> = [bk, c, c, bk, bk, c, c, bk, bk, bk, bk, bk].concat();
+        // Two fragments (4 + 8 bytes, C set then clear) in
+        // one comment reassemble and paint pixel-exact.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&frag(0x8100, 12, &brush_data[..4]));
+        stream.extend_from_slice(&frag(0x0100, 12, &brush_data[4..]));
+        stream.extend_from_slice(&fill);
+        stream.extend_from_slice(&eof);
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.rgb24, want);
+        // Three fragments (4 + 4 + 4) split across two EMR
+        // comments, with a plain 3-byte comment between
+        // them, reassemble the same way.
+        let mut first = header.clone();
+        first.extend_from_slice(&frag(0x8100, 12, &brush_data[..4]));
+        let mut second = frag(0x8100, 12, &brush_data[4..8]);
+        second.extend_from_slice(&frag(0x0100, 12, &brush_data[8..]));
+        second.extend_from_slice(&fill);
+        second.extend_from_slice(&eof);
+        let mut records = comment(&first);
+        records.extend_from_slice(&raw_comment(b"abc"));
+        records.extend_from_slice(&comment(&second));
+        assert_eq!(decode_to_rgb24(&wrap_emf(&records)).unwrap().rgb24, want);
+        // A plain empty comment (DataSize 0) is inert and
+        // does not end GetDC GDI playback: the GDI pixel
+        // after it still paints at (3,2).
+        let mut stream = header.clone();
+        stream.extend_from_slice(&frag(0x8100, 12, &brush_data[..4]));
+        stream.extend_from_slice(&frag(0x0100, 12, &brush_data[4..]));
+        stream.extend_from_slice(&fill);
+        stream.extend_from_slice(&plus(0x4004, 0, &[]));
+        let mut records = comment(&stream);
+        records.extend_from_slice(&raw_comment(&[]));
+        let mut set_pixel = Vec::new();
+        for n in [15u32, 20, 3, 2, 0x0000_00FF] {
+            set_pixel.extend_from_slice(&n.to_le_bytes());
+        }
+        records.extend_from_slice(&set_pixel);
+        records.extend_from_slice(&comment(&eof));
+        let mut want_red = want.clone();
+        want_red[33..36].copy_from_slice(&[255, 0, 0]);
+        assert_eq!(
+            decode_to_rgb24(&wrap_emf(&records)).unwrap().rgb24,
+            want_red
+        );
+        // Malformed continued framing fails cleanly: C set
+        // on a fragment that already completes the object,
+        // C clear on a fragment short of TotalObjectSize,
+        // any other EMF+ record interleaved between
+        // fragments, and id/type/total mismatches,
+        // overshoot, undershoot at EndOfFile, a final
+        // fragment without TotalObjectSize, a new object
+        // while one is pending, and an ObjectID past 63.
+        let inline_fill = {
+            let mut data = dwords(&[0xFFFF_0000, 1]);
+            for n in [3i16, 2, 1, 1] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data)
+        };
+        let bad_streams: Vec<Vec<u8>> = vec![
+            frag(0x8100, 12, &brush_data),
+            [
+                frag(0x8100, 12, &brush_data[..4]),
+                frag(0x0100, 12, &brush_data[4..8]),
+                frag(0x0100, 12, &brush_data[8..]),
+            ]
+            .concat(),
+            [
+                frag(0x8100, 12, &brush_data[..4]),
+                plus(0x4003, 0, &[]),
+                frag(0x0100, 12, &brush_data[4..]),
+            ]
+            .concat(),
+            [
+                frag(0x8100, 12, &brush_data[..4]),
+                inline_fill,
+                frag(0x0100, 12, &brush_data[4..]),
+            ]
+            .concat(),
+            [
+                frag(0x8100, 12, &brush_data[..4]),
+                plus(0x4004, 0, &[]),
+                frag(0x0100, 12, &brush_data[4..]),
+            ]
+            .concat(),
+            [
+                frag(0x8100, 12, &brush_data[..4]),
+                frag(0x0101, 12, &brush_data[4..]),
+            ]
+            .concat(),
+            [
+                frag(0x8100, 12, &brush_data[..4]),
+                frag(0x0200, 12, &brush_data[4..]),
+            ]
+            .concat(),
+            [
+                frag(0x8100, 12, &brush_data[..4]),
+                frag(0x0100, 16, &brush_data[4..]),
+            ]
+            .concat(),
+            [
+                frag(0x8100, 12, &brush_data[..4]),
+                frag(0x0100, 12, &brush_data),
+            ]
+            .concat(),
+            frag(0x8100, 12, &brush_data[..8]),
+            [
+                frag(0x8100, 12, &brush_data[..4]),
+                plus(0x4008, 0x0100, &brush_data[4..]),
+            ]
+            .concat(),
+            [
+                frag(0x8100, 12, &brush_data[..4]),
+                plus(0x4008, 0x0101, &brush_data),
+            ]
+            .concat(),
+            frag(0x8140, 12, &brush_data[..4]),
+        ];
+        for bad in bad_streams {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&bad);
+            stream.extend_from_slice(&fill);
+            stream.extend_from_slice(&eof);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+        // An EMR_COMMENT_EMFPLUS payload of the identifier
+        // alone (DataSize 4), or with 1..3 trailing bytes
+        // that cannot hold a record, is malformed wherever
+        // it sits: before the header, after the fill, and
+        // inside GetDC scope.
+        for tail in [&[][..], &[0][..], &[0, 0][..], &[0, 0, 0][..]] {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(tail);
+            let empty = raw_comment(&data);
+            let mut records = empty.clone();
+            records.extend_from_slice(&comment(&header));
+            assert!(decode_to_rgb24(&wrap_emf(&records)).is_none());
+            let mut stream = header.clone();
+            stream.extend_from_slice(&frag(0x8100, 12, &brush_data[..4]));
+            stream.extend_from_slice(&frag(0x0100, 12, &brush_data[4..]));
+            stream.extend_from_slice(&fill);
+            let mut records = comment(&stream);
+            records.extend_from_slice(&empty);
+            records.extend_from_slice(&comment(&eof));
+            assert!(decode_to_rgb24(&wrap_emf(&records)).is_none());
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4004, 0, &[]));
+            let mut records = comment(&stream);
+            records.extend_from_slice(&empty);
+            records.extend_from_slice(&set_pixel);
+            assert!(decode_to_rgb24(&wrap_emf(&records)).is_none());
+        }
+        // A trailing byte inside DataSize after complete
+        // records is not a record either.
+        let mut data = b"EMF+".to_vec();
+        data.extend_from_slice(&header);
+        data.extend_from_slice(&eof);
+        data.push(0);
+        assert!(decode_to_rgb24(&wrap_emf(&raw_comment(&data))).is_none());
     }
 
     /// EMF+ EmfPlusSerializableObject (ENG-4, MS-EMFPLUS
