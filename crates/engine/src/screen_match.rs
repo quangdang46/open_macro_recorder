@@ -13723,11 +13723,8 @@ impl EmfPlusState {
         // with an EmfPlusGraphicsVersion. A malformed
         // version -- including data too short to hold one
         // -- makes the object unsupported, inert until
-        // used, as other malformations of the
-        // brush/pen/image/image-attributes/font/
-        // string-format types do; path and region
-        // malformations fail the decode at once, and so
-        // does a bad version there (the path check itself
+        // used, as every other malformation of every
+        // graphics-object type does (the path check itself
         // is in `parse_path`, the image check in
         // `emf_plus_image`). ObjectTypeInvalid, a
         // CustomLineCap (no record references one by id)
@@ -13767,22 +13764,34 @@ impl EmfPlusState {
             // brush, dashed LineStyle / custom dash pattern,
             // other optional data only at GDI+ defaults.
             2 => self.pen_object(data).unwrap_or(EmfPlusObject::Unsupported),
-            3 => Self::parse_path(data)?,
-            // EmfPlusRegion: version, RegionNodeCount, then
-            // RegionNodeCount + 1 preorder region nodes
-            // filling the rest of the object data exactly.
+            // EmfPlusPath (2.2.1.6, see parse_path): a
+            // malformed path is unsupported, inert until a
+            // FillPath/DrawPath/SetClipPath names it.
+            3 => Self::parse_path(data).unwrap_or(EmfPlusObject::Unsupported),
+            // EmfPlusRegion (2.2.1.8): version,
+            // RegionNodeCount, then RegionNodeCount + 1
+            // preorder region nodes filling the rest of
+            // the object data exactly. A malformed region
+            // is likewise unsupported, inert until a
+            // FillRegion/SetClipRegion names it.
             4 => {
-                if !version_ok {
-                    return None;
+                let region = (|| {
+                    if !version_ok {
+                        return None;
+                    }
+                    let count = rd_u32(data, 4)? as usize;
+                    let mut off = 8usize;
+                    let mut nodes = 0usize;
+                    let node = Self::region_node(data, &mut off, 0, &mut nodes)?;
+                    if nodes != count.checked_add(1)? || off != data.len() {
+                        return None;
+                    }
+                    Some(node)
+                })();
+                match region {
+                    Some(node) => EmfPlusObject::Region(node),
+                    None => EmfPlusObject::Unsupported,
                 }
-                let count = rd_u32(data, 4)? as usize;
-                let mut off = 8usize;
-                let mut nodes = 0usize;
-                let node = Self::region_node(data, &mut off, 0, &mut nodes)?;
-                if nodes != count.checked_add(1)? || off != data.len() {
-                    return None;
-                }
-                EmfPlusObject::Region(node)
             }
             // EmfPlusImage: the bitmap (uncompressed or
             // compressed) or metafile subset shared with
@@ -21856,10 +21865,8 @@ mod tests {
     /// or wrong-signature version is malformed, exactly as
     /// for the font/string-format objects: it fails the
     /// decode when the object is used. Unused, a malformed
-    /// brush/pen/image/image-attributes object stays inert
-    /// (stored unsupported, as other malformations of those
-    /// types), while a malformed path/region fails at once,
-    /// also as their other malformations do.
+    /// object of any type stays inert (stored unsupported,
+    /// as other malformations of those types do).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_object_versions() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -22006,13 +22013,14 @@ mod tests {
                 assert!(scene(versions).is_none(), "version {index} = {bad:#010x}");
             }
         }
-        // Unused malformed brush/pen/image/attributes/
-        // texture/custom-cap-pen objects are inert: an
-        // inline fill still paints.
+        // Unused malformed objects of every type --
+        // brush/pen/path/region/image/attributes/
+        // texture/custom-cap-pen -- are inert: an inline
+        // fill still paints.
         let mut stream = header.clone();
         stream.extend_from_slice(&clear);
         let bad_objects = objects([0; 11]);
-        for index in [0, 1, 4, 5, 6, 7] {
+        for index in [0, 1, 2, 3, 4, 5, 6, 7] {
             stream.extend_from_slice(&bad_objects[index]);
         }
         let mut fill_data = dwords(&[0xFF00_C800, 1]);
@@ -22022,14 +22030,6 @@ mod tests {
         stream.extend_from_slice(&plus(0x400A, 0xC000, &fill_data));
         let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
         assert_eq!(&img.rgb24[0..3], &[0, 200, 0]);
-        // Unused malformed path/region objects fail at
-        // once, as their other malformations do.
-        for index in [2, 3] {
-            let mut stream = header.clone();
-            stream.extend_from_slice(&clear);
-            stream.extend_from_slice(&bad_objects[index]);
-            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
-        }
     }
 
     /// EMF+ EmfPlusHeader (ENG-4, MS-EMFPLUS 2.3.3.3): the
@@ -36815,17 +36815,15 @@ mod tests {
     /// image attributes alike. Trailing bytes past that
     /// end, or a truncated object, must not paint from the
     /// valid prefix: the object is malformed and using it
-    /// (or, for path/region, defining it) fails the whole
-    /// decode. A continued object split across records
-    /// still paints. An ObjectTypeInvalid (0), a
-    /// CustomLineCap (9, which no record references by id)
-    /// or an undefined ObjectType (10..=127) from the
-    /// ObjectType enumeration (2.1.1.21) has no 2.2.1
+    /// fails the whole decode. A continued object split
+    /// across records still paints. An ObjectTypeInvalid
+    /// (0), a CustomLineCap (9, which no record references
+    /// by id) or an undefined ObjectType (10..=127) from
+    /// the ObjectType enumeration (2.1.1.21) has no 2.2.1
     /// layout to validate, and an object too short to hold
     /// even its EmfPlusGraphicsVersion is malformed like a
-    /// bad version: both stay inert until used (path and
-    /// region still fail at once), never failing a decode
-    /// that does not use them.
+    /// bad version: both stay inert until used, never
+    /// failing a decode that does not use them.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_object_datasize() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -37102,9 +37100,8 @@ mod tests {
         // Invalid, custom-line-cap and undefined object
         // types, and known types too short for a version,
         // are inert while unused -- even empty -- and fail
-        // only when a record uses them as that type. Path
-        // and region still fail at definition.
-        for object_type in [0u16, 1, 2, 5, 6, 7, 8, 9, 10, 127] {
+        // only when a record uses them as that type.
+        for object_type in [0u16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 127] {
             for len in 0..4usize {
                 let img = scene(&[
                     plus(0x4008, object_type << 8, &vec![0xA5; len]),
@@ -37129,16 +37126,18 @@ mod tests {
             ])
             .is_none());
         }
-        for object_type in [3u16, 4] {
-            for len in 0..4usize {
-                assert!(scene(&[
-                    plus(0x4008, object_type << 8, &vec![0xA5; len]),
-                    fill_inline.clone(),
-                ])
-                .is_none());
-            }
-        }
-        // Short brush/pen/image objects fail when used.
+        // Short brush/pen/path/region/image objects fail
+        // when used.
+        assert!(scene(&[
+            plus(0x4008, 0x0300, &[]),
+            plus(0x4014, 0x8000, &dwords(&[0xFF00_00C8]))
+        ])
+        .is_none());
+        assert!(scene(&[
+            plus(0x4008, 0x0400, &[0xA5; 3]),
+            plus(0x4013, 0x8000, &dwords(&[0xFFC8_0000]))
+        ])
+        .is_none());
         assert!(scene(&[plus(0x4008, 0x0100, &[0xA5; 2]), fill_brush.clone()]).is_none());
         let mut draw_lines = dwords(&[2]);
         draw_lines.extend_from_slice(&floats(&[0.0, 1.0, 3.0, 1.0]));
@@ -37344,6 +37343,392 @@ mod tests {
         stream.extend_from_slice(&begin_no_params(9));
         assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         assert!(decode_to_rgb24(&wrap_emf(&comment(&discarded_save))).is_none());
+    }
+
+    /// EMF+ path/region/font/string-format exactness
+    /// (ENG-4): EmfPlusPath (MS-EMFPLUS 2.2.1.6: Version,
+    /// PathPointCount, PathPointFlags, PathPoints,
+    /// PathPointTypes, AlignmentPadding MUST be ignored),
+    /// EmfPlusRegion (2.2.1.8: Version, RegionNodeCount,
+    /// RegionNodeCount + 1 preorder nodes, at least one),
+    /// EmfPlusFont (2.2.1.3: Version, EmSize, SizeUnit in
+    /// UnitType 2.1.1.32, FontStyleFlags composed of
+    /// FontStyle 2.1.2.4, Reserved MUST be ignored, Length
+    /// FamilyName characters) and EmfPlusStringFormat
+    /// (2.2.1.9: fifteen fixed dwords, then TabStopCount
+    /// tab-stop floats and RangeCount character ranges,
+    /// 2.2.2.44). A malformed object of any of these types
+    /// -- truncated header, bad version, a count the data
+    /// does not fill, an unknown flag/enum value, a
+    /// non-finite float, or trailing bytes past the exact
+    /// end -- is stored unsupported like every other
+    /// graphics-object malformation: inert while unused,
+    /// failing cleanly only when a record names it, even
+    /// after valid drawing. Path and region used to fail
+    /// the whole decode at definition time instead.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_path_region_font_format_exactness() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize((v.len() + 3) & !3, 0xA5);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])));
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, blue, white) = ([200, 0, 0], [0, 200, 0], [0, 0, 200], [255, 255, 255]);
+        // Asymmetric valid drawing: red NW, blue SE.
+        let fill_at = |argb: u32, x: i16, y: i16| {
+            let mut data = dwords(&[argb, 1]);
+            for n in [x, y, 1, 1] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data)
+        };
+        let fills = [fill_at(0xFFC8_0000, 0, 0), fill_at(0xFF00_00C8, 3, 2)];
+        let with_dword = |data: &[u8], off: usize, value: u32| {
+            let mut data = data.to_vec();
+            data[off..off + 4].copy_from_slice(&value.to_le_bytes());
+            data
+        };
+        let ver = 0xDBC0_1002u32;
+        // Valid objects, mutated below. Path 2 fills the
+        // (2,0) pixel, region 3 the (3,0) pixel; font 1
+        // and string format 2 are named by a zero-length
+        // DrawString (inline brush, format 2, font 1).
+        let mut path = dwords(&[ver, 4, 0]);
+        path.extend_from_slice(&floats(&[2.0, 0.0, 3.0, 0.0, 3.0, 1.0, 2.0, 1.0]));
+        path.extend_from_slice(&[0, 1, 1, 0x81]);
+        let fill_path = plus(0x4014, 0x8002, &dwords(&[0xFF00_C800]));
+        let mut region = dwords(&[ver, 0, 0x1000_0000]);
+        region.extend_from_slice(&floats(&[3.0, 0.0, 1.0, 1.0]));
+        let fill_region = plus(0x4013, 0x8003, &dwords(&[0xFF00_00C8]));
+        let font = |reserved: u32, name: &str| {
+            let mut data = dwords(&[ver]);
+            data.extend_from_slice(&floats(&[12.0]));
+            data.extend_from_slice(&dwords(&[
+                3,
+                1,
+                reserved,
+                name.encode_utf16().count() as u32,
+            ]));
+            for c in name.encode_utf16() {
+                data.extend_from_slice(&c.to_le_bytes());
+            }
+            data.resize((data.len() + 3) & !3, 0xA5);
+            data
+        };
+        let font_data = font(0, "Arial");
+        let mut format_data = dwords(&[ver, 0, 0, 0, 0, 0, 0]);
+        format_data.extend_from_slice(&floats(&[0.0]));
+        format_data.extend_from_slice(&dwords(&[0]));
+        format_data.extend_from_slice(&floats(&[0.0, 0.0, 1.03]));
+        format_data.extend_from_slice(&dwords(&[0, 1, 1]));
+        format_data.extend_from_slice(&floats(&[4.0]));
+        format_data.extend_from_slice(&dwords(&[0, 0]));
+        let mut draw_string_data = dwords(&[0xFF00_C800, 2, 0]);
+        draw_string_data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+        let draw_string = plus(0x401C, 0x8001, &draw_string_data);
+        // Valid forms paint / pass exactly.
+        let img = scene(&[plus(0x4008, 0x0302, &path), fill_path.clone()]).unwrap();
+        assert_eq!(px(&img, 2, 0), green);
+        assert_eq!(px(&img, 3, 0), white);
+        assert_eq!(px(&img, 2, 1), white);
+        // A fifth point makes the types end unaligned; the
+        // nonzero AlignmentPadding is ignored.
+        let mut padded_path = dwords(&[ver, 5, 0]);
+        padded_path.extend_from_slice(&floats(&[2.0, 0.0, 3.0, 0.0, 3.0, 1.0, 2.0, 1.0, 2.0, 0.0]));
+        padded_path.extend_from_slice(&[0, 1, 1, 1, 0x81, 0xA5, 0xA5, 0xA5]);
+        let img = scene(&[plus(0x4008, 0x0302, &padded_path), fill_path.clone()]).unwrap();
+        assert_eq!(px(&img, 2, 0), green);
+        let img = scene(&[plus(0x4008, 0x0403, &region), fill_region.clone()]).unwrap();
+        assert_eq!(px(&img, 3, 0), blue);
+        assert_eq!(px(&img, 2, 0), white);
+        // Font Reserved is ignored; odd/even name lengths
+        // pad to a multiple of four. A string format with
+        // no tab stops or ranges, and one with two tab
+        // stops, are exact.
+        let mut bare_format = format_data[..60].to_vec();
+        bare_format[52..60].copy_from_slice(&dwords(&[0, 0]));
+        let mut two_tabs = with_dword(&format_data, 52, 2);
+        two_tabs.splice(64..64, floats(&[8.0]));
+        for (font_obj, format_obj) in [
+            (font(0xDEAD_BEEF, "Arial"), format_data.clone()),
+            (font(0, "A"), bare_format),
+            (font(0, "AB"), two_tabs),
+        ] {
+            let mut records = vec![
+                plus(0x4008, 0x0601, &font_obj),
+                plus(0x4008, 0x0702, &format_obj),
+                draw_string.clone(),
+            ];
+            records.extend(fills.iter().cloned());
+            let img = scene(&records).unwrap();
+            assert_eq!(px(&img, 0, 0), red);
+            assert_eq!(px(&img, 3, 2), blue);
+            assert_eq!(px(&img, 1, 1), white);
+        }
+        // Every malformed object is inert unused and fails
+        // cleanly used, before or after the valid fills.
+        let check = |name: &str, object: Vec<u8>, extra: &[Vec<u8>], use_record: &Vec<u8>| {
+            let mut records = vec![object.clone()];
+            records.extend(extra.iter().cloned());
+            records.extend(fills.iter().cloned());
+            let img = scene(&records).unwrap_or_else(|| panic!("{name} unused inert"));
+            assert_eq!(px(&img, 0, 0), red, "{name} unused NW");
+            assert_eq!(px(&img, 3, 2), blue, "{name} unused SE");
+            assert_eq!(px(&img, 1, 1), white, "{name} unused centre");
+            for after in [false, true] {
+                let mut records = vec![object.clone()];
+                records.extend(extra.iter().cloned());
+                if after {
+                    records.extend(fills.iter().cloned());
+                }
+                records.push(use_record.clone());
+                if !after {
+                    records.extend(fills.iter().cloned());
+                }
+                assert!(scene(&records).is_none(), "{name} used after={after}");
+            }
+        };
+        let truncated = |data: &[u8], lens: &[usize]| -> Vec<Vec<u8>> {
+            lens.iter().map(|&len| data[..len].to_vec()).collect()
+        };
+        let mut bad_paths: Vec<(String, Vec<u8>)> =
+            truncated(&path, &[0, 1, 2, 3, 4, 8, 12, 30, 46])
+                .into_iter()
+                .enumerate()
+                .map(|(i, data)| (format!("path truncated {i}"), data))
+                .collect();
+        bad_paths.extend([
+            ("path bad version".into(), with_dword(&path, 0, 0)),
+            (
+                "path unknown version".into(),
+                with_dword(&path, 0, 0xDBC0_1003),
+            ),
+            ("path count overrun".into(), with_dword(&path, 4, 5)),
+            ("path count huge".into(), with_dword(&path, 4, 0x0010_0001)),
+            ("path unknown flag".into(), with_dword(&path, 8, 0x8000)),
+            ("path low flag".into(), with_dword(&path, 8, 1)),
+            (
+                "path NaN point".into(),
+                with_dword(&path, 12, f32::NAN.to_bits()),
+            ),
+            (
+                "path trailing byte".into(),
+                [path.clone(), vec![0xA5]].concat(),
+            ),
+            (
+                "path trailing dword".into(),
+                [path.clone(), dwords(&[0])].concat(),
+            ),
+        ]);
+        for (name, data) in &bad_paths {
+            check(name, plus(0x4008, 0x0302, data), &[], &fill_path);
+        }
+        let mut bad_regions: Vec<(String, Vec<u8>)> =
+            truncated(&region, &[0, 1, 2, 3, 4, 8, 12, 20])
+                .into_iter()
+                .enumerate()
+                .map(|(i, data)| (format!("region truncated {i}"), data))
+                .collect();
+        let inline_path_region = |path_data: &[u8], declared: u32| {
+            let mut data = dwords(&[ver, 0, 0x1000_0001, declared]);
+            data.extend_from_slice(path_data);
+            data
+        };
+        let mut combine_missing = dwords(&[ver, 2, 1, 0x1000_0000]);
+        combine_missing.extend_from_slice(&floats(&[0.0, 0.0, 1.0, 1.0]));
+        let mut rect_nan = dwords(&[ver, 0, 0x1000_0000]);
+        rect_nan.extend_from_slice(&floats(&[f32::NAN, 0.0, 1.0, 1.0]));
+        bad_regions.extend([
+            ("region bad version".into(), with_dword(&region, 0, 0)),
+            ("region count mismatch".into(), with_dword(&region, 4, 1)),
+            ("region count huge".into(), with_dword(&region, 4, u32::MAX)),
+            ("region unknown node".into(), dwords(&[ver, 0, 6])),
+            ("region zero node".into(), dwords(&[ver, 0, 0])),
+            (
+                "region unknown terminal".into(),
+                dwords(&[ver, 0, 0x1000_0004]),
+            ),
+            ("region combine missing child".into(), combine_missing),
+            ("region rect NaN".into(), rect_nan),
+            (
+                "region inline path bad version".into(),
+                inline_path_region(&with_dword(&path, 0, 0), path.len() as u32),
+            ),
+            (
+                "region inline path truncated".into(),
+                inline_path_region(&path[..2], 2),
+            ),
+            (
+                "region inline path length overrun".into(),
+                inline_path_region(&path[..16], 100),
+            ),
+            (
+                "region trailing dword".into(),
+                [region.clone(), dwords(&[0])].concat(),
+            ),
+        ]);
+        for (name, data) in &bad_regions {
+            check(name, plus(0x4008, 0x0403, data), &[], &fill_region);
+        }
+        // Redefining the id replaces the malformed object
+        // (MS-EMFPLUS 3.1.2), so the valid one paints.
+        let img = scene(&[
+            plus(0x4008, 0x0302, &[]),
+            plus(0x4008, 0x0302, &path),
+            fill_path.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 2, 0), green);
+        let img = scene(&[
+            plus(0x4008, 0x0403, &[0xA5; 3]),
+            plus(0x4008, 0x0403, &region),
+            fill_region.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 3, 0), blue);
+        // Naming a malformed path/region from a clip
+        // record fails cleanly too.
+        assert!(scene(&[plus(0x4008, 0x0302, &[]), plus(0x4033, 2, &[])]).is_none());
+        assert!(scene(&[plus(0x4008, 0x0403, &[]), plus(0x4034, 3, &[])]).is_none());
+        let valid_format = [plus(0x4008, 0x0702, &format_data)];
+        let mut bad_fonts: Vec<(String, Vec<u8>)> =
+            truncated(&font_data, &[0, 1, 3, 4, 8, 12, 16, 20, 23])
+                .into_iter()
+                .enumerate()
+                .map(|(i, data)| (format!("font truncated {i}"), data))
+                .collect();
+        bad_fonts.extend([
+            ("font bad version".into(), with_dword(&font_data, 0, 0)),
+            (
+                "font NaN size".into(),
+                with_dword(&font_data, 4, f32::NAN.to_bits()),
+            ),
+            (
+                "font infinite size".into(),
+                with_dword(&font_data, 4, f32::INFINITY.to_bits()),
+            ),
+            ("font unit 7".into(), with_dword(&font_data, 8, 7)),
+            ("font style bit".into(), with_dword(&font_data, 12, 0x10)),
+            (
+                "font style sign".into(),
+                with_dword(&font_data, 12, 0x8000_0000),
+            ),
+            ("font length overrun".into(), with_dword(&font_data, 20, 9)),
+            ("font length short".into(), with_dword(&font_data, 20, 4)),
+            ("font missing padding".into(), font_data[..34].to_vec()),
+            (
+                "font trailing dword".into(),
+                [font_data.clone(), dwords(&[0])].concat(),
+            ),
+        ]);
+        for (name, data) in &bad_fonts {
+            check(
+                name,
+                plus(0x4008, 0x0601, data),
+                &valid_format,
+                &draw_string,
+            );
+        }
+        let valid_font = [plus(0x4008, 0x0601, &font_data)];
+        let mut bad_formats: Vec<(String, Vec<u8>)> =
+            truncated(&format_data, &[0, 3, 4, 32, 56, 59, 60, 64])
+                .into_iter()
+                .enumerate()
+                .map(|(i, data)| (format!("format truncated {i}"), data))
+                .collect();
+        bad_formats.extend([
+            ("format bad version".into(), with_dword(&format_data, 0, 0)),
+            ("format flag bit".into(), with_dword(&format_data, 4, 0x8)),
+            (
+                "format flag high".into(),
+                with_dword(&format_data, 4, 0x4000_0000),
+            ),
+            ("format alignment".into(), with_dword(&format_data, 12, 3)),
+            ("format line align".into(), with_dword(&format_data, 16, 3)),
+            ("format digit".into(), with_dword(&format_data, 20, 4)),
+            (
+                "format first tab NaN".into(),
+                with_dword(&format_data, 28, f32::NAN.to_bits()),
+            ),
+            ("format hotkey".into(), with_dword(&format_data, 32, 3)),
+            (
+                "format margin infinite".into(),
+                with_dword(&format_data, 36, f32::INFINITY.to_bits()),
+            ),
+            ("format trimming".into(), with_dword(&format_data, 48, 6)),
+            (
+                "format tab count negative".into(),
+                with_dword(&format_data, 52, u32::MAX),
+            ),
+            (
+                "format tab count overrun".into(),
+                with_dword(&format_data, 52, 2),
+            ),
+            (
+                "format range count negative".into(),
+                with_dword(&format_data, 56, u32::MAX),
+            ),
+            (
+                "format range count overrun".into(),
+                with_dword(&format_data, 56, 2),
+            ),
+            (
+                "format tab stop infinite".into(),
+                with_dword(&format_data, 60, f32::INFINITY.to_bits()),
+            ),
+            (
+                "format trailing byte".into(),
+                [format_data.clone(), vec![0xA5]].concat(),
+            ),
+            (
+                "format trailing dword".into(),
+                [format_data.clone(), dwords(&[0])].concat(),
+            ),
+        ]);
+        for (name, data) in &bad_formats {
+            check(name, plus(0x4008, 0x0702, data), &valid_font, &draw_string);
+        }
     }
 
     /// EMF+ zero-character text (ENG-4): a DrawString with
