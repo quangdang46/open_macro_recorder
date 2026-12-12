@@ -1458,6 +1458,75 @@ fn flood_fill_metafile(
     }
 }
 
+/// Gradient fill (EMR_GRADIENTFILL) over the canvas as
+/// composited so far: each triangle paints the pixels whose
+/// centres fall inside it (and inside the clip snapshot)
+/// with the barycentric blend of its vertex colours,
+/// converted from 16-bit channels by /257 rounded. A
+/// degenerate (zero-area) triangle paints nothing. The
+/// total bounding-box area is capped so a hostile mesh
+/// cannot force unbounded work.
+fn gradient_fill_metafile(
+    gradient: &MetafileGradient,
+    rgb24: &mut [u8],
+    (cx, cy, cw, ch): (i64, i64, i64, i64),
+) -> Option<()> {
+    let mut work: i128 = 0;
+    for (pts, cols) in &gradient.tris {
+        let (x0, x1) = (
+            pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
+            pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max),
+        );
+        let (y0, y1) = (
+            pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min),
+            pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
+        );
+        let dx0 = (x0.floor() as i64).max(cx);
+        let dy0 = (y0.floor() as i64).max(cy);
+        let dx1 = (x1.ceil() as i64).min(cx + cw);
+        let dy1 = (y1.ceil() as i64).min(cy + ch);
+        if dx1 <= dx0 || dy1 <= dy0 {
+            continue;
+        }
+        work += (dx1 - dx0) as i128 * (dy1 - dy0) as i128;
+        if work > 1 << 28 {
+            return None;
+        }
+        let [(ax, ay), (bx, by), (px, py)] = *pts;
+        let det = (by - py) * (ax - px) + (px - bx) * (ay - py);
+        if det == 0.0 {
+            continue; // degenerate triangle
+        }
+        for dy in dy0..dy1 {
+            for dx in dx0..dx1 {
+                if let Some(clip) = &gradient.clip {
+                    if !clip_contains(clip, dx, dy) {
+                        continue;
+                    }
+                }
+                let (qx, qy) = (dx as f64 + 0.5, dy as f64 + 0.5);
+                let wa = ((by - py) * (qx - px) + (px - bx) * (qy - py)) / det;
+                let wb = ((py - ay) * (qx - px) + (ax - px) * (qy - py)) / det;
+                let wc = 1.0 - wa - wb;
+                if wa < -1e-9 || wb < -1e-9 || wc < -1e-9 {
+                    continue;
+                }
+                let d = (((dy - cy) * cw + (dx - cx)) * 3) as usize;
+                for ch_i in 0..3 {
+                    let v = wa * cols[0][ch_i] as f64
+                        + wb * cols[1][ch_i] as f64
+                        + wc * cols[2][ch_i] as f64;
+                    // Epsilon keeps exact .5 blends rounding
+                    // up uniformly despite barycentric float
+                    // error across the rectangle diagonal.
+                    rgb24[d + ch_i] = (v / 257.0 + 1e-9).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
 /// Composite drawing operations, in record order, onto a black
 /// canvas. `canvas` is (x, y, w, h) in destination coordinates
 /// (EMF header bounds, WMF placeable frame); without it the
@@ -1542,6 +1611,10 @@ fn composite_metafile_draws(
             }
             MetafileDraw::Flood(flood) => {
                 flood_fill_metafile(flood, &mut rgb24, (cx, cy, cw, ch));
+                continue;
+            }
+            MetafileDraw::Gradient(gradient) => {
+                gradient_fill_metafile(gradient, &mut rgb24, (cx, cy, cw, ch))?;
                 continue;
             }
             MetafileDraw::Blit(b) => b,
@@ -4511,6 +4584,87 @@ impl MetafileState {
             clip: self.effective_clip()?,
         }))
     }
+
+    /// Build a gradient-fill draw from an EMR_GRADIENTFILL
+    /// record (MS-EMF 2.3.5.12): Bounds (ignored), nVer,
+    /// nTri, ulMode (GradientFill enumeration 2.1.15:
+    /// RECT_H 0, RECT_V 1, TRIANGLE 2), nVer TriVertex
+    /// objects (2.2.26, Alpha ignored), nTri
+    /// GradientRectangle (2.2.7) or GradientTriangle
+    /// (2.2.8) index objects, and nTri*4 VertexPadding
+    /// bytes for the rectangle modes. A mode outside the
+    /// enumeration, truncated data, missing padding, or a
+    /// vertex index >= nVer fails cleanly.
+    fn gradient_draw(&self, rec: &[u8], xform: MetafileXform) -> Option<MetafileDraw> {
+        self.ensure_drawable()?;
+        let n_ver = rd_u32(rec, 24)? as usize;
+        let n_tri = rd_u32(rec, 28)? as usize;
+        let mode = rd_u32(rec, 32)?;
+        if mode > 2 {
+            return None;
+        }
+        let per = if mode == 2 { 3 } else { 2 };
+        let verts_end = 36usize.checked_add(n_ver.checked_mul(16)?)?;
+        let index_end = verts_end.checked_add(n_tri.checked_mul(per * 4)?)?;
+        let need = if mode == 2 {
+            index_end
+        } else {
+            index_end.checked_add(n_tri.checked_mul(4)?)?
+        };
+        if rec.len() < need {
+            return None;
+        }
+        let mut verts: Vec<((i64, i64), [u16; 3])> = Vec::with_capacity(n_ver);
+        for i in 0..n_ver {
+            let o = 36 + i * 16;
+            verts.push((
+                (rd_i32(rec, o)? as i64, rd_i32(rec, o + 4)? as i64),
+                [
+                    rd_u16(rec, o + 8)?,
+                    rd_u16(rec, o + 10)?,
+                    rd_u16(rec, o + 12)?,
+                ],
+            ));
+        }
+        let vertex = |idx: u32| verts.get(idx as usize).copied();
+        let dev = |p: (i64, i64)| xform.apply_f64((p.0 as f64, p.1 as f64));
+        let mut tris = Vec::with_capacity(n_tri * 2);
+        for i in 0..n_tri {
+            let o = verts_end + i * per * 4;
+            if mode == 2 {
+                let mut pts = [(0.0, 0.0); 3];
+                let mut cols = [[0u16; 3]; 3];
+                for k in 0..3 {
+                    let (p, c) = vertex(rd_u32(rec, o + k * 4)?)?;
+                    pts[k] = dev(p)?;
+                    cols[k] = c;
+                }
+                tris.push((pts, cols));
+            } else {
+                let (ul, c_ul) = vertex(rd_u32(rec, o)?)?;
+                let (lr, c_lr) = vertex(rd_u32(rec, o + 4)?)?;
+                // Corners in logical space, so a rotated or
+                // mirrored mapping transforms the whole quad;
+                // corner colours pin the interpolation axis.
+                let corners = [ul, (lr.0, ul.1), (ul.0, lr.1), lr];
+                let cols = if mode == 0 {
+                    [c_ul, c_lr, c_ul, c_lr] // RECT_H: left -> right
+                } else {
+                    [c_ul, c_ul, c_lr, c_lr] // RECT_V: top -> bottom
+                };
+                let mut pts = [(0.0, 0.0); 4];
+                for k in 0..4 {
+                    pts[k] = dev(corners[k])?;
+                }
+                tris.push(([pts[0], pts[1], pts[2]], [cols[0], cols[1], cols[2]]));
+                tris.push(([pts[1], pts[3], pts[2]], [cols[1], cols[3], cols[2]]));
+            }
+        }
+        Some(MetafileDraw::Gradient(MetafileGradient {
+            tris,
+            clip: self.effective_clip()?,
+        }))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -4986,6 +5140,19 @@ struct MetafileFlood {
     clip: Option<MetafileClip>,
 }
 
+/// Gradient-fill snapshot (EMR_GRADIENTFILL): device-space
+/// triangles with a 16-bit-per-channel colour per vertex
+/// (TriVertex Alpha ignored, as MS-EMF requires). Rectangle
+/// modes become two triangles whose corner colours make the
+/// interpolation run purely left-to-right (RECT_H) or
+/// top-to-bottom (RECT_V); triangle mode is one triangle
+/// per GradientTriangle. Colour is the barycentric blend
+/// at the pixel centre.
+struct MetafileGradient {
+    tris: Vec<([(f64, f64); 3], [[u16; 3]; 3])>,
+    clip: Option<MetafileClip>,
+}
+
 /// One drawing operation, in record order: DIB blits, vector
 /// shapes, and flood fills composite interleaved exactly as
 /// recorded.
@@ -4993,6 +5160,7 @@ enum MetafileDraw {
     Blit(MetafileBlit),
     Shape(MetafileShape),
     Flood(MetafileFlood),
+    Gradient(MetafileGradient),
 }
 
 impl MetafileDraw {
@@ -5005,6 +5173,7 @@ impl MetafileDraw {
             Self::Blit(b) => &b.clip,
             Self::Shape(s) => &s.clip,
             Self::Flood(f) => &f.clip,
+            Self::Gradient(g) => &g.clip,
         };
         let Some(clip) = clip else { return base };
         if clip.is_empty() || base.2 <= 0 || base.3 <= 0 {
@@ -5027,6 +5196,28 @@ impl MetafileDraw {
             // its bounds only seed the union with the start
             // pixel.
             Self::Flood(f) => (f.start.0, f.start.1, 1, 1),
+            Self::Gradient(g) => {
+                let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
+                let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for (pts, _) in &g.tris {
+                    for &(x, y) in pts {
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x);
+                        y1 = y1.max(y);
+                    }
+                }
+                if !x0.is_finite() {
+                    return (0, 0, 0, 0);
+                }
+                let (x0, y0) = (x0.floor() as i64, y0.floor() as i64);
+                (
+                    x0,
+                    y0,
+                    (x1.ceil() as i64).saturating_sub(x0),
+                    (y1.ceil() as i64).saturating_sub(y0),
+                )
+            }
             Self::Blit(b) => {
                 let (x, y, w, h) = b.dest;
                 (
@@ -8717,6 +8908,20 @@ impl MetafileXform {
         self.point_f64((x as f64, y as f64))
     }
 
+    /// Unrounded device point, for geometry rasterized by
+    /// pixel-centre sampling (gradient fills).
+    fn apply_f64(&self, (x, y): (f64, f64)) -> Option<(f64, f64)> {
+        let (dx, dy) = (
+            x * self.a + y * self.c + self.tx,
+            x * self.b + y * self.d + self.ty,
+        );
+        (dx.is_finite()
+            && dy.is_finite()
+            && dx.abs() <= (1i64 << 40) as f64
+            && dy.abs() <= (1i64 << 40) as f64)
+            .then_some((dx, dy))
+    }
+
     /// Uniform scale of a similarity transform (rotation /
     /// mirroring plus one scale: the x and y basis images
     /// orthogonal and equal in length), or `None` for an
@@ -9126,7 +9331,7 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, flood fill (EMR_EXTFLOODFILL and WMF META_FLOODFILL/META_EXTFLOODFILL: border/surface fill with the current brush over the canvas as drawn so far, clip-bounded), WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, flood fill (EMR_EXTFLOODFILL and WMF META_FLOODFILL/META_EXTFLOODFILL: border/surface fill with the current brush over the canvas as drawn so far, clip-bounded), gradient fill (EMR_GRADIENTFILL RECT_H/RECT_V/TRIANGLE: linear vertex-colour interpolation at pixel centres, TriVertex Alpha ignored, clip-bounded), WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines and dash origin on a
@@ -13640,6 +13845,17 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     rd_u32(rec, 20)?,
                     xform,
                 )?);
+            }
+            // EMR_GRADIENTFILL (118): Bounds, nVer, nTri,
+            // ulMode, TriVertex array, index array, padding
+            // (MS-EMF 2.3.5.12). Inside a path bracket it is
+            // not a path figure and fails cleanly.
+            118 => {
+                if state.path_open() {
+                    return None;
+                }
+                let xform = state.dc.mapping.xform()?;
+                draws.push(state.gradient_draw(rec, xform)?);
             }
             // EMR_ELLIPSE / EMR_RECTANGLE / EMR_ROUNDRECT
             42 | 43 | 44 => {
@@ -26891,6 +27107,171 @@ mod tests {
         }
         p.extend_from_slice(&0u32.to_le_bytes()); // colour, mode missing
         recs.extend_from_slice(&emf_rec(53, &p));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+
+        // EMR_GRADIENTFILL (118 = 0x76, MS-EMF 2.3.5.12):
+        // Bounds, nVer, nTri, ulMode (GradientFill enumeration
+        // 2.1.15: RECT_H 0, RECT_V 1, TRIANGLE 2), nVer
+        // TriVertex objects (2.2.26: x, y i32, then Red, Green,
+        // Blue, Alpha u16; Alpha MUST be ignored), nTri
+        // GradientRectangle (2.2.7: UpperLeft, LowerRight u32
+        // indexes) or GradientTriangle (2.2.8: three u32
+        // indexes) objects, plus nTri*4 VertexPadding bytes
+        // for the rectangle modes only. Colour interpolates
+        // linearly between vertexes, sampled at pixel centres.
+        let gradient = |recs: &mut Vec<u8>,
+                        mode: u32,
+                        verts: &[(i32, i32, u16, u16, u16, u16)],
+                        indexes: &[u32]| {
+            let mut p = Vec::new();
+            for n in [0i32, 0, 3, 2] {
+                p.extend_from_slice(&n.to_le_bytes()); // bounds
+            }
+            p.extend_from_slice(&(verts.len() as u32).to_le_bytes());
+            let per = if mode == 2 { 3 } else { 2 };
+            p.extend_from_slice(&((indexes.len() / per) as u32).to_le_bytes());
+            p.extend_from_slice(&mode.to_le_bytes());
+            for &(x, y, r, g, b, a) in verts {
+                p.extend_from_slice(&x.to_le_bytes());
+                p.extend_from_slice(&y.to_le_bytes());
+                for c in [r, g, b, a] {
+                    p.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            for i in indexes {
+                p.extend_from_slice(&i.to_le_bytes());
+            }
+            if mode != 2 {
+                p.extend_from_slice(&[0u8; 4]); // VertexPadding
+            }
+            recs.extend_from_slice(&emf_rec(118, &p)); // EMR_GRADIENTFILL
+        };
+        // RECT_H black -> white over x 0..4 (Alpha ignored):
+        // t = (x + 0.5) / 4 gives greys 32, 96, 159, 223.
+        let mut recs = Vec::new();
+        gradient(
+            &mut recs,
+            0,
+            &[(0, 0, 0, 0, 0, 0xFFFF), (4, 3, 0xFFFF, 0xFFFF, 0xFFFF, 0)],
+            &[0, 1],
+        );
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let row: Vec<u8> = [[32, 32, 32], [96, 96, 96], [159, 159, 159], [223, 223, 223]].concat();
+        assert_eq!(decoded.rgb24, [row.clone(), row.clone(), row].concat());
+        // RECT_V red -> blue over y 0..3: t = (y + 0.5) / 3.
+        let mut recs = Vec::new();
+        gradient(
+            &mut recs,
+            1,
+            &[(0, 0, 0xFFFF, 0, 0, 0), (4, 3, 0, 0, 0xFFFF, 0)],
+            &[0, 1],
+        );
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            [213, 0, 43],
+            [213, 0, 43],
+            [213, 0, 43],
+            [213, 0, 43],
+            [128, 0, 128],
+            [128, 0, 128],
+            [128, 0, 128],
+            [128, 0, 128],
+            [43, 0, 213],
+            [43, 0, 213],
+            [43, 0, 213],
+            [43, 0, 213],
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // TRIANGLE red (0,0), green (4,0), blue (0,3):
+        // barycentric weights wg = (x + 0.5) / 4,
+        // wb = (y + 0.5) / 3, wr = 1 - wg - wb; centres with
+        // wr < 0 stay black.
+        let mut recs = Vec::new();
+        gradient(
+            &mut recs,
+            2,
+            &[
+                (0, 0, 0xFFFF, 0, 0, 0),
+                (4, 0, 0, 0xFFFF, 0, 0),
+                (0, 3, 0, 0, 0xFFFF, 0),
+            ],
+            &[0, 1, 2],
+        );
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            [181, 32, 43],
+            [117, 96, 43],
+            [53, 159, 43],
+            bk,
+            [96, 32, 128],
+            [32, 96, 128],
+            bk,
+            bk,
+            [11, 32, 213],
+            bk,
+            bk,
+            bk,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+        // The clip region bounds the fill.
+        let mut recs = Vec::new();
+        let mut p = Vec::new();
+        for n in [0i32, 0, 2, 3] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(30, &p)); // INTERSECTCLIPRECT
+        gradient(
+            &mut recs,
+            0,
+            &[(0, 0, 0, 0, 0, 0), (4, 3, 0xFFFF, 0xFFFF, 0xFFFF, 0)],
+            &[0, 1],
+        );
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let row: Vec<u8> = [[32, 32, 32], [96, 96, 96], bk, bk].concat();
+        assert_eq!(decoded.rgb24, [row.clone(), row.clone(), row].concat());
+        // Malformed records fail cleanly: a mode outside the
+        // enumeration, a vertex index >= nVer, truncated
+        // vertex data, and a rectangle record missing its
+        // VertexPadding.
+        let mut recs = Vec::new();
+        gradient(
+            &mut recs,
+            3,
+            &[(0, 0, 0, 0, 0, 0), (4, 3, 0, 0, 0, 0)],
+            &[0, 1],
+        );
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut recs = Vec::new();
+        gradient(
+            &mut recs,
+            0,
+            &[(0, 0, 0, 0, 0, 0), (4, 3, 0, 0, 0, 0)],
+            &[0, 2],
+        );
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut recs = Vec::new();
+        let mut p = Vec::new();
+        for n in [0i32, 0, 3, 2] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        for n in [2u32, 1, 0] {
+            p.extend_from_slice(&n.to_le_bytes()); // nVer, nTri, mode
+        }
+        p.extend_from_slice(&[0u8; 16]); // one TriVertex only
+        recs.extend_from_slice(&emf_rec(118, &p));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut recs = Vec::new();
+        gradient(
+            &mut recs,
+            0,
+            &[(0, 0, 0, 0, 0, 0), (4, 3, 0, 0, 0, 0)],
+            &[0, 1],
+        );
+        recs.truncate(recs.len() - 4); // drop VertexPadding
+        let size = (recs.len() as u32).to_le_bytes();
+        recs[4..8].copy_from_slice(&size);
         assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
     }
 
