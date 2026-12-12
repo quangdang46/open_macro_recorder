@@ -13785,17 +13785,30 @@ impl EmfPlusState {
             if data_size > body.len() {
                 return None;
             }
-            // EmfPlusHeader (2.3.3.3, Size 0x1C/DataSize
-            // 0x10), EmfPlusEndOfFile (2.3.3.1, Size MUST be
-            // 0x0C/DataSize MUST be 0), EmfPlusGetDC
-            // (2.3.3.2, Size 0x0C/DataSize 0) and
-            // EmfPlusComment (2.3.2.1, Size MUST be
-            // DataSize + 0x0C) leave no room inside Size
-            // past DataSize beyond the sub-dword alignment
-            // padding an unaligned PrivateData length
-            // needs; a whole trailing dword is malformed
-            // framing, not padding to skip.
-            if matches!(kind, 0x4001..=0x4004) && size != (12 + data_size + 3) & !3 {
+            // Every EMF+ category's generic structure
+            // (clipping 2.3.1, comment 2.3.2, control
+            // 2.3.3, drawing 2.3.4, object 2.3.5,
+            // property 2.3.6, state 2.3.7, transform
+            // 2.3.9) defines Size as the 32-bit-aligned
+            // size of the entire record including the
+            // 12-byte header and the record-specific
+            // data DataSize counts -- EmfPlusHeader
+            // 2.3.3.3 Size 0x1C/DataSize 0x10,
+            // EmfPlusEndOfFile 2.3.3.1 Size MUST be
+            // 0x0C/DataSize MUST be 0, EmfPlusComment
+            // 2.3.2.1 Size MUST be DataSize + 0x0C,
+            // fixed records likewise (ScaleWorldTransform
+            // 2.3.9.4 MUST 0x14/0x08, SetClipRegion
+            // 2.3.1.5 MUST 0x0C/0), and a continued
+            // EmfPlusObject fragment (2.3.5.1) carries
+            // TotalObjectSize, making its header 16
+            // bytes. Size therefore leaves no room past
+            // DataSize beyond the sub-dword alignment
+            // padding an unaligned DataSize needs; a
+            // whole trailing dword is malformed framing,
+            // not padding to skip.
+            let header_len = if continued { 16 } else { 12 };
+            if size != (header_len + data_size + 3) & !3 {
                 return None;
             }
             let body = &body[..data_size];
@@ -22391,6 +22404,204 @@ mod tests {
             let mut stream = raw(0x4001, size, 16, &header_data);
             stream.extend_from_slice(&fill);
             stream.extend_from_slice(&eof);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ record Size/DataSize framing for the records
+    /// past the control/comment group (ENG-4): every
+    /// category's generic structure -- clipping 2.3.1,
+    /// drawing 2.3.4, object 2.3.5, property 2.3.6,
+    /// state 2.3.7, transform 2.3.9 -- defines Size as
+    /// the 32-bit-aligned size of the entire record
+    /// including the 12-byte header and the
+    /// record-specific data, and DataSize as the
+    /// 32-bit-aligned byte count of that data (fixed
+    /// records pin both exactly, e.g. ScaleWorldTransform
+    /// 2.3.9.4 Size MUST be 0x14/DataSize MUST be 0x08,
+    /// SetClipRegion 2.3.1.5 Size MUST be
+    /// 0x0C/DataSize MUST be 0; EmfPlusObject 2.3.5.1
+    /// and EmfPlusSerializableObject 2.3.5.2 likewise
+    /// account for every byte). A whole trailing dword
+    /// inside Size past DataSize is therefore malformed
+    /// framing on drawing, property, state, transform,
+    /// clip, object (continued fragments carry
+    /// TotalObjectSize, so their header is 16 bytes) and
+    /// serializable records alike, not padding to skip;
+    /// only the sub-dword alignment padding an unaligned
+    /// DataSize needs stays inert. Size itself not a
+    /// multiple of 4, or a DataSize the fixed body
+    /// cannot account for, likewise fails cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_record_size_framing() {
+        // One EMF+ record with explicit Size/DataSize; the
+        // payload is zero-padded out to Size.
+        let raw = |kind: u16, flags: u16, size: u32, data_size: u32, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&size.to_le_bytes());
+            v.extend_from_slice(&data_size.to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize(size as usize, 0);
+            v
+        };
+        // The same record with one trailing dword inside
+        // Size past DataSize.
+        let trailing = |kind: u16, flags: u16, data: &[u8]| {
+            raw(
+                kind,
+                flags,
+                (12 + data.len() + 4) as u32,
+                data.len() as u32,
+                data,
+            )
+        };
+        let exact = |kind: u16, flags: u16, data: &[u8]| {
+            raw(
+                kind,
+                flags,
+                ((12 + data.len() + 3) & !3) as u32,
+                data.len() as u32,
+                data,
+            )
+        };
+        // One continued-object fragment (16-byte header:
+        // TotalObjectSize before DataSize), optionally
+        // with a trailing dword inside Size.
+        let frag = |flags: u16, total: u32, data: &[u8], extra: u32| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&0x4008u16.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((16 + data.len()) as u32 + extra).to_le_bytes());
+            v.extend_from_slice(&total.to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize(16 + data.len() + extra as usize, 0);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = exact(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let eof = exact(0x4002, 0, &[]);
+        // Solid brush object 0, ARGB (17,34,51), 12 bytes,
+        // and FillRects of the compressed rect (1,0,2,2)
+        // with that brush.
+        let brush_data = dwords(&[0xDBC0_1002, 0, 0xFF11_2233]);
+        let mut fill_data = dwords(&[0, 1]);
+        for n in [1i16, 0, 2, 2] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill = exact(0x400A, 0x4000, &fill_data);
+        // BlurEffectGuid serializable object, radius 2.5,
+        // ExpandEdge TRUE (28-byte body).
+        let mut serial_data = vec![
+            0xA4, 0x80, 0x3C, 0x63, 0x43, 0x18, 0x2B, 0x48, 0x9E, 0xF2, 0xBE, 0x28, 0x34, 0xC5,
+            0xFD, 0xD4,
+        ];
+        serial_data.extend_from_slice(&8u32.to_le_bytes());
+        serial_data.extend_from_slice(&2.5f32.to_le_bytes());
+        serial_data.extend_from_slice(&1u32.to_le_bytes());
+        let scale = [1.0f32, 1.0]
+            .iter()
+            .flat_map(|n| n.to_le_bytes())
+            .collect::<Vec<u8>>();
+        let c = [17, 34, 51];
+        let bk = [0, 0, 0];
+        let want: Vec<u8> = [bk, c, c, bk, bk, c, c, bk, bk, bk, bk, bk].concat();
+        // Exact framing in every group paints pixel-exact:
+        // continued object fragments, property, state
+        // Save/Restore, transform, clip, serializable and
+        // the drawing record itself.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&frag(0x8100, 12, &brush_data[..4], 0));
+        stream.extend_from_slice(&frag(0x0100, 12, &brush_data[4..], 0));
+        stream.extend_from_slice(&exact(0x401E, 0, &[]));
+        stream.extend_from_slice(&exact(0x4025, 0, &dwords(&[7])));
+        stream.extend_from_slice(&exact(0x402E, 0, &scale));
+        stream.extend_from_slice(&exact(0x4031, 0, &[]));
+        stream.extend_from_slice(&exact(0x4038, 0, &serial_data));
+        stream.extend_from_slice(&fill);
+        stream.extend_from_slice(&exact(0x4026, 0, &dwords(&[7])));
+        stream.extend_from_slice(&eof);
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.rgb24, want);
+        // A trailing dword inside Size past DataSize on
+        // any of these records fails the whole decode,
+        // even after the valid fill has painted.
+        for bad in [
+            trailing(0x4009, 0, &dwords(&[0xFFFF_FFFF])),
+            trailing(0x401E, 0, &[]),
+            trailing(0x4025, 0, &dwords(&[9])),
+            trailing(0x402E, 0, &scale),
+            trailing(0x4031, 0, &[]),
+            trailing(0x4008, 0x0101, &brush_data),
+            trailing(0x4038, 0, &serial_data),
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&exact(0x4008, 0x0100, &brush_data));
+            stream.extend_from_slice(&fill);
+            stream.extend_from_slice(&bad);
+            assert!(
+                decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none(),
+                "trailing dword kind {:#06x}",
+                u16::from_le_bytes([bad[0], bad[1]])
+            );
+        }
+        // The drawing record itself with a trailing
+        // dword, a Size that is not a multiple of 4, or
+        // a DataSize the fixed body cannot account for.
+        for bad_fill in [
+            trailing(0x400A, 0x4000, &fill_data),
+            raw(0x400A, 0x4000, 29, 16, &fill_data),
+            raw(0x4009, 0, 20, 5, &dwords(&[0xFFFF_FFFF])),
+            raw(0x401E, 0, 16, 2, &[0, 0]),
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&exact(0x4008, 0x0100, &brush_data));
+            stream.extend_from_slice(&bad_fill);
+            assert!(
+                decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none(),
+                "bad framing kind {:#06x}",
+                u16::from_le_bytes([bad_fill[0], bad_fill[1]])
+            );
+        }
+        // A trailing dword in either continued-object
+        // fragment likewise fails, first or final.
+        for bad_frags in [
+            [
+                frag(0x8100, 12, &brush_data[..4], 4),
+                frag(0x0100, 12, &brush_data[4..], 0),
+            ],
+            [
+                frag(0x8100, 12, &brush_data[..4], 0),
+                frag(0x0100, 12, &brush_data[4..], 4),
+            ],
+        ] {
+            let mut stream = header.clone();
+            for fragment in &bad_frags {
+                stream.extend_from_slice(fragment);
+            }
+            stream.extend_from_slice(&fill);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
     }
