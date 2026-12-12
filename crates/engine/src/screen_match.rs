@@ -10843,9 +10843,10 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 
 /// EMF+ subset (MS-EMFPLUS) rasterized inside an EMF: the
 /// header, solid, hatch, linear-gradient, texture and
-/// path-gradient (every WrapMode, one surrounding
-/// colour or one per vertex of a straight-edged
-/// boundary, centre anywhere) brush, solid
+/// path-gradient (every WrapMode, surrounding
+/// colours naming a straight-edged boundary's
+/// vertices in order with the last repeating past the
+/// count, centre anywhere) brush, solid
 /// and dashed pen (LineStyle / custom dash pattern, dash
 /// offset, join/miter limit, pen alignment, flat/square/
 /// round/triangle line caps and flat/round/triangle
@@ -10901,9 +10902,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// else — text with characters, a malformed
 /// image-attributes object,
 /// path-gradient brushes outside that subset (an
-/// unknown WrapMode, differing surrounding colours other than
-/// one per straight-boundary vertex, centre
-/// outside the boundary), anchor caps, custom caps outside the filled
+/// unknown WrapMode, no surrounding colour, differing
+/// surrounding colours on a spline/Bezier boundary),
+/// anchor caps, custom caps outside the filled
 /// adjustable-arrow subset, an
 /// anisotropic/sheared pen transform combined with
 /// caps/a dashed-line cap (their shapes are sized by
@@ -13062,23 +13063,25 @@ impl EmfPlusState {
     /// and may hold one colour, while a blend table
     /// spans 0..=1 with at least two positions. The
     /// surrounding colours are the colours of discrete
-    /// boundary points (MS-EMFPLUS 2.2.2.29): several
-    /// equal ones collapse to one boundary colour, and
-    /// differing ones are reproduced when they number
-    /// exactly the vertices of a straight-edged
-    /// single-figure boundary path, each naming its
-    /// vertex in order, the boundary colour along an
-    /// edge interpolating linearly between its vertex
+    /// boundary points (MS-EMFPLUS 2.2.2.29, which
+    /// states no MUST relating their count to the
+    /// boundary point count): on a straight-edged
+    /// single-figure boundary vertex i takes colour
+    /// min(i, count - 1) in order -- fewer colours
+    /// repeat the last over the remaining vertices,
+    /// colours past the last vertex are unused, an
+    /// effective single colour collapses to one
+    /// boundary colour -- and the boundary colour along
+    /// an edge interpolates linearly between its vertex
     /// colours. Every WrapMode (0..=4; Clamp paints
     /// only inside the boundary, the tiling modes
     /// repeat the gradient over the boundary's bounding
     /// rectangle with the gaps outside the boundary
     /// unpainted) and a centre on or outside the
     /// boundary (CenterPointF may be any location) are
-    /// reproduced; an unknown WrapMode, differing
-    /// surrounding colours on a
-    /// spline or Bezier boundary or numbering other
-    /// than the boundary vertices, preset colours with
+    /// reproduced; an unknown WrapMode, no surrounding
+    /// colour, differing surrounding colours on a
+    /// spline or Bezier boundary, preset colours with
     /// blend factors, an unknown flag, a malformed table
     /// or focus scale, a singular transform, or trailing
     /// optional bytes returns `None`, stored unsupported
@@ -13096,7 +13099,13 @@ impl EmfPlusState {
         let center = emf_plus_argb(rd_u32(data, 16)?);
         let center_point = (emf_plus_f32(data, 20)?, emf_plus_f32(data, 24)?);
         let count = rd_u32(data, 28)? as usize;
-        if !(1..=1024).contains(&count) {
+        // At least one colour must name the boundary,
+        // and the object must hold that many colours --
+        // the data length bounds the count (and the
+        // allocation), with no smaller arbitrary cap:
+        // 2.2.2.29 states no count limit and no relation
+        // to the boundary point count.
+        if count == 0 || count > data.len().saturating_sub(32) / 4 {
             return None;
         }
         let mut surround_colors = Vec::with_capacity(count);
@@ -13143,10 +13152,12 @@ impl EmfPlusState {
         // `straight` records whether the boundary is a
         // straight-edged polygon whose vertices are
         // exactly the path points, so differing
-        // surrounding colours can name them in order; a
+        // surrounding colours can name them in order --
+        // a duplicate or repeated vertex keeps its place
+        // (and its colour) as a zero-length edge; a
         // Bezier segment (whose path points include
-        // control points), a dropped duplicate point, or
-        // the cardinal spline clears it.
+        // control points) or the cardinal spline clears
+        // it.
         let (boundary, straight): (Vec<(f64, f64)>, bool) = if flags & 0x01 != 0 {
             let size = rd_i32(data, off)? as usize;
             off += 4;
@@ -13171,11 +13182,7 @@ impl EmfPlusState {
                         i += 1;
                     }
                     1 if !line.is_empty() => {
-                        if line.last() != Some(&points[i]) {
-                            line.push(points[i]);
-                        } else {
-                            straight = false;
-                        }
+                        line.push(points[i]);
                         i += 1;
                     }
                     3 if !line.is_empty() => {
@@ -13245,26 +13252,29 @@ impl EmfPlusState {
         if center_point.0.abs() > 1.0e7 || center_point.1.abs() > 1.0e7 {
             return None;
         }
-        // Differing surrounding colours name the boundary
-        // vertices in order, so they are reproduced only
-        // for a straight-edged boundary numbering exactly
-        // the colours, with no vertex repeated (a repeat
-        // would give one point two colours).
-        let boundary_colors = if differing {
-            if !straight || surround_colors.len() != boundary.len() {
-                return None;
+        // Surrounding colours name the boundary vertices
+        // in order, vertex i taking colour
+        // min(i, count - 1) as GDI+ maps them: fewer
+        // colours than vertices repeat the last colour
+        // over the remaining vertices (one colour is the
+        // whole boundary), and colours past the last
+        // vertex are unused. That mapping is reproduced
+        // for a straight-edged boundary; differing
+        // colours on a spline/Bezier boundary would name
+        // curve/control points, not vertices, and stay
+        // unsupported. An effective single colour
+        // collapses to `surround`.
+        let boundary_colors = if straight {
+            let colors: Vec<([u8; 3], u8)> = (0..boundary.len())
+                .map(|i| surround_colors[i.min(count - 1)])
+                .collect();
+            if colors.iter().all(|color| *color == colors[0]) {
+                None
+            } else {
+                Some(Arc::new(colors))
             }
-            let mut seen = HashSet::with_capacity(boundary.len());
-            for point in &boundary {
-                let key = (
-                    if point.0 == 0.0 { 0 } else { point.0.to_bits() },
-                    if point.1 == 0.0 { 0 } else { point.1.to_bits() },
-                );
-                if !seen.insert(key) {
-                    return None;
-                }
-            }
-            Some(Arc::new(surround_colors))
+        } else if differing {
+            return None;
         } else {
             None
         };
@@ -31506,9 +31516,11 @@ mod tests {
     /// gradient over the boundary's bounding rectangle,
     /// TileFlipX/Y reversing alternate tiles), one
     /// surrounding colour
-    /// (or several equal ones, or differing ones numbering
-    /// exactly the vertices of a straight-edged boundary
-    /// path, each naming its vertex), a single-figure
+    /// (or several equal ones, or differing ones naming
+    /// the vertices of a straight-edged boundary path
+    /// in order, the last repeating past the count and
+    /// colours past the last vertex unused), a
+    /// single-figure
     /// boundary path or closed-cardinal-spline boundary
     /// points, a centre anywhere, and the
     /// optional transform / preset colours / blend
@@ -31521,8 +31533,7 @@ mod tests {
     /// where the ray meets a straight edge is linear
     /// between that edge's vertex colours. An unknown
     /// WrapMode, differing surrounding colours on a
-    /// spline/Bezier boundary or numbering other than
-    /// the boundary vertices, preset colours with
+    /// spline/Bezier boundary, preset colours with
     /// blend factors, an
     /// unknown flag, a malformed focus scale, or trailing
     /// optional bytes fails cleanly (AC27).
@@ -31886,17 +31897,6 @@ mod tests {
                 &boundary_path,
                 &[],
             ),
-            // Differing surrounding colours whose count
-            // is not the boundary vertex count.
-            brush(
-                0x01,
-                4,
-                0xFFFF_FFFF,
-                [2.0, 1.5],
-                &[0xFF00_0000, 0xFFFF_0000],
-                &boundary_path,
-                &[],
-            ),
             // Differing surrounding colours on a
             // cardinal-spline boundary, where the colour
             // along the curved edge is not pinned.
@@ -32165,13 +32165,12 @@ mod tests {
     /// (DOC-20): a preset table not spanning 0..=1 clamps
     /// to its end colours, a one-colour preset is solid,
     /// and a decreasing position table resolves through
-    /// its first matching segment. Counts cap at 1024
-    /// against hostile allocations. Differing
-    /// surrounding colours not numbering the boundary
-    /// vertices and a zero surrounding-colour count
-    /// stay unsupported (DOC-20); a centre outside the
-    /// boundary (2.2.2.29 allows any location) has its
-    /// own fixture. Malformed optional
+    /// its first matching segment. Table counts cap at
+    /// 1024 against hostile allocations. A zero
+    /// surrounding-colour count stays unsupported
+    /// (DOC-20); differing counts and a centre outside
+    /// the boundary (2.2.2.29 allows any location) have
+    /// their own fixtures. Malformed optional
     /// data is inert until the brush is used.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_path_gradient_blend_exactness() {
@@ -32482,19 +32481,10 @@ mod tests {
                 &[],
             ),
             // No surrounding colour, a hostile count,
-            // differing colours not numbering the boundary
-            // vertices or on a spline boundary, a NaN
-            // centre point.
+            // differing colours on a spline boundary, a
+            // NaN centre point.
             brush(0x01, 4, 0xFFFF_FFFF, &[], &boundary_path, &[]),
             huge_count,
-            brush(
-                0x01 | 0x04,
-                4,
-                0xFFFF_FFFF,
-                &[0xFF00_0000, 0xFFFF_0000],
-                &boundary_path,
-                &span,
-            ),
             brush(0x08, 4, 0xFFFF_FFFF, &corners, &boundary_points, &identity),
             nan_center,
         ];
@@ -32931,9 +32921,8 @@ mod tests {
         );
         // Malformed forms with an outside centre stay
         // inert until used: a centre past the hostile
-        // cap or NaN, no surrounding colour, differing
-        // colours not numbering the boundary vertices,
-        // and a malformed focus scale.
+        // cap or NaN, no surrounding colour, and a
+        // malformed focus scale.
         let mut bad_focus = dwords(&[2]);
         bad_focus.extend_from_slice(&floats(&[0.0, 0.5]));
         let bad: Vec<Vec<u8>> = vec![
@@ -32941,15 +32930,6 @@ mod tests {
             good([f32::NAN, 1.5]),
             good([6.0, f32::INFINITY]),
             brush(0x01, 4, 0xFFFF_FFFF, [6.0, 1.5], &[], &boundary_path, &[]),
-            brush(
-                0x01,
-                4,
-                0xFFFF_FFFF,
-                [6.0, 1.5],
-                &[0xFF00_0000, 0xFFFF_0000],
-                &boundary_path,
-                &[],
-            ),
             brush(
                 0x01 | 0x40,
                 4,
@@ -33426,6 +33406,319 @@ mod tests {
             rows(&linear, &[], &fill_canvas)[0],
             [[0, 0, 0], [0, 0, 0], white, white]
         );
+    }
+
+    /// EMF+ path-gradient surrounding-colour count
+    /// exactness (ENG-4). Spec: MS-EMFPLUS
+    /// PathGradientBrushData 2.2.2.29 --
+    /// SurroundingColorCount is an unsigned count of the
+    /// SurroundingColor array, the colours specified for
+    /// discrete points on the boundary; it states no
+    /// MUST relating the count to the number of boundary
+    /// points (BrushData 2.1.2.1 likewise says nothing
+    /// about the count). Microsoft Learn
+    /// (PathGradientBrush.SurroundColors, Creating a Path
+    /// Gradient): each colour corresponds to a point in
+    /// the path, and a single colour is the colour along
+    /// the entire boundary. The GDI+ model pinned here
+    /// for a straight-edged single-figure boundary:
+    /// vertex i takes colour min(i, count - 1) in order,
+    /// so fewer colours than vertices repeat the last
+    /// colour over the remaining vertices (one colour
+    /// is the whole boundary), colours past the last
+    /// vertex are unused (differing only there is still
+    /// one boundary colour), and a repeated or duplicate
+    /// vertex consumes its own colour by position. The
+    /// count is bounded only by the object data holding
+    /// that many colours, not by an arbitrary cap. A
+    /// zero count names no boundary colour and stays
+    /// unsupported, as do differing colours on a
+    /// spline/Bezier boundary (their colours would name
+    /// curve/control points, not vertices -- DOC-20) and
+    /// a multi-figure boundary; malformed counts and
+    /// trailing bytes are inert until the brush is used.
+    /// Alpha, an outside centre, preset/blend tables,
+    /// gamma, tiling gaps and outside-boundary painting
+    /// compose with the clamped mapping unchanged.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_path_gradient_surround_count() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let boundary_typed = |points: &[f32], types: &[u8]| {
+            let mut path = dwords(&[0xDBC0_1002, (points.len() / 2) as u32, 0]);
+            path.extend_from_slice(&floats(points));
+            path.extend_from_slice(types);
+            while path.len() % 4 != 0 {
+                path.push(0);
+            }
+            let mut v = dwords(&[path.len() as u32]);
+            v.extend_from_slice(&path);
+            v
+        };
+        let boundary = |points: &[f32]| {
+            let n = points.len() / 2;
+            let mut types = vec![1u8; n];
+            types[0] = 0;
+            *types.last_mut().unwrap() |= 0x80;
+            boundary_typed(points, &types)
+        };
+        // White centre; the surrounding colours are the
+        // variable under test.
+        let brush = |flags: u32,
+                     wrap: u32,
+                     center_point: [f32; 2],
+                     surround: &[u32],
+                     boundary: &[u8],
+                     optional: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 3, flags, wrap, 0xFFFF_FFFF]);
+            data.extend_from_slice(&floats(&center_point));
+            data.extend_from_slice(&dwords(&[surround.len() as u32]));
+            data.extend_from_slice(&dwords(surround));
+            data.extend_from_slice(boundary);
+            data.extend_from_slice(optional);
+            data
+        };
+        let fill_rect = |id: u32, rect: [f32; 4]| {
+            let mut data = dwords(&[id, 1]);
+            data.extend_from_slice(&floats(&rect));
+            plus(0x400A, 0, &data)
+        };
+        let fill_canvas = fill_rect(0, [0.0, 0.0, 4.0, 3.0]);
+        let scene = |brush_data: &[u8], draw: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0101,
+                &dwords(&[0xDBC0_1002, 0, 0xFF11_2233]),
+            ));
+            stream.extend_from_slice(&fill_rect(1, [0.0, 0.0, 4.0, 3.0]));
+            stream.extend_from_slice(&plus(0x4008, 0x0100, brush_data));
+            stream.extend_from_slice(draw);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let rows = |brush_data: &[u8]| {
+            let img = scene(brush_data, &fill_canvas).unwrap();
+            [0usize, 1, 2].map(|y| {
+                [0usize, 1, 2, 3].map(|x| {
+                    let i = (y * 4 + x) * 3;
+                    [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+                })
+            })
+        };
+        let g = [0x11, 0x22, 0x33];
+        // Halfway from a vertex colour to the white
+        // centre: the four inside pixels of the rect
+        // boundary (1,0)-(3,2), centre (2,1), exit
+        // through its four corners in order.
+        let (mr, mg, mb, my, mm, mc) = (
+            [255, 128, 128],
+            [128, 255, 128],
+            [128, 128, 255],
+            [255, 255, 128],
+            [255, 128, 255],
+            [128, 255, 255],
+        );
+        let (r, gr, b, y, m, c) = (
+            0xFFFF_0000u32,
+            0xFF00_FF00,
+            0xFF00_00FF,
+            0xFFFF_FF00,
+            0xFFFF_00FF,
+            0xFF00_FFFF,
+        );
+        let rect = boundary(&[1.0, 0.0, 3.0, 0.0, 3.0, 2.0, 1.0, 2.0]);
+        let on_rect = |surround: &[u32]| brush(0x01, 4, [2.0, 1.0], surround, &rect, &[]);
+        // Fewer differing colours than vertices: the
+        // last colour repeats over the remaining
+        // vertices, in order (not a wrap to the first).
+        assert_eq!(
+            rows(&on_rect(&[r, gr])),
+            [[g, mr, mg, g], [g, mg, mg, g], [g, g, g, g]]
+        );
+        assert_eq!(
+            rows(&on_rect(&[r, gr, b])),
+            [[g, mr, mg, g], [g, mb, mb, g], [g, g, g, g]]
+        );
+        // Exactly the vertices, then colours past the
+        // last vertex unused -- differing only in the
+        // unused tail is still one boundary colour.
+        assert_eq!(
+            rows(&on_rect(&[r, gr, b, y, m])),
+            [[g, mr, mg, g], [g, my, mb, g], [g, g, g, g]]
+        );
+        assert_eq!(
+            rows(&on_rect(&[r, r, r, r, gr, b])),
+            [[g, mr, mr, g], [g, mr, mr, g], [g, g, g, g]]
+        );
+        // One colour, and several equal colours, are the
+        // whole boundary; a count past the old 1024 cap
+        // is bounded only by the data holding it.
+        for surround in [
+            vec![r],
+            vec![r; 4],
+            vec![r; 7],
+            vec![r; 1025],
+            [vec![r, gr, b, y], vec![m; 1021]].concat(),
+        ] {
+            let want = if surround.len() == 1 || surround[1] == r {
+                [[g, mr, mr, g], [g, mr, mr, g], [g, g, g, g]]
+            } else {
+                [[g, mr, mg, g], [g, my, mb, g], [g, g, g, g]]
+            };
+            assert_eq!(rows(&on_rect(&surround)), want, "count {}", surround.len());
+        }
+        // Alpha repeats with the clamped colour and
+        // composites source-over the ground.
+        assert_eq!(
+            rows(&on_rect(&[0x80FF_0000, gr])),
+            [[g, [196, 105, 109], mg, g], [g, mg, mg, g], [g, g, g, g]]
+        );
+        // Centre outside to the right: the rays exit
+        // through the left edge, whose lower vertex
+        // takes the clamped last colour (green) and
+        // upper vertex the first (red), and the outside
+        // still keeps the ground.
+        assert_eq!(
+            rows(&brush(0x01, 4, [5.0, 1.0], &[r, gr], &rect, &[])),
+            [
+                [g, [207, 80, 32], [239, 112, 96], g],
+                [g, [80, 207, 32], [112, 239, 96], g],
+                [g, g, g, g]
+            ]
+        );
+        // Blend factors read the clamped boundary
+        // colour; preset colours replace it; gamma
+        // interpolates it in gamma space.
+        let mut blend = dwords(&[2]);
+        blend.extend_from_slice(&floats(&[0.0, 1.0, 0.25, 0.25]));
+        assert_eq!(
+            rows(&brush(0x01 | 0x08, 4, [2.0, 1.0], &[r, gr], &rect, &blend))[0],
+            [g, [255, 64, 64], [64, 255, 64], g]
+        );
+        let mut preset = dwords(&[2]);
+        preset.extend_from_slice(&floats(&[0.0, 1.0]));
+        preset.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF]));
+        assert_eq!(
+            rows(&brush(0x01 | 0x04, 4, [2.0, 1.0], &[r, gr], &rect, &preset))[0],
+            [g, [128, 128, 128], [128, 128, 128], g]
+        );
+        assert_eq!(
+            rows(&brush(0x01 | 0x80, 4, [2.0, 1.0], &[r, gr], &rect, &[]))[0],
+            [g, [255, 186, 186], [186, 255, 186], g]
+        );
+        // A duplicate vertex consumes its own colour by
+        // position, shifting the colours after it; a
+        // closing repeat of the first vertex likewise.
+        let dup = boundary(&[1.0, 0.0, 2.0, 0.0, 2.0, 0.0, 3.0, 0.0, 3.0, 2.0, 1.0, 2.0]);
+        assert_eq!(
+            rows(&brush(0x01, 4, [2.0, 1.0], &[r, gr, b, y, m, c], &dup, &[])),
+            [[g, mr, my, g], [g, mc, mm, g], [g, g, g, g]]
+        );
+        let closed = boundary(&[1.0, 0.0, 3.0, 0.0, 3.0, 2.0, 1.0, 2.0, 1.0, 0.0]);
+        assert_eq!(
+            rows(&brush(0x01, 4, [2.0, 1.0], &[r, gr, b, y, m], &closed, &[])),
+            [[g, mr, mg, g], [g, my, mb, g], [g, g, g, g]]
+        );
+        // Triangle boundary, centre on pixel (0,0): the
+        // far vertices take the clamped/extra-ignored
+        // colours, and tiling repeats them with the
+        // gaps unpainted.
+        let tri = boundary(&[0.0, 0.0, 2.0, 0.0, 0.0, 2.0]);
+        let white = [255, 255, 255];
+        let green = [0, 255, 0];
+        assert_eq!(
+            rows(&brush(0x01, 4, [0.5, 0.5], &[r, gr], &tri, &[])),
+            [[white, green, g, g], [green, g, g, g], [g, g, g, g]]
+        );
+        // With a third colour the hypotenuse interpolates
+        // green -> blue (the fourth colour is unused).
+        assert_eq!(
+            rows(&brush(0x01, 4, [0.5, 0.5], &[r, gr, b, y], &tri, &[])),
+            [
+                [white, [0, 191, 64], g, g],
+                [[0, 64, 191], g, g, g],
+                [g, g, g, g]
+            ]
+        );
+        assert_eq!(
+            rows(&brush(0x01, 0, [0.5, 0.5], &[r, gr], &tri, &[])),
+            [
+                [white, green, white, green],
+                [green, g, green, g],
+                [white, green, white, green]
+            ]
+        );
+        // Unsupported/malformed forms are inert until
+        // used: no colour, a hostile or over-claimed
+        // count, truncated colours, trailing bytes,
+        // differing colours on a spline or Bezier
+        // boundary, and a multi-figure boundary.
+        let diamond = {
+            let mut v = dwords(&[4]);
+            v.extend_from_slice(&floats(&[2.0, 0.0, 4.0, 1.5, 2.0, 3.0, 0.0, 1.5]));
+            v
+        };
+        let bezier = boundary_typed(&[0.0, 0.0, 4.0, 0.0, 4.0, 3.0, 0.0, 3.0], &[0, 3, 3, 0x83]);
+        let two_figures = boundary_typed(
+            &[
+                1.0, 0.0, 3.0, 0.0, 3.0, 2.0, 1.0, 2.0, 0.0, 2.0, 1.0, 2.0, 1.0, 3.0, 0.0, 3.0,
+            ],
+            &[0, 1, 1, 0x81, 0, 1, 1, 0x81],
+        );
+        let mut hostile = on_rect(&[r]);
+        hostile[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut over_claimed = on_rect(&[r, gr]);
+        over_claimed[28..32].copy_from_slice(&3u32.to_le_bytes());
+        let mut trailing = on_rect(&[r, gr]);
+        trailing.extend_from_slice(&dwords(&[0]));
+        for bad in [
+            on_rect(&[]),
+            hostile,
+            over_claimed,
+            on_rect(&[r, gr])[..36].to_vec(),
+            trailing,
+            brush(0, 4, [2.0, 1.5], &[r, gr], &diamond, &[]),
+            brush(0, 4, [2.0, 1.5], &[r, gr, b, y], &diamond, &[]),
+            brush(0x01, 4, [2.0, 1.5], &[r, gr], &bezier, &[]),
+            brush(0x01, 4, [2.0, 1.0], &[r], &two_figures, &[]),
+            brush(0x01, 4, [2.0, 1.0], &[r, gr], &two_figures, &[]),
+        ] {
+            let img = scene(&bad, &fill_rect(1, [0.0, 0.0, 4.0, 3.0])).unwrap();
+            assert_eq!([img.rgb24[0], img.rgb24[1], img.rgb24[2]], g, "unused");
+            assert!(scene(&bad, &fill_canvas).is_none(), "used");
+        }
     }
 
     /// EMF+ DrawImage / DrawImagePoints (ENG-4): an
