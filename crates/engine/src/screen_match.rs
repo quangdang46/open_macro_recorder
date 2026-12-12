@@ -14360,14 +14360,71 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         match kind {
             // EMR_EOF
             14 => break,
-            // State records that cannot draw on their own:
-            // SETMAPPERFLAGS, SETTEXTALIGN,
-            // SETCOLORADJUSTMENT, REALIZEPALETTE, SETICMMODE,
-            // FORCEUFIMAPPING, SETLINKEDUFIS,
-            // SETTEXTJUSTIFICATION. (Font mapping state only
-            // matters for text, which fails below when it has
-            // characters.)
-            16 | 22 | 23 | 52 | 98 | 109 | 119 | 120 => {}
+            // State records that cannot draw on their own
+            // (font/ICM/palette state; text with characters
+            // fails below), but whose bodies must still be
+            // present and well-formed. Extra bytes past the
+            // defined fields are AlignmentPadding / extra
+            // data and MUST be ignored (MS-EMF 2.3).
+            // EMR_SETMAPPERFLAGS (16, 2.3.11.20): Flags,
+            // whose only values are 0 and 1.
+            16 => {
+                if rd_u32(rec, 8)? > 1 {
+                    return None;
+                }
+            }
+            // EMR_SETTEXTALIGN (22, 2.3.11.25):
+            // TextAlignmentMode mask.
+            22 => {
+                rd_u32(rec, 8)?;
+            }
+            // EMR_SETCOLORADJUSTMENT (23, 2.3.11.13): a
+            // 24-byte ColorAdjustment object (2.2.2) whose
+            // Size field is 0x0018; the remaining fields
+            // carry only SHOULD ranges.
+            23 => {
+                if rec.len() < 32 || rd_u16(rec, 8)? != 24 {
+                    return None;
+                }
+            }
+            // EMR_REALIZEPALETTE (52, 2.3.11): specifies
+            // no parameters.
+            52 => {}
+            // EMR_SETICMMODE (98, 2.3.11.14): ICMMode from
+            // the 2.1.18 enumeration (1..=4).
+            98 => {
+                if !(1..=4).contains(&rd_u32(rec, 8)?) {
+                    return None;
+                }
+            }
+            // EMR_FORCEUFIMAPPING (109, 2.3.11.2): an
+            // 8-byte UniversalFontId (2.2.27).
+            109 => {
+                if rec.len() < 16 {
+                    return None;
+                }
+            }
+            // EMR_SETLINKEDUFIS (119, 2.3.11.18):
+            // uNumLinkedUFI, that many 8-byte
+            // UniversalFontIds, then an 8-byte Reserved
+            // field that MUST be ignored.
+            119 => {
+                let count = rd_u32(rec, 8)? as usize;
+                if count
+                    .checked_mul(8)
+                    .and_then(|ufis| ufis.checked_add(20))
+                    .is_none_or(|needed| needed > rec.len())
+                {
+                    return None;
+                }
+            }
+            // EMR_SETTEXTJUSTIFICATION (120, 2.3.11.27):
+            // nBreakExtra and nBreakCount.
+            120 => {
+                if rec.len() < 16 {
+                    return None;
+                }
+            }
             // EMR_PIXELFORMAT (104, MS-EMF 2.3.11.5): a
             // fixed 40-byte PixelFormatDescriptor
             // (2.2.22). OpenGL surface state, inert here,
@@ -18856,6 +18913,167 @@ mod tests {
             icm_overrun_data,
             icm_huge,
             icm_odd_w,
+        ] {
+            let mut mixed = emf_stretch_dibits(&dib_2x1());
+            mixed.extend_from_slice(&rec);
+            assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+        }
+    }
+
+    /// Inert EMF state records (ENG-4) body validation:
+    /// EMR_SETMAPPERFLAGS (16, MS-EMF 2.3.11.20) is a
+    /// 4-byte Flags whose only values are 0 and 1;
+    /// EMR_SETTEXTALIGN (22, 2.3.11.25) a 4-byte
+    /// TextAlignmentMode mask; EMR_SETCOLORADJUSTMENT
+    /// (23, 2.3.11.13) a 24-byte ColorAdjustment object
+    /// (2.2.2) whose Size field is 0x0018 (the remaining
+    /// fields carry only SHOULD ranges and feed halftone
+    /// stretching, which is not reproduced exactly);
+    /// EMR_REALIZEPALETTE (52, 2.3.11) specifies no
+    /// parameters; EMR_SETICMMODE (98, 2.3.11.14) a
+    /// 4-byte ICMMode from the 2.1.18 enumeration
+    /// (1..=4); EMR_FORCEUFIMAPPING (109, 2.3.11.2) an
+    /// 8-byte UniversalFontId (2.2.27);
+    /// EMR_SETLINKEDUFIS (119, 2.3.11.18) a
+    /// uNumLinkedUFI count, that many 8-byte
+    /// UniversalFontIds, and an 8-byte Reserved field
+    /// that MUST be ignored; EMR_SETTEXTJUSTIFICATION
+    /// (120, 2.3.11.27) two signed 4-byte counts. None
+    /// of them draws here (font/ICM/palette state; text
+    /// with characters fails elsewhere), but a Size too
+    /// small for the fixed fields, a count running past
+    /// Size, or a fixed field outside its defined values
+    /// is malformed. MS-EMF 2.3: AlignmentPadding and
+    /// extra data at the end of a record MUST be
+    /// ignored, so tails past the defined fields are
+    /// inert.
+    #[test]
+    fn decode_to_rgb24_metafile_inert_state_records() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        fn u32s(ns: &[u32]) -> Vec<u8> {
+            ns.iter().flat_map(|n| n.to_le_bytes()).collect()
+        }
+        // ColorAdjustment: Size, Values, IlluminantIndex,
+        // gammas, references, Contrast, Brightness,
+        // Colorfulness, RedGreenTint (all 2-byte), then
+        // an optional tail.
+        let color_adjustment = |size_field: u16, tail: &[u8]| {
+            let mut body = Vec::new();
+            for n in [
+                size_field, 3,     // CA_NEGATIVE | CA_LOG_FILTER
+                6,     // ILLUMINANT_D65
+                2500,  // RedGamma (SHOULD-range low end)
+                10000, // GreenGamma (no correction)
+                65000, // BlueGamma (SHOULD-range high end)
+                0,     // ReferenceBlack
+                10000, // ReferenceWhite
+            ] {
+                body.extend_from_slice(&n.to_le_bytes());
+            }
+            for n in [-100i16, 100, -1, 1] {
+                body.extend_from_slice(&n.to_le_bytes());
+            }
+            body.extend_from_slice(tail);
+            emf_rec(23, &body)
+        };
+        // SETLINKEDUFIS: count, UFIs, Reserved (nonzero,
+        // MUST be ignored), then an optional tail.
+        let linked_ufis = |count: u32, ufis: &[(u32, u32)], reserved: bool, tail: &[u8]| {
+            let mut body = u32s(&[count]);
+            for &(checksum, index) in ufis {
+                body.extend_from_slice(&u32s(&[checksum, index]));
+            }
+            if reserved {
+                body.extend_from_slice(&[0xA5; 8]);
+            }
+            body.extend_from_slice(tail);
+            emf_rec(119, &body)
+        };
+        let bk = [0, 0, 0];
+        let want: Vec<u8> = [
+            bk,
+            bk,
+            bk,
+            bk,
+            bk,
+            [10, 20, 30],
+            [200, 100, 50],
+            bk,
+            bk,
+            bk,
+            bk,
+            bk,
+        ]
+        .concat();
+        // Well-formed inert forms around the blit,
+        // including extra-data tails (and 1-3 byte
+        // AlignmentPadding) past the defined fields.
+        let mut records = emf_stretch_dibits(&dib_2x1());
+        for rec in [
+            emf_rec(16, &u32s(&[0])),
+            emf_rec(16, &u32s(&[1])),
+            // TA_CENTER | TA_BASELINE | TA_UPDATECP |
+            // TA_RTLREADING, plus a tail.
+            emf_rec(22, &[u32s(&[6 | 24 | 1 | 256]), vec![0xFF; 4]].concat()),
+            color_adjustment(24, &[]),
+            color_adjustment(24, &[0xFF; 5]),
+            emf_rec(52, &[]),
+            emf_rec(52, &[0xFF; 4]),
+            emf_rec(98, &u32s(&[1])),
+            emf_rec(98, &u32s(&[2])),
+            emf_rec(98, &u32s(&[3])),
+            emf_rec(98, &[u32s(&[4]), vec![0xFF; 3]].concat()),
+            emf_rec(109, &u32s(&[0, 0])),
+            emf_rec(109, &[u32s(&[0x78A0_A6DF, 1]), vec![0xFF; 8]].concat()),
+            linked_ufis(0, &[], true, &[]),
+            linked_ufis(2, &[(3, 1), (u32::MAX, 0)], true, &[0xFF; 4]),
+            emf_rec(120, &u32s(&[(-5i32) as u32, 3])),
+            emf_rec(120, &[u32s(&[0, (-1i32) as u32]), vec![0xFF; 2]].concat()),
+        ] {
+            records.extend_from_slice(&rec);
+        }
+        let img = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.rgb24, want);
+        // Malformed forms fail cleanly even after a
+        // drawing record: truncated fixed fields, Flags /
+        // ICMMode outside their defined values, a
+        // ColorAdjustment Size other than 0x0018, and a
+        // linked-UFI count (or its Reserved field)
+        // running past Size, including overflow.
+        let short = |kind: u32, size: u32| {
+            let mut v = vec![0u8; size as usize];
+            v[0..4].copy_from_slice(&kind.to_le_bytes());
+            v[4..8].copy_from_slice(&size.to_le_bytes());
+            v
+        };
+        for rec in [
+            short(16, 8),
+            emf_rec(16, &u32s(&[2])),
+            short(22, 8),
+            short(23, 8),
+            short(23, 28),
+            color_adjustment(0, &[]),
+            color_adjustment(23, &[]),
+            color_adjustment(25, &[]),
+            short(98, 8),
+            emf_rec(98, &u32s(&[0])),
+            emf_rec(98, &u32s(&[5])),
+            short(109, 8),
+            short(109, 12),
+            short(119, 8),
+            linked_ufis(0, &[], false, &[]),
+            linked_ufis(1, &[], true, &[]),
+            linked_ufis(2, &[(3, 1)], true, &[]),
+            linked_ufis(u32::MAX, &[], true, &[]),
+            short(120, 8),
+            short(120, 12),
         ] {
             let mut mixed = emf_stretch_dibits(&dib_2x1());
             mixed.extend_from_slice(&rec);
@@ -30070,9 +30288,10 @@ mod tests {
         recs.extend_from_slice(&emf_rec(82, &font)); // EXTCREATEFONTINDIRECTW
         recs.extend_from_slice(&emf_rec(37, &u32s(&[1]))); // SELECTOBJECT font
         recs.extend_from_slice(&emf_rec(109, &[0u8; 8])); // FORCEUFIMAPPING
-        recs.extend_from_slice(&emf_rec(119, &u32s(&[0]))); // SETLINKEDUFIS
-                                                            // PIXELFORMAT: a well-formed pfd (nSize 40,
-                                                            // nVersion 1, DRAW_TO_WINDOW|OPENGL, RGBA).
+                                                          // SETLINKEDUFIS: zero linked UFIs + Reserved.
+        recs.extend_from_slice(&emf_rec(119, &u32s(&[0, 0, 0])));
+        // PIXELFORMAT: a well-formed pfd (nSize 40,
+        // nVersion 1, DRAW_TO_WINDOW|OPENGL, RGBA).
         let mut pfd = [0u8; 40];
         pfd[0..2].copy_from_slice(&40u16.to_le_bytes());
         pfd[2..4].copy_from_slice(&1u16.to_le_bytes());
