@@ -14366,7 +14366,11 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         return None;
     }
     let header_size = rd_u32(encoded, 4)? as usize;
-    if header_size < 88 || header_size > encoded.len() {
+    // Every EMF record, the header included, MUST be a
+    // multiple of 4 bytes so each record starts on a 32-bit
+    // offset (MS-EMF 2.3); AlignmentPadding makes up the
+    // difference and is ignored.
+    if header_size < 88 || header_size % 4 != 0 || header_size > encoded.len() {
         return None;
     }
     let bounds = (
@@ -14405,6 +14409,12 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         let size = rd_u32(encoded, off + 4)? as usize;
         if size < 8 || off.checked_add(size).is_none_or(|end| end > encoded.len()) {
             break; // truncated tail: keep blits already collected
+        }
+        if size % 4 != 0 {
+            // A present record off the 32-bit framing
+            // (MS-EMF 2.3 MUST) is malformed: no later
+            // record boundary can be trusted.
+            return None;
         }
         let rec = &encoded[off..off + size];
         off += size;
@@ -15288,8 +15298,22 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // EMR_POLYGON / POLYLINE / POLYLINETO (POINTL) and
             // the 16-bit forms: bounds, count, points. Inside a
             // path bracket they record figures instead of drawing.
+            // A polygon/polyline under two points (MS-EMF 2.3.5:
+            // a polygon is two or more vertexes) or a
+            // POLYLINETO with none is a failed GDI call: nothing
+            // draws, no path figure is added, the current
+            // position stands, playback continues. The points
+            // array itself must still fit the record.
             3 | 4 | 6 | 86 | 87 | 89 => {
                 let points = emf_points(rec, matches!(kind, 86 | 87 | 89))?;
+                let valid = if matches!(kind, 6 | 89) {
+                    !points.is_empty()
+                } else {
+                    points.len() >= 2
+                };
+                if !valid {
+                    continue;
+                }
                 let xform = state.dc.mapping.xform()?;
                 if state.path_open() {
                     let device: Vec<(i64, i64)> = points
@@ -15359,6 +15383,13 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     split.push(all[at..at + n].to_vec());
                     at += n;
                 }
+                // No groups, or a group under two points, is a
+                // failed GDI call (nothing draws, no path
+                // figure, playback continues); points past the
+                // group counts are extra data and ignored.
+                if split.is_empty() || split.iter().any(|group| group.len() < 2) {
+                    continue;
+                }
                 let xform = state.dc.mapping.xform()?;
                 if state.path_open() {
                     for group in split {
@@ -15381,6 +15412,20 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // recorded into the current figure inside one.
             2 | 5 | 85 | 88 => {
                 let points = emf_points(rec, matches!(kind, 85 | 88))?;
+                // POLYBEZIER takes a start point plus groups
+                // of three (1 + 3k points), POLYBEZIERTO
+                // groups of three from the current position;
+                // any other count is a failed GDI call:
+                // nothing draws, no path figure is added, the
+                // current position stands, playback continues.
+                let valid = if matches!(kind, 2 | 85) {
+                    points.len() >= 4 && (points.len() - 1) % 3 == 0
+                } else {
+                    points.len() >= 3 && points.len() % 3 == 0
+                };
+                if !valid {
+                    continue;
+                }
                 let xform = state.dc.mapping.xform()?;
                 let (start, rest): ((i64, i64), &[(i64, i64)]) = if matches!(kind, 2 | 85) {
                     match points.split_first() {
@@ -16742,11 +16787,17 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
             }
             // META_POLYGON / META_POLYLINE: count, then (x, y)
-            // point pairs.
+            // point pairs. A count under two (negative
+            // included) is a failed GDI call: nothing draws,
+            // playback continues; a non-negative count still
+            // claims its points from the record body.
             0x0324 | 0x0325 => {
                 let count = p(0)?;
-                if count < 0 || rec.len() < 8usize.checked_add((count as usize).checked_mul(4)?)? {
+                if count >= 0 && rec.len() < 8usize.checked_add((count as usize).checked_mul(4)?)? {
                     return None;
+                }
+                if count < 2 {
+                    continue;
                 }
                 let points: Vec<(i64, i64)> = (0..count as usize)
                     .map(|i| Some((p(1 + i * 2)?, p(2 + i * 2)?)))
@@ -16759,25 +16810,35 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
             }
             // META_POLYPOLYGON: polygon count, per-polygon point
-            // counts, then all points.
+            // counts, then all points. A negative group or
+            // point count, no groups, or a group under two
+            // points is a failed GDI call: nothing draws,
+            // playback continues. Non-negative counts still
+            // claim their points from the record body.
             0x0538 => {
                 let groups = p(0)?;
                 if groups < 0 {
-                    return None;
+                    continue;
+                }
+                let mut counts: Vec<i64> = Vec::with_capacity(groups as usize);
+                for g in 0..groups as usize {
+                    counts.push(p(1 + g)?);
+                }
+                if counts.iter().any(|&n| n < 0) {
+                    continue;
                 }
                 let mut split: Vec<Vec<(i64, i64)>> = Vec::new();
                 let mut at = 1 + groups as usize;
-                for g in 0..groups as usize {
-                    let n = p(1 + g)?;
-                    if n < 0 {
-                        return None;
-                    }
+                for &n in &counts {
                     let mut poly = Vec::with_capacity(n as usize);
                     for i in 0..n as usize {
                         poly.push((p(at + i * 2)?, p(at + i * 2 + 1)?));
                     }
                     at += n as usize * 2;
                     split.push(poly);
+                }
+                if split.is_empty() || split.iter().any(|group| group.len() < 2) {
+                    continue;
                 }
                 let xform = state.dc.mapping.xform()?;
                 draws.push(state.shape(MetafileGeom::Polygons(split), xform)?);
@@ -18813,6 +18874,11 @@ mod tests {
             v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
             v.extend_from_slice(&(data.len() as u32).to_le_bytes());
             v.extend_from_slice(data);
+            while v.len() % 4 != 0 {
+                v.push(0); // AlignmentPadding
+            }
+            let size = v.len() as u32;
+            v[4..8].copy_from_slice(&size.to_le_bytes());
             v
         };
         let public_comment = |id: u32| {
@@ -18828,6 +18894,11 @@ mod tests {
             v.extend_from_slice(&function.to_le_bytes());
             v.extend_from_slice(&(data.len() as u32).to_le_bytes());
             v.extend_from_slice(data);
+            while v.len() % 4 != 0 {
+                v.push(0); // AlignmentPadding
+            }
+            let size = v.len() as u32;
+            v[4..8].copy_from_slice(&size.to_le_bytes());
             v
         };
         // EMR_DRAWESCAPE (105) shares the EXTESCAPE layout;
@@ -18849,6 +18920,11 @@ mod tests {
                 v.extend_from_slice(&unit.to_le_bytes());
             }
             v.extend_from_slice(data);
+            while v.len() % 4 != 0 {
+                v.push(0); // AlignmentPadding
+            }
+            let size = v.len() as u32;
+            v[4..8].copy_from_slice(&size.to_le_bytes());
             v
         };
         // EMR_GLSRECORD (102): cbData, Data.
@@ -18865,6 +18941,11 @@ mod tests {
             }
             v.extend_from_slice(&(data.len() as u32).to_le_bytes());
             v.extend_from_slice(data);
+            while v.len() % 4 != 0 {
+                v.push(0); // AlignmentPadding
+            }
+            let size = v.len() as u32;
+            v[4..8].copy_from_slice(&size.to_le_bytes());
             v
         };
         let driver: Vec<u16> = "winspool\0".encode_utf16().collect();
@@ -19357,19 +19438,19 @@ mod tests {
             // TA_RTLREADING, plus a tail.
             emf_rec(22, &[u32s(&[6 | 24 | 1 | 256]), vec![0xFF; 4]].concat()),
             color_adjustment(24, &[]),
-            color_adjustment(24, &[0xFF; 5]),
+            color_adjustment(24, &[0xFF; 8]), // 5 extra + 3 padding
             emf_rec(52, &[]),
             emf_rec(52, &[0xFF; 4]),
             emf_rec(98, &u32s(&[1])),
             emf_rec(98, &u32s(&[2])),
             emf_rec(98, &u32s(&[3])),
-            emf_rec(98, &[u32s(&[4]), vec![0xFF; 3]].concat()),
+            emf_rec(98, &[u32s(&[4]), vec![0xFF; 4]].concat()), // 3 extra + 1 padding
             emf_rec(109, &u32s(&[0, 0])),
             emf_rec(109, &[u32s(&[0x78A0_A6DF, 1]), vec![0xFF; 8]].concat()),
             linked_ufis(0, &[], true, &[]),
             linked_ufis(2, &[(3, 1), (u32::MAX, 0)], true, &[0xFF; 4]),
             emf_rec(120, &u32s(&[(-5i32) as u32, 3])),
-            emf_rec(120, &[u32s(&[0, (-1i32) as u32]), vec![0xFF; 2]].concat()),
+            emf_rec(120, &[u32s(&[0, (-1i32) as u32]), vec![0xFF; 4]].concat()), // 2 extra + 2 padding
         ] {
             records.extend_from_slice(&rec);
         }
@@ -33888,6 +33969,265 @@ mod tests {
         assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &bad)).is_none());
     }
 
+    /// Record framing + poly point counts (MS-EMF 2.3: every
+    /// record Size MUST be a multiple of 4, AlignmentPadding
+    /// ignored; drawing records 2.3.5 POLYGON is two or more
+    /// vertexes, POLYBEZIER count is 1 + 3k, POLYBEZIERTO
+    /// count is 3k; MS-WMF 2.3.3 META_POLYGON/POLYLINE/
+    /// POLYPOLYGON, RecordSize in WORDs): a present EMF record
+    /// whose Size is not a multiple of 4 breaks the 32-bit
+    /// record framing and is malformed, while a degenerate
+    /// poly count (0/1 points, a partial Bezier group, a
+    /// negative WMF count, a group under two points) is a
+    /// failed GDI call -- nothing draws, the current position
+    /// and any open path stand, playback continues. A count
+    /// claiming more points than the record body holds stays
+    /// structural.
+    #[test]
+    fn decode_to_rgb24_metafile_record_size_poly_counts() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let i32s = |ns: &[i32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let (red, green, black) = ([255, 0, 0], [0, 255, 0], [0, 0, 0]);
+        // Green pen ih=1 + red brush ih=2, both selected.
+        let mut setup = emf_rec(38, &i32s(&[1, 0, 1, 0, 0x0000_FF00]));
+        setup.extend_from_slice(&emf_rec(37, &i32s(&[1])));
+        setup.extend_from_slice(&emf_rec(39, &i32s(&[2, 0, 0x0000_00FF, 0])));
+        setup.extend_from_slice(&emf_rec(37, &i32s(&[2])));
+        let moveto = |x: i32, y: i32| emf_rec(27, &i32s(&[x, y]));
+        let lineto = |x: i32, y: i32| emf_rec(54, &i32s(&[x, y]));
+        // Bounds, count, points (POINTL, or POINTS when sixteen).
+        let poly = |kind: u32, points: &[(i32, i32)]| {
+            let mut ns = vec![0, 0, 4, 3, points.len() as i32];
+            for &(x, y) in points {
+                ns.extend_from_slice(&[x, y]);
+            }
+            emf_rec(kind, &i32s(&ns))
+        };
+        let poly16 = |kind: u32, points: &[(i16, i16)]| {
+            let mut p = i32s(&[0, 0, 4, 3, points.len() as i32]);
+            for &(x, y) in points {
+                p.extend_from_slice(&x.to_le_bytes());
+                p.extend_from_slice(&y.to_le_bytes());
+            }
+            emf_rec(kind, &p)
+        };
+        // Bounds, group count, total, per-group counts, points.
+        let polypoly = |kind: u32, counts: &[i32], points: &[(i32, i32)]| {
+            let mut ns = vec![0, 0, 4, 3, counts.len() as i32, points.len() as i32];
+            ns.extend_from_slice(counts);
+            for &(x, y) in points {
+                ns.extend_from_slice(&[x, y]);
+            }
+            emf_rec(kind, &i32s(&ns))
+        };
+        let pts = [(1, 0), (2, 0), (3, 0), (1, 1), (2, 1), (3, 1)];
+
+        // Every degenerate EMF poly call draws nothing and
+        // leaves the current position at (0,2); the closing
+        // LINETO paints row 2 only.
+        let mut recs = setup.clone();
+        recs.extend_from_slice(&moveto(0, 2));
+        for (kind, n) in [
+            (3, 0), // POLYGON
+            (3, 1),
+            (4, 0), // POLYLINE
+            (4, 1),
+            (6, 0), // POLYLINETO
+            (2, 0), // POLYBEZIER: not 1 + 3k
+            (2, 1),
+            (2, 2),
+            (2, 3),
+            (2, 5),
+            (2, 6),
+            (5, 0), // POLYBEZIERTO: not 3k
+            (5, 1),
+            (5, 2),
+            (5, 4),
+            (5, 5),
+        ] {
+            recs.extend_from_slice(&poly(kind, &pts[..n]));
+        }
+        recs.extend_from_slice(&poly16(86, &[(1, 0)])); // POLYGON16 1 point
+        recs.extend_from_slice(&poly16(87, &[])); // POLYLINE16 0 points
+        recs.extend_from_slice(&poly16(89, &[])); // POLYLINETO16 0 points
+        recs.extend_from_slice(&poly16(85, &[(1, 0), (2, 0)])); // POLYBEZIER16
+        recs.extend_from_slice(&poly16(88, &[(1, 0)])); // POLYBEZIERTO16
+        recs.extend_from_slice(&polypoly(8, &[], &[])); // POLYPOLYGON no groups
+        recs.extend_from_slice(&polypoly(8, &[1, 0], &pts[..1]));
+        recs.extend_from_slice(&polypoly(7, &[1], &pts[..1])); // POLYPOLYLINE
+        recs.extend_from_slice(&polypoly(7, &[2, 1], &pts[..3]));
+        recs.extend_from_slice(&lineto(4, 2));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want_row2: Vec<u8> = [
+            black, black, black, black, //
+            black, black, black, black, //
+            green, green, green, green,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want_row2);
+
+        // The same failed calls inside a path bracket add no
+        // figure; the LINETO figure still strokes.
+        let mut recs = setup.clone();
+        recs.extend_from_slice(&emf_rec(59, &[])); // BEGINPATH
+        recs.extend_from_slice(&moveto(0, 2));
+        recs.extend_from_slice(&poly(3, &pts[..1]));
+        recs.extend_from_slice(&poly(2, &pts[..2]));
+        recs.extend_from_slice(&poly(5, &pts[..1]));
+        recs.extend_from_slice(&polypoly(8, &[1], &pts[..1]));
+        recs.extend_from_slice(&lineto(4, 2));
+        recs.extend_from_slice(&emf_rec(60, &[])); // ENDPATH
+        recs.extend_from_slice(&emf_rec(64, &[])); // STROKEPATH
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(img.rgb24, want_row2);
+
+        // Valid edges keep drawing: POLYLINETO with one point
+        // is the segment from the current position, and a
+        // POLYPOLYGON whose total carries one extra point past
+        // its group counts ignores the extra (extra data).
+        let mut recs = setup.clone();
+        recs.extend_from_slice(&moveto(0, 1));
+        recs.extend_from_slice(&poly(6, &[(4, 1)]));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black, black, black, black, //
+            green, green, green, green, //
+            black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+        let mut recs = setup.clone();
+        recs.extend_from_slice(&emf_rec(37, &i32s(&[0x8000_0008u32 as i32]))); // NULL_PEN
+        recs.extend_from_slice(&polypoly(
+            8,
+            &[4],
+            &[(0, 0), (2, 0), (2, 2), (0, 2), (3, 2)],
+        ));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            red, red, black, black, //
+            red, red, black, black, //
+            black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // Counts claiming more points than the body holds are
+        // structural, degenerate or not.
+        let mut bad = setup.clone();
+        let mut ns = vec![0, 0, 4, 3, 5];
+        ns.extend_from_slice(&[1, 0]);
+        bad.extend_from_slice(&emf_rec(3, &i32s(&ns))); // POLYGON count 5, 1 point
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        let mut bad = setup.clone();
+        bad.extend_from_slice(&polypoly(8, &[3], &pts[..2])); // group past total
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        let mut bad = setup.clone();
+        bad.extend_from_slice(&moveto(0, 0));
+        bad.extend_from_slice(&emf_rec(56, &i32s(&[0, 0, 4, 3, 0]))); // POLYDRAW 0
+        bad.extend_from_slice(&lineto(4, 0));
+        // POLYDRAW zero points was already a failed call; the
+        // LINETO from (0,0) paints row 0.
+        let img = decode_to_rgb24(&wrap_emf(&bad)).unwrap();
+        assert_eq!(&img.rgb24[..12], &[green, green, green, green].concat()[..]);
+
+        // EMF record Size not a multiple of 4 (MS-EMF 2.3
+        // MUST) is malformed framing wherever the record is
+        // present: a drawing record, the header, and EMR_EOF.
+        for extra in [1usize, 2, 3] {
+            let mut recs = setup.clone();
+            let mut rec = moveto(0, 2);
+            rec.extend_from_slice(&vec![0xA5; extra]);
+            let size = rec.len() as u32;
+            rec[4..8].copy_from_slice(&size.to_le_bytes());
+            recs.extend_from_slice(&rec);
+            recs.extend_from_slice(&lineto(4, 2));
+            assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none(), "extra {extra}");
+        }
+        let mut emf = wrap_emf(&lineto(4, 2));
+        emf.insert(88, 0xA5); // header Size 88 -> 89, records shift
+        emf[4..8].copy_from_slice(&89u32.to_le_bytes());
+        assert!(decode_to_rgb24(&emf).is_none());
+        let mut emf = wrap_emf(&[]);
+        let eof = emf.len() - 20;
+        emf[eof + 4..eof + 8].copy_from_slice(&21u32.to_le_bytes());
+        emf.push(0xA5);
+        assert!(decode_to_rgb24(&emf).is_none());
+        // An odd-sized record after EMR_EOF is never read.
+        let mut emf = wrap_emf(&lineto(4, 2));
+        emf.extend_from_slice(&emf_rec(27, &[0xA5; 9]));
+        assert!(decode_to_rgb24(&emf).is_some());
+
+        // WMF equivalents on a 4x3 frame: 0/1-point and
+        // negative-count META_POLYGON/POLYLINE/POLYPOLYGON
+        // draw nothing, playback continues to the LINETO.
+        let wmf_poly = |function: u16, count: i16, points: &[(i16, i16)]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&count.to_le_bytes());
+            for &(x, y) in points {
+                p.extend_from_slice(&x.to_le_bytes());
+                p.extend_from_slice(&y.to_le_bytes());
+            }
+            wmf_record(function, &p)
+        };
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF); // red
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x0000_FF00)); // green
+        recs.extend_from_slice(&wmf_poly(0x0324, 0, &[]));
+        recs.extend_from_slice(&wmf_poly(0x0324, 1, &[(1, 0)]));
+        recs.extend_from_slice(&wmf_poly(0x0324, -1, &[(1, 0)]));
+        recs.extend_from_slice(&wmf_poly(0x0325, 0, &[]));
+        recs.extend_from_slice(&wmf_poly(0x0325, 1, &[(2, 0)]));
+        recs.extend_from_slice(&wmf_poly(0x0325, -2, &[(2, 0)]));
+        // META_POLYPOLYGON: groups, per-group counts, points.
+        let wmf_polypoly = |counts: &[i16], points: &[(i16, i16)]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&(counts.len() as i16).to_le_bytes());
+            for n in counts {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            for &(x, y) in points {
+                p.extend_from_slice(&x.to_le_bytes());
+                p.extend_from_slice(&y.to_le_bytes());
+            }
+            wmf_record(0x0538, &p)
+        };
+        recs.extend_from_slice(&wmf_polypoly(&[], &[]));
+        recs.extend_from_slice(&wmf_polypoly(&[1, 0], &[(1, 1)]));
+        recs.extend_from_slice(&wmf_polypoly(&[-1], &[(1, 1)]));
+        recs.extend_from_slice(&wmf_record(0x0538, &(-1i16).to_le_bytes()));
+        let mut p = Vec::new();
+        for n in [2i16, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x0214, &p)); // META_MOVETO (0,2)
+        let mut p = Vec::new();
+        for n in [2i16, 4] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x0213, &p)); // META_LINETO (4,2)
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(img.rgb24, want_row2);
+        // WMF counts past the record body stay structural.
+        let mut bad = recs.clone();
+        bad.extend_from_slice(&wmf_poly(0x0324, 5, &[(1, 0)]));
+        assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &bad)).is_none());
+        let mut bad = recs.clone();
+        bad.extend_from_slice(&wmf_polypoly(&[3], &[(1, 0), (2, 0)]));
+        assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &bad)).is_none());
+    }
+
     /// Delete-object semantics (MS-EMF 2.3.8.3 + 3.1.1.1,
     /// MS-WMF 2.3.4.7 + 3.1.4.1): deleting the pen or brush
     /// selected into the playback DC restores the default
@@ -35071,7 +35411,6 @@ mod tests {
             p.extend_from_slice(&x.to_le_bytes());
             p.extend_from_slice(&y.to_le_bytes());
         }
-        p.extend_from_slice(&0u16.to_le_bytes()); // pad to DWORD
         recs.extend_from_slice(&emf_rec(86, &p)); // EMR_POLYGON16
         let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
         // Hypotenuse x/4 + y/3 = 1; pixel centres inside: row0
