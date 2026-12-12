@@ -3689,6 +3689,13 @@ fn clip_intersect_lists(a: &MetafileRects, b: &MetafileRects) -> Option<Metafile
 struct MetafileDc {
     pen: MetafilePen,
     brush: MetafileBrush,
+    /// Object-table index `pen` / `brush` was selected from,
+    /// so deleting that object restores the default stock
+    /// pen/brush (MS-EMF 2.3.8.3); `None` when a stock object
+    /// (or the default) is selected. Saved/restored with
+    /// the DC like `palette_index`.
+    pen_index: Option<usize>,
+    brush_index: Option<usize>,
     /// Background colour/mode: the hatched-brush background and
     /// the dashed-pen gap fill (OPAQUE), or untouched gaps
     /// (TRANSPARENT).
@@ -3757,6 +3764,8 @@ impl Default for MetafileDc {
                 color: [255, 255, 255],
                 alpha: 255,
             },
+            pen_index: None,
+            brush_index: None,
             bk_color: [255, 255, 255],
             text_color: [0, 0, 0],
             dc_brush_color: [255, 255, 255],
@@ -3831,6 +3840,19 @@ impl MetafileState {
         if index >= self.objects.len() {
             self.objects.resize_with(index + 1, || None);
         }
+        // Replacing the slot the DC selection came from does
+        // not change the selected copy, but it is no longer
+        // that object: deleting the new object must not
+        // restore a default over the still-selected copy.
+        if self.dc.pen_index == Some(index) {
+            self.dc.pen_index = None;
+        }
+        if self.dc.brush_index == Some(index) {
+            self.dc.brush_index = None;
+        }
+        if self.dc.palette_index == Some(index) {
+            self.dc.palette_index = None;
+        }
         self.objects[index] = Some(object);
         Some(())
     }
@@ -3843,8 +3865,14 @@ impl MetafileState {
     /// actually selected.
     fn select(&mut self, index: usize, region_xform: Option<MetafileXform>) -> Option<()> {
         match self.objects.get(index).and_then(|slot| slot.as_ref())? {
-            MetafileObject::Pen(pen) => self.dc.pen = pen.clone(),
-            MetafileObject::Brush(brush) => self.dc.brush = brush.clone(),
+            MetafileObject::Pen(pen) => {
+                self.dc.pen = pen.clone();
+                self.dc.pen_index = Some(index);
+            }
+            MetafileObject::Brush(brush) => {
+                self.dc.brush = brush.clone();
+                self.dc.brush_index = Some(index);
+            }
             MetafileObject::Region(rects) => {
                 let xform = region_xform?;
                 self.dc.clip = Some(xform.region_clip(rects)?);
@@ -3985,8 +4013,12 @@ impl MetafileState {
     /// paint with the DC brush/pen colours.
     fn select_stock(&mut self, index: u32) -> Option<()> {
         match index {
-            0..=5 | 18 => self.dc.brush = stock_brush(index, self.dc.dc_brush_color)?,
+            0..=5 | 18 => {
+                self.dc.brush = stock_brush(index, self.dc.dc_brush_color)?;
+                self.dc.brush_index = None;
+            }
             19 => {
+                self.dc.pen_index = None;
                 self.dc.pen = MetafilePen::Solid {
                     color: self.dc.dc_pen_color,
                     alpha: 255,
@@ -3997,6 +4029,7 @@ impl MetafileState {
                 }
             }
             6 => {
+                self.dc.pen_index = None;
                 self.dc.pen = MetafilePen::Solid {
                     color: [255, 255, 255],
                     alpha: 255,
@@ -4007,6 +4040,7 @@ impl MetafileState {
                 }
             }
             7 => {
+                self.dc.pen_index = None;
                 self.dc.pen = MetafilePen::Solid {
                     color: [0, 0, 0],
                     alpha: 255,
@@ -4016,7 +4050,10 @@ impl MetafileState {
                     style: MetafilePenStyle::default(),
                 }
             }
-            8 => self.dc.pen = MetafilePen::Null,
+            8 => {
+                self.dc.pen = MetafilePen::Null;
+                self.dc.pen_index = None;
+            }
             // Fonts cannot affect the reproduced records.
             // (9 is not a stock object; 17 is DEFAULT_GUI_FONT.)
             10..=14 | 16 | 17 => {}
@@ -4029,12 +4066,29 @@ impl MetafileState {
         Some(())
     }
 
+    /// Delete an object-table entry. Deleting the object
+    /// selected into the DC restores the default stock
+    /// object of that type (MS-EMF 2.3.8.3: "the default
+    /// object for that context property MUST be restored";
+    /// MS-WMF playback DC defaults are the same black pen /
+    /// white brush / default palette). A stock index (the
+    /// 0x80000000 form never reaches here as a table index),
+    /// a nonexistent index, and an already-deleted index
+    /// match no selection and are ignored. A region object
+    /// selected as the clip needs no restore: the DC clip
+    /// is a copy, independent of the region object.
     fn delete(&mut self, index: usize) {
         if let Some(slot) = self.objects.get_mut(index) {
             *slot = None;
         }
-        // Deleting the selected palette restores the
-        // default palette in the DC (MS-EMF 2.3.8.3).
+        if self.dc.pen_index == Some(index) {
+            self.dc.pen = MetafileDc::default().pen;
+            self.dc.pen_index = None;
+        }
+        if self.dc.brush_index == Some(index) {
+            self.dc.brush = MetafileDc::default().brush;
+            self.dc.brush_index = None;
+        }
         if self.dc.palette_index == Some(index) {
             self.dc.palette = None;
             self.dc.palette_index = None;
@@ -29097,6 +29151,177 @@ mod tests {
         wmf.extend_from_slice(&wmf_record(0x041F, &p));
         let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &wmf)).unwrap();
         assert_eq!(&img.rgb24[6..9], [70, 80, 90]);
+    }
+
+    /// Delete-object semantics (MS-EMF 2.3.8.3 + 3.1.1.1,
+    /// MS-WMF 2.3.4.7 + 3.1.4.1): deleting the pen or brush
+    /// selected into the playback DC restores the default
+    /// stock object of that type (black pen, white brush),
+    /// as deleting the selected palette already did. Deleting
+    /// a stock object, a nonexistent index, or an
+    /// already-deleted index is ignored; selecting a deleted
+    /// index fails; a freed slot is reused (WMF lowest-first,
+    /// EMF by explicit index); deleting a region object does
+    /// not remove the clip it was selected as (the DC clip is
+    /// a copy).
+    #[test]
+    fn decode_to_rgb24_metafile_delete_selected_object() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let u32s = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        // CREATEBRUSHINDIRECT ih, BS_SOLID, colour, hatch.
+        let emf_brush = |ih: u32, colorref: u32| emf_rec(39, &u32s(&[ih, 0, colorref, 0]));
+        // CREATEPEN ih, PS_SOLID, width point (1, 0), colour.
+        let emf_pen = |ih: u32, colorref: u32| emf_rec(38, &u32s(&[ih, 0, 1, 0, colorref]));
+        let emf_select = |ih: u32| emf_rec(37, &u32s(&[ih]));
+        let emf_delete = |ih: u32| emf_rec(40, &u32s(&[ih]));
+        let emf_rect = |l: i32, t: i32, r: i32, b: i32| {
+            let mut p = Vec::new();
+            for n in [l, t, r, b] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            emf_rec(43, &p) // EMR_RECTANGLE
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * img.width as usize + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, blue, green, black, white) = (
+            [255, 0, 0],
+            [0, 0, 255],
+            [0, 255, 0],
+            [0, 0, 0],
+            [255, 255, 255],
+        );
+
+        // EMF: red brush + blue pen selected and drawn, then
+        // both deleted while selected; the next rectangle
+        // must use the defaults (white fill, black outline),
+        // not the deleted red/blue pair.
+        let mut recs = emf_brush(1, 0x0000_00FF);
+        recs.extend_from_slice(&emf_pen(2, 0x00FF_0000));
+        recs.extend_from_slice(&emf_select(1));
+        recs.extend_from_slice(&emf_select(2));
+        recs.extend_from_slice(&emf_rect(0, 0, 3, 3));
+        recs.extend_from_slice(&emf_delete(1));
+        recs.extend_from_slice(&emf_delete(2));
+        recs.extend_from_slice(&emf_rect(1, 0, 4, 3));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&img, 0, 0), blue); // outline before delete
+        assert_eq!(px(&img, 1, 0), black); // default pen restored
+        assert_eq!(px(&img, 2, 1), white); // default brush restored
+
+        // Deleting an object that is no longer selected must
+        // not disturb the stock object selected in its place;
+        // deleting the stock object itself, a nonexistent
+        // index, and the same index twice are all ignored.
+        let mut recs = emf_brush(1, 0x0000_FF00); // green
+        recs.extend_from_slice(&emf_select(1));
+        recs.extend_from_slice(&emf_select(0x8000_0004)); // BLACK_BRUSH
+        recs.extend_from_slice(&emf_delete(1));
+        recs.extend_from_slice(&emf_delete(0x8000_0004)); // stock
+        recs.extend_from_slice(&emf_delete(99)); // nonexistent
+        recs.extend_from_slice(&emf_delete(1)); // already deleted
+        recs.extend_from_slice(&emf_rect(0, 0, 3, 3));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&img, 1, 1), black); // still BLACK_BRUSH
+
+        // Selecting a deleted index fails the decode; the
+        // freed EMF index can be recreated and selected.
+        let mut recs = emf_brush(1, 0x0000_00FF);
+        recs.extend_from_slice(&emf_delete(1));
+        recs.extend_from_slice(&emf_select(1));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut recs = emf_brush(1, 0x0000_00FF); // red
+        recs.extend_from_slice(&emf_delete(1));
+        recs.extend_from_slice(&emf_brush(1, 0x00FF_0000)); // blue, same index
+        recs.extend_from_slice(&emf_select(1));
+        recs.extend_from_slice(&emf_rect(0, 0, 3, 3));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&img, 1, 1), blue);
+
+        // WMF: same restore-default rule, and the freed slot
+        // is the lowest one reused by the next creation.
+        let wmf_rect = |l: i16, t: i16, r: i16, b: i16| {
+            let mut p = Vec::new();
+            for n in [b, r, t, l] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            wmf_record(0x041B, &p) // META_RECTANGLE
+        };
+        let wmf_delete = |slot: u16| wmf_record(0x01F0, &slot.to_le_bytes());
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF); // red, slot 0
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x00FF_0000)); // blue, slot 1
+        recs.extend_from_slice(&wmf_rect(0, 0, 3, 3));
+        recs.extend_from_slice(&wmf_delete(0));
+        recs.extend_from_slice(&wmf_delete(1));
+        recs.extend_from_slice(&wmf_rect(1, 0, 4, 3));
+        let img = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(px(&img, 0, 0), blue);
+        assert_eq!(px(&img, 1, 0), black);
+        assert_eq!(px(&img, 2, 1), white);
+        // Slot reuse: delete the red brush (slot 0) while the
+        // blue pen (slot 1) stays selected; the next brush
+        // created lands in slot 0, so selecting 0 draws green
+        // inside the still-blue outline.
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF);
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x00FF_0000));
+        recs.extend_from_slice(&wmf_delete(0));
+        recs.extend_from_slice(&wmf_solid_brush(0, 0x0000_FF00)); // green
+        recs.extend_from_slice(&wmf_rect(0, 0, 4, 3));
+        let img = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(px(&img, 0, 0), blue);
+        assert_eq!(px(&img, 1, 1), green);
+
+        // Deleting a region object after selecting it as the
+        // clip leaves the clip in place.
+        let region = |bands: &[(i16, i16, &[(i16, i16)])]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0u16.to_le_bytes()); // nextInChain
+            p.extend_from_slice(&6u16.to_le_bytes()); // ObjectType
+            p.extend_from_slice(&0u32.to_le_bytes()); // ObjectCount
+            p.extend_from_slice(&0i16.to_le_bytes()); // RegionSize
+            p.extend_from_slice(&(bands.len() as i16).to_le_bytes()); // ScanCount
+            p.extend_from_slice(&0i16.to_le_bytes()); // maxScan
+            for n in [0i16, 0, 4, 3] {
+                p.extend_from_slice(&n.to_le_bytes()); // bounding rect
+            }
+            for &(top, bottom, pairs) in bands {
+                let count = (pairs.len() * 2) as u16;
+                p.extend_from_slice(&count.to_le_bytes());
+                p.extend_from_slice(&top.to_le_bytes());
+                p.extend_from_slice(&bottom.to_le_bytes());
+                for &(l, r) in pairs {
+                    p.extend_from_slice(&l.to_le_bytes());
+                    p.extend_from_slice(&r.to_le_bytes());
+                }
+                p.extend_from_slice(&count.to_le_bytes()); // Count2
+            }
+            wmf_record(0x06FF, &p) // META_CREATEREGION
+        };
+        let mut recs = wmf_solid_brush(0, 0x00FF_0000); // blue
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x00FF_0000));
+        recs.extend_from_slice(&wmf_rect(0, 0, 4, 3));
+        recs.extend_from_slice(&region(&[(0, 3, &[(2, 4)])])); // slot 2
+        recs.extend_from_slice(&wmf_record(0x012D, &2u16.to_le_bytes())); // select region
+        recs.extend_from_slice(&wmf_solid_brush(3, 0x0000_00FF)); // red
+        recs.extend_from_slice(&wmf_solid_pen(4, 1, 0x0000_00FF));
+        recs.extend_from_slice(&wmf_delete(2)); // delete the region object
+        recs.extend_from_slice(&wmf_rect(0, 0, 4, 3));
+        let img = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(px(&img, 0, 1), blue); // clip still excludes x < 2
+        assert_eq!(px(&img, 3, 1), red);
     }
 
     #[test]
