@@ -2082,8 +2082,8 @@ enum MetafileBrush {
         wrap: u32,
         copy: bool,
     },
-    /// EMF+ path-gradient brush (BrushType 3, WrapMode
-    /// Clamp), resolved into device space at fill time:
+    /// EMF+ path-gradient brush (BrushType 3), resolved
+    /// into device space at fill time:
     /// a device pixel centre maps to brush space by
     /// `bx = inv[0]*px + inv[1]*py + inv[2]` (and `by`
     /// likewise), and its colour interpolates between
@@ -2092,7 +2092,14 @@ enum MetafileBrush {
     /// ray from `center_point` through the pixel to the
     /// boundary (position 0 at the boundary, 1 at the
     /// centre; outside the boundary Clamp holds the
-    /// boundary colour). When `boundary_colors` is
+    /// boundary colour, while a tiling WrapMode first
+    /// maps the brush-space point into the boundary's
+    /// bounding rectangle — the smallest rectangle
+    /// enclosing the boundary path, Microsoft Learn
+    /// PathGradientBrush.GetRectangle — repeating it
+    /// per axis, TileFlipX/Y reversing alternate tiles
+    /// horizontally/vertically, MS-EMFPLUS WrapMode).
+    /// When `boundary_colors` is
     /// present it holds one surrounding colour per
     /// boundary vertex (a straight-edged boundary), and
     /// the boundary colour where the ray meets an edge
@@ -2117,6 +2124,7 @@ enum MetafileBrush {
         blend: Option<Arc<Vec<(f64, f64)>>>,
         focus: Option<(f64, f64)>,
         gamma: bool,
+        wrap: u32,
         inv: [f64; 6],
         copy: bool,
     },
@@ -2473,14 +2481,48 @@ fn brush_pixel(
             blend,
             focus,
             gamma,
+            wrap,
             inv,
             copy,
         } => {
             let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
-            let point = (
+            let mut point = (
                 inv[0] * px + inv[1] * py + inv[2],
                 inv[3] * px + inv[4] * py + inv[5],
             );
+            if *wrap != 4 {
+                // Tile over the boundary's bounding
+                // rectangle (see the variant doc): each
+                // axis repeats with that period, alternate
+                // tiles reversed on a flipped axis, as the
+                // linear-gradient and texture brushes wrap
+                // their defining rectangles.
+                let (mut lo, mut hi) = (boundary[0], boundary[0]);
+                for vertex in boundary.iter() {
+                    lo.0 = lo.0.min(vertex.0);
+                    lo.1 = lo.1.min(vertex.1);
+                    hi.0 = hi.0.max(vertex.0);
+                    hi.1 = hi.1.max(vertex.1);
+                }
+                let axis = |value: f64, min: f64, size: f64, flip: bool| -> Option<f64> {
+                    if !(size > 0.0) || !value.is_finite() {
+                        return None;
+                    }
+                    let rel = value - min;
+                    let tile = (rel / size).floor();
+                    let frac = rel - tile * size;
+                    let frac = if flip && (tile as i64) % 2 != 0 {
+                        size - frac
+                    } else {
+                        frac
+                    };
+                    Some(min + frac)
+                };
+                point = (
+                    axis(point.0, lo.0, hi.0 - lo.0, wrap & 1 != 0)?,
+                    axis(point.1, lo.1, hi.1 - lo.1, wrap & 2 != 0)?,
+                );
+            }
             if !point.0.is_finite() || !point.1.is_finite() {
                 return None;
             }
@@ -9764,7 +9806,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 
 /// EMF+ subset (MS-EMFPLUS) rasterized inside an EMF: the
 /// header, solid, hatch, linear-gradient, texture and
-/// path-gradient (WrapMode Clamp, one surrounding
+/// path-gradient (every WrapMode, one surrounding
 /// colour or one per vertex of a straight-edged
 /// boundary, centre inside the boundary) brush, solid
 /// and dashed pen (LineStyle / custom dash pattern, dash
@@ -9818,8 +9860,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// DrawImagePoints still fails cleanly). Anything
 /// else — text with characters, a malformed
 /// image-attributes object,
-/// path-gradient brushes outside that subset (tiling
-/// WrapMode, differing surrounding colours other than
+/// path-gradient brushes outside that subset (an
+/// unknown WrapMode, differing surrounding colours other than
 /// one per straight-boundary vertex, centre
 /// outside the boundary), anchor caps, custom caps outside the filled
 /// adjustable-arrow subset, an
@@ -9957,6 +9999,7 @@ enum EmfPlusBrush {
         blend: Option<Arc<Vec<(f64, f64)>>>,
         focus: Option<(f64, f64)>,
         gamma: bool,
+        wrap: u32,
     },
 }
 
@@ -10345,6 +10388,7 @@ impl EmfPlusState {
                 blend,
                 focus,
                 gamma,
+                wrap,
             })) => {
                 // As the other brushes: the brush transform
                 // maps brush space into world space, inside
@@ -10379,6 +10423,7 @@ impl EmfPlusState {
                     blend: blend.clone(),
                     focus: *focus,
                     gamma: *gamma,
+                    wrap: *wrap,
                     inv,
                     copy,
                 })
@@ -11790,9 +11835,11 @@ impl EmfPlusState {
     /// single-figure boundary path, each naming its
     /// vertex in order, the boundary colour along an
     /// edge interpolating linearly between its vertex
-    /// colours. Only WrapMode Clamp (4) and a centre
-    /// inside the boundary are reproduced; a tiling
-    /// WrapMode, differing surrounding colours on a
+    /// colours. Every WrapMode (0..=4; the tiling modes
+    /// repeat the gradient over the boundary's bounding
+    /// rectangle) and a centre inside the boundary are
+    /// reproduced; an unknown WrapMode, differing
+    /// surrounding colours on a
     /// spline or Bezier boundary or numbering other
     /// than the boundary vertices, preset colours with
     /// blend factors, an unknown flag, a malformed table
@@ -11805,8 +11852,9 @@ impl EmfPlusState {
         if flags & !0xCF != 0 || flags & 0x0C == 0x0C {
             return None;
         }
-        if rd_u32(data, 12)? != 4 {
-            return None; // WrapMode Clamp only
+        let wrap = rd_u32(data, 12)?;
+        if wrap > 4 {
+            return None; // unknown WrapMode
         }
         let center = emf_plus_argb(rd_u32(data, 16)?);
         let center_point = (emf_plus_f32(data, 20)?, emf_plus_f32(data, 24)?);
@@ -12083,6 +12131,7 @@ impl EmfPlusState {
             blend,
             focus,
             gamma: flags & 0x80 != 0,
+            wrap,
         })
     }
 
@@ -15180,7 +15229,13 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // Object creation allocates the lowest free slot.
             // CREATEFONTINDIRECT cannot affect the reproduced
             // records; CREATEBITMAP / CREATEBITMAPINDIRECT
-            // select into a memory DC (blocked).
+            // are not defined by MS-WMF (RecordType 2.1.1.1,
+            // Object Records 2.3.4, playback DC 3.1.5 has no
+            // bitmap surface) and legacy GDI playback would
+            // depend on the destination being a memory DC,
+            // which no spec pins for GDI+ playback, so
+            // selecting one blocks the DC (fail-clean,
+            // DOC-20; see internal notes AC27).
             0x00F7 => state.alloc(match rec.get(6..).and_then(parse_log_palette) {
                 Some(palette) => MetafileObject::Palette(Arc::new(palette)),
                 None => MetafileObject::Unsupported,
@@ -23646,7 +23701,10 @@ mod tests {
     /// EmfPlusPathGradientBrushData (BrushDataFlags,
     /// WrapMode, CenterColor, CenterPointF, surrounding
     /// colours, BoundaryData, optional data). The subset
-    /// reproduced: WrapMode Clamp, one surrounding colour
+    /// reproduced: every WrapMode (tiling repeats the
+    /// gradient over the boundary's bounding rectangle,
+    /// TileFlipX/Y reversing alternate tiles), one
+    /// surrounding colour
     /// (or several equal ones, or differing ones numbering
     /// exactly the vertices of a straight-edged boundary
     /// path, each naming its vertex), a single-figure
@@ -23660,7 +23718,7 @@ mod tests {
     /// boundary, 1 at the centre, as preset/blend
     /// positions are defined), and the boundary colour
     /// where the ray meets a straight edge is linear
-    /// between that edge's vertex colours. A tiling
+    /// between that edge's vertex colours. An unknown
     /// WrapMode, differing surrounding colours on a
     /// spline/Bezier boundary or numbering other than
     /// the boundary vertices, a centre outside the
@@ -23901,6 +23959,103 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(px(&img, 1, 1), gray(120));
+        // Tiling WrapModes (MS-EMFPLUS WrapMode 0..=3):
+        // the gradient repeats over the boundary's
+        // bounding rectangle (the smallest rectangle
+        // enclosing the boundary path, Microsoft Learn
+        // PathGradientBrush.GetRectangle), TileFlipX/Y
+        // reversing alternate tiles horizontally/
+        // vertically. A 2x3 boundary with centre
+        // (0.5, 1.5) over the 4-wide canvas: Tile repeats
+        // the white centre column, TileFlipX mirrors the
+        // second tile.
+        let boundary_narrow = {
+            let mut path = dwords(&[0xDBC0_1002, 4, 0]);
+            path.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 0.0, 2.0, 3.0, 0.0, 3.0]));
+            path.extend_from_slice(&[0, 1, 1, 0x81]);
+            let mut v = dwords(&[path.len() as u32]);
+            v.extend_from_slice(&path);
+            v
+        };
+        let img = scene(&brush(
+            0x01,
+            0,
+            0xFFFF_FFFF,
+            [0.5, 1.5],
+            &[0xFF00_0000],
+            &boundary_narrow,
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(row(&img, 1), [gray(255), gray(85), gray(255), gray(85)]);
+        let img = scene(&brush(
+            0x01,
+            1,
+            0xFFFF_FFFF,
+            [0.5, 1.5],
+            &[0xFF00_0000],
+            &boundary_narrow,
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(row(&img, 1), [gray(255), gray(85), gray(85), gray(255)]);
+        // TileFlipY mirrors alternate rows of tiles: a
+        // 4x2 boundary with centre (2, 0.5), so the third
+        // canvas row samples the boundary's lower half
+        // instead of repeating its upper half.
+        let boundary_short = {
+            let mut path = dwords(&[0xDBC0_1002, 4, 0]);
+            path.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 4.0, 2.0, 0.0, 2.0]));
+            path.extend_from_slice(&[0, 1, 1, 0x81]);
+            let mut v = dwords(&[path.len() as u32]);
+            v.extend_from_slice(&path);
+            v
+        };
+        let img = scene(&brush(
+            0x01,
+            0,
+            0xFFFF_FFFF,
+            [2.0, 0.5],
+            &[0xFF00_0000],
+            &boundary_short,
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(px(&img, 1, 2), gray(191));
+        let img = scene(&brush(
+            0x01,
+            2,
+            0xFFFF_FFFF,
+            [2.0, 0.5],
+            &[0xFF00_0000],
+            &boundary_short,
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(px(&img, 1, 2), gray(85));
+        // TileFlipXY mirrors both axes: a 2x2 boundary
+        // with centre (0.5, 0.5) maps pixel (2,2) to
+        // (1.5, 1.5) instead of back to the centre.
+        let boundary_small = {
+            let mut path = dwords(&[0xDBC0_1002, 4, 0]);
+            path.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 0.0, 2.0, 2.0, 0.0, 2.0]));
+            path.extend_from_slice(&[0, 1, 1, 0x81]);
+            let mut v = dwords(&[path.len() as u32]);
+            v.extend_from_slice(&path);
+            v
+        };
+        let img = scene(&brush(
+            0x01,
+            3,
+            0xFFFF_FFFF,
+            [0.5, 0.5],
+            &[0xFF00_0000],
+            &boundary_small,
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), gray(255));
+        assert_eq!(px(&img, 2, 2), gray(85));
         // Unsupported forms fail cleanly when used.
         let mut preset_and_blend = dwords(&[2]);
         preset_and_blend.extend_from_slice(&floats(&[0.0, 1.0]));
@@ -23919,10 +24074,10 @@ mod tests {
             v
         };
         for bad in [
-            // Tiling WrapMode.
+            // Unknown WrapMode.
             brush(
                 0x01,
-                0,
+                5,
                 0xFFFF_FFFF,
                 [2.0, 1.5],
                 &[0xFF00_0000],
