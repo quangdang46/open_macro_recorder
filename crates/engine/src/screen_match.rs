@@ -3196,7 +3196,12 @@ fn metafile_color(colorref: u32, palette: Option<&MetafilePalette>) -> Option<[u
 
 /// Parse a LOGPALETTE (palVersion, palNumEntries, then
 /// PALETTEENTRY r/g/b/flags quads) at the start of `bytes`.
+/// The version/Start field MUST be 0x0300 (MS-EMF 2.3.7.6;
+/// MS-WMF Palette Object), so any other value is malformed.
 fn parse_log_palette(bytes: &[u8]) -> Option<MetafilePalette> {
+    if rd_u16(bytes, 0)? != 0x0300 {
+        return None;
+    }
     let count = rd_u16(bytes, 2)? as usize;
     parse_palette_entries(bytes.get(4..)?, count)
 }
@@ -3726,6 +3731,12 @@ struct MetafileDc {
     /// Selected logical palette; `None` is the default
     /// palette. Saved/restored with the DC.
     palette: Option<Arc<MetafilePalette>>,
+    /// Object-table index `palette` was selected from, so
+    /// deleting that object restores the default palette
+    /// (MS-EMF 2.3.8.3) and DC-targeted entry updates
+    /// (WMF SETPALENTRIES/ANIMATEPALETTE/RESIZEPALETTE)
+    /// write back to the same object.
+    palette_index: Option<usize>,
     /// Mapping mode / window+viewport extents and origins /
     /// world transform: DC state, saved/restored with it.
     mapping: MetafileMapping,
@@ -3761,6 +3772,7 @@ impl Default for MetafileDc {
             blocked: false,
             clip: None,
             palette: None,
+            palette_index: None,
             mapping: MetafileMapping::default(),
         }
     }
@@ -3837,7 +3849,10 @@ impl MetafileState {
                 let xform = region_xform?;
                 self.dc.clip = Some(xform.region_clip(rects)?);
             }
-            MetafileObject::Palette(palette) => self.dc.palette = Some(palette.clone()),
+            MetafileObject::Palette(palette) => {
+                self.dc.palette = Some(palette.clone());
+                self.dc.palette_index = Some(index);
+            }
             MetafileObject::Other => {}
             MetafileObject::Unsupported => self.dc.blocked = true,
         }
@@ -3879,6 +3894,7 @@ impl MetafileState {
         match self.objects.get(index).and_then(|slot| slot.as_ref())? {
             MetafileObject::Palette(palette) => {
                 self.dc.palette = Some(palette.clone());
+                self.dc.palette_index = Some(index);
                 Some(())
             }
             _ => None,
@@ -3918,16 +3934,16 @@ impl MetafileState {
             }
         }
         let next = Arc::new(next);
-        if let Some(i) = index {
-            self.objects[i] = Some(MetafileObject::Palette(next.clone()));
+        // The DC palette and its object-table slot are the
+        // same object: update both, whichever the record
+        // named, so re-selecting the palette cannot revert
+        // the entries.
+        if let Some(i) = index.or(self.dc.palette_index) {
+            if let Some(slot) = self.objects.get_mut(i) {
+                *slot = Some(MetafileObject::Palette(next.clone()));
+            }
         }
-        if index.is_none()
-            || self
-                .dc
-                .palette
-                .as_ref()
-                .is_some_and(|p| Arc::ptr_eq(p, &current))
-        {
+        if index.is_none() || self.dc.palette_index == index {
             self.dc.palette = Some(next);
         }
         Some(())
@@ -3953,16 +3969,12 @@ impl MetafileState {
         let mut next = (*current).clone();
         next.resize(count, ([0, 0, 0], 0));
         let next = Arc::new(next);
-        if let Some(i) = index {
-            self.objects[i] = Some(MetafileObject::Palette(next.clone()));
+        if let Some(i) = index.or(self.dc.palette_index) {
+            if let Some(slot) = self.objects.get_mut(i) {
+                *slot = Some(MetafileObject::Palette(next.clone()));
+            }
         }
-        if index.is_none()
-            || self
-                .dc
-                .palette
-                .as_ref()
-                .is_some_and(|p| Arc::ptr_eq(p, &current))
-        {
+        if index.is_none() || self.dc.palette_index == index {
             self.dc.palette = Some(next);
         }
         Some(())
@@ -4008,7 +4020,10 @@ impl MetafileState {
             // Fonts cannot affect the reproduced records.
             // (9 is not a stock object; 17 is DEFAULT_GUI_FONT.)
             10..=14 | 16 | 17 => {}
-            15 => self.dc.palette = None, // DEFAULT_PALETTE
+            15 => {
+                self.dc.palette = None; // DEFAULT_PALETTE
+                self.dc.palette_index = None;
+            }
             _ => return None,
         }
         Some(())
@@ -4017,6 +4032,12 @@ impl MetafileState {
     fn delete(&mut self, index: usize) {
         if let Some(slot) = self.objects.get_mut(index) {
             *slot = None;
+        }
+        // Deleting the selected palette restores the
+        // default palette in the DC (MS-EMF 2.3.8.3).
+        if self.dc.palette_index == Some(index) {
+            self.dc.palette = None;
+            self.dc.palette_index = None;
         }
     }
 
@@ -9737,7 +9758,11 @@ impl MetafileMapping {
 /// DIB_PAL_COLORS colour tables and palette-index COLORREFs
 /// resolved through the selected logical palette
 /// (CREATEPALETTE/SELECTPALETTE/SETPALETTEENTRIES/
-/// RESIZEPALETTE/ANIMATEPALETTE in both formats; the default
+/// RESIZEPALETTE/ANIMATEPALETTE in both formats, with the
+/// LogPalette version pinned to 0x0300, a zero-entry EMF
+/// palette failing, an out-of-range EMR_RESIZEPALETTE
+/// ignored as Windows playback does, and deleting the
+/// selected palette restoring the default; the default
 /// palette's static colours when none is selected), solid/null/
 /// dashed-cosmetic, PS_USERSTYLE, and wide geometric dashed pen and solid/null/hatched/pattern brush
 /// creation (mono patterns paint 0 bits with the text colour
@@ -14110,8 +14135,13 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
             }
             // EMR_CREATEPALETTE: ihPal, then a LOGPALETTE.
+            // A zero-entry LogPalette MUST fail processing
+            // (MS-EMF 2.3.7.6).
             49 => {
                 let palette = parse_log_palette(rec.get(12..)?)?;
+                if palette.is_empty() {
+                    return None;
+                }
                 state.set(
                     rd_u32(rec, 8)? as usize,
                     MetafileObject::Palette(Arc::new(palette)),
@@ -14126,6 +14156,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         return None;
                     }
                     state.dc.palette = None;
+                    state.dc.palette_index = None;
                 } else {
                     state.select_palette(index as usize)?;
                 }
@@ -14142,9 +14173,15 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     false,
                 )?;
             }
-            // EMR_RESIZEPALETTE: ihPal, cEntries.
+            // EMR_RESIZEPALETTE: ihPal, cEntries, which MUST
+            // be in 1..=0x400 (MS-EMF 2.3.8.4); Windows
+            // playback ignores an out-of-range record
+            // instead of resizing or failing.
             51 => {
-                state.resize_palette(Some(rd_u32(rec, 8)? as usize), rd_u32(rec, 12)? as usize)?;
+                let count = rd_u32(rec, 12)? as usize;
+                if (1..=0x400).contains(&count) {
+                    state.resize_palette(Some(rd_u32(rec, 8)? as usize), count)?;
+                }
             }
             // Object creation that cannot affect the reproduced
             // records: EXTCREATEFONTINDIRECTW (82),
@@ -28902,6 +28939,166 @@ mod tests {
     /// full-scan forms copy the DIB; a partial scanline band
     /// copies just the scans its bits buffer holds, placed by
     /// iStartScan/ySrc measured from the DIB origin.
+    /// Palette creation/resize/delete rules (MS-EMF 2.3.7.6,
+    /// 2.3.8.3, 2.3.8.4 and MS-WMF Palette Object): the
+    /// LogPalette Version / Palette Start field MUST be
+    /// 0x0300, an EMF palette with zero entries MUST fail
+    /// processing, an EMR_RESIZEPALETTE count outside
+    /// 1..=0x400 is ignored by Windows playback (palette
+    /// unchanged, not resized and not fatal), and deleting
+    /// the selected palette restores the default palette.
+    #[test]
+    fn decode_to_rgb24_metafile_palette_rules() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let u32s = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        // CREATEPALETTE ih=1: version, then entries
+        // [10,20,30], [200,100,50] (R,G,B,reserved).
+        let create_pal = |version: u16, entries: &[[u8; 4]]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&1u32.to_le_bytes());
+            p.extend_from_slice(&version.to_le_bytes());
+            p.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in entries {
+                p.extend_from_slice(e);
+            }
+            emf_rec(49, &p)
+        };
+        let entries = [[10, 20, 30, 0], [200, 100, 50, 0]];
+        // SETPIXELV palette-index colour at (x, 1).
+        let pixel = |index: u32, x: i32| {
+            let mut p = Vec::new();
+            for n in [x, 1] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p.extend_from_slice(&(0x0100_0000 | index).to_le_bytes());
+            emf_rec(15, &p)
+        };
+        let px = |img: &Rgb24Image, x: usize| {
+            let i = (4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+
+        // Wrong Version fails the whole decode even though a
+        // plain drawing follows; zero entries likewise.
+        for bad in [create_pal(0x0200, &entries), create_pal(0x0300, &[])] {
+            let mut recs = bad;
+            recs.extend_from_slice(&pixel(0, 0));
+            assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        }
+
+        // Invalid resizes (0 and 0x401) are ignored: entry 1
+        // keeps its colour and no black entry 2 appears (a
+        // palette-index pixel there fails, as index 2 is
+        // undefined). A valid resize to 3 then makes index 2
+        // black, and resizing back to 1 drops entry 1.
+        let mut recs = create_pal(0x0300, &entries);
+        recs.extend_from_slice(&emf_rec(48, &u32s(&[1]))); // SELECTPALETTE
+        recs.extend_from_slice(&emf_rec(51, &u32s(&[1, 0]))); // RESIZEPALETTE 0
+        recs.extend_from_slice(&emf_rec(51, &u32s(&[1, 0x401]))); // RESIZEPALETTE 1025
+        recs.extend_from_slice(&pixel(1, 0));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&img, 0), [200, 100, 50]);
+        let mut bad = recs.clone();
+        bad.extend_from_slice(&pixel(2, 1));
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        recs.extend_from_slice(&emf_rec(51, &u32s(&[1, 3]))); // RESIZEPALETTE 3
+        recs.extend_from_slice(&pixel(2, 1));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&img, 1), [0, 0, 0]); // new entry is black
+
+        // Deleting the selected palette restores the default
+        // palette: index 249 is its static red, not the
+        // deleted palette's entry 1 colour at index 1 (which
+        // the default palette reads as dark red 128,0,0).
+        let mut recs = create_pal(0x0300, &entries);
+        recs.extend_from_slice(&emf_rec(48, &u32s(&[1]))); // SELECTPALETTE
+        recs.extend_from_slice(&pixel(1, 0));
+        recs.extend_from_slice(&emf_rec(40, &u32s(&[1]))); // DELETEOBJECT
+        recs.extend_from_slice(&pixel(1, 1));
+        recs.extend_from_slice(&pixel(249, 2));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&img, 0), [200, 100, 50]);
+        assert_eq!(px(&img, 1), [128, 0, 0]);
+        assert_eq!(px(&img, 2), [255, 0, 0]);
+
+        // WMF: a CREATEPALETTE whose Start is not 0x0300 is a
+        // malformed palette object; selecting it blocks the
+        // DC, so the drawing after it fails cleanly instead
+        // of using its entries.
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x0200u16.to_le_bytes()); // Start
+        p.extend_from_slice(&2u16.to_le_bytes());
+        for e in entries {
+            p.extend_from_slice(&e);
+        }
+        let mut wmf = wmf_record(0x00F7, &p); // META_CREATEPALETTE (slot 0)
+        wmf.extend_from_slice(&wmf_record(0x0234, &0u16.to_le_bytes())); // SELECTPALETTE
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x0100_0001u32.to_le_bytes()); // palette index 1
+        for n in [0i16, 0] {
+            p.extend_from_slice(&n.to_le_bytes()); // y, x
+        }
+        wmf.extend_from_slice(&wmf_record(0x041F, &p)); // META_SETPIXEL
+        assert!(decode_to_rgb24(&wrap_wmf(&wmf)).is_none());
+        // WMF delete-selected-palette also restores default.
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x0300u16.to_le_bytes());
+        p.extend_from_slice(&2u16.to_le_bytes());
+        for e in entries {
+            p.extend_from_slice(&e);
+        }
+        let mut wmf = wmf_record(0x00F7, &p);
+        wmf.extend_from_slice(&wmf_record(0x0234, &0u16.to_le_bytes()));
+        wmf.extend_from_slice(&wmf_record(0x01F0, &0u16.to_le_bytes())); // DELETEOBJECT
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x0100_0001u32.to_le_bytes());
+        for n in [0i16, 1] {
+            p.extend_from_slice(&n.to_le_bytes()); // y, x
+        }
+        wmf.extend_from_slice(&wmf_record(0x041F, &p));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &wmf)).unwrap();
+        assert_eq!(&img.rgb24[3..6], [128, 0, 0]);
+
+        // WMF SETPALENTRIES edits the selected palette
+        // object itself: re-selecting it afterwards must not
+        // revert the new entry colour.
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x0300u16.to_le_bytes());
+        p.extend_from_slice(&2u16.to_le_bytes());
+        for e in entries {
+            p.extend_from_slice(&e);
+        }
+        let mut wmf = wmf_record(0x00F7, &p);
+        wmf.extend_from_slice(&wmf_record(0x0234, &0u16.to_le_bytes()));
+        let mut p = Vec::new();
+        for n in [1u16, 1] {
+            p.extend_from_slice(&n.to_le_bytes()); // start, count
+        }
+        p.extend_from_slice(&[70, 80, 90, 0]);
+        wmf.extend_from_slice(&wmf_record(0x0037, &p)); // SETPALENTRIES
+        wmf.extend_from_slice(&wmf_record(0x0234, &0u16.to_le_bytes())); // re-select
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x0100_0001u32.to_le_bytes());
+        for n in [0i16, 2] {
+            p.extend_from_slice(&n.to_le_bytes()); // y, x
+        }
+        wmf.extend_from_slice(&wmf_record(0x041F, &p));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &wmf)).unwrap();
+        assert_eq!(&img.rgb24[6..9], [70, 80, 90]);
+    }
+
     #[test]
     fn decode_to_rgb24_setdibits_to_device() {
         let dib = dib_2x1();
