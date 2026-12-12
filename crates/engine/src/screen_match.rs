@@ -26311,6 +26311,336 @@ mod tests {
         }
     }
 
+    /// EMF+ pen transform with an embedded non-solid
+    /// brush (ENG-4): Pen.Transform defines the
+    /// elliptical shape of the pen tip, the translation
+    /// portion ignored (Microsoft Learn, Pen.Transform;
+    /// MS-EMFPLUS EmfPlusPenOptionalData 2.2.2.34
+    /// TransformMatrix, EmfPlusPen 2.2.1.7 BrushObject).
+    /// It transforms the stroke geometry only: the
+    /// embedded brush keeps its own coordinates, resolved
+    /// against the world transform and the brush's own
+    /// transform (Microsoft Learn, LinearGradientBrush:
+    /// its Transform is the local geometric transform
+    /// applied to the gradient), exactly as a fill brush
+    /// is. A similarity pen matrix therefore scales the
+    /// stroke width without rotating, scaling or shifting
+    /// the pattern, and an anisotropic tip widens the
+    /// stroke at its support width while hatch, texture,
+    /// linear- and path-gradient patterns stay anchored
+    /// where the brush defines them.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_transform_embedded_brush() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+                                                              // Pen object 0 embedding `brush`, its optional
+                                                              // data (transform matrix first) in `optional`,
+                                                              // then `extra` records and one DrawLines.
+        let scene =
+            |flags: u32, width: f32, optional: &[u8], brush: &[u8], extra: &[u8], record: &[u8]| {
+                let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+                pen_data.extend_from_slice(&floats(&[width]));
+                pen_data.extend_from_slice(optional);
+                pen_data.extend_from_slice(brush);
+                let mut stream = header.clone();
+                stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+                stream.extend_from_slice(&clear);
+                stream.extend_from_slice(extra);
+                stream.extend_from_slice(record);
+                let mut img = wrap_emf(&comment(&stream));
+                img[16..20].copy_from_slice(&15i32.to_le_bytes());
+                img[20..24].copy_from_slice(&11i32.to_le_bytes());
+                let decoded = decode_to_rgb24(&img)?;
+                assert_eq!((decoded.width, decoded.height), (16, 12));
+                Some(decoded)
+            };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let ground = [0, 200, 0];
+        let lines = |points: &[(f32, f32)]| {
+            let mut data = dwords(&[points.len() as u32]);
+            for (x, y) in points {
+                data.extend_from_slice(&floats(&[*x, *y]));
+            }
+            plus(0x400D, 0, &data)
+        };
+        let east = lines(&[(2.0, 6.0), (14.0, 6.0)]);
+        let north = lines(&[(8.0, 1.0), (8.0, 11.0)]);
+        // Linear gradient (BrushType 4), Clamp: the rect,
+        // start/end colours and optional brush transform.
+        let linear = |rect: [f32; 4], start: u32, end: u32, transform: Option<[f32; 6]>| {
+            let mut v = dwords(&[4, u32::from(transform.is_some()) << 1, 4]);
+            v.extend_from_slice(&floats(&rect));
+            v.extend_from_slice(&dwords(&[start, end, 0, 0]));
+            if let Some(matrix) = transform {
+                v.extend_from_slice(&floats(&matrix));
+            }
+            v
+        };
+        // Similarity rotation by 90 degrees with scale 2
+        // (translation ignored) on a width-2 pen: the
+        // stroke is 4 rows tall, but the vertical
+        // red-to-blue gradient over y 0..12 is neither
+        // rotated nor scaled nor shifted -- row 4 samples
+        // t = 4.5/12 and row 7 t = 7.5/12 at every column.
+        let rotate = floats(&[0.0, 2.0, -2.0, 0.0, 100.0, -50.0]);
+        let vertical = linear([0.0, 0.0, 0.0, 12.0], 0xFFFF_0000, 0xFF00_00FF, None);
+        let img = scene(0x01, 2.0, &rotate, &vertical, &[], &east).unwrap();
+        assert_eq!(
+            [
+                px(&img, 3, 4),
+                px(&img, 12, 4),
+                px(&img, 8, 7),
+                px(&img, 8, 3),
+                px(&img, 8, 8)
+            ],
+            [[159, 0, 96], [159, 0, 96], [96, 0, 159], ground, ground]
+        );
+        // Anisotropic diag(2, 1) at width 2 with a
+        // horizontal black-to-white gradient over
+        // x 0..16: the north stroke is 4 columns wide
+        // (the tip's x support) sampling t = 6.5/16 and
+        // 9.5/16 unscaled, the east stroke 2 rows tall
+        // sampling t = 8.5/16.
+        let diag = floats(&[2.0, 0.0, 0.0, 1.0, 100.0, -50.0]);
+        let horizontal = linear([0.0, 0.0, 16.0, 0.0], 0xFF00_0000, 0xFFFF_FFFF, None);
+        let img = scene(0x01, 2.0, &diag, &horizontal, &[], &north).unwrap();
+        assert_eq!(
+            [
+                px(&img, 6, 6),
+                px(&img, 9, 6),
+                px(&img, 5, 6),
+                px(&img, 10, 6)
+            ],
+            [[104, 104, 104], [151, 151, 151], ground, ground]
+        );
+        let img = scene(0x01, 2.0, &diag, &horizontal, &[], &east).unwrap();
+        assert_eq!(
+            [px(&img, 8, 5), px(&img, 8, 4), px(&img, 8, 7)],
+            [[135, 135, 135], ground, ground]
+        );
+        // The brush's own transform still applies inside
+        // the world transform, and the pen matrix adds
+        // nothing to it: a gradient over x 0..8 shifted
+        // by its brush transform to x 4..12 samples
+        // t = 2.5/8 at column 6 and 5.5/8 at column 9 of
+        // the 4-wide north stroke.
+        let shifted = linear(
+            [0.0, 0.0, 8.0, 0.0],
+            0xFF00_0000,
+            0xFFFF_FFFF,
+            Some([1.0, 0.0, 0.0, 1.0, 4.0, 0.0]),
+        );
+        let img = scene(0x01, 2.0, &diag, &shifted, &[], &north).unwrap();
+        assert_eq!(
+            [px(&img, 6, 6), px(&img, 9, 6)],
+            [[80, 80, 80], [175, 175, 175]]
+        );
+        // The world transform moves both the stroke and
+        // the brush: under a world shift of x+2 the north
+        // line drawn at x = 6 strokes columns 6..9, and
+        // the gradient samples world x = 4.5 and 7.5
+        // there, not the device columns.
+        let shift = plus(0x402A, 0, &floats(&[1.0, 0.0, 0.0, 1.0, 2.0, 0.0]));
+        let img = scene(
+            0x01,
+            2.0,
+            &diag,
+            &horizontal,
+            &shift,
+            &lines(&[(6.0, 1.0), (6.0, 11.0)]),
+        )
+        .unwrap();
+        assert_eq!(
+            [
+                px(&img, 6, 6),
+                px(&img, 9, 6),
+                px(&img, 5, 6),
+                px(&img, 10, 6)
+            ],
+            [[72, 72, 72], [120, 120, 120], ground, ground]
+        );
+        // Hatch Percent50 black on white under the same
+        // tip: the checkerboard stays device-space at its
+        // natural cell size across the 4-wide north
+        // stroke, fore where x + y is even.
+        let hatch = dwords(&[1, 12, 0xFF00_0000, 0xFFFF_FFFF]);
+        let img = scene(0x01, 2.0, &diag, &hatch, &[], &north).unwrap();
+        assert_eq!(
+            [
+                px(&img, 6, 6),
+                px(&img, 7, 6),
+                px(&img, 9, 6),
+                px(&img, 6, 7),
+                px(&img, 5, 6)
+            ],
+            [
+                [0, 0, 0],
+                [255, 255, 255],
+                [255, 255, 255],
+                [255, 255, 255],
+                ground
+            ]
+        );
+        // Dashed (LineStyle Dash, flags 0x21) with the
+        // hatch: dash runs follow the nominal width
+        // (columns 1..4 on, 5..6 off, 7..10 on from
+        // x = 1) at the east stroke's 2-row support
+        // width, the pattern still device-anchored.
+        let mut dashed = diag.clone();
+        dashed.extend_from_slice(&dwords(&[1]));
+        let img = scene(
+            0x21,
+            2.0,
+            &dashed,
+            &hatch,
+            &[],
+            &lines(&[(1.0, 6.0), (15.0, 6.0)]),
+        )
+        .unwrap();
+        assert_eq!(
+            [
+                px(&img, 3, 5),
+                px(&img, 4, 5),
+                px(&img, 5, 5),
+                px(&img, 7, 5),
+                px(&img, 4, 4),
+                px(&img, 4, 7)
+            ],
+            [
+                [0, 0, 0],
+                [255, 255, 255],
+                ground,
+                [0, 0, 0],
+                ground,
+                ground
+            ]
+        );
+        // Texture 2x2 (red, green / blue, half-alpha
+        // white) under the tip: the north stroke samples
+        // the tile per device pixel, the half-alpha texel
+        // compositing once over the ground despite the
+        // wider stroke's overlapping stamps.
+        let mut texture = dwords(&[2, 0, 0, 0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]);
+        texture.extend_from_slice(&dwords(&[
+            0xFFFF_0000,
+            0xFF00_FF00,
+            0xFF00_00FF,
+            0x80FF_FFFF,
+        ]));
+        let img = scene(0x01, 2.0, &diag, &texture, &[], &north).unwrap();
+        assert_eq!(
+            [
+                px(&img, 6, 6),
+                px(&img, 7, 6),
+                px(&img, 9, 6),
+                px(&img, 6, 7),
+                px(&img, 7, 7),
+                px(&img, 5, 6)
+            ],
+            [
+                [255, 0, 0],
+                [0, 255, 0],
+                [0, 255, 0],
+                [0, 0, 255],
+                [128, 228, 128],
+                ground
+            ]
+        );
+        // Path gradient, Clamp, asymmetric boundary
+        // (5,4)-(10,8), white centre (8,6), red surround:
+        // the 4-wide north stroke samples the gradient
+        // at its brush-space position -- half-way to the
+        // centre at column 6, a quarter at column 9 --
+        // the boundary unmoved by the tip's x scale.
+        let mut path = dwords(&[0xDBC0_1002, 4, 0]);
+        path.extend_from_slice(&floats(&[5.0, 4.0, 10.0, 4.0, 10.0, 8.0, 5.0, 8.0]));
+        path.extend_from_slice(&[0, 1, 1, 0x81]);
+        let mut path_grad = dwords(&[3, 0x01, 4, 0xFFFF_FFFF]);
+        path_grad.extend_from_slice(&floats(&[8.0, 6.0]));
+        path_grad.extend_from_slice(&dwords(&[1, 0xFFFF_0000, path.len() as u32]));
+        path_grad.extend_from_slice(&path);
+        let img = scene(0x01, 2.0, &diag, &path_grad, &[], &north).unwrap();
+        assert_eq!(
+            [
+                px(&img, 6, 6),
+                px(&img, 8, 6),
+                px(&img, 9, 6),
+                px(&img, 5, 6),
+                px(&img, 10, 6)
+            ],
+            [
+                [255, 128, 128],
+                [255, 191, 191],
+                [255, 64, 64],
+                ground,
+                ground
+            ]
+        );
+        // The ellipse ring under the tip (side thickness
+        // 4, top/bottom 2 for rect (2,2,10,8)) paints the
+        // same unscaled horizontal gradient: t = 2.5/16
+        // at the left side, 11.5/16 at the right, 7.5/16
+        // at the top and bottom, interior untouched.
+        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
+        let img = scene(0x01, 2.0, &diag, &horizontal, &[], &ellipse).unwrap();
+        assert_eq!(
+            [
+                px(&img, 2, 6),
+                px(&img, 11, 6),
+                px(&img, 7, 2),
+                px(&img, 7, 9),
+                px(&img, 7, 6),
+                px(&img, 1, 6),
+                px(&img, 7, 1)
+            ],
+            [
+                [40, 40, 40],
+                [183, 183, 183],
+                [120, 120, 120],
+                [120, 120, 120],
+                ground,
+                ground,
+                ground
+            ]
+        );
+    }
+
     /// EMF+ custom-line-cap exactness (ENG-4): a
     /// standalone EmfPlusCustomLineCap graphics object
     /// (MS-EMFPLUS 2.2.1.2, ObjectType 9 in 2.1.1.21,
