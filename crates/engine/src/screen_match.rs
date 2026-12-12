@@ -8034,24 +8034,30 @@ fn rasterize_metafile_shape(
                 // the bevel diagonal / round disc is
                 // measured from that offset vertex, as the
                 // aligned polyline vertex inside a closed
-                // figure is. At or past the smaller
-                // diameter that centreline ellipse
-                // degenerates (its radii reach zero or
-                // flip), so a bevel/round join there still
-                // fails cleanly, as does one on a chord's
-                // inside ring (EMF+ has no DrawChord
-                // record, so that case cannot arise from
-                // an EMF+ pen). A miter join past its
-                // limit on the inside ring or under a tip,
-                // and a miter-clipped join past its limit
-                // on the inside ring or under a tip
-                // (within it the sharp corner stands, as
-                // under a miter join), still fail cleanly:
+                // figure is. A miter or miter-clipped join
+                // on that inside ring cuts at the same
+                // offset vertex past its limit -- clipped
+                // for Miter, beveled for MiterClipped
+                // (Microsoft Learn LineJoin), the limit
+                // being the maximum ratio of miter length
+                // (inside wall intersection to outside
+                // wall intersection) to line width
+                // (MS-EMFPLUS EmfPlusPenOptionalData /
+                // Microsoft Learn Pen.MiterLimit) -- and
+                // within it the sharp corner stands. At
+                // or past the smaller diameter that
+                // centreline ellipse degenerates (its
+                // radii reach zero or flip), so a
+                // bevel/round join, or a miter join past
+                // its limit, there still fails cleanly,
+                // as does one on a chord's inside ring
+                // (EMF+ has no DrawChord record, so that
+                // case cannot arise from an EMF+ pen). A
+                // miter or miter-clipped join past its
+                // limit under a tip still fails cleanly:
                 // a miter limit is a ratio to the line
                 // width, which an elliptical tip makes
-                // direction-dependent, and past the limit
-                // the clipped/beveled fallback's trigger
-                // on the inside ring is unpinned -- DOC-20.
+                // direction-dependent -- DOC-20.
                 // PenAlignment
                 // (MS-EMFPLUS: the pen inside/outside/to
                 // the left/right of the theoretical line,
@@ -8258,47 +8264,43 @@ fn rasterize_metafile_shape(
                     let half = width as f64 / 2.0;
                     let miter_limit = paint.style.miter_limit;
                     // A miter cut (join 0 past its limit)
-                    // on the inside ring under a non-centre
-                    // alignment or under a tip is unpinned
-                    // (see above), as is a miter-clipped
-                    // join's bevel fallback (join 3 past
-                    // its limit) on the inside ring or
-                    // under a tip, whose
-                    // trigger ratio's line width the tip
-                    // makes direction-dependent; within
-                    // the limit join 3 keeps the sharp
-                    // corner and `arc_join_cut` returns no
-                    // cut. Under a compound line a miter
-                    // cut clips at the same plane as
-                    // without one. The other joins are
-                    // gated before this point. A GDI
-                    // geometric PS_JOIN_MITER pen bevels
-                    // past the DC miter limit (join 3
-                    // above, never an EMF+ pen, so never
-                    // under a tip).
+                    // or a miter-clipped join's bevel
+                    // fallback (join 3 past its limit)
+                    // under a tip is unpinned (see above),
+                    // as is one on a chord's inside ring
+                    // or on a pie's inside ring once the
+                    // centreline ellipse degenerates; on
+                    // a pie's inside ring short of that it
+                    // cuts at the offset vertex like a
+                    // bevel join. Within the limit both
+                    // keep the sharp corner and
+                    // `arc_join_cut` returns no cut. Under
+                    // a compound line a miter cut clips at
+                    // the same plane as without one. The
+                    // other joins are gated before this
+                    // point. A GDI geometric
+                    // PS_JOIN_MITER pen bevels past the DC
+                    // miter limit (join 3 above, never an
+                    // EMF+ pen, so never under a tip).
                     // A pie under a non-centre alignment
                     // cuts at the offset figure's vertices
-                    // on either ring (see above); a miter
-                    // or miter-clipped join on the inside
-                    // ring keeps the theoretical vertices,
-                    // where within the limit it has no cut
-                    // and past it `miter_cut_unsupported`
-                    // fails the shape cleanly.
+                    // on either ring (see above).
+                    let mid_radii = (
+                        (outer_radii.0 + inner_radii.0) / 2.0,
+                        (outer_radii.1 + inner_radii.1) / 2.0,
+                    );
                     let aligned_pie = emf_plus_pen
                         && paint.style.alignment != 0
-                        && arc.kind == MetafileArcKind::Pie
-                        && (ring_outside || matches!(join, 1 | 2));
+                        && arc.kind == MetafileArcKind::Pie;
                     let miter_cut_unsupported = emf_plus_pen
-                        && ((join == 0
-                            && ((paint.style.alignment != 0
-                                && arc.kind != MetafileArcKind::Arc
-                                && !ring_outside)
-                                || (paint.style.tip.is_some()
-                                    && arc.kind != MetafileArcKind::Arc)))
-                            || (join == 3
-                                && arc.kind != MetafileArcKind::Arc
-                                && (paint.style.tip.is_some()
-                                    || (paint.style.alignment != 0 && !ring_outside))));
+                        && matches!(join, 0 | 3)
+                        && arc.kind != MetafileArcKind::Arc
+                        && (paint.style.tip.is_some()
+                            || (paint.style.alignment != 0
+                                && !ring_outside
+                                && (arc.kind == MetafileArcKind::Chord
+                                    || mid_radii.0 <= 0.0
+                                    || mid_radii.1 <= 0.0)));
                     let tip = paint.style.tip;
                     let mut cut =
                         |vertex: (f64, f64), u: Option<(f64, f64)>, w: Option<(f64, f64)>| {
@@ -8329,10 +8331,6 @@ fn rasterize_metafile_shape(
                     // grown centreline does not do for a
                     // pie radius through the centre.
                     let mut offset_failed = false;
-                    let mid_radii = (
-                        (outer_radii.0 + inner_radii.0) / 2.0,
-                        (outer_radii.1 + inner_radii.1) / 2.0,
-                    );
                     // Half the width a segment strokes
                     // orthogonal to its travel -- half the
                     // nominal width, or half the tip's
@@ -8417,7 +8415,32 @@ fn rasterize_metafile_shape(
                                     Some((vertex, tangent)) => {
                                         cut(vertex, Some(tangent), dir(end_px, centre_px))
                                     }
-                                    None => offset_failed = true,
+                                    // No offset vertex: a
+                                    // bevel/round cut, or a
+                                    // miter cut past its
+                                    // limit at the theoretical
+                                    // vertex, is unpinned and
+                                    // fails cleanly; a miter
+                                    // join within its limit
+                                    // has no cut to place.
+                                    None => {
+                                        if matches!(join, 1 | 2)
+                                            || dir(end_px, centre_px).is_some_and(|w| {
+                                                arc_join_cut(
+                                                    (end_px.0 as f64, end_px.1 as f64),
+                                                    tangent(arc.start + arc.sweep),
+                                                    w,
+                                                    join,
+                                                    half,
+                                                    miter_limit,
+                                                    tip,
+                                                )
+                                                .is_some()
+                                            })
+                                        {
+                                            offset_failed = true;
+                                        }
+                                    }
                                 }
                                 // The offset radii's
                                 // intersection, rounded as
@@ -8463,7 +8486,24 @@ fn rasterize_metafile_shape(
                                     Some((vertex, tangent)) => {
                                         cut(vertex, dir(centre_px, start_px), Some(tangent))
                                     }
-                                    None => offset_failed = true,
+                                    None => {
+                                        if matches!(join, 1 | 2)
+                                            || dir(centre_px, start_px).is_some_and(|u| {
+                                                arc_join_cut(
+                                                    (start_px.0 as f64, start_px.1 as f64),
+                                                    u,
+                                                    tangent(arc.start),
+                                                    join,
+                                                    half,
+                                                    miter_limit,
+                                                    tip,
+                                                )
+                                                .is_some()
+                                            })
+                                        {
+                                            offset_failed = true;
+                                        }
+                                    }
                                 }
                             }
                             MetafileArcKind::Pie => {
@@ -19234,8 +19274,7 @@ mod tests {
         // (inside this clockwise pie) alike, and under
         // a tip or a compound line, which do not move
         // that boundary. Past the limit the bevel
-        // fallback on the inside ring is unpinned and
-        // still fails cleanly below.
+        // fallback is covered below.
         for alignment in [1, 4] {
             assert_eq!(
                 draw(0x208, 4.0, &dwords(&[3, alignment]), &pie).unwrap(),
@@ -19261,10 +19300,75 @@ mod tests {
             draw(0x608, 4.0, &optional, &pie).unwrap(),
             draw(0x608, 4.0, &miter_optional, &pie).unwrap()
         );
+        // Past the limit on the inside ring (ratio
+        // sqrt(2) at the centre vertex, limit 1.2):
+        // MiterClipped bevels exactly as a bevel join
+        // does at the offset vertex (Microsoft Learn
+        // LineJoin: MiterClipped a sharp or a beveled
+        // corner depending on whether the miter length
+        // exceeds the limit; MS-EMFPLUS
+        // EmfPlusPenOptionalData: the limit is the
+        // maximum ratio of miter length -- inside wall
+        // intersection to outside wall intersection --
+        // to line width), Inset and Right alike and
+        // under a compound line, while Miter at limit
+        // 1.3 clips at 1.3 * 4 - 2 / cos(45deg) = 2.37
+        // along the bisector from the offset centre
+        // vertex (8, 7), keeping the centre of (6, 5)
+        // at 2.12, which the bevel fallback cuts.
+        for alignment in [1, 4] {
+            let mut optional = dwords(&[3]);
+            optional.extend_from_slice(&floats(&[1.2]));
+            optional.extend_from_slice(&dwords(&[alignment]));
+            assert_eq!(
+                draw(0x218, 4.0, &optional, &pie).unwrap(),
+                draw(0x208, 4.0, &dwords(&[1, alignment]), &pie).unwrap()
+            );
+        }
+        let mut optional = dwords(&[0]);
+        optional.extend_from_slice(&floats(&[1.3]));
+        optional.extend_from_slice(&dwords(&[1]));
+        let img = draw(0x218, 4.0, &optional, &pie).unwrap();
+        assert_eq!(
+            (
+                px(&img, 6, 5),
+                px(&img, 6, 6),
+                px(&img, 7, 5),
+                px(&img, 7, 6)
+            ),
+            (red, red, red, red)
+        );
+        // At limit 1.2 the clip plane is at 1.97, so
+        // Miter cuts (6, 5) but keeps (6, 6) inside it.
+        let mut optional = dwords(&[0]);
+        optional.extend_from_slice(&floats(&[1.2]));
+        optional.extend_from_slice(&dwords(&[1]));
+        let img = draw(0x218, 4.0, &optional, &pie).unwrap();
+        assert_eq!((px(&img, 6, 5), px(&img, 6, 6)), (green, red));
+        let mut optional = dwords(&[3]);
+        optional.extend_from_slice(&floats(&[1.2]));
+        optional.extend_from_slice(&dwords(&[4, 2]));
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        let mut bevel_optional = dwords(&[1, 4, 2]);
+        bevel_optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        assert_eq!(
+            draw(0x618, 4.0, &optional, &pie).unwrap(),
+            draw(0x608, 4.0, &bevel_optional, &pie).unwrap()
+        );
+        // Within the limit at a width whose offset
+        // closing line misses the shrunk centreline
+        // ellipse, no cut triggers and the sharp corner
+        // still stands; at the smaller diameter a
+        // past-limit cut on the degenerate centreline
+        // still fails cleanly (DOC-20).
+        assert_eq!(
+            draw(0x208, 6.0, &dwords(&[3, 1]), &pie).unwrap(),
+            draw(0x208, 6.0, &dwords(&[0, 1]), &pie).unwrap()
+        );
         let mut optional = dwords(&[3]);
         optional.extend_from_slice(&floats(&[1.2]));
         optional.extend_from_slice(&dwords(&[1]));
-        assert!(draw(0x218, 4.0, &optional, &pie).is_none());
+        assert!(draw(0x218, 10.0, &optional, &pie).is_none());
         // A bevel/round join on the inside ring of a pie
         // (MS-EMFPLUS PenAlignment 2.1.1.23: Inset
         // positions the pen on the inside of the
@@ -19341,15 +19445,12 @@ mod tests {
         // ring's centreline ellipse degenerates, so a
         // bevel/round join there still fails cleanly
         // (DOC-20, see the arc outline), as does a miter
-        // join past its limit under Inset or under a tip
-        // (the limit is a ratio to the line width, which
-        // an elliptical tip makes direction-dependent).
+        // or miter-clipped join past its limit under a
+        // tip (the limit is a ratio to the line width,
+        // which an elliptical tip makes
+        // direction-dependent).
         assert!(draw(0x208, 10.0, &dwords(&[1, 1]), &pie).is_none());
         assert!(draw(0x208, 12.0, &dwords(&[2, 1]), &pie).is_none());
-        let mut optional = dwords(&[0]);
-        optional.extend_from_slice(&floats(&[1.2]));
-        optional.extend_from_slice(&dwords(&[1]));
-        assert!(draw(0x218, 5.0, &optional, &pie).is_none());
         let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         optional.extend_from_slice(&dwords(&[0]));
         optional.extend_from_slice(&floats(&[1.2]));
