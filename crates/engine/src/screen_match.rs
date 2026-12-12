@@ -3001,6 +3001,37 @@ fn compound_fraction_ellipse(
     (1.0 - q) / (1.0 - q_inner)
 }
 
+/// Unit tangent of clockwise travel at parametric angle
+/// `theta` (given by its sine and cosine) on an ellipse
+/// with signed radii `radii`: the normalised derivative
+/// `(-rx sin, ry cos)` of the parametric point. The
+/// signed radii are a ring centreline's — the outline
+/// radii shrunk by half the pen width on the inside
+/// ring (MS-EMFPLUS PenAlignment distributes the width
+/// orthogonal to the theoretical line), grown by half
+/// the width on the outside ring — so at a pen at least
+/// the smaller diameter wide a centreline radius is
+/// zero or negative: the centreline has collapsed to a
+/// segment or a point, or crossed the centre and
+/// mirrored, and its parametric tangent flips with it.
+/// Where the derivative itself vanishes (a zero radius
+/// at a cardinal angle) the tangent is the limit from a
+/// narrower pen, the zero radius approached from the
+/// positive side, so the direction is continuous in
+/// the width up to the diameter.
+fn ellipse_tangent(radii: (f64, f64), sin: f64, cos: f64) -> (f64, f64) {
+    // Snap the cardinal angles exact, so sin(pi) epsilon
+    // cannot tilt a degenerate centreline's tangent off
+    // the axis it limits to.
+    let sin = if sin.abs() < 1e-12 { 0.0 } else { sin };
+    let cos = if cos.abs() < 1e-12 { 0.0 } else { cos };
+    let rx = if radii.0 == 0.0 { 1e-9 } else { radii.0 };
+    let ry = if radii.1 == 0.0 { 1e-9 } else { radii.1 };
+    let deriv = (-rx * sin, ry * cos);
+    let norm = deriv.0.hypot(deriv.1);
+    (deriv.0 / norm, deriv.1 / norm)
+}
+
 fn dash_on(dash: &[i64], distance: f64) -> bool {
     if dash.is_empty() {
         return true;
@@ -6687,10 +6718,11 @@ impl MetafileCanvas<'_> {
                     // counterclockwise; the normal
                     // component is across the pen width.
                     // On a circle these are (-sin, cos)
-                    // and (cos, sin).
-                    let deriv = (-mid_radii.0 * sin, mid_radii.1 * cos);
-                    let norm = deriv.0.hypot(deriv.1);
-                    let tangent = (deriv.0 / norm, deriv.1 / norm);
+                    // and (cos, sin). The signed mid radii
+                    // carry the degenerate centreline of
+                    // a pen at least the smaller diameter
+                    // wide (see `ellipse_tangent`).
+                    let tangent = ellipse_tangent(mid_radii, sin, cos);
                     let s = into_gap * travel * (v.0 * tangent.0 + v.1 * tangent.1);
                     let u = v.0 * tangent.1 - v.1 * tangent.0;
                     s >= -1e-9
@@ -7530,10 +7562,9 @@ fn rasterize_metafile_shape(
                 // round/triangle dashed-line cap
                 // (DashedLineCapType: the shape at both
                 // ends of each dash, Microsoft Learn
-                // Pen.DashCap) is reproduced on an
-                // outline narrower than the smaller
-                // diameter, and at any width on the
-                // outside ring: each dash boundary paints
+                // Pen.DashCap) is reproduced at any
+                // width on either ring: each dash
+                // boundary paints
                 // its cap shape centred on the ring's
                 // centreline ellipse — shrunk by half the
                 // width on the inside ring, grown by half
@@ -7542,7 +7573,15 @@ fn rasterize_metafile_shape(
                 // theoretical line (Outset/Left) — along
                 // the parametric tangent (see
                 // `dash_plot_curved`), inside the compound
-                // line stripes when both are set. A
+                // line stripes when both are set. At
+                // least the smaller diameter wide on the
+                // inside ring the signed centreline radii
+                // collapse to a segment or a point, or
+                // cross the centre and mirror, and the
+                // cap centres on that degenerate
+                // centreline point with the tangent the
+                // limit from a narrower pen (see
+                // `ellipse_tangent`). A
                 // compound line (fractions across the pen
                 // width, Pen.CompoundArray) is likewise
                 // reproduced at any width: fraction 0 at
@@ -7560,10 +7599,7 @@ fn rasterize_metafile_shape(
                 // from the outer edge over the pen width
                 // (see `compound_fraction_ellipse`), so
                 // stripes past the smaller radius over
-                // the width never paint. A dashed-line
-                // cap at that width on the inside ring
-                // still fails cleanly (its centreline
-                // ellipse degenerates); on the outside
+                // the width never paint. On the outside
                 // ring such a pen paints, its compound
                 // fractions measuring across the full
                 // width grown outside the outline and
@@ -7603,14 +7639,6 @@ fn rasterize_metafile_shape(
                     None => None,
                 };
                 let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
-                if dash_cap_on
-                    && width >= (r - l).min(b - t)
-                    // The outside ring's grown centreline
-                    // does not degenerate at this width.
-                    && !matches!(paint.style.alignment, 2 | 3)
-                {
-                    return None;
-                }
                 let (outer, inner) = match paint.style.alignment {
                     0 | 1 | 4 => ((l, t, r, b), (l + width, t + width, r - width, b - width)),
                     2 | 3 => ((l - width, t - width, r + width, b + width), (l, t, r, b)),
@@ -8027,16 +8055,16 @@ fn rasterize_metafile_shape(
                 // fail cleanly.
                 // A round/triangle dashed-line cap
                 // (DashedLineCapType) is reproduced on the
-                // arc portion narrower than the smaller
-                // diameter, and at any width on the
-                // outside ring (its grown centreline does
-                // not degenerate), as on the ellipse ring
-                // (see `dash_plot_curved`), for arc, pie
-                // and chord alike; the connecting/closing
-                // straight segments paint their own dash
-                // caps through `segment`. A pen at least
-                // the smaller diameter wide on the inside
-                // ring, or a zero sweep, still fails
+                // arc portion at any width on either
+                // ring, as on the ellipse ring (see
+                // `dash_plot_curved`; at least the smaller
+                // diameter wide on the inside ring the
+                // cap centres on the degenerate signed
+                // centreline, see `ellipse_tangent`), for
+                // arc, pie and chord alike; the
+                // connecting/closing straight segments
+                // paint their own dash caps through
+                // `segment`. A zero sweep still fails
                 // cleanly. Non-flat line caps (MS-EMFPLUS
                 // LineCapType: square centred on the last
                 // point with the line width, round disc of
@@ -8059,11 +8087,15 @@ fn rasterize_metafile_shape(
                 // figure), so its caps paint nothing, as on
                 // DrawEllipse; a full-sweep arc is still an
                 // open figure with coincident endpoints, so
-                // both caps paint. EMF+ caps with a
+                // both caps paint, at any width: at least
+                // the smaller diameter wide the signed
+                // centreline endpoint has collapsed to a
+                // segment or a point, or crossed the
+                // centre, and the cap extends along that
+                // centreline's tangent (see
+                // `ellipse_tangent`). EMF+ caps with a
                 // connecting line (no EMF+ record makes
-                // one) or under a pen at least the
-                // smaller diameter wide (the centreline
-                // ellipse degenerates) stay unsupported;
+                // one) stay unsupported;
                 // a GDI geometric pen's PS_ENDCAP_* on
                 // the same outline is reproduced below.
                 // A compound line is reproduced on an arc
@@ -8135,13 +8167,8 @@ fn rasterize_metafile_shape(
                                 && paint.style.alignment != 0
                                 && arc.kind != MetafileArcKind::Arc)
                             || arc.sweep == 0.0 && arc.kind != MetafileArcKind::Arc))
-                    || (dash_cap_on
-                        && ((paint.width >= (r - l).min(b - t) && !ring_outside)
-                            || arc.sweep == 0.0))
-                    || (caps
-                        && (arc.connect.is_some()
-                            || arc.sweep == 0.0
-                            || paint.width >= (r - l).min(b - t)))
+                    || (dash_cap_on && arc.sweep == 0.0)
+                    || (caps && (arc.connect.is_some() || arc.sweep == 0.0))
                 {
                     return None;
                 }
@@ -8843,9 +8870,8 @@ fn rasterize_metafile_shape(
                                 v
                             }
                         };
-                        let deriv = (-mid_rx * angle.sin(), mid_ry * angle.cos());
-                        let norm = deriv.0.hypot(deriv.1);
-                        let tangent = (snap(deriv.0 / norm), snap(deriv.1 / norm));
+                        let deriv = ellipse_tangent((mid_rx, mid_ry), angle.sin(), angle.cos());
+                        let tangent = (snap(deriv.0), snap(deriv.1));
                         let travel = if arc.sweep >= 0.0 {
                             tangent
                         } else {
@@ -9910,8 +9936,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// of the line width; likewise a miter turn past the
 /// miter limit), compound lines with
 /// Inset alignment, EMF+ caps on a
-/// connecting-line arc outline or under a pen at least
-/// the smaller diameter wide, the reserved
+/// connecting-line arc outline, the reserved
 /// MultiFormat records (0x4005..0x4007),
 /// EmfPlusStrokeFillPath (0x4037, no record definition
 /// in MS-EMFPLUS 2.3.4) or the terminal-server
@@ -19620,6 +19645,17 @@ mod tests {
         // nothing) and a capped full-sweep arc (open
         // figure, both caps paint) are covered by
         // `decode_to_rgb24_metafile_emf_plus_pen_caps_pie_full_arc`.
+        // Wider than the diameter: at width 10 the
+        // signed centreline radii are (-1, -1), so the
+        // endpoints have crossed the centre to (5, 6)
+        // and (7, 6) and the parametric tangent has
+        // flipped with them — both square caps extend
+        // south, reaching (5, 11) below the circle,
+        // where flat stays green, but not (15, 11).
+        let img = capped(0, 10.0);
+        assert_eq!(px(&img, 5, 11), green);
+        let img = capped(1, 10.0);
+        assert_eq!((px(&img, 5, 11), px(&img, 15, 11)), (red, green));
         let ellipse_arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
         assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &ellipse_arc).is_some());
         let pie = plus(0x4011, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 8.0]));
@@ -19642,7 +19678,7 @@ mod tests {
     /// outline / full sweep are covered by
     /// `decode_to_rgb24_metafile_emf_plus_pen_caps_pie_full_arc`,
     /// and a pen at least the smaller diameter wide
-    /// still fails cleanly (AC27).
+    /// paints on the degenerate signed centreline.
     /// Before this, every capped non-circular arc
     /// decoded to `None`.
     #[test]
@@ -19791,15 +19827,47 @@ mod tests {
         let img = draw(0x06, 4.0, &dwords(&[3, 3]), &diag).unwrap();
         assert_eq!((px(&img, 10, 6), px(&img, 11, 6)), (red, green));
         // A capped non-circular DrawPie / full sweep
-        // decode (see the pie/full-arc cap test); a pen
-        // as wide as the smaller diameter still fails
-        // cleanly.
+        // decode (see the pie/full-arc cap test). A pen
+        // as wide as the smaller diameter paints too:
+        // at width 6 on the 10x6 arc the centreline
+        // radii are (2, 0), its endpoints (9, 5) and
+        // (5, 5) with the tangent the limit from a
+        // narrower pen (both caps extend north), so the
+        // square caps reach (12, 2) and (2, 2) but not
+        // row 1 or column 13, the round cap reaches
+        // (12, 4) and (10, 3) but not (12, 2) or
+        // (9, 2), and the triangle reaches (10, 3) but
+        // not (12, 4); flat leaves (12, 2) green.
         let pie = plus(0x4011, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 6.0]));
         assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &pie).is_some());
         let full = plus(0x4012, 0, &floats(&[0.0, 360.0, 2.0, 2.0, 10.0, 6.0]));
         assert!(draw(0x06, 2.0, &dwords(&[1, 1]), &full).is_some());
-        assert!(draw(0x06, 6.0, &dwords(&[1, 1]), &arc).is_none());
         assert!(draw(0x06, 4.0, &dwords(&[1, 1]), &arc).is_some());
+        let img = draw(0x06, 6.0, &dwords(&[0, 0]), &arc).unwrap();
+        assert_eq!(px(&img, 12, 2), green);
+        let img = draw(0x06, 6.0, &dwords(&[1, 1]), &arc).unwrap();
+        assert_eq!(
+            (
+                px(&img, 12, 2),
+                px(&img, 2, 2),
+                px(&img, 7, 4),
+                px(&img, 7, 1),
+                px(&img, 13, 2)
+            ),
+            (red, red, red, green, green)
+        );
+        let img = draw(0x06, 6.0, &dwords(&[2, 2]), &arc).unwrap();
+        assert_eq!(
+            (
+                px(&img, 12, 4),
+                px(&img, 10, 3),
+                px(&img, 12, 2),
+                px(&img, 9, 2)
+            ),
+            (red, red, green, green)
+        );
+        let img = draw(0x06, 6.0, &dwords(&[3, 3]), &arc).unwrap();
+        assert_eq!((px(&img, 10, 3), px(&img, 12, 4)), (red, green));
     }
 
     /// EMF+ pen caps on a pie / full-sweep arc (ENG-4):
@@ -19915,11 +19983,29 @@ mod tests {
         let full_ccw = plus(0x4012, 0, &floats(&[0.0, -360.0, 2.0, 2.0, 8.0, 8.0]));
         let img = draw(0x06, 2.0, &dwords(&[1, 1]), &full_ccw).unwrap();
         assert_eq!((px(&img, 10, 5), px(&img, 10, 7)), (green, green));
-        // Outside the subset, capped outlines still fail
-        // cleanly under a pen as wide as the smaller
-        // diameter (pie and full arc alike).
-        assert!(draw(0x06, 8.0, &dwords(&[1, 1]), &pie).is_none());
-        assert!(draw(0x06, 8.0, &dwords(&[1, 1]), &full).is_none());
+        // A pen as wide as the smaller diameter paints
+        // too: on the pie the caps still paint nothing
+        // (closed figure, pixel-identical to flat), and
+        // on the full arc both centreline endpoints have
+        // collapsed to the centre (6, 6), so the square
+        // caps extend half the width north and south
+        // from there, reaching (10, 2) and (10, 10)
+        // outside the circle but not (11, 2) or (10, 1).
+        let flat = draw(0x06, 8.0, &dwords(&[0, 0]), &pie).unwrap();
+        let capped = draw(0x06, 8.0, &dwords(&[1, 1]), &pie).unwrap();
+        assert_eq!(capped.rgb24, flat.rgb24, "wide pie cap");
+        let img = draw(0x06, 8.0, &dwords(&[0, 0]), &full).unwrap();
+        assert_eq!((px(&img, 10, 2), px(&img, 10, 10)), (green, green));
+        let img = draw(0x06, 8.0, &dwords(&[1, 1]), &full).unwrap();
+        assert_eq!(
+            (
+                px(&img, 10, 2),
+                px(&img, 10, 10),
+                px(&img, 11, 2),
+                px(&img, 10, 1)
+            ),
+            (red, red, green, green)
+        );
     }
 
     /// EMF+ dashed-line cap on a circular outline
@@ -19927,8 +20013,8 @@ mod tests {
     /// (MS-EMFPLUS DashedLineCapType — the shape at both
     /// ends of each dash, Microsoft Learn Pen.DashCap)
     /// paints into each dash gap on a circular
-    /// DrawEllipse/DrawArc/DrawPie ring narrower than
-    /// the diameter, centred on the dash boundary point
+    /// DrawEllipse/DrawArc/DrawPie ring at any width,
+    /// centred on the dash boundary point
     /// of the ring centreline along the tangent, under
     /// the dash pattern/offset and inside compound line
     /// stripes. On the outside ring (Outset/Left on an
@@ -19939,7 +20025,8 @@ mod tests {
     /// centreline ellipse instead, at any width (the
     /// grown centreline does not degenerate); a pen at
     /// least the smaller diameter wide on the inside
-    /// ring fails cleanly (AC27). The non-circular
+    /// ring paints on the degenerate signed
+    /// centreline. The non-circular
     /// outline is covered by
     /// `decode_to_rgb24_metafile_emf_plus_pen_compound_dash_cap_elliptical`.
     /// Before this, every such outline decoded to
@@ -20204,16 +20291,48 @@ mod tests {
             (px(&img, 1, 0), px(&img, 6, 0), px(&img, 3, 2)),
             (red, green, red)
         );
-        // Outside the subset, dashed-line caps still
-        // fail cleanly: a pen as wide as the smaller
-        // diameter on the inside ring.
+        // A pen as wide as the smaller diameter on the
+        // inside ring paints too: the centreline ellipse
+        // has degenerated (radii (1, 0) on the 10x8
+        // ellipse, a point at the centre on the circle),
+        // but the dash boundary still sits on that
+        // signed centreline — PenAlignment distributes
+        // the width orthogonal to the theoretical line
+        // (MS-EMFPLUS PenAlignment) and the DashCap shape
+        // sits at both ends of each dash (Microsoft
+        // Learn DashCap) — with the tangent the limit
+        // from a narrower pen. Custom {2, 2} at width 8
+        // is 16 on, 16 gap; on the circle the round cap
+        // disc of diameter 8 centred on the centre
+        // reaches (6, 3) in the gap, the triangle only
+        // (6, 3) and not (6, 2), and flat leaves both
+        // green. On the 10x8 ellipse the boundary at
+        // distance 16 centres the disc near (6.1, 6)
+        // pointing east, reaching (7, 3) but not
+        // (10, 3) or the s < 0 side (4, 3).
         let wide_ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
         let mut optional = dwords(&[5, 2, 2]);
         optional.extend_from_slice(&floats(&[2.0, 2.0]));
-        assert!(draw(0x160, 8.0, &optional, &wide_ellipse).is_none());
-        let wide_arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
-        assert!(draw(0x160, 8.0, &optional, &wide_arc).is_none());
-        assert!(draw(0x160, 8.0, &optional, &ellipse).is_none());
+        let img = draw(0x160, 8.0, &optional, &ellipse).unwrap();
+        assert_eq!(
+            (px(&img, 6, 3), px(&img, 6, 2), px(&img, 8, 2)),
+            (red, red, green)
+        );
+        let mut optional = dwords(&[5, 3, 2]);
+        optional.extend_from_slice(&floats(&[2.0, 2.0]));
+        let img = draw(0x160, 8.0, &optional, &ellipse).unwrap();
+        assert_eq!((px(&img, 6, 3), px(&img, 6, 2)), (red, green));
+        let mut optional = dwords(&[5, 0, 2]);
+        optional.extend_from_slice(&floats(&[2.0, 2.0]));
+        let img = draw(0x160, 8.0, &optional, &ellipse).unwrap();
+        assert_eq!((px(&img, 6, 3), px(&img, 6, 2)), (green, green));
+        let mut optional = dwords(&[5, 2, 2]);
+        optional.extend_from_slice(&floats(&[2.0, 2.0]));
+        let img = draw(0x160, 8.0, &optional, &wide_ellipse).unwrap();
+        assert_eq!(
+            (px(&img, 7, 3), px(&img, 10, 3), px(&img, 4, 3)),
+            (red, green, green)
+        );
     }
 
     /// EMF+ compound line (ENG-4): EmfPlusCompoundLineData
@@ -20705,8 +20824,9 @@ mod tests {
     /// grown by half the width instead. A compound
     /// pen at least the smaller diameter wide on the
     /// inside ring paints (fraction = distance from
-    /// the outer edge over the width); a dashed-line
-    /// cap at that width still fails cleanly (AC27).
+    /// the outer edge over the width), and so does a
+    /// dashed-line cap at that width, centred on the
+    /// degenerate signed centreline.
     /// Before this,
     /// every such outline decoded to `None`.
     #[test]
@@ -20932,15 +21052,52 @@ mod tests {
         // A compound pen as wide as the smaller diameter
         // on the inside ring paints (fraction = distance
         // from the outer edge over the width; see
-        // `decode_to_rgb24_metafile_emf_plus_pen_compound`);
-        // a dashed-line cap at that width still fails
-        // cleanly (its centreline ellipse degenerates).
+        // `decode_to_rgb24_metafile_emf_plus_pen_compound`),
+        // and so does a dashed-line cap at that width:
+        // the centreline radii are (2, 0), so the dash
+        // boundary at distance 16 (custom {2, 2} at
+        // width 8) sits near (5, 5) with the tangent
+        // pointing east, and the round cap disc of
+        // diameter 8 reaches (7, 2) and (5, 1) in the
+        // gap but not (7, 1), (10, 2) or the s < 0 side
+        // (4, 2); the triangle reaches (5, 1) on its
+        // edge but not (7, 2) or (6, 1), which the
+        // round disc reaches.
+        // On the arc with custom {0.5, 0.5} (4 on, 4
+        // gap) the round cap reaches (7, 8) in a gap
+        // while (9, 8) stays green, as flat leaves
+        // (7, 8) green.
         assert!(draw(0x400, 8.0, &compound(&[0.0, 0.5]), &ellipse).is_some());
         assert!(draw(0x400, 8.0, &compound(&[0.0, 0.5]), &arc).is_some());
         let mut optional = dwords(&[5, 2, 2]);
         optional.extend_from_slice(&floats(&[2.0, 2.0]));
-        assert!(draw(0x160, 8.0, &optional, &ellipse).is_none());
-        assert!(draw(0x160, 8.0, &optional, &arc).is_none());
+        let img = draw(0x160, 8.0, &optional, &ellipse).unwrap();
+        assert_eq!(
+            (
+                px(&img, 7, 2),
+                px(&img, 5, 1),
+                px(&img, 6, 1),
+                px(&img, 7, 1),
+                px(&img, 10, 2),
+                px(&img, 4, 2)
+            ),
+            (red, red, red, green, green, green)
+        );
+        let mut optional = dwords(&[5, 3, 2]);
+        optional.extend_from_slice(&floats(&[2.0, 2.0]));
+        let img = draw(0x160, 8.0, &optional, &ellipse).unwrap();
+        assert_eq!(
+            (px(&img, 7, 2), px(&img, 6, 1), px(&img, 5, 1)),
+            (green, green, red)
+        );
+        let mut optional = dwords(&[5, 2, 2]);
+        optional.extend_from_slice(&floats(&[0.5, 0.5]));
+        let img = draw(0x160, 8.0, &optional, &arc).unwrap();
+        assert_eq!((px(&img, 7, 8), px(&img, 9, 8)), (red, green));
+        let mut optional = dwords(&[5, 0, 2]);
+        optional.extend_from_slice(&floats(&[0.5, 0.5]));
+        let img = draw(0x160, 8.0, &optional, &arc).unwrap();
+        assert_eq!(px(&img, 7, 8), green);
     }
 
     /// EMF+ compound line + dashed-line cap on a
