@@ -8981,7 +8981,7 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines and dash origin on a
@@ -13752,16 +13752,40 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     draws.push(state.path_draw(vec![figure], false, true, Some(xform))?);
                 }
             }
-            // EMR_POLYDRAW (56): bounds, count, points, then one
-            // type byte per point (PT_CLOSEFIGURE 1, PT_LINETO 2,
-            // PT_BEZIERTO 4, PT_MOVETO 6; close may combine with
-            // line/bezier). First point must be PT_MOVETO.
-            56 => {
-                let points = emf_points(rec, false)?;
-                let types_off = 28usize.checked_add(points.len().checked_mul(8)?)?;
+            // EMR_POLYDRAW (56) / EMR_POLYDRAW16 (92, MS-EMF
+            // 2.3.5.20/21): bounds, count, PointL/PointS points,
+            // then one type byte per point (PT_CLOSEFIGURE 1,
+            // PT_LINETO 2, PT_BEZIERTO 4, PT_MOVETO 6; close may
+            // combine with line/bezier). A PT_LINETO draws from
+            // the current position and a PT_BEZIERTO triple
+            // starts there (MS-EMF Point enumeration 2.1.26), so
+            // a record not starting with PT_MOVETO -- or a
+            // segment after a closed figure, whose closing line
+            // leaves the current position at the figure start --
+            // starts its figure at the current position.
+            56 | 92 => {
+                let sixteen = kind == 92;
+                let points = emf_points(rec, sixteen)?;
+                let point_size = if sixteen { 4 } else { 8 };
+                let types_off = 28usize.checked_add(points.len().checked_mul(point_size)?)?;
                 let types = rec.get(types_off..types_off.checked_add(points.len())?)?;
                 let xform = state.dc.mapping.xform()?;
                 let mut figures: Vec<MetafilePathFigure> = Vec::new();
+                let mut cur = state.dc.cur;
+                // The open figure a segment appends to, starting
+                // one at the current position when none is open.
+                fn open_figure(
+                    figures: &mut Vec<MetafilePathFigure>,
+                    cur: (i64, i64),
+                ) -> &mut MetafilePathFigure {
+                    if figures.last().is_none_or(|figure| figure.closed) {
+                        figures.push(MetafilePathFigure {
+                            points: vec![cur],
+                            closed: false,
+                        });
+                    }
+                    figures.last_mut().unwrap()
+                }
                 let mut i = 0usize;
                 while i < points.len() {
                     match types[i] {
@@ -13771,16 +13795,19 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                                 points: vec![points[i]],
                                 closed: false,
                             });
+                            cur = points[i];
                             i += 1;
                         }
                         2 | 3 => {
                             // PT_LINETO, optionally closing.
-                            let figure = figures.last_mut()?;
-                            if figure.closed {
-                                return None;
-                            }
+                            let figure = open_figure(&mut figures, cur);
                             figure.points.push(points[i]);
                             figure.closed = types[i] == 3;
+                            cur = if figure.closed {
+                                figure.points[0]
+                            } else {
+                                points[i]
+                            };
                             i += 1;
                         }
                         4 | 5 => {
@@ -13793,15 +13820,17 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                             {
                                 return None;
                             }
-                            let figure = figures.last_mut()?;
-                            if figure.closed {
-                                return None;
-                            }
+                            let figure = open_figure(&mut figures, cur);
                             let from = *figure.points.last()?;
                             let segment =
                                 flatten_bezier(from, points[i], points[i + 1], points[i + 2]);
                             figure.points.extend(segment);
                             figure.closed = types[i + 2] == 5;
+                            cur = if figure.closed {
+                                figure.points[0]
+                            } else {
+                                points[i + 2]
+                            };
                             i += 3;
                         }
                         1 => {
@@ -13811,21 +13840,16 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                                 return None;
                             }
                             figure.closed = true;
+                            cur = figure.points[0];
                             i += 1;
                         }
                         _ => return None,
                     }
                 }
-                if figures.is_empty() || types.first() != Some(&6) {
+                if figures.is_empty() {
                     return None;
                 }
-                if let Some(last) = figures.last() {
-                    state.dc.cur = if last.closed {
-                        last.points[0]
-                    } else {
-                        *last.points.last().unwrap()
-                    };
-                }
+                state.dc.cur = cur;
                 let figures: Vec<MetafilePathFigure> = figures
                     .into_iter()
                     .map(|figure| {
@@ -26345,6 +26369,124 @@ mod tests {
         let bk = [0, 0, 0];
         let want: Vec<u8> = [bl, bl, bl, bk, bl, bl, bk, bk, bl, bk, bk, bk].concat();
         assert_eq!(decoded.rgb24, want);
+
+        // EMR_POLYDRAW16 (92, MS-EMF 2.3.5.21): Bounds, Count,
+        // PointS points, then one Point-enumeration type byte
+        // per point (PT_CLOSEFIGURE 1 | PT_LINETO 2 |
+        // PT_BEZIERTO 4 | PT_MOVETO 6). A PT_LINETO draws from
+        // the current position, so a record not starting with
+        // PT_MOVETO starts its first figure there. Red pen:
+        // MoveTo (0,2), then LINETO (3,2) paints row 2 x=0..2;
+        // MOVETO (0,0), LINETO (2,0), LINETO (2,1),
+        // LINETO|CLOSEFIGURE (0,1) paints rows 0..1 x=0..2
+        // (the closing segment supplies (0,1)).
+        let red_pen = || {
+            let mut recs = Vec::new();
+            let mut p = Vec::new();
+            for n in [2u32, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            for n in [1i32, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+            recs.extend_from_slice(&emf_rec(38, &p)); // CREATEPEN red
+            recs.extend_from_slice(&emf_rec(37, &2u32.to_le_bytes()));
+            recs
+        };
+        let mut recs = red_pen();
+        let mut p = Vec::new();
+        for n in [0i32, 2] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(27, &p)); // MOVETOEX (0,2)
+        let mut p = Vec::new();
+        for n in [0i32, 0, 3, 2] {
+            p.extend_from_slice(&n.to_le_bytes()); // bounds
+        }
+        p.extend_from_slice(&5u32.to_le_bytes()); // count
+        for (x, y) in [(3i16, 2i16), (0, 0), (2, 0), (2, 1), (0, 1)] {
+            p.extend_from_slice(&x.to_le_bytes());
+            p.extend_from_slice(&y.to_le_bytes());
+        }
+        p.extend_from_slice(&[2u8, 6, 2, 2, 3]); // types
+        p.extend_from_slice(&[0u8; 3]); // pad to DWORD
+        recs.extend_from_slice(&emf_rec(92, &p)); // EMR_POLYDRAW16
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [r, r, r, bk, r, r, r, bk, r, r, r, bk].concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // A PT_BEZIERTO triple likewise starts at the current
+        // position: MoveTo (0,1), control (1,1)/(2,1), end
+        // (4,1) paints row 1 across.
+        let mut recs = red_pen();
+        let mut p = Vec::new();
+        for n in [0i32, 1] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(27, &p)); // MOVETOEX (0,1)
+        let mut p = Vec::new();
+        for n in [0i32, 1, 4, 1] {
+            p.extend_from_slice(&n.to_le_bytes()); // bounds
+        }
+        p.extend_from_slice(&3u32.to_le_bytes()); // count
+        for (x, y) in [(1i16, 1i16), (2, 1), (4, 1)] {
+            p.extend_from_slice(&x.to_le_bytes());
+            p.extend_from_slice(&y.to_le_bytes());
+        }
+        p.extend_from_slice(&[4u8, 4, 4]); // types
+        p.push(0); // pad to DWORD
+        recs.extend_from_slice(&emf_rec(92, &p)); // EMR_POLYDRAW16
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [bk, bk, bk, bk, r, r, r, r, bk, bk, bk, bk].concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // The 32-bit EMR_POLYDRAW (56) shares the
+        // current-position start: MoveTo (0,0), LINETO (3,0),
+        // MOVETO (0,2), LINETO (2,2).
+        let mut recs = red_pen();
+        let mut p = Vec::new();
+        for n in [0i32, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(27, &p)); // MOVETOEX (0,0)
+        let mut p = Vec::new();
+        for n in [0i32, 0, 3, 2] {
+            p.extend_from_slice(&n.to_le_bytes()); // bounds
+        }
+        p.extend_from_slice(&3u32.to_le_bytes()); // count
+        for (x, y) in [(3i32, 0i32), (0, 2), (2, 2)] {
+            p.extend_from_slice(&x.to_le_bytes());
+            p.extend_from_slice(&y.to_le_bytes());
+        }
+        p.extend_from_slice(&[2u8, 6, 2]); // types
+        p.push(0); // pad to DWORD
+        recs.extend_from_slice(&emf_rec(56, &p)); // EMR_POLYDRAW
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [r, r, r, bk, bk, bk, bk, bk, r, r, bk, bk].concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // Malformed POLYDRAW16 fails cleanly: a type byte
+        // outside the Point enumeration, and a truncated
+        // abTypes array.
+        for types in [&[7u8][..], &[2u8][..]] {
+            let mut recs = red_pen();
+            let mut p = Vec::new();
+            for n in [0i32, 0, 3, 2] {
+                p.extend_from_slice(&n.to_le_bytes()); // bounds
+            }
+            p.extend_from_slice(&2u32.to_le_bytes()); // count
+            for (x, y) in [(0i16, 0i16), (3, 0)] {
+                p.extend_from_slice(&x.to_le_bytes());
+                p.extend_from_slice(&y.to_le_bytes());
+            }
+            p.extend_from_slice(types);
+            while p.len() % 4 != 0 {
+                p.push(0);
+            }
+            recs.extend_from_slice(&emf_rec(92, &p));
+            assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        }
     }
 
     /// Stock DC_BRUSH (18) / DC_PEN (19) paint with the DC
