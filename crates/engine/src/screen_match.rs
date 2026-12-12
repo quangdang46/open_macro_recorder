@@ -11701,22 +11701,40 @@ impl EmfPlusState {
             .collect()
     }
 
-    /// Points of a point-array record. The form is taken
-    /// from the data size (8 bytes float, 4 compressed i16,
-    /// 2 relative i8 per point) and cross-checked against
-    /// the C (0x4000) / P (0x0800) flags. Every other flag
-    /// bit is either an X bit, which MS-EMFPLUS says MUST
-    /// be ignored, or a semantic bit the caller handles
-    /// (S/W brush and winding, L close, E effect, the
-    /// ObjectId byte), so no mask is checked here; a
-    /// caller whose record has no P form clears that bit
-    /// position, where it is X, before calling.
+    /// Points of a point-array record. The C (0x4000) /
+    /// P (0x0800) flags select the form (8 bytes float,
+    /// 4 compressed i16, 2 relative i8 per point; with P
+    /// set, C is undefined and MUST be ignored), and the
+    /// data must be exactly Count points plus the
+    /// alignment padding that makes DataSize 32-bit
+    /// aligned (MS-EMFPLUS 2.3.4 and each record's
+    /// DataSize formula, e.g. DrawLines 2.3.4.10 and
+    /// DrawImagePoints 2.3.4.9, whose P form fixes
+    /// DataSize at 0x24: 28 fixed bytes, 6 point bytes,
+    /// 2 padding). Every caller hands over the bytes
+    /// after a multiple-of-4 fixed prefix, so the only
+    /// padding is the 2 bytes after an odd-count relative
+    /// array; trailing bytes past the formula, or a
+    /// relative array short of its padding, are
+    /// malformed. Every other flag bit is either an X
+    /// bit, which MS-EMFPLUS says MUST be ignored, or a
+    /// semantic bit the caller handles (S/W brush and
+    /// winding, L close, E effect, the ObjectId byte),
+    /// so no mask is checked here; a caller whose record
+    /// has no P form clears that bit position, where it
+    /// is X, before calling.
     fn points(flags: u16, data: &[u8], count: usize) -> Option<Vec<(f64, f64)>> {
         if count == 0 || count > 0x10000 {
             return None;
         }
-        let per = data.len() / count;
-        if per * count > data.len() || data.len() - per * count >= 4 {
+        let per = if flags & 0x0800 != 0 {
+            2
+        } else if flags & 0x4000 != 0 {
+            4
+        } else {
+            8
+        };
+        if data.len() != (count * per + 3) & !3 {
             return None;
         }
         let mut points = Vec::with_capacity(count);
@@ -11735,15 +11753,7 @@ impl EmfPlusState {
             };
             points.push(point);
         }
-        // The flags must agree with the form the size implies.
-        let compressed = flags & 0x4000 != 0;
-        let relative = flags & 0x0800 != 0;
-        let agrees = match per {
-            8 => !compressed && !relative,
-            4 => compressed && !relative,
-            _ => relative,
-        };
-        agrees.then_some(points)
+        Some(points)
     }
 
     /// One rect/ellipse geometry in device coordinates:
@@ -33143,6 +33153,307 @@ mod tests {
             plus(0x4015, 2, &long),
         ])
         .is_none());
+    }
+
+    /// Exact DataSize of the EMF+ point-array records and
+    /// the DrawImagePoints E flag (ENG-4): MS-EMFPLUS
+    /// 2.3.4 makes Size/DataSize 32-bit aligned, and each
+    /// point record's DataSize formula is its fixed fields
+    /// plus Count points (EmfPlusDrawLines 2.3.4.10: 4 +
+    /// Count * 2/4/8 by P/C/neither; EmfPlusDrawImagePoints
+    /// 2.3.4.9 fixes DataSize at 0x24 P / 0x28 C / 0x34
+    /// float, the P form's 28 fixed bytes + 6 point bytes
+    /// carrying 2 alignment-padding bytes). So the only
+    /// padding a point array may carry is the 2 bytes that
+    /// align an odd-count relative (P) array; trailing
+    /// bytes past the formula, or a relative array short
+    /// of its alignment padding, are malformed and fail
+    /// cleanly instead of painting. With P set the C bit
+    /// is undefined and MUST be ignored. The E bit
+    /// (2.3.4.9) is not an X bit: it says an Effect object
+    /// from an earlier EmfPlusSerializableObject record
+    /// applies to the rendering, which is not reproduced,
+    /// so an E record fails cleanly with or without that
+    /// object, while the object alone is inert.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_points_datasize() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize((v.len() + 3) & !3, 0xA5);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let shorts = |ns: &[i16]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, blue, white) = ([200, 0, 0], [0, 0, 200], [255, 255, 255]);
+        // Brush 0 (green), pen 1 (red width 1), image 2
+        // (2x2 red, green / blue, white in stored BGRA).
+        let base = || {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+            pen_data.extend_from_slice(&floats(&[1.0]));
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut image_data = dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]);
+            image_data.extend_from_slice(&dwords(&[
+                0xFFFF_0000,
+                0xFF00_FF00,
+                0xFF00_00FF,
+                0xFFFF_FFFF,
+            ]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0100,
+                &dwords(&[0xDBC0_1002, 0, 0xFF00_C800]),
+            ));
+            stream.extend_from_slice(&plus(0x4008, 0x0201, &pen_data));
+            stream.extend_from_slice(&plus(0x4008, 0x0502, &image_data));
+            stream
+        };
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = base();
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // One asymmetric exact-size record per point-array
+        // caller and point form. The relative triangle
+        // (0,0) (3,0) (0,2) is deltas (0,0) (3,0) (-3,2)
+        // plus the 2 alignment bytes; the even-count
+        // relative line needs no padding.
+        let tri_f = floats(&[0.0, 0.0, 3.0, 0.0, 0.0, 2.0]);
+        let tri_c = shorts(&[0, 0, 3, 0, 0, 2]);
+        let tri_r: [u8; 8] = [0, 0, 3, 0, 0xFD, 2, 0xA5, 0xA5];
+        let image_points = |point_data: &[u8]| {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&dwords(&[3]));
+            data.extend_from_slice(point_data);
+            data
+        };
+        let cases: Vec<(&str, u16, u16, Vec<u8>, (usize, usize), [u8; 3])> = vec![
+            (
+                "DrawLines float",
+                0x400D,
+                0x0001,
+                [dwords(&[3]), tri_f.clone()].concat(),
+                (1, 0),
+                red,
+            ),
+            (
+                "DrawLines compressed",
+                0x400D,
+                0x4001,
+                [dwords(&[3]), tri_c.clone()].concat(),
+                (1, 0),
+                red,
+            ),
+            (
+                "DrawLines relative odd",
+                0x400D,
+                0x0801,
+                [dwords(&[3]), tri_r.to_vec()].concat(),
+                (1, 0),
+                red,
+            ),
+            (
+                "DrawLines relative even",
+                0x400D,
+                0x0801,
+                [dwords(&[2]), vec![0, 0, 3, 0]].concat(),
+                (1, 0),
+                red,
+            ),
+            (
+                "FillPolygon relative",
+                0x400C,
+                0x8800,
+                [dwords(&[0xFF00_00C8, 3]), tri_r.to_vec()].concat(),
+                (0, 0),
+                blue,
+            ),
+            (
+                "FillClosedCurve float",
+                0x4016,
+                0x8000,
+                [
+                    dwords(&[0xFF00_00C8]),
+                    floats(&[0.0]),
+                    dwords(&[3]),
+                    tri_f.clone(),
+                ]
+                .concat(),
+                (0, 0),
+                blue,
+            ),
+            (
+                "DrawClosedCurve float",
+                0x4017,
+                0x0001,
+                [floats(&[0.0]), dwords(&[3]), tri_f.clone()].concat(),
+                (1, 0),
+                red,
+            ),
+            (
+                "DrawCurve float",
+                0x4018,
+                0x0001,
+                [floats(&[0.0]), dwords(&[0, 2, 3]), tri_f.clone()].concat(),
+                (1, 0),
+                red,
+            ),
+            (
+                "DrawBeziers float",
+                0x4019,
+                0x0001,
+                [
+                    dwords(&[4]),
+                    floats(&[0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 2.0]),
+                ]
+                .concat(),
+                (0, 0),
+                red,
+            ),
+            (
+                "DrawImagePoints float",
+                0x401B,
+                0x0002,
+                image_points(&floats(&[0.0, 0.0, 2.0, 0.0, 1.0, 2.0])),
+                (1, 1),
+                [0, 0, 255],
+            ),
+            (
+                "DrawImagePoints compressed",
+                0x401B,
+                0x4002,
+                image_points(&shorts(&[0, 0, 2, 0, 1, 2])),
+                (1, 1),
+                [0, 0, 255],
+            ),
+            (
+                "DrawImagePoints relative",
+                0x401B,
+                0x0802,
+                image_points(&[0, 0, 2, 0, 0xFF, 2, 0xA5, 0xA5]),
+                (1, 1),
+                [0, 0, 255],
+            ),
+        ];
+        for (name, kind, flags, data, (x, y), colour) in &cases {
+            let img = scene(&[plus(*kind, *flags, data)]).unwrap();
+            assert_eq!(px(&img, *x, *y), *colour, "{name} painted");
+            assert_eq!(px(&img, 3, 2), white, "{name} SE corner");
+            // Trailing bytes past the exact DataSize, and a
+            // body one byte short of it (for the odd-count
+            // relative forms, short of the alignment
+            // padding), are malformed, never painted.
+            for extra in 1..=4usize {
+                let mut long = data.clone();
+                long.extend_from_slice(&vec![0xA5; extra]);
+                assert!(
+                    scene(&[plus(*kind, *flags, &long)]).is_none(),
+                    "{name} trailing {extra} bytes"
+                );
+            }
+            assert!(
+                scene(&[plus(*kind, *flags, &data[..data.len() - 1])]).is_none(),
+                "{name} truncated"
+            );
+        }
+        // The C bit must agree with the byte count, but is
+        // ignored when P is set; Count must match the
+        // PointData actually present.
+        let lines_f = [dwords(&[3]), tri_f].concat();
+        let lines_c = [dwords(&[3]), tri_c].concat();
+        assert!(scene(&[plus(0x400D, 0x4001, &lines_f)]).is_none());
+        assert!(scene(&[plus(0x400D, 0x0001, &lines_c)]).is_none());
+        let lines_r = [dwords(&[3]), tri_r.to_vec()].concat();
+        let img = scene(&[plus(0x400D, 0x4801, &lines_r)]).unwrap();
+        assert_eq!(px(&img, 1, 0), red, "C ignored under P");
+        let mut count4 = lines_f.clone();
+        count4[0] = 4;
+        assert!(scene(&[plus(0x400D, 0x0001, &count4)]).is_none());
+        // A malformed record after valid drawing leaves
+        // no partial image.
+        let mut long = lines_f.clone();
+        long.push(0xA5);
+        assert!(scene(&[
+            plus(
+                0x400C,
+                0x8000,
+                &[
+                    dwords(&[0xFF00_00C8, 3]),
+                    floats(&[0.0, 0.0, 3.0, 0.0, 0.0, 2.0])
+                ]
+                .concat()
+            ),
+            plus(0x400D, 0x0001, &long),
+        ])
+        .is_none());
+        // The E flag: an effect object (BlurEffectGuid
+        // {633C80A4-1843-482B-9EF2-BE2834C5FDD4}, empty
+        // buffer) is inert by itself and the same draw
+        // without E paints, but with E the effect would
+        // have to apply, so the decode fails cleanly
+        // whether or not the object was specified.
+        let blur: [u8; 16] = [
+            0xA4, 0x80, 0x3C, 0x63, 0x43, 0x18, 0x2B, 0x48, 0x9E, 0xF2, 0xBE, 0x28, 0x34, 0xC5,
+            0xFD, 0xD4,
+        ];
+        let mut effect = blur.to_vec();
+        effect.extend_from_slice(&dwords(&[0]));
+        let effect = plus(0x4038, 0, &effect);
+        let draw = image_points(&floats(&[0.0, 0.0, 2.0, 0.0, 1.0, 2.0]));
+        let img = scene(&[effect.clone(), plus(0x401B, 0x0002, &draw)]).unwrap();
+        assert_eq!(px(&img, 1, 1), [0, 0, 255], "effect object inert without E");
+        assert!(
+            scene(&[plus(0x401B, 0x2002, &draw)]).is_none(),
+            "E without effect"
+        );
+        assert!(
+            scene(&[effect, plus(0x401B, 0x2002, &draw)]).is_none(),
+            "E with effect not reproduced"
+        );
     }
 
     /// EMF+ graphics containers (ENG-4): BeginContainer
