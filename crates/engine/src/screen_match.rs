@@ -14127,7 +14127,12 @@ impl EmfPlusState {
                 // them are reserved and MUST be ignored.
                 // Figures close implicitly; the path's
                 // winding flag picks the fill rule.
+                // DataSize MUST be 4 (the one BrushId
+                // dword); trailing bytes are malformed.
                 0x4014 => {
+                    if body.len() != 4 {
+                        return None;
+                    }
                     let m = self.xform()?;
                     let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
                     let (figures, winding) = self.path_figures(flags, m)?;
@@ -14144,8 +14149,12 @@ impl EmfPlusState {
                 // (object-table index) in the body; the
                 // whole high flag byte is X bits, reserved
                 // and MUST be ignored. Open figures stay
-                // open.
+                // open. DataSize is 4 (the one PenId
+                // dword); trailing bytes are malformed.
                 0x4015 => {
+                    if body.len() != 4 {
+                        return None;
+                    }
                     let m = self.xform()?;
                     // An anisotropic tip strokes the
                     // flattened figures segment by segment
@@ -32989,6 +32998,151 @@ mod tests {
         let mut draw_one = dwords(&[1]);
         draw_one.extend_from_slice(&shorts(&[1, 0, 2, 2, 0, 2, 1, 1]));
         assert!(scene(&plus(0x400B, 0x4001, &draw_one)).is_none());
+    }
+
+    /// Exact DataSize of the EMF+ path/region records
+    /// (ENG-4): MS-EMFPLUS fixes EmfPlusFillPath
+    /// (2.3.4.17, BrushId), EmfPlusDrawPath (2.3.4.11,
+    /// PenId) and EmfPlusFillRegion (2.3.4.21, BrushId)
+    /// at Size 0x10 / DataSize 4 -- one dword of record
+    /// data, no trailing field. Bytes past that dword
+    /// (or a truncated/empty body) are malformed and
+    /// fail the decode cleanly instead of painting.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_path_datasize() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize((v.len() + 3) & !3, 0xA5);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, blue, fill, white) = (
+            [200, 0, 0],
+            [0, 200, 0],
+            [0, 0, 200],
+            [17, 34, 51],
+            [255, 255, 255],
+        );
+        // Brush 0 (green), pen 1 (red width 1), path 2
+        // (asymmetric L), region 3 (NE + SW corners).
+        let base = || {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+            pen_data.extend_from_slice(&floats(&[1.0]));
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut path_data = dwords(&[0xDBC0_1002, 6, 0]);
+            path_data.extend_from_slice(&floats(&[
+                0.0, 0.0, 3.0, 0.0, 3.0, 1.0, 1.0, 1.0, 1.0, 3.0, 0.0, 3.0,
+            ]));
+            path_data.extend_from_slice(&[0, 1, 1, 1, 1, 0x81, 0, 0]);
+            let rect_node = |x: f32, y: f32| {
+                let mut v = dwords(&[0x1000_0000]);
+                v.extend_from_slice(&floats(&[x, y, 1.0, 1.0]));
+                v
+            };
+            let mut region_data = dwords(&[0xDBC0_1002, 2, 2]);
+            region_data.extend_from_slice(&rect_node(3.0, 0.0));
+            region_data.extend_from_slice(&rect_node(0.0, 2.0));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0100,
+                &dwords(&[0xDBC0_1002, 0, 0xFF00_C800]),
+            ));
+            stream.extend_from_slice(&plus(0x4008, 0x0201, &pen_data));
+            stream.extend_from_slice(&plus(0x4008, 0x0302, &path_data));
+            stream.extend_from_slice(&plus(0x4008, 0x0403, &region_data));
+            stream
+        };
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = base();
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // Exact 4-byte bodies paint the asymmetric scene.
+        let cases: Vec<(&str, u16, u16, u32, (usize, usize), [u8; 3])> = vec![
+            ("FillPath inline", 0x4014, 0x8002, 0xFF11_2233, (2, 0), fill),
+            ("FillPath object", 0x4014, 0x0002, 0, (0, 2), green),
+            ("DrawPath", 0x4015, 0x0002, 1, (0, 0), red),
+            (
+                "FillRegion inline",
+                0x4013,
+                0x8003,
+                0xFF00_00C8,
+                (3, 0),
+                blue,
+            ),
+            ("FillRegion object", 0x4013, 0x0003, 0, (0, 2), green),
+        ];
+        for (name, kind, flags, id, (x, y), colour) in &cases {
+            let img = scene(&[plus(*kind, *flags, &dwords(&[*id]))]).unwrap();
+            assert_eq!(px(&img, *x, *y), *colour, "{name} painted");
+            assert_eq!(px(&img, 3, 2), white, "{name} SE corner");
+            // The DrawPath stroke rounds the notch corner.
+            let notch = if *name == "DrawPath" { red } else { white };
+            assert_eq!(px(&img, 1, 1), notch, "{name} notch");
+            // Trailing bytes past the one dword, a body
+            // cut inside it, and an empty body all fail.
+            for extra in [&[0xA5; 1][..], &[0xA5; 4][..], &[0xA5; 8][..]] {
+                let mut long = dwords(&[*id]);
+                long.extend_from_slice(extra);
+                assert!(
+                    scene(&[plus(*kind, *flags, &long)]).is_none(),
+                    "{name} trailing {} bytes",
+                    extra.len()
+                );
+            }
+            assert!(
+                scene(&[plus(*kind, *flags, &dwords(&[*id])[..2])]).is_none(),
+                "{name} truncated"
+            );
+            assert!(scene(&[plus(*kind, *flags, &[])]).is_none(), "{name} empty");
+        }
+        // A malformed record after valid drawing leaves
+        // no partial image.
+        let mut long = dwords(&[1]);
+        long.extend_from_slice(&[0xA5; 4]);
+        assert!(scene(&[
+            plus(0x4014, 0x8002, &dwords(&[0xFF11_2233])),
+            plus(0x4015, 2, &long),
+        ])
+        .is_none());
     }
 
     /// EMF+ graphics containers (ENG-4): BeginContainer
