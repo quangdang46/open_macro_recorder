@@ -64,8 +64,8 @@ the GUI, a machine with **more than 8 GB of RAM** (the Slint UI crate is
 memory-hungry to compile).
 
 ```bash
-git clone https://github.com/quangdang46/open_macro_recorder.git
-cd open_macro_recorder
+git clone https://github.com/quangdang46/open-macro-recorder.git
+cd open-macro-recorder
 
 # Engine + CLI tools (lightweight)
 cargo build --release -p openrecorder-engine -p openrecorder-app
