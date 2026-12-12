@@ -3832,6 +3832,13 @@ struct MetafileState {
     dc: MetafileDc,
     saved: Vec<MetafileDc>,
     objects: Vec<Option<MetafileObject>>,
+    /// Header-sized object table capacity: EMF Handles + 1
+    /// entries (MS-EMF 2.2.9 + 3.1.1.1, index 0 reserved)
+    /// or WMF NumberOfObjects entries (MS-WMF 2.3.2.2 +
+    /// 3.1.4.1, slots from 0). Set by each decoder before
+    /// playback; a creation landing at or past it creates
+    /// no object.
+    object_table_size: usize,
     /// Playback-surface rect bounding the initial clip region
     /// (EMF header canvas; `None` for WMF). Surface property,
     /// not DC state: SaveDC/RestoreDC do not touch it.
@@ -3857,14 +3864,20 @@ impl MetafileState {
         }
     }
 
-    /// WMF creation allocates the lowest free table slot.
+    /// WMF creation allocates the lowest free table slot
+    /// (MS-WMF 3.1.4.1). The table is sized by the header
+    /// NumberOfObjects field, so when every slot in it is
+    /// live the creation has nowhere to be stored and
+    /// creates no object; a freed slot is reused.
     fn alloc(&mut self, object: MetafileObject) {
         let index = match self.objects.iter().position(|slot| slot.is_none()) {
-            Some(i) => i,
-            None => {
+            Some(i) if i < self.object_table_size => i,
+            Some(_) => return,
+            None if self.objects.len() < self.object_table_size => {
                 self.objects.push(None);
                 self.objects.len() - 1
             }
+            None => return,
         };
         self.replace_slot(index, object);
     }
@@ -3874,9 +3887,10 @@ impl MetafileState {
     /// at 1, index 0 is reserved for the metafile itself, and
     /// indexes with the most-significant bit set refer to
     /// stock objects (MS-EMF 3.1.1.1); the table holds
-    /// Handles + 1 entries and Handles is a 16-bit Header
-    /// field (MS-EMF 2.2.9), so no index above 0xFFFF names a
-    /// table slot either. A creation record naming any of
+    /// Handles + 1 entries for the 16-bit Handles Header
+    /// field (MS-EMF 2.2.9), so an index past Handles (and
+    /// therefore any index above 0xFFFF) names no table
+    /// slot either. A creation record naming any of
     /// those creates no table object — the created handle
     /// has nowhere to be stored — leaving prior selections
     /// and the stock objects standing while playback
@@ -3886,7 +3900,7 @@ impl MetafileState {
     /// Recreating a live index replaces its slot (see
     /// `replace_slot`).
     fn set(&mut self, index: usize, object: MetafileObject) -> Option<()> {
-        if index == 0 || index > 0xFFFF {
+        if index == 0 || index >= self.object_table_size {
             return Some(());
         }
         if index >= self.objects.len() {
@@ -14355,6 +14369,13 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         bounds.3 - bounds.1 + 1,
     );
     let mut state = MetafileState::default();
+    // Handles (Header offset 48 in the object, 56 in the
+    // record) sizes the object table at Handles + 1 entries
+    // (MS-EMF 2.2.9 + 3.1.1.1). The other descriptive
+    // header fields (Bytes, Records, description, palette
+    // entries, Frame, Device, Millimeters) do not gate
+    // playback.
+    state.object_table_size = rd_u16(encoded, 56)? as usize + 1;
     if canvas.2 > 0 && canvas.3 > 0 {
         state.clip_bound = Some((canvas.0, canvas.1, canvas.0 + canvas.2, canvas.1 + canvas.3));
     }
@@ -16218,6 +16239,12 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         return None;
     }
     let mut state = MetafileState::default();
+    // NumberOfObjects sizes the object table (MS-WMF
+    // 2.3.2.2 + 3.1.4.1). The descriptive FileSize /
+    // MaxRecord / NumberOfMembers fields and the placeable
+    // HWmf / Reserved / Checksum fields do not gate
+    // playback.
+    state.object_table_size = rd_u16(header, 10)? as usize;
     // GDI+ sizes a placeable WMF from its header frame: the
     // bbox (logical units, `inch` units per inch) becomes a
     // pixel canvas at 96 dpi with the bbox origin at (0, 0),
@@ -18448,7 +18475,7 @@ mod tests {
         body.extend_from_slice(&0x0300u16.to_le_bytes()); // version
         let total_words = (22 + 18 + records.len() + 6) / 2;
         body.extend_from_slice(&(total_words as u32).to_le_bytes()); // file size WORDs
-        body.extend_from_slice(&0u16.to_le_bytes()); // num objects
+        body.extend_from_slice(&0xFFFFu16.to_le_bytes()); // num objects (table size)
         body.extend_from_slice(&0u32.to_le_bytes()); // max record WORDs
         body.extend_from_slice(&0u16.to_le_bytes()); // num params
         body.extend_from_slice(records);
@@ -31059,7 +31086,7 @@ mod tests {
         v.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // version
         v.extend_from_slice(&0u32.to_le_bytes()); // bytes (patched below)
         v.extend_from_slice(&0u32.to_le_bytes()); // records
-        v.extend_from_slice(&0u16.to_le_bytes()); // handles
+        v.extend_from_slice(&0xFFFFu16.to_le_bytes()); // handles (table size - 1)
         v.extend_from_slice(&0u16.to_le_bytes()); // reserved
         v.extend_from_slice(&0u32.to_le_bytes()); // nDescription
         v.extend_from_slice(&0u32.to_le_bytes()); // offDescription
@@ -33410,6 +33437,206 @@ mod tests {
         assert_eq!(px(&img, 3, 1), red);
         assert_eq!(px(&img, 4, 1), black);
         assert_eq!(px(&img, 0, 0), black);
+    }
+
+    /// Header object-count enforcement (MS-EMF 2.2.9 Header
+    /// + 2.3.4.2 EMR_HEADER + 3.1.1.1 EMF Object Table;
+    /// MS-WMF 2.3.2.2 META_HEADER + 2.3.2.3 META_PLACEABLE
+    /// + 3.1.4.1 WMF Object Table): the EMF Handles field
+    /// is the maximum number of objects and the table holds
+    /// Handles + 1 entries (index 0 reserved), and the WMF
+    /// NumberOfObjects field sizes the object table whose
+    /// slots allocate lowest-first from 0, so a creation
+    /// record that would land past the header-sized table
+    /// creates no object -- selecting it then fails, prior
+    /// selections and stock defaults stand, and playback
+    /// continues, as for any other failed creation. A freed
+    /// WMF slot is reused within the same table size. The
+    /// remaining header fields are descriptive only in the
+    /// specs (EMF Bytes/Records/nDescription/offDescription/
+    /// nPalEntries/Frame/Device/Millimeters, Version MAY be
+    /// 0x00010000, Reserved MUST be 0 and MUST be ignored;
+    /// WMF FileSize/MaxRecord, NumberOfMembers SHOULD be 0,
+    /// placeable HWmf/Reserved/Checksum with no MUST-reject
+    /// rule), so mismatches there do not change playback;
+    /// whether real GDI/GDI+ tolerates every such mismatch
+    /// (or instead truncates at Bytes/FileSize) is not
+    /// pinned by the specs and stays a DOC-20 residual. The
+    /// structural fields stay enforced: EMF signature and
+    /// a header Size covering the 88-byte fixed part within
+    /// the file (extension/description bytes past it are
+    /// skipped), WMF Type/Version enumerations and the
+    /// 9-WORD HeaderSize.
+    #[test]
+    fn decode_to_rgb24_metafile_header_object_count() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let u32s = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * img.width as usize + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, blue, white, black) = ([255, 0, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0]);
+
+        // EMF: red brush ih=1, blue pen ih=2, rect 0,0..4,3.
+        let mut recs = emf_rec(39, &u32s(&[1, 0, 0x0000_00FF, 0])); // CREATEBRUSHINDIRECT
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[1])));
+        recs.extend_from_slice(&emf_rec(38, &u32s(&[2, 0, 1, 0, 0x00FF_0000]))); // CREATEPEN
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[2])));
+        recs.extend_from_slice(&emf_rec(43, &u32s(&[0, 0, 4, 3]))); // RECTANGLE
+        let emf_with_handles = |handles: u16| {
+            let mut emf = wrap_emf(&recs);
+            emf[56..58].copy_from_slice(&handles.to_le_bytes()); // Handles
+            emf
+        };
+        for (handles, border, interior) in [
+            (2u16, blue, red),
+            (0xFFFF, blue, red),
+            (1, black, red),   // pen ih=2 past the table
+            (0, black, white), // no creation fits
+        ] {
+            let img = decode_to_rgb24(&emf_with_handles(handles)).unwrap();
+            assert_eq!((img.width, img.height), (4, 3));
+            assert_eq!(px(&img, 0, 1), border, "handles={handles}");
+            assert_eq!(px(&img, 1, 1), interior, "handles={handles}");
+            assert_eq!(px(&img, 3, 2), border, "handles={handles}");
+        }
+        // Descriptive-field mismatches change nothing.
+        let want = decode_to_rgb24(&emf_with_handles(2)).unwrap().rgb24;
+        for (off, bytes) in [
+            (44usize, u32::MAX.to_le_bytes().to_vec()), // Version
+            (48, 0u32.to_le_bytes().to_vec()),          // Bytes
+            (48, 10u32.to_le_bytes().to_vec()),
+            (48, u32::MAX.to_le_bytes().to_vec()),
+            (52, 0u32.to_le_bytes().to_vec()), // Records
+            (52, u32::MAX.to_le_bytes().to_vec()),
+            (58, 0xFFFFu16.to_le_bytes().to_vec()), // Reserved
+            (60, 999u32.to_le_bytes().to_vec()),    // nDescription
+            (64, u32::MAX.to_le_bytes().to_vec()),  // offDescription
+            (68, u32::MAX.to_le_bytes().to_vec()),  // nPalEntries
+            (24, (-1i32).to_le_bytes().to_vec()),   // Frame left
+            (72, 0i32.to_le_bytes().to_vec()),      // Device cx
+            (80, (-5i32).to_le_bytes().to_vec()),   // Millimeters cx
+        ] {
+            let mut emf = emf_with_handles(2);
+            emf[off..off + bytes.len()].copy_from_slice(&bytes);
+            assert_eq!(decode_to_rgb24(&emf).unwrap().rgb24, want, "off={off}");
+        }
+        // Extension header (Size 108) and a description string
+        // inside the header record are skipped by Size.
+        for (extra, n_desc, off_desc) in [(20usize, 0u32, 0u32), (4, 2, 88)] {
+            let mut emf = emf_with_handles(2);
+            emf.splice(88..88, std::iter::repeat_n(0u8, extra));
+            emf[4..8].copy_from_slice(&((88 + extra) as u32).to_le_bytes());
+            emf[60..64].copy_from_slice(&n_desc.to_le_bytes());
+            emf[64..68].copy_from_slice(&off_desc.to_le_bytes());
+            assert_eq!(decode_to_rgb24(&emf).unwrap().rgb24, want);
+        }
+        // Structural header fields stay enforced.
+        for (off, bytes) in [
+            (4usize, 87u32.to_le_bytes().to_vec()), // Size < fixed part
+            (4, u32::MAX.to_le_bytes().to_vec()),   // Size past file
+            (40, 0u32.to_le_bytes().to_vec()),      // signature
+        ] {
+            let mut emf = emf_with_handles(2);
+            emf[off..off + bytes.len()].copy_from_slice(&bytes);
+            assert!(decode_to_rgb24(&emf).is_none(), "off={off}");
+        }
+
+        // WMF: red brush slot 0, blue pen slot 1, same rect.
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF);
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x00FF_0000));
+        recs.extend_from_slice(&wmf_record(0x041B, &{
+            let mut p = Vec::new();
+            for n in [3i16, 4, 0, 0] {
+                p.extend_from_slice(&n.to_le_bytes()); // bottom, right, top, left
+            }
+            p
+        }));
+        // Placeable header is 22 bytes; META_HEADER follows:
+        // FileSize at +6, NumberOfObjects at +10, MaxRecord
+        // at +12, NumberOfMembers at +16.
+        let wmf_with_objects = |objects: u16| {
+            let mut wmf = wrap_wmf_frame((0, 0, 4, 3), 96, &recs);
+            wmf[32..34].copy_from_slice(&objects.to_le_bytes());
+            wmf
+        };
+        for (objects, border, interior) in [
+            (2u16, blue, red),
+            (0xFFFF, blue, red),
+            (1, black, red),   // pen would take slot 1
+            (0, black, white), // no creation fits
+        ] {
+            let img = decode_to_rgb24(&wmf_with_objects(objects)).unwrap();
+            assert_eq!((img.width, img.height), (4, 3));
+            assert_eq!(px(&img, 0, 1), border, "objects={objects}");
+            assert_eq!(px(&img, 1, 1), interior, "objects={objects}");
+            assert_eq!(px(&img, 3, 2), border, "objects={objects}");
+        }
+        // Bare (non-placeable) WMF enforces the same table.
+        let bare = wmf_with_objects(1)[22..].to_vec();
+        let img = decode_to_rgb24(&bare).unwrap();
+        assert_eq!(px(&img, 0, 1), black);
+        assert_eq!(px(&img, 1, 1), red);
+        // A freed slot is reused within a 1-object table:
+        // delete the selected red brush (default white
+        // returns), then the blue pen takes slot 0.
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF);
+        recs.extend_from_slice(&wmf_record(0x01F0, &0u16.to_le_bytes())); // DELETEOBJECT
+        recs.extend_from_slice(&wmf_solid_pen(0, 1, 0x00FF_0000));
+        recs.extend_from_slice(&wmf_record(0x041B, &{
+            let mut p = Vec::new();
+            for n in [3i16, 4, 0, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p
+        }));
+        let mut wmf = wrap_wmf_frame((0, 0, 4, 3), 96, &recs);
+        wmf[32..34].copy_from_slice(&1u16.to_le_bytes());
+        let img = decode_to_rgb24(&wmf).unwrap();
+        assert_eq!(px(&img, 0, 1), blue);
+        assert_eq!(px(&img, 1, 1), white);
+        // Descriptive-field mismatches change nothing.
+        let want = decode_to_rgb24(&wmf_with_objects(2)).unwrap().rgb24;
+        for (off, bytes) in [
+            (4usize, 0x1234u16.to_le_bytes().to_vec()), // placeable HWmf
+            (16, u32::MAX.to_le_bytes().to_vec()),      // placeable Reserved
+            (20, 0u16.to_le_bytes().to_vec()),          // placeable Checksum
+            (28, 0u32.to_le_bytes().to_vec()),          // FileSize
+            (28, 1u32.to_le_bytes().to_vec()),
+            (28, u32::MAX.to_le_bytes().to_vec()),
+            (34, 0u32.to_le_bytes().to_vec()), // MaxRecord
+            (34, 1u32.to_le_bytes().to_vec()),
+            (34, u32::MAX.to_le_bytes().to_vec()),
+            (38, 0xFFFFu16.to_le_bytes().to_vec()), // NumberOfMembers
+        ] {
+            let mut wmf = wmf_with_objects(2);
+            wmf[off..off + bytes.len()].copy_from_slice(&bytes);
+            assert_eq!(decode_to_rgb24(&wmf).unwrap().rgb24, want, "off={off}");
+        }
+        // Structural header fields stay enforced.
+        for (off, bytes) in [
+            (22usize, 0u16.to_le_bytes().to_vec()), // Type
+            (22, 3u16.to_le_bytes().to_vec()),
+            (24, 8u16.to_le_bytes().to_vec()), // HeaderSize
+            (24, 10u16.to_le_bytes().to_vec()),
+            (26, 0x0200u16.to_le_bytes().to_vec()), // Version
+        ] {
+            let mut wmf = wmf_with_objects(2);
+            wmf[off..off + bytes.len()].copy_from_slice(&bytes);
+            assert!(decode_to_rgb24(&wmf).is_none(), "off={off}");
+        }
     }
 
     /// Delete-object semantics (MS-EMF 2.3.8.3 + 3.1.1.1,
@@ -35990,7 +36217,7 @@ mod tests {
             v.extend_from_slice(&0x0001_0000u32.to_le_bytes());
             v.extend_from_slice(&0u32.to_le_bytes());
             v.extend_from_slice(&0u32.to_le_bytes());
-            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0xFFFFu16.to_le_bytes()); // handles
             v.extend_from_slice(&0u16.to_le_bytes());
             v.extend_from_slice(&0u32.to_le_bytes());
             v.extend_from_slice(&0u32.to_le_bytes());
@@ -37046,7 +37273,7 @@ mod tests {
             v.extend_from_slice(&0x0001_0000u32.to_le_bytes());
             v.extend_from_slice(&0u32.to_le_bytes());
             v.extend_from_slice(&0u32.to_le_bytes());
-            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0xFFFFu16.to_le_bytes()); // handles
             v.extend_from_slice(&0u16.to_le_bytes());
             v.extend_from_slice(&0u32.to_le_bytes());
             v.extend_from_slice(&0u32.to_le_bytes());
