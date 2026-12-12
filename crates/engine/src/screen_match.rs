@@ -3824,12 +3824,28 @@ struct MetafileState {
 }
 
 impl MetafileState {
+    /// The current DC and every saved DC state: object-table
+    /// identity (deletion, slot replacement, palette entry
+    /// updates) applies to all of them, because the object
+    /// table is global playback state (MS-EMF 3.1.1.1,
+    /// MS-WMF 3.1.4.1), not per saved state.
+    fn for_each_dc(&mut self, mut f: impl FnMut(&mut MetafileDc)) {
+        f(&mut self.dc);
+        for saved in &mut self.saved {
+            f(saved);
+        }
+    }
+
     /// WMF creation allocates the lowest free table slot.
     fn alloc(&mut self, object: MetafileObject) {
-        match self.objects.iter().position(|slot| slot.is_none()) {
-            Some(i) => self.objects[i] = Some(object),
-            None => self.objects.push(Some(object)),
-        }
+        let index = match self.objects.iter().position(|slot| slot.is_none()) {
+            Some(i) => i,
+            None => {
+                self.objects.push(None);
+                self.objects.len() - 1
+            }
+        };
+        self.replace_slot(index, object);
     }
 
     /// EMF creation names its handle-table index explicitly.
@@ -3840,21 +3856,29 @@ impl MetafileState {
         if index >= self.objects.len() {
             self.objects.resize_with(index + 1, || None);
         }
-        // Replacing the slot the DC selection came from does
-        // not change the selected copy, but it is no longer
-        // that object: deleting the new object must not
-        // restore a default over the still-selected copy.
-        if self.dc.pen_index == Some(index) {
-            self.dc.pen_index = None;
-        }
-        if self.dc.brush_index == Some(index) {
-            self.dc.brush_index = None;
-        }
-        if self.dc.palette_index == Some(index) {
-            self.dc.palette_index = None;
-        }
-        self.objects[index] = Some(object);
+        self.replace_slot(index, object);
         Some(())
+    }
+
+    /// Put a newly created object in table slot `index`.
+    /// Replacing the slot a DC selection came from does not
+    /// change the selected copy, but it is no longer that
+    /// object: deleting the new object must not restore a
+    /// default over the still-selected copy, in the current
+    /// DC or in any saved state.
+    fn replace_slot(&mut self, index: usize, object: MetafileObject) {
+        self.for_each_dc(|dc| {
+            if dc.pen_index == Some(index) {
+                dc.pen_index = None;
+            }
+            if dc.brush_index == Some(index) {
+                dc.brush_index = None;
+            }
+            if dc.palette_index == Some(index) {
+                dc.palette_index = None;
+            }
+        });
+        self.objects[index] = Some(object);
     }
 
     /// Select an object into the DC. Selecting a region makes
@@ -3961,20 +3985,29 @@ impl MetafileState {
                 next[start + i] = entry;
             }
         }
-        let next = Arc::new(next);
-        // The DC palette and its object-table slot are the
-        // same object: update both, whichever the record
-        // named, so re-selecting the palette cannot revert
-        // the entries.
+        self.store_palette(index, Arc::new(next));
+        Some(())
+    }
+
+    /// Write an updated palette back to its object-table
+    /// slot and to every DC state holding that object: the
+    /// slot, the current DC and any saved state that
+    /// selected it are the same palette, so re-selecting it
+    /// or restoring a saved state cannot revert the entries.
+    fn store_palette(&mut self, index: Option<usize>, next: Arc<MetafilePalette>) {
         if let Some(i) = index.or(self.dc.palette_index) {
             if let Some(slot) = self.objects.get_mut(i) {
                 *slot = Some(MetafileObject::Palette(next.clone()));
+            }
+            for saved in &mut self.saved {
+                if saved.palette_index == Some(i) {
+                    saved.palette = Some(next.clone());
+                }
             }
         }
         if index.is_none() || self.dc.palette_index == index {
             self.dc.palette = Some(next);
         }
-        Some(())
     }
 
     /// Resize a palette (RESIZEPALETTE), truncating or
@@ -3996,15 +4029,7 @@ impl MetafileState {
         };
         let mut next = (*current).clone();
         next.resize(count, ([0, 0, 0], 0));
-        let next = Arc::new(next);
-        if let Some(i) = index.or(self.dc.palette_index) {
-            if let Some(slot) = self.objects.get_mut(i) {
-                *slot = Some(MetafileObject::Palette(next.clone()));
-            }
-        }
-        if index.is_none() || self.dc.palette_index == index {
-            self.dc.palette = Some(next);
-        }
+        self.store_palette(index, Arc::new(next));
         Some(())
     }
 
@@ -4071,40 +4096,58 @@ impl MetafileState {
     /// object of that type (MS-EMF 2.3.8.3: "the default
     /// object for that context property MUST be restored";
     /// MS-WMF playback DC defaults are the same black pen /
-    /// white brush / default palette). A stock index (the
-    /// 0x80000000 form never reaches here as a table index),
-    /// a nonexistent index, and an already-deleted index
-    /// match no selection and are ignored. A region object
-    /// selected as the clip needs no restore: the DC clip
-    /// is a copy, independent of the region object.
+    /// white brush / default palette). The same applies to
+    /// every saved DC state holding the object: a saved
+    /// state is an instance of the playback DC on the
+    /// SaveDC stack (MS-EMF 2.3.11.6), the object table is
+    /// global (MS-EMF 3.1.1.1, MS-WMF 3.1.4.1), and an
+    /// object is referenced by its index only until it is
+    /// deleted, after which the index may be reused by a
+    /// different object — RestoreDC must neither resurrect
+    /// the deleted object nor alias its replacement. A
+    /// stock index (the 0x80000000 form never reaches here
+    /// as a table index), a nonexistent index, and an
+    /// already-deleted index match no selection and are
+    /// ignored. A region object selected as the clip needs
+    /// no restore: the DC clip is a copy, independent of
+    /// the region object.
     fn delete(&mut self, index: usize) {
         if let Some(slot) = self.objects.get_mut(index) {
             *slot = None;
         }
-        if self.dc.pen_index == Some(index) {
-            self.dc.pen = MetafileDc::default().pen;
-            self.dc.pen_index = None;
-        }
-        if self.dc.brush_index == Some(index) {
-            self.dc.brush = MetafileDc::default().brush;
-            self.dc.brush_index = None;
-        }
-        if self.dc.palette_index == Some(index) {
-            self.dc.palette = None;
-            self.dc.palette_index = None;
-        }
+        self.for_each_dc(|dc| {
+            if dc.pen_index == Some(index) {
+                dc.pen = MetafileDc::default().pen;
+                dc.pen_index = None;
+            }
+            if dc.brush_index == Some(index) {
+                dc.brush = MetafileDc::default().brush;
+                dc.brush_index = None;
+            }
+            if dc.palette_index == Some(index) {
+                dc.palette = None;
+                dc.palette_index = None;
+            }
+        });
     }
 
     fn save_dc(&mut self) {
         self.saved.push(self.dc.clone());
     }
 
-    /// RestoreDC semantics: negative is relative to the most
-    /// recent save, positive is the absolute saved level.
-    fn restore_dc(&mut self, level: i64) -> Option<()> {
+    /// RestoreDC semantics. A negative level is relative to
+    /// the most recent save (-1 is the latest saved state).
+    /// EMF SavedDC MUST be negative (MS-EMF 2.3.11.6), so a
+    /// zero or positive EMF level fails; WMF nSavedDC may
+    /// also be positive, naming a specific saved instance
+    /// (MS-WMF 2.3.5.10), while zero names none. A level
+    /// past the saved stack fails. Restoring a state
+    /// discards it and every state saved more recently
+    /// (MS-EMF 2.3.11.6).
+    fn restore_dc(&mut self, level: i64, allow_positive: bool) -> Option<()> {
         let keep = if level < 0 {
             self.saved.len().checked_sub((-level) as usize)?
-        } else if level > 0 {
+        } else if level > 0 && allow_positive {
             (level as usize).checked_sub(1)?
         } else {
             return None;
@@ -14344,7 +14387,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             40 => state.delete(rd_u32(rec, 8)? as usize),
             // EMR_SAVEDC / EMR_RESTOREDC
             33 => state.save_dc(),
-            34 => state.restore_dc(rd_i32(rec, 8)? as i64)?,
+            34 => state.restore_dc(rd_i32(rec, 8)? as i64, false)?,
             // EMR_SETARCDIRECTION
             57 => state.dc.arc_direction = rd_u32(rec, 8)?,
             // EMR_SETBKMODE / SETPOLYFILLMODE / SETROP2 /
@@ -15893,7 +15936,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }
             // META_SAVEDC / META_RESTOREDC
             0x001E => state.save_dc(),
-            0x0127 => state.restore_dc(p(0)?)?,
+            0x0127 => state.restore_dc(p(0)?, true)?,
             // META_SETBKMODE / SETROP2 / SETPOLYFILLMODE /
             // SETBKCOLOR / SETTEXTCOLOR / SETBRUSHORG (params
             // y, x; logical units like EMR_SETBRUSHORGEX, so
@@ -29322,6 +29365,226 @@ mod tests {
         let img = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
         assert_eq!(px(&img, 0, 1), blue); // clip still excludes x < 2
         assert_eq!(px(&img, 3, 1), red);
+    }
+
+    /// SaveDC/RestoreDC semantics (MS-EMF 2.3.11 + 2.3.11.6,
+    /// MS-WMF 2.3.5.10 + 2.3.5.11): an EMF SavedDC MUST be
+    /// negative (relative), while a WMF nSavedDC may also be
+    /// positive (a specific saved instance); restoring an
+    /// older state discards every more recent one. The object
+    /// table is global playback state (MS-EMF 3.1.1.1,
+    /// MS-WMF 3.1.4.1), not per saved state: deleting an
+    /// object selected in a saved state restores the default
+    /// there too (MS-EMF 2.3.8.3), so RestoreDC cannot
+    /// resurrect it or alias the new object reusing its slot.
+    /// Replacing a slot without deleting keeps the selected
+    /// copy but ends its identity with the slot, in saved
+    /// states as in the current DC. A palette is one object
+    /// shared by the table, the DC and its saved states, so
+    /// entry updates are visible after RestoreDC.
+    #[test]
+    fn decode_to_rgb24_metafile_savedc_restore_semantics() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let u32s = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let i32s = |ns: &[i32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let emf_brush = |ih: u32, colorref: u32| emf_rec(39, &u32s(&[ih, 0, colorref, 0]));
+        let emf_select = |ih: u32| emf_rec(37, &u32s(&[ih]));
+        let emf_delete = |ih: u32| emf_rec(40, &u32s(&[ih]));
+        let emf_save = || emf_rec(33, &[]);
+        let emf_restore = |level: i32| emf_rec(34, &i32s(&[level]));
+        let emf_rect = |l: i32, t: i32, r: i32, b: i32| emf_rec(43, &i32s(&[l, t, r, b]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * img.width as usize + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, white) = ([255, 0, 0], [255, 255, 255]);
+
+        // EMF: red brush selected and saved, then deleted and
+        // its index reused by an unselected blue brush.
+        // RestoreDC must give the default white brush: not the
+        // deleted red, not the blue now holding the index.
+        let mut recs = emf_brush(1, 0x0000_00FF); // red
+        recs.extend_from_slice(&emf_select(1));
+        recs.extend_from_slice(&emf_rect(0, 0, 3, 3));
+        recs.extend_from_slice(&emf_save());
+        recs.extend_from_slice(&emf_delete(1));
+        recs.extend_from_slice(&emf_brush(1, 0x00FF_0000)); // blue, same index
+        recs.extend_from_slice(&emf_restore(-1));
+        recs.extend_from_slice(&emf_rect(1, 0, 4, 3));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&img, 2, 1), white);
+
+        // EMF: replacing the slot without deleting keeps the
+        // saved red copy, and deleting the blue replacement
+        // afterwards must not reset the restored red brush.
+        let mut recs = emf_brush(1, 0x0000_00FF); // red
+        recs.extend_from_slice(&emf_select(1));
+        recs.extend_from_slice(&emf_save());
+        recs.extend_from_slice(&emf_brush(1, 0x00FF_0000)); // blue replaces slot
+        recs.extend_from_slice(&emf_restore(-1));
+        recs.extend_from_slice(&emf_rect(0, 0, 3, 3));
+        recs.extend_from_slice(&emf_delete(1)); // deletes the blue object
+        recs.extend_from_slice(&emf_rect(1, 0, 4, 3));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        // Interior of the second rectangle: still the restored
+        // red copy, not white (reset by the delete) or blue.
+        assert_eq!(px(&img, 2, 1), red);
+
+        // EMF: nested saves, RestoreDC -2 skips the blue level
+        // back to red and discards both saved states.
+        let mut recs = emf_brush(1, 0x0000_00FF); // red
+        recs.extend_from_slice(&emf_select(1));
+        recs.extend_from_slice(&emf_save());
+        recs.extend_from_slice(&emf_brush(2, 0x00FF_0000)); // blue
+        recs.extend_from_slice(&emf_select(2));
+        recs.extend_from_slice(&emf_save());
+        recs.extend_from_slice(&emf_brush(3, 0x0000_FF00)); // green
+        recs.extend_from_slice(&emf_select(3));
+        recs.extend_from_slice(&emf_restore(-2));
+        let mut drawn = recs.clone();
+        drawn.extend_from_slice(&emf_rect(0, 0, 3, 3));
+        let img = decode_to_rgb24(&wrap_emf(&drawn)).unwrap();
+        assert_eq!(px(&img, 1, 1), red);
+        recs.extend_from_slice(&emf_restore(-1)); // nothing left saved
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+
+        // EMF: a positive or zero SavedDC, and a relative
+        // level deeper than the stack, fail the decode.
+        for level in [1, 0, -2] {
+            let mut recs = emf_save();
+            recs.extend_from_slice(&emf_restore(level));
+            assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none(), "level {level}");
+        }
+        assert!(decode_to_rgb24(&wrap_emf(&emf_restore(-1))).is_none());
+
+        // WMF: red brush saved, deleted, slot reused by an
+        // unselected blue brush; RestoreDC gives the default
+        // white brush, and deleting the blue object after the
+        // restore does not change it.
+        let wmf_patblt = |x: i16| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0x00F0_0021u32.to_le_bytes()); // PATCOPY
+            for n in [3i16, 1, 0, x] {
+                p.extend_from_slice(&n.to_le_bytes()); // height, width, y, x
+            }
+            wmf_record(0x061D, &p)
+        };
+        let wmf_create_brush = |colorref: u32| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0u16.to_le_bytes()); // BS_SOLID
+            p.extend_from_slice(&colorref.to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes()); // hatch
+            wmf_record(0x02FC, &p)
+        };
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF); // red, slot 0
+        recs.extend_from_slice(&wmf_patblt(0));
+        recs.extend_from_slice(&wmf_record(0x001E, &[])); // SAVEDC
+        recs.extend_from_slice(&wmf_record(0x01F0, &0u16.to_le_bytes())); // DELETEOBJECT
+        recs.extend_from_slice(&wmf_create_brush(0x00FF_0000)); // blue reuses slot 0
+        recs.extend_from_slice(&wmf_record(0x0127, &(-1i16).to_le_bytes()));
+        recs.extend_from_slice(&wmf_patblt(1));
+        recs.extend_from_slice(&wmf_record(0x01F0, &0u16.to_le_bytes()));
+        recs.extend_from_slice(&wmf_patblt(2));
+        let img = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(px(&img, 0, 1), red);
+        assert_eq!(px(&img, 1, 1), white);
+        assert_eq!(px(&img, 2, 1), white);
+
+        // WMF: a positive nSavedDC names a specific saved
+        // instance; restoring instance 1 discards instance 2.
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF); // red
+        recs.extend_from_slice(&wmf_record(0x001E, &[])); // save instance 1
+        recs.extend_from_slice(&wmf_solid_brush(1, 0x00FF_0000)); // blue
+        recs.extend_from_slice(&wmf_record(0x001E, &[])); // save instance 2
+        recs.extend_from_slice(&wmf_solid_brush(2, 0x0000_FF00)); // green
+        recs.extend_from_slice(&wmf_record(0x0127, &1i16.to_le_bytes()));
+        let mut drawn = recs.clone();
+        drawn.extend_from_slice(&wmf_patblt(0));
+        let img = decode_to_rgb24(&wrap_wmf(&drawn)).unwrap();
+        assert_eq!(px(&img, 0, 1), red);
+        recs.extend_from_slice(&wmf_record(0x0127, &(-1i16).to_le_bytes()));
+        assert!(decode_to_rgb24(&wrap_wmf(&recs)).is_none());
+
+        // WMF: zero, an instance past the stack, and a
+        // relative level deeper than the stack fail.
+        for level in [0i16, 2, -2] {
+            let mut recs = wmf_record(0x001E, &[]);
+            recs.extend_from_slice(&wmf_record(0x0127, &level.to_le_bytes()));
+            assert!(decode_to_rgb24(&wrap_wmf(&recs)).is_none(), "level {level}");
+        }
+
+        // EMF palette: entry updates made while a saved state
+        // holds the palette are visible after RestoreDC (the
+        // saved state references the same palette object),
+        // while deleting the palette restores the default
+        // palette in the saved state.
+        let mut table = Vec::new();
+        table.extend_from_slice(&1u16.to_le_bytes());
+        table.extend_from_slice(&0u16.to_le_bytes());
+        let dib = dib_raw(2, 1, 8, 2, &table, &[&[0, 1]]);
+        let (bmi, bits) = dib.split_at(40 + 4);
+        let mut blit = Vec::new();
+        blit.extend_from_slice(&81u32.to_le_bytes()); // EMR_STRETCHDIBITS
+        blit.extend_from_slice(&((80 + dib.len()) as u32).to_le_bytes());
+        for n in [0i32, 0, 1, 0, 0, 0, 0, 0, 2, 1] {
+            blit.extend_from_slice(&n.to_le_bytes());
+        }
+        blit.extend_from_slice(&80u32.to_le_bytes());
+        blit.extend_from_slice(&(bmi.len() as u32).to_le_bytes());
+        blit.extend_from_slice(&((80 + bmi.len()) as u32).to_le_bytes());
+        blit.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+        blit.extend_from_slice(&1u32.to_le_bytes()); // DIB_PAL_COLORS
+        blit.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+        for n in [2i32, 1] {
+            blit.extend_from_slice(&n.to_le_bytes());
+        }
+        blit.extend_from_slice(&dib);
+        let palette = |recs: &mut Vec<u8>| {
+            let mut p = u32s(&[1]); // ihPal
+            p.extend_from_slice(&0x0300u16.to_le_bytes());
+            p.extend_from_slice(&2u16.to_le_bytes());
+            p.extend_from_slice(&[10, 20, 30, 0, 200, 100, 50, 0]);
+            recs.extend_from_slice(&emf_rec(49, &p)); // CREATEPALETTE
+            recs.extend_from_slice(&emf_rec(48, &u32s(&[1]))); // SELECTPALETTE
+        };
+        let mut recs = Vec::new();
+        palette(&mut recs);
+        recs.extend_from_slice(&emf_save());
+        let mut p = u32s(&[1, 0, 1]); // ihPal, iStart, cEntries
+        p.extend_from_slice(&[1, 2, 3, 0]);
+        recs.extend_from_slice(&emf_rec(50, &p)); // SETPALETTEENTRIES
+        recs.extend_from_slice(&emf_rec(48, &u32s(&[0x8000_000F]))); // default palette
+        recs.extend_from_slice(&emf_restore(-1));
+        recs.extend_from_slice(&blit);
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(img.rgb24[..6], [200, 100, 50, 1, 2, 3]);
+
+        let mut recs = Vec::new();
+        palette(&mut recs);
+        recs.extend_from_slice(&emf_save());
+        recs.extend_from_slice(&emf_delete(1));
+        recs.extend_from_slice(&emf_restore(-1));
+        recs.extend_from_slice(&blit);
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(img.rgb24[..6], [128, 0, 0, 0, 0, 0]); // default palette
     }
 
     #[test]
