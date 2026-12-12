@@ -14846,8 +14846,9 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
             }
             // EMR_SETWINDOWEXTEX / SETVIEWPORTEXTEX / orgs:
-            // (cx, cy)/(x, y). EMR_SCALEWINDOWEXTEX (31) /
-            // EMR_SCALEVIEWPORTEXTEX (32): xNum, xDenom, yNum,
+            // (cx, cy)/(x, y). EMR_SCALEVIEWPORTEXTEX (31) /
+            // EMR_SCALEWINDOWEXTEX (32) per the MS-EMF 2.1.1
+            // RecordType enumeration: xNum, xDenom, yNum,
             // yDenom ratios multiplying the extent.
             9 => state
                 .dc
@@ -14860,7 +14861,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             10 => state.dc.mapping.window_org = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64),
             12 => state.dc.mapping.viewport_org = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64),
             31 | 32 => state.dc.mapping.scale_ext(
-                kind == 31,
+                kind == 32,
                 rd_i32(rec, 8)? as i64,
                 rd_i32(rec, 12)? as i64,
                 rd_i32(rec, 16)? as i64,
@@ -32105,7 +32106,7 @@ mod tests {
         for n in [1i32, 2, 1, 2] {
             p.extend_from_slice(&n.to_le_bytes()); // xNum,xDenom,yNum,yDenom
         }
-        recs.extend_from_slice(&emf_rec(31, &p)); // SCALEWINDOWEXTEX
+        recs.extend_from_slice(&emf_rec(32, &p)); // SCALEWINDOWEXTEX
         recs.extend_from_slice(&emf_rect(0, 0, 2, 1));
         let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
         assert_eq!(decoded.rgb24[..12], [red, red, red, red].concat());
@@ -32212,7 +32213,7 @@ mod tests {
         for n in [2i32, 1, 1, 1] {
             p.extend_from_slice(&n.to_le_bytes()); // xNum,xDenom,yNum,yDenom
         }
-        recs.extend_from_slice(&emf_rec(32, &p)); // SCALEVIEWPORTEXTEX
+        recs.extend_from_slice(&emf_rec(31, &p)); // SCALEVIEWPORTEXTEX
         recs.extend_from_slice(&emf_rect(0, 0, 2, 1));
         let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
         assert_eq!(decoded.rgb24[..12], iso_row);
