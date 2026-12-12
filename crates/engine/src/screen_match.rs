@@ -7348,18 +7348,43 @@ fn rasterize_metafile_shape(
                 // arc/chord vertices, and a connecting
                 // line's junction with the arc tangent --
                 // through `arc_join_cut`, for an EMF+ pen
-                // at centre alignment with no anisotropic
-                // tip or compound line, and for a GDI
-                // geometric pen's PS_JOIN_BEVEL/ROUND. An
-                // open arc has no vertex, so the join is
-                // a no-op there. A bevel/round/
-                // miter-clipped join with a non-centre
-                // alignment, a tip or a compound line,
-                // and a miter join past its limit under
-                // those, still fail cleanly (the clipped
-                // distance is a multiple of the line
-                // width, which the tip/alignment/compound
-                // distribution makes unpinned).
+                // with no anisotropic tip or compound
+                // line, and for a GDI geometric pen's
+                // PS_JOIN_BEVEL/ROUND. An open arc has no
+                // vertex, so the join is a no-op there
+                // under any alignment. Under a non-centre
+                // alignment that strokes the outside ring
+                // (Outset on a pie, Left on a
+                // clockwise sweep, Right on a
+                // counterclockwise one -- MS-EMFPLUS
+                // PenAlignment positions the pen outside
+                // or to the left/right of the theoretical
+                // line, distributing its width orthogonal
+                // to it) the cut sits at the offset
+                // figure's vertex, as an aligned polyline
+                // vertex does: the closing segment's
+                // centreline shifted half the width to
+                // the aligned side meets the ring's
+                // centreline ellipse grown by half the
+                // width (the pie's centre vertex is the
+                // offset radii's intersection), and the
+                // bevel diagonal / round disc / clipped
+                // miter plane is measured from there. A
+                // bevel/round/miter-clipped join on the
+                // inside ring (Inset, Right clockwise,
+                // Left counterclockwise), with a tip or a
+                // compound line, and a miter join past
+                // its limit under those, still fail
+                // cleanly: on the inside ring the offset
+                // arc meets the offset closing line at a
+                // parametric angle far from the
+                // theoretical vertex once the width is
+                // comparable to the radius, and no
+                // official source pins whether the join
+                // is measured at that offset vertex, at
+                // the theoretical vertex, or not at all
+                // (the pen then has no material on the
+                // join's outer side) -- DOC-20.
                 // PenAlignment
                 // (MS-EMFPLUS: the pen inside/outside/to
                 // the left/right of the theoretical line,
@@ -7493,7 +7518,9 @@ fn rasterize_metafile_shape(
                         && !ring_outside)
                     || (emf_plus_pen
                         && matches!(join, 1 | 2 | 3)
-                        && (paint.style.alignment != 0
+                        && ((paint.style.alignment != 0
+                            && arc.kind != MetafileArcKind::Arc
+                            && !ring_outside)
                             || paint.style.tip.is_some()
                             || !paint.style.compound.is_empty()
                             || arc.sweep == 0.0 && arc.kind != MetafileArcKind::Arc))
@@ -7565,60 +7592,203 @@ fn rasterize_metafile_shape(
                     let half = width as f64 / 2.0;
                     let miter_limit = paint.style.miter_limit;
                     // A miter cut (join 0 past its limit)
-                    // under a non-centre alignment, a tip
-                    // or a compound line is unpinned (see
+                    // on the inside ring under a non-centre
+                    // alignment, under a tip or under a
+                    // compound line is unpinned (see
                     // above); the other joins are gated
                     // before this point. A GDI geometric
                     // PS_JOIN_MITER pen bevels past the DC
                     // miter limit (join 3 above).
+                    let aligned_outside = emf_plus_pen
+                        && paint.style.alignment != 0
+                        && arc.kind != MetafileArcKind::Arc
+                        && ring_outside;
                     let miter_cut_unsupported = emf_plus_pen
                         && join == 0
-                        && (paint.style.alignment != 0
+                        && ((paint.style.alignment != 0
+                            && arc.kind != MetafileArcKind::Arc
+                            && !ring_outside)
                             || paint.style.tip.is_some()
                             || !paint.style.compound.is_empty());
-                    let mut cut =
-                        |vertex: (i64, i64), u: Option<(f64, f64)>, w: Option<(f64, f64)>| {
-                            if let (Some(u), Some(w)) = (u, w) {
-                                if let Some(cut) = arc_join_cut(
-                                    (vertex.0 as f64, vertex.1 as f64),
-                                    u,
-                                    w,
-                                    join,
-                                    half,
-                                    miter_limit,
-                                ) {
-                                    if miter_cut_unsupported {
-                                        join_cut_unsupported = true;
-                                    }
-                                    cv.join_cuts.push(cut);
+                    let mut cut = |vertex: (f64, f64),
+                                   u: Option<(f64, f64)>,
+                                   w: Option<(f64, f64)>| {
+                        if let (Some(u), Some(w)) = (u, w) {
+                            if let Some(cut) = arc_join_cut(vertex, u, w, join, half, miter_limit) {
+                                if miter_cut_unsupported {
+                                    join_cut_unsupported = true;
                                 }
+                                cv.join_cuts.push(cut);
                             }
+                        }
+                    };
+                    // Offset-figure vertex where a closing
+                    // segment a -> b, its centreline
+                    // shifted half the width to `side` of
+                    // travel (+1 left, -1 right, as in the
+                    // closing outline below), meets the
+                    // ring's centreline ellipse (the mid
+                    // radii): the intersection nearer the
+                    // theoretical vertex `near`, with the
+                    // arc tangent there. `None` when the
+                    // offset line misses the centreline
+                    // ellipse, which the outside ring's
+                    // grown centreline does not do for a
+                    // pie radius through the centre.
+                    let mut offset_failed = false;
+                    let mid_radii = (
+                        (outer_radii.0 + inner_radii.0) / 2.0,
+                        (outer_radii.1 + inner_radii.1) / 2.0,
+                    );
+                    let offset_vertex = |a: (i64, i64),
+                                         b: (i64, i64),
+                                         side: f64,
+                                         near: (i64, i64)|
+                     -> Option<((f64, f64), (f64, f64))> {
+                        let d = dir(a, b)?;
+                        let shift = (width / 2) as f64;
+                        let normal = (side * d.1, -side * d.0);
+                        let p0 = (a.0 as f64 + normal.0 * shift, a.1 as f64 + normal.1 * shift);
+                        let rel = ((p0.0 - cx) / mid_radii.0, (p0.1 - cy) / mid_radii.1);
+                        let step = (d.0 / mid_radii.0, d.1 / mid_radii.1);
+                        let qa = step.0 * step.0 + step.1 * step.1;
+                        let qb = 2.0 * (rel.0 * step.0 + rel.1 * step.1);
+                        let qc = rel.0 * rel.0 + rel.1 * rel.1 - 1.0;
+                        let disc = qb * qb - 4.0 * qa * qc;
+                        if disc < 0.0 || qa == 0.0 {
+                            return None;
+                        }
+                        let root = disc.sqrt();
+                        let point = |t: f64| (p0.0 + d.0 * t, p0.1 + d.1 * t);
+                        let (p, q) = (
+                            point((-qb - root) / (2.0 * qa)),
+                            point((-qb + root) / (2.0 * qa)),
+                        );
+                        let dist = |v: (f64, f64)| (v.0 - near.0 as f64).hypot(v.1 - near.1 as f64);
+                        let vertex = if dist(p) <= dist(q) { p } else { q };
+                        let theta =
+                            ((vertex.1 - cy) / mid_radii.1).atan2((vertex.0 - cx) / mid_radii.0);
+                        let deriv = (-mid_radii.0 * theta.sin(), mid_radii.1 * theta.cos());
+                        let norm = deriv.0.hypot(deriv.1);
+                        let unit = (deriv.0 / norm, deriv.1 / norm);
+                        let tangent = if arc.sweep >= 0.0 {
+                            unit
+                        } else {
+                            (-unit.0, -unit.1)
                         };
+                        Some((vertex, tangent))
+                    };
                     if let Some(from) = arc.connect {
-                        cut(start_px, dir(from, start_px), Some(tangent(arc.start)));
+                        cut(
+                            (start_px.0 as f64, start_px.1 as f64),
+                            dir(from, start_px),
+                            Some(tangent(arc.start)),
+                        );
                     }
                     if arc.sweep.abs() < std::f64::consts::TAU {
                         let centre_px = (cx.floor() as i64, cy.floor() as i64);
                         match arc.kind {
+                            MetafileArcKind::Pie if aligned_outside => {
+                                // The sector is right of
+                                // travel clockwise, left
+                                // counterclockwise, as in
+                                // the closing outline: the
+                                // aligned side of every
+                                // segment's travel.
+                                let interior = if arc.sweep > 0.0 { -1.0 } else { 1.0 };
+                                let side = match paint.style.alignment {
+                                    1 => interior,
+                                    3 => -interior,
+                                    2 => 1.0,
+                                    _ => -1.0,
+                                };
+                                match offset_vertex(end_px, centre_px, side, end_px) {
+                                    Some((vertex, tangent)) => {
+                                        cut(vertex, Some(tangent), dir(end_px, centre_px))
+                                    }
+                                    None => offset_failed = true,
+                                }
+                                // The offset radii's
+                                // intersection, rounded as
+                                // the closing outline rounds
+                                // its centre vertex, with
+                                // the same mean-offset
+                                // fallback for a collinear
+                                // or near-reversal wedge.
+                                let shift = (width / 2) as f64;
+                                let normal = |a: (i64, i64), b: (i64, i64)| {
+                                    dir(a, b).map(|d| (side * d.1, -side * d.0))
+                                };
+                                if let (Some(n1), Some(n2)) =
+                                    (normal(end_px, centre_px), normal(centre_px, start_px))
+                                {
+                                    let det = n1.0 * n2.1 - n1.1 * n2.0;
+                                    let offset = if det.abs() > 1e-9 {
+                                        let o = (
+                                            (n2.1 - n1.1) * shift / det,
+                                            (n1.0 - n2.0) * shift / det,
+                                        );
+                                        if o.0.hypot(o.1) <= 4.0 * shift + 2.0 {
+                                            o
+                                        } else {
+                                            (
+                                                (n1.0 + n2.0) * shift / 2.0,
+                                                (n1.1 + n2.1) * shift / 2.0,
+                                            )
+                                        }
+                                    } else {
+                                        ((n1.0 + n2.0) * shift / 2.0, (n1.1 + n2.1) * shift / 2.0)
+                                    };
+                                    cut(
+                                        (
+                                            (centre_px.0 as f64 + offset.0).round(),
+                                            (centre_px.1 as f64 + offset.1).round(),
+                                        ),
+                                        dir(end_px, centre_px),
+                                        dir(centre_px, start_px),
+                                    );
+                                }
+                                match offset_vertex(centre_px, start_px, side, start_px) {
+                                    Some((vertex, tangent)) => {
+                                        cut(vertex, dir(centre_px, start_px), Some(tangent))
+                                    }
+                                    None => offset_failed = true,
+                                }
+                            }
                             MetafileArcKind::Pie => {
                                 cut(
-                                    end_px,
+                                    (end_px.0 as f64, end_px.1 as f64),
                                     Some(tangent(arc.start + arc.sweep)),
                                     dir(end_px, centre_px),
                                 );
-                                cut(centre_px, dir(end_px, centre_px), dir(centre_px, start_px));
-                                cut(start_px, dir(centre_px, start_px), Some(tangent(arc.start)));
+                                cut(
+                                    (centre_px.0 as f64, centre_px.1 as f64),
+                                    dir(end_px, centre_px),
+                                    dir(centre_px, start_px),
+                                );
+                                cut(
+                                    (start_px.0 as f64, start_px.1 as f64),
+                                    dir(centre_px, start_px),
+                                    Some(tangent(arc.start)),
+                                );
                             }
                             MetafileArcKind::Chord => {
                                 cut(
-                                    end_px,
+                                    (end_px.0 as f64, end_px.1 as f64),
                                     Some(tangent(arc.start + arc.sweep)),
                                     dir(end_px, start_px),
                                 );
-                                cut(start_px, dir(end_px, start_px), Some(tangent(arc.start)));
+                                cut(
+                                    (start_px.0 as f64, start_px.1 as f64),
+                                    dir(end_px, start_px),
+                                    Some(tangent(arc.start)),
+                                );
                             }
                             MetafileArcKind::Arc => {}
                         }
+                    }
+                    if offset_failed {
+                        join_cut_unsupported = true;
                     }
                 }
                 if join_cut_unsupported {
@@ -17249,10 +17419,76 @@ mod tests {
             (px(&img, 12, 3), px(&img, 4, 3), px(&img, 4, 11)),
             (red, red, red)
         );
-        // A bevel/miter-clipped join with a non-centre
-        // alignment or a compound line, and a miter join
-        // past its limit under an alignment, still fail
-        // cleanly.
+        // A bevel/round/miter-clipped join under a
+        // non-centre alignment that strokes the outside
+        // ring (MS-EMFPLUS PenAlignment: the pen outside
+        // or to the left/right of the theoretical line;
+        // Microsoft Learn LineJoin: Bevel a diagonal
+        // corner, Round a circular arc between the
+        // lines) cuts at the offset figure's vertex.
+        // Outset on the same pie at width 4: the closing
+        // radii shift west/north, so their offset
+        // intersection is (4, 3) and the stamps paint the
+        // corner pixel (2, 1) under a miter join; bevel
+        // cuts it past the diagonal through the outer
+        // wall corners (2, 3)/(4, 1) while keeping
+        // (2, 2)/(3, 1) on the diagonal, and round cuts
+        // it outside the disc of radius 2. Left on this
+        // clockwise pie strokes the same outside ring.
+        let img = draw(0x208, 4.0, &dwords(&[0, 3]), &pie).unwrap();
+        assert_eq!(px(&img, 2, 1), red);
+        for join in [1, 2] {
+            let img = draw(0x208, 4.0, &dwords(&[join, 3]), &pie).unwrap();
+            assert_eq!(
+                (px(&img, 2, 1), px(&img, 2, 2), px(&img, 3, 1)),
+                (green, red, red)
+            );
+        }
+        // MiterClipped within its default limit keeps
+        // the sharp corner, as at centre alignment.
+        let img = draw(0x208, 4.0, &dwords(&[3, 3]), &pie).unwrap();
+        assert_eq!(px(&img, 2, 1), red);
+        let img = draw(0x208, 4.0, &dwords(&[1, 2]), &pie).unwrap();
+        assert_eq!((px(&img, 2, 1), px(&img, 2, 2)), (green, red));
+        // Past the miter limit (ratio sqrt(2) at the
+        // centre vertex) under Outset: MiterClipped at
+        // limit 1.2 bevels as above, while Miter clips
+        // at 1.2 * 4 - 2 / cos(45deg) = 1.97 along the
+        // bisector, cutting (2, 1) at 2.12 and keeping
+        // (2, 2) at 1.41 (Microsoft Learn LineJoin).
+        let mut optional = dwords(&[3]);
+        optional.extend_from_slice(&floats(&[1.2]));
+        optional.extend_from_slice(&dwords(&[3]));
+        let img = draw(0x218, 4.0, &optional, &pie).unwrap();
+        assert_eq!((px(&img, 2, 1), px(&img, 2, 2)), (green, red));
+        let mut optional = dwords(&[0]);
+        optional.extend_from_slice(&floats(&[1.2]));
+        optional.extend_from_slice(&dwords(&[3]));
+        let img = draw(0x218, 4.0, &optional, &pie).unwrap();
+        assert_eq!((px(&img, 2, 1), px(&img, 2, 2)), (green, red));
+        // Right on a counterclockwise pie strokes the
+        // outside ring too: the offset radii meet at
+        // (4, 7), the stamps paint (2, 8) under miter,
+        // and bevel cuts it past the diagonal through
+        // (2, 7)/(4, 9), keeping (2, 7) on it.
+        let pie_ccw = plus(0x4011, 0, &floats(&[0.0, -90.0, 1.0, 0.0, 10.0, 10.0]));
+        let img = draw(0x208, 4.0, &dwords(&[0, 4]), &pie_ccw).unwrap();
+        assert_eq!(px(&img, 2, 8), red);
+        let img = draw(0x208, 4.0, &dwords(&[1, 4]), &pie_ccw).unwrap();
+        assert_eq!((px(&img, 2, 8), px(&img, 2, 7)), (green, red));
+        // An open arc has no vertex, so a bevel join
+        // under Left/Right/Inset is a no-op on its ring.
+        // (EMF+ has no DrawChord record, so the aligned
+        // join cut's chord vertices cannot arise; a GDI
+        // chord's pen has no alignment.)
+        for (alignment, x) in [(1, 9), (2, 10), (4, 9)] {
+            let img = draw(0x208, 4.0, &dwords(&[1, alignment]), &arc).unwrap();
+            assert_eq!(px(&img, x, 8), red);
+        }
+        // A bevel/miter-clipped join on the inside ring
+        // (Inset here), or with a compound line, and a
+        // miter join past its limit under Inset, still
+        // fail cleanly (DOC-20, see the arc outline).
         assert!(draw(0x208, 4.0, &dwords(&[1, 1]), &pie).is_none());
         assert!(draw(0x208, 4.0, &dwords(&[3, 1]), &pie).is_none());
         let mut optional = dwords(&[0]);
