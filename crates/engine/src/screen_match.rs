@@ -7999,29 +7999,39 @@ fn rasterize_metafile_shape(
                 // width (the pie's centre vertex is the
                 // offset radii's intersection), and the
                 // bevel diagonal / round disc / clipped
-                // miter plane is measured from there. A
+                // miter plane is measured from there.
+                // Under a tip on that outside ring the
+                // same construction holds with each
+                // segment's support width in place of the
+                // nominal width -- the closing segment's
+                // centreline shifts by half its support
+                // width, as the inset pie's closing
+                // segments already do, meeting the ring's
+                // centreline ellipse grown by half the
+                // tip's support thickness on each axis --
+                // and the bevel diagonal joins the outer
+                // wall corners at half each support width
+                // while the round join keeps the tip
+                // ellipse centred on the offset vertex, as
+                // at centre alignment. A
                 // bevel/round/miter-clipped join on the
                 // inside ring (Inset, Right clockwise,
-                // Left counterclockwise), a bevel/round
-                // join under a tip at a non-centre
-                // alignment, and a miter join past its
-                // limit on the inside ring or under a
-                // tip, still fail cleanly: on the inside
-                // ring the offset arc meets the offset
-                // closing line at a parametric angle far
-                // from the theoretical vertex once the
-                // width is comparable to the radius, and
-                // no official source pins whether the
-                // join is measured at that offset
-                // vertex, at the theoretical vertex, or
-                // not at all (the pen then has no
-                // material on the join's outer side); an
-                // aligned tip's offset vertex shifts by
-                // each segment's support width, which no
-                // official source pins for the arc
-                // tangent; and a miter limit is a ratio
-                // to the line width, which an elliptical
-                // tip makes direction-dependent -- DOC-20.
+                // Left counterclockwise, with or without a
+                // tip), and a miter join past its limit
+                // on the inside ring or under a tip, still
+                // fail cleanly: on the inside ring the
+                // offset arc meets the offset closing line
+                // at a parametric angle far from the
+                // theoretical vertex once the width is
+                // comparable to the radius, and no
+                // official source pins whether the join
+                // is measured at that offset vertex, at
+                // the theoretical vertex, or not at all
+                // (the pen then has no material on the
+                // join's outer side); and a miter limit is
+                // a ratio to the line width, which an
+                // elliptical tip makes direction-dependent
+                // -- DOC-20.
                 // PenAlignment
                 // (MS-EMFPLUS: the pen inside/outside/to
                 // the left/right of the theoretical line,
@@ -8157,15 +8167,12 @@ fn rasterize_metafile_shape(
                         && ((paint.style.alignment != 0
                             && arc.kind != MetafileArcKind::Arc
                             && !ring_outside)
-                            // A tip join cuts only at
-                            // centre alignment on a closed
-                            // figure (an open arc has no
-                            // vertex); a compound join
-                            // cuts wherever the plain join
-                            // does.
-                            || (paint.style.tip.is_some()
-                                && paint.style.alignment != 0
-                                && arc.kind != MetafileArcKind::Arc)
+                            // A tip or compound join cuts
+                            // wherever the plain join does
+                            // (centre alignment, or the
+                            // offset vertex on the outside
+                            // ring; an open arc has no
+                            // vertex).
                             || arc.sweep == 0.0 && arc.kind != MetafileArcKind::Arc))
                     || (dash_cap_on && arc.sweep == 0.0)
                     || (caps && (arc.connect.is_some() || arc.sweep == 0.0))
@@ -8264,9 +8271,11 @@ fn rasterize_metafile_shape(
                         };
                     // Offset-figure vertex where a closing
                     // segment a -> b, its centreline
-                    // shifted half the width to `side` of
-                    // travel (+1 left, -1 right, as in the
-                    // closing outline below), meets the
+                    // shifted half its stroked width (the
+                    // tip's support width under a tip) to
+                    // `side` of travel (+1 left, -1 right,
+                    // as in the closing outline below),
+                    // meets the
                     // ring's centreline ellipse (the mid
                     // radii): the intersection nearer the
                     // theoretical vertex `near`, with the
@@ -8280,13 +8289,23 @@ fn rasterize_metafile_shape(
                         (outer_radii.0 + inner_radii.0) / 2.0,
                         (outer_radii.1 + inner_radii.1) / 2.0,
                     );
+                    // Half the width a segment strokes
+                    // orthogonal to its travel -- half the
+                    // nominal width, or half the tip's
+                    // support width rounded as `segment`
+                    // rounds its stamp width, as the
+                    // closing outline shifts its centrelines.
+                    let seg_shift = |d: (f64, f64)| match tip {
+                        Some(tip) => (tip_support_width(tip, d) / 2) as f64,
+                        None => (width / 2) as f64,
+                    };
                     let offset_vertex = |a: (i64, i64),
                                          b: (i64, i64),
                                          side: f64,
                                          near: (i64, i64)|
                      -> Option<((f64, f64), (f64, f64))> {
                         let d = dir(a, b)?;
-                        let shift = (width / 2) as f64;
+                        let shift = seg_shift(d);
                         let normal = (side * d.1, -side * d.0);
                         let p0 = (a.0 as f64 + normal.0 * shift, a.1 as f64 + normal.1 * shift);
                         let rel = ((p0.0 - cx) / mid_radii.0, (p0.1 - cy) / mid_radii.1);
@@ -8355,29 +8374,29 @@ fn rasterize_metafile_shape(
                                 // the same mean-offset
                                 // fallback for a collinear
                                 // or near-reversal wedge.
-                                let shift = (width / 2) as f64;
                                 let normal = |a: (i64, i64), b: (i64, i64)| {
-                                    dir(a, b).map(|d| (side * d.1, -side * d.0))
+                                    dir(a, b).map(|d| ((side * d.1, -side * d.0), seg_shift(d)))
                                 };
-                                if let (Some(n1), Some(n2)) =
+                                if let (Some((n1, h1)), Some((n2, h2))) =
                                     (normal(end_px, centre_px), normal(centre_px, start_px))
                                 {
                                     let det = n1.0 * n2.1 - n1.1 * n2.0;
+                                    let mean = (
+                                        (n1.0 * h1 + n2.0 * h2) / 2.0,
+                                        (n1.1 * h1 + n2.1 * h2) / 2.0,
+                                    );
                                     let offset = if det.abs() > 1e-9 {
                                         let o = (
-                                            (n2.1 - n1.1) * shift / det,
-                                            (n1.0 - n2.0) * shift / det,
+                                            (n2.1 * h1 - n1.1 * h2) / det,
+                                            (n1.0 * h2 - n2.0 * h1) / det,
                                         );
-                                        if o.0.hypot(o.1) <= 4.0 * shift + 2.0 {
+                                        if o.0.hypot(o.1) <= 4.0 * h1.max(h2) + 2.0 {
                                             o
                                         } else {
-                                            (
-                                                (n1.0 + n2.0) * shift / 2.0,
-                                                (n1.1 + n2.1) * shift / 2.0,
-                                            )
+                                            mean
                                         }
                                     } else {
-                                        ((n1.0 + n2.0) * shift / 2.0, (n1.1 + n2.1) * shift / 2.0)
+                                        mean
                                     };
                                     cut(
                                         (
@@ -19088,6 +19107,49 @@ mod tests {
         optional.extend_from_slice(&floats(&[0.0, 0.5]));
         let img = draw(0x409, 2.0, &optional, &pie).unwrap();
         assert_eq!((px(&img, 4, 4), px(&img, 5, 4)), (green, red));
+        // The same tip under Outset (MS-EMFPLUS
+        // PenAlignmentOutset: the pen outside the
+        // theoretical line, its width distributed
+        // orthogonal to it -- under the elliptical tip
+        // that width is each segment's support width, as
+        // the inset pie's closing segments already shift
+        // by half theirs): the closing radii's centrelines
+        // shift west by half the northbound support width
+        // 4 and north by half the eastbound support width
+        // 2, so the offset centre vertex is (4, 4), not
+        // the (4, 3) a nominal-width shift would give.
+        // The bevel diagonal joins the outer wall corners
+        // (2, 4)/(4, 3) at half each support width,
+        // cutting (2, 3) past it and keeping (3, 3); the
+        // round join keeps the tip ellipse centred on
+        // (4, 4), so (2, 3) inside it stays; a miter
+        // keeps the whole corner.
+        let tip_outset_join = |join: u32| {
+            let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            optional.extend_from_slice(&dwords(&[join, 3]));
+            draw(0x209, 2.0, &optional, &pie).unwrap()
+        };
+        let img = tip_outset_join(0);
+        assert_eq!(
+            (px(&img, 2, 3), px(&img, 3, 3), px(&img, 2, 4)),
+            (red, red, red)
+        );
+        let img = tip_outset_join(1);
+        assert_eq!(
+            (px(&img, 2, 3), px(&img, 3, 3), px(&img, 2, 4)),
+            (green, red, red)
+        );
+        let img = tip_outset_join(2);
+        assert_eq!(
+            (px(&img, 2, 3), px(&img, 3, 3), px(&img, 2, 4)),
+            (red, red, red)
+        );
+        // Left on this clockwise pie strokes the same
+        // outside ring, so its bevel cuts the same pixel.
+        let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        optional.extend_from_slice(&dwords(&[1, 2]));
+        let img = draw(0x209, 2.0, &optional, &pie).unwrap();
+        assert_eq!((px(&img, 2, 3), px(&img, 3, 3)), (green, red));
         // An open arc has no vertex, so a bevel join
         // under a tip or a compound line is a no-op on
         // its ring.
@@ -19101,22 +19163,22 @@ mod tests {
         assert_eq!(px(&img, 9, 8), red);
         // A bevel/miter-clipped join on the inside ring
         // (Inset here, or Right on this clockwise pie
-        // under a compound line), a bevel join under a
-        // tip at a non-centre alignment (the offset
-        // vertex then shifts by each segment's support
-        // width, which no official source pins for the
-        // arc tangent), and a miter join past its limit
-        // under Inset or under a tip (the limit is a
-        // ratio to the line width, which an elliptical
-        // tip makes direction-dependent) still fail
-        // cleanly (DOC-20, see the arc outline).
+        // under a compound line or under a tip), and a
+        // miter join past its limit under Inset or under
+        // a tip (the limit is a ratio to the line width,
+        // which an elliptical tip makes
+        // direction-dependent) still fail cleanly
+        // (DOC-20, see the arc outline).
         assert!(draw(0x208, 4.0, &dwords(&[1, 1]), &pie).is_none());
         assert!(draw(0x208, 4.0, &dwords(&[3, 1]), &pie).is_none());
         let mut optional = dwords(&[1, 4, 2]);
         optional.extend_from_slice(&floats(&[0.0, 0.5]));
         assert!(draw(0x608, 4.0, &optional, &pie).is_none());
         let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-        optional.extend_from_slice(&dwords(&[1, 3]));
+        optional.extend_from_slice(&dwords(&[1, 1]));
+        assert!(draw(0x209, 2.0, &optional, &pie).is_none());
+        let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        optional.extend_from_slice(&dwords(&[1, 4]));
         assert!(draw(0x209, 2.0, &optional, &pie).is_none());
         let mut optional = dwords(&[0]);
         optional.extend_from_slice(&floats(&[1.2]));
