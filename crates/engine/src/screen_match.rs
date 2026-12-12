@@ -4891,17 +4891,23 @@ impl MetafileState {
     /// META_FLOODFILL / META_EXTFLOODFILL) from the current DC:
     /// logical start point converted by the mapping, the
     /// boundary/surface colour already resolved, and the
-    /// FloodFill mode (0 border, 1 surface; anything else
-    /// is outside the enumeration and fails cleanly).
+    /// FloodFill mode (0 border, 1 surface). A mode
+    /// outside the enumeration fails as the GDI
+    /// ExtFloodFill call does: `Some(None)`, nothing
+    /// drawn, playback continues. Outer `None` is a
+    /// structural failure.
     fn flood_draw(
         &self,
         start: (i64, i64),
         color: [u8; 3],
         mode: u32,
         xform: MetafileXform,
-    ) -> Option<MetafileDraw> {
+    ) -> Option<Option<MetafileDraw>> {
         self.ensure_drawable()?;
-        if mode > 1 || matches!(self.dc.brush, MetafileBrush::Unsupported) {
+        if mode > 1 {
+            return Some(None);
+        }
+        if matches!(self.dc.brush, MetafileBrush::Unsupported) {
             return None;
         }
         if matches!(self.dc.brush, MetafileBrush::Hatched { .. })
@@ -4909,7 +4915,7 @@ impl MetafileState {
         {
             return None;
         }
-        Some(MetafileDraw::Flood(MetafileFlood {
+        Some(Some(MetafileDraw::Flood(MetafileFlood {
             start: xform.point(start)?,
             color,
             surface: mode == 1,
@@ -4919,7 +4925,7 @@ impl MetafileState {
             text_color: self.dc.text_color,
             bk_mode: self.dc.bk_mode,
             clip: self.effective_clip()?,
-        }))
+        })))
     }
 
     /// Build a gradient-fill draw from an EMR_GRADIENTFILL
@@ -4929,16 +4935,20 @@ impl MetafileState {
     /// objects (2.2.26, Alpha ignored), nTri
     /// GradientRectangle (2.2.7) or GradientTriangle
     /// (2.2.8) index objects, and nTri*4 VertexPadding
-    /// bytes for the rectangle modes. A mode outside the
-    /// enumeration, truncated data, missing padding, or a
-    /// vertex index >= nVer fails cleanly.
-    fn gradient_draw(&self, rec: &[u8], xform: MetafileXform) -> Option<MetafileDraw> {
+    /// bytes for the rectangle modes. A ulMode outside
+    /// the enumeration fails as the GDI GradientFill
+    /// call does: `Some(None)`, nothing drawn (the
+    /// index layout is undefined, so the vertex data
+    /// is not read), playback continues. Truncated
+    /// data, missing padding, or a vertex index >= nVer
+    /// under a valid mode fails cleanly (outer `None`).
+    fn gradient_draw(&self, rec: &[u8], xform: MetafileXform) -> Option<Option<MetafileDraw>> {
         self.ensure_drawable()?;
         let n_ver = rd_u32(rec, 24)? as usize;
         let n_tri = rd_u32(rec, 28)? as usize;
         let mode = rd_u32(rec, 32)?;
         if mode > 2 {
-            return None;
+            return Some(None);
         }
         let per = if mode == 2 { 3 } else { 2 };
         let verts_end = 36usize.checked_add(n_ver.checked_mul(16)?)?;
@@ -4997,10 +5007,10 @@ impl MetafileState {
                 tris.push(([pts[1], pts[3], pts[2]], [cols[1], cols[3], cols[2]]));
             }
         }
-        Some(MetafileDraw::Gradient(MetafileGradient {
+        Some(Some(MetafileDraw::Gradient(MetafileGradient {
             tris,
             clip: self.effective_clip()?,
-        }))
+        })))
     }
 }
 
@@ -9803,12 +9813,20 @@ impl MetafileMapping {
         }
     }
 
-    /// ModifyWorldTransform: MWT_IDENTITY resets (matrix
-    /// ignored), MWT_LEFTMULTIPLY applies the specified
-    /// transform first, then the current one;
-    /// MWT_RIGHTMULTIPLY applies the current one first.
-    /// An unknown mode fails in GDI and changes nothing.
+    /// ModifyWorldTransform (MS-EMF 2.3.12.1,
+    /// ModifyWorldTransformMode 2.1.24): MWT_IDENTITY
+    /// resets (matrix data ignored, even non-finite),
+    /// MWT_LEFTMULTIPLY applies the specified transform
+    /// first, then the current one; MWT_RIGHTMULTIPLY
+    /// applies the current one first; MWT_SET replaces
+    /// the current transform with the specified one, as
+    /// EMR_SETWORLDTRANSFORM does. An out-of-range mode
+    /// fails in GDI and changes nothing.
     fn modify_world(&mut self, m: [f32; 6], mode: u32) {
+        if mode == 1 {
+            self.world = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            return;
+        }
         if !m.iter().all(|v| v.is_finite()) {
             return;
         }
@@ -9825,9 +9843,9 @@ impl MetafileMapping {
             ]
         };
         self.world = match mode {
-            1 => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             2 => compose(spec, self.world),
             3 => compose(self.world, spec),
+            4 => spec, // MWT_SET
             _ => return,
         };
     }
@@ -14794,22 +14812,30 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     state.clip_intersect(rect)?;
                 }
             }
-            // EMR_EXTSELECTCLIPRGN: cbRgnData, iMode, then
-            // RGNDATA (32-byte header + RECT list). Empty data
-            // with RGN_COPY removes the clip region.
+            // EMR_EXTSELECTCLIPRGN (MS-EMF 2.3.2.2):
+            // cbRgnData, RegionMode (2.1.29: RGN_AND 1 ..
+            // RGN_COPY 5), then RGNDATA (32-byte header +
+            // RECT list). Omitted data removes the clip
+            // only under RGN_COPY; any other mode with
+            // omitted data, and an out-of-range mode with
+            // region data, fails as the GDI
+            // ExtSelectClipRgn call does and leaves the
+            // clip unchanged (the region data itself is
+            // still validated first).
             75 => {
                 let cb = rd_u32(rec, 8)? as usize;
                 let mode = rd_u32(rec, 12)?;
                 if cb == 0 {
-                    if mode != 5 {
-                        return None;
+                    if mode == 5 {
+                        state.dc.clip = None;
                     }
-                    state.dc.clip = None;
                 } else {
                     let data = rec.get(16..16usize.checked_add(cb)?)?;
                     let xform = state.dc.mapping.xform()?;
                     let region = emf_rgn_data(data, xform)?;
-                    state.clip_combine(mode, region)?;
+                    if matches!(mode, 1..=5) {
+                        state.clip_combine(mode, region)?;
+                    }
                 }
             }
             // EMR_FILLRGN (71) / EMR_FRAMERGN (72) /
@@ -14909,13 +14935,25 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }
             66 => state.widen_path(state.dc.mapping.xform())?,
             67 => {
+                // EMR_SELECTCLIPPATH (MS-EMF 2.3.2.5):
+                // RegionMode 2.1.29 (1..=5). An
+                // out-of-range mode fails as the GDI
+                // SelectClipPath call does, leaving both
+                // the clip and the completed path
+                // unchanged; no completed path at all is
+                // still a structural failure.
                 let mode = rd_u32(rec, 8)?;
                 if !matches!(state.dc.polyfill, 1 | 2) {
                     return None;
                 }
-                let figures = state.take_completed_path()?;
-                let region = path_fill_rects(&figures, state.dc.polyfill)?;
-                state.clip_combine(mode, region)?;
+                if state.path.as_ref().is_none_or(|path| path.open) {
+                    return None;
+                }
+                if matches!(mode, 1..=5) {
+                    let figures = state.take_completed_path()?;
+                    let region = path_fill_rects(&figures, state.dc.polyfill)?;
+                    state.clip_combine(mode, region)?;
+                }
             }
             68 => state.path = None,
             // EMR_MOVETOEX / EMR_LINETO
@@ -14958,7 +14996,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
                 let color = metafile_color(rd_u32(rec, 16)?, state.dc.palette.as_deref())?;
                 let xform = state.dc.mapping.xform()?;
-                draws.push(state.flood_draw(
+                draws.extend(state.flood_draw(
                     (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64),
                     color,
                     rd_u32(rec, 20)?,
@@ -14974,7 +15012,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     return None;
                 }
                 let xform = state.dc.mapping.xform()?;
-                draws.push(state.gradient_draw(rec, xform)?);
+                draws.extend(state.gradient_draw(rec, xform)?);
             }
             // EMR_ELLIPSE / EMR_RECTANGLE / EMR_ROUNDRECT
             42 | 43 | 44 => {
@@ -16415,12 +16453,12 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             0x0419 => {
                 let color = metafile_color(rd_u32(rec, 6)?, state.dc.palette.as_deref())?;
                 let xform = state.dc.mapping.xform()?;
-                draws.push(state.flood_draw((p(3)?, p(2)?), color, 0, xform)?);
+                draws.extend(state.flood_draw((p(3)?, p(2)?), color, 0, xform)?);
             }
             0x0548 => {
                 let color = metafile_color(rd_u32(rec, 8)?, state.dc.palette.as_deref())?;
                 let xform = state.dc.mapping.xform()?;
-                draws.push(state.flood_draw(
+                draws.extend(state.flood_draw(
                     (p(4)?, p(3)?),
                     color,
                     rd_u16(rec, 6)? as u32,
@@ -19389,6 +19427,195 @@ mod tests {
                 assert_eq!(px, if y == 4 { red } else { black }, "({x},{y})");
             }
         }
+    }
+
+    /// Mode-enum range (ENG-4): EMR_MODIFYWORLDTRANSFORM
+    /// (36, MS-EMF 2.3.12.1, ModifyWorldTransformMode
+    /// 2.1.24: MWT_IDENTITY 1 / LEFTMULTIPLY 2 /
+    /// RIGHTMULTIPLY 3 / MWT_SET 4 -- SET performs
+    /// EMR_SETWORLDTRANSFORM, IDENTITY ignores the matrix
+    /// data), EMR_EXTSELECTCLIPRGN (75, 2.3.2.2) and
+    /// EMR_SELECTCLIPPATH (67, 2.3.2.5) with RegionMode
+    /// 2.1.29 (RGN_AND 1 .. RGN_COPY 5; omitted RgnData
+    /// only removes the clip under RGN_COPY),
+    /// EMR_GRADIENTFILL (118, 2.3.5.12, GradientFill
+    /// 2.1.15: 0..2), EMR_EXTFLOODFILL (53, 2.3.5.6,
+    /// FloodFill 2.1.13: 0/1) and WMF META_EXTFLOODFILL
+    /// (0x0548, MS-WMF 2.3.3.4, FloodFill 2.1.11: 0/1;
+    /// WMF has no modify-world/gradient/clip-path
+    /// records). Playback is the matching GDI call:
+    /// a setter (ModifyWorldTransform / ExtSelectClipRgn
+    /// / SelectClipPath) fails on an out-of-range mode
+    /// and leaves the previous transform/clip (and, for
+    /// SelectClipPath, the path) unchanged, while a
+    /// drawing call (GradientFill / ExtFloodFill) fails
+    /// and draws nothing; neither aborts playback.
+    /// Structurally malformed bodies (truncated header,
+    /// bad region data, no completed path) still fail.
+    #[test]
+    fn decode_to_rgb24_metafile_mode_enum_range() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        fn u32s(ns: &[u32]) -> Vec<u8> {
+            ns.iter().flat_map(|n| n.to_le_bytes()).collect()
+        }
+        fn i32s(ns: &[i32]) -> Vec<u8> {
+            ns.iter().flat_map(|n| n.to_le_bytes()).collect()
+        }
+        let (red, green, blue, white, black) = (
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [255, 255, 255],
+            [0, 0, 0],
+        );
+        let paint = |handle: u32, colorref: u32| {
+            let mut v = emf_rec(39, &u32s(&[handle, 0, colorref, 0]));
+            v.extend_from_slice(&emf_rec(37, &u32s(&[handle])));
+            v.extend_from_slice(&emf_rec(37, &u32s(&[0x8000_0008]))); // NULL_PEN
+            v
+        };
+        let rect = |l: i32, t: i32, r: i32, b: i32| emf_rec(43, &i32s(&[l, t, r, b]));
+        let modify = |m: [f32; 6], mode: u32| {
+            let mut p: Vec<u8> = m.iter().flat_map(|n| n.to_le_bytes()).collect();
+            p.extend_from_slice(&mode.to_le_bytes());
+            emf_rec(36, &p) // EMR_MODIFYWORLDTRANSFORM
+        };
+
+        // MODIFYWORLDTRANSFORM: invalid 0/5/MAX keep the
+        // x+2 shift, MWT_SET replaces it with y+1,
+        // MWT_IDENTITY resets even with a NaN matrix
+        // (data ignored), invalid modes then keep identity.
+        let mut recs = paint(1, 0x0000_00FF); // red
+        let shift_x: Vec<u8> = [1.0f32, 0.0, 0.0, 1.0, 2.0, 0.0]
+            .iter()
+            .flat_map(|n| n.to_le_bytes())
+            .collect();
+        recs.extend_from_slice(&emf_rec(35, &shift_x)); // SETWORLDTRANSFORM x+2
+        for bad in [0, 5, u32::MAX] {
+            recs.extend_from_slice(&modify([1.0, 0.0, 0.0, 1.0, 0.0, 2.0], bad));
+        }
+        recs.extend_from_slice(&rect(0, 0, 1, 1)); // -> (2,0)
+        recs.extend_from_slice(&paint(2, 0x0000_FF00)); // green
+        recs.extend_from_slice(&modify([1.0, 0.0, 0.0, 1.0, 0.0, 1.0], 4)); // MWT_SET y+1
+        recs.extend_from_slice(&rect(0, 0, 2, 1)); // -> row 1, x 0..2
+        recs.extend_from_slice(&paint(3, 0x00FF_0000)); // blue
+        recs.extend_from_slice(&modify([f32::NAN; 6], 1)); // MWT_IDENTITY, data ignored
+        recs.extend_from_slice(&rect(3, 2, 4, 3)); // -> (3,2)
+        recs.extend_from_slice(&paint(4, 0x00FF_FFFF)); // white
+        recs.extend_from_slice(&modify([1.0, 0.0, 0.0, 1.0, 2.0, 0.0], 99));
+        recs.extend_from_slice(&rect(0, 2, 1, 3)); // -> (0,2)
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black, black, red, black, //
+            green, green, black, black, //
+            white, black, black, blue,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // Clip setters: EXTSELECTCLIPRGN with omitted data
+        // under RGN_AND/invalid, or a right-half region
+        // under an invalid mode, keeps the left-half clip;
+        // SELECTCLIPPATH under an invalid mode keeps both
+        // the clip and the path (FILLPATH still fills it
+        // once the clip is removed by RGN_COPY).
+        let rgn = |mode: u32, rects: &[(i32, i32, i32, i32)]| {
+            let mut data = u32s(&[32, 1, rects.len() as u32, (rects.len() * 16) as u32]);
+            data.extend_from_slice(&i32s(&[2, 0, 4, 3])); // rcBound
+            for &(l, t, r, b) in rects {
+                data.extend_from_slice(&i32s(&[l, t, r, b]));
+            }
+            let mut p = u32s(&[data.len() as u32, mode]);
+            p.extend_from_slice(&data);
+            emf_rec(75, &p) // EMR_EXTSELECTCLIPRGN
+        };
+        let mut recs = emf_rec(30, &i32s(&[0, 0, 2, 3])); // INTERSECTCLIPRECT left
+        recs.extend_from_slice(&emf_rec(75, &u32s(&[0, 1]))); // omitted, RGN_AND
+        recs.extend_from_slice(&emf_rec(75, &u32s(&[0, 99]))); // omitted, invalid
+        recs.extend_from_slice(&rgn(99, &[(2, 0, 4, 3)])); // region, invalid mode
+        recs.extend_from_slice(&paint(1, 0x0000_00FF)); // red
+        recs.extend_from_slice(&rect(0, 0, 4, 3)); // left half only
+        recs.extend_from_slice(&emf_rec(59, &[])); // BEGINPATH
+        recs.extend_from_slice(&rect(3, 0, 4, 2)); // figure
+        recs.extend_from_slice(&emf_rec(60, &[])); // ENDPATH
+        recs.extend_from_slice(&emf_rec(67, &u32s(&[0]))); // SELECTCLIPPATH invalid
+        recs.extend_from_slice(&emf_rec(75, &u32s(&[0, 5]))); // RGN_COPY removes clip
+        recs.extend_from_slice(&paint(2, 0x0000_FF00)); // green
+        recs.extend_from_slice(&emf_rec(62, &[])); // FILLPATH: path survived
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            red, red, black, green, //
+            red, red, black, green, //
+            red, red, black, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+        // Bad region data under an invalid mode, and
+        // SELECTCLIPPATH with no path under an invalid
+        // mode, are still structural failures.
+        let mut p = u32s(&[8, 99]);
+        p.extend_from_slice(&[0u8; 8]); // truncated RGNDATA
+        assert!(decode_to_rgb24(&wrap_emf(&emf_rec(75, &p))).is_none());
+        assert!(decode_to_rgb24(&wrap_emf(&emf_rec(67, &u32s(&[99])))).is_none());
+
+        // Drawing calls: EXTFLOODFILL mode 2/MAX and
+        // GRADIENTFILL ulMode 3 (header only -- the index
+        // layout is undefined, so nothing is read) draw
+        // nothing and playback continues.
+        let mut recs = paint(1, 0x00FF_FFFF); // white
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        recs.extend_from_slice(&paint(2, 0x00FF_0000)); // blue brush
+        for bad in [2, u32::MAX] {
+            let mut p = i32s(&[0, 0]);
+            p.extend_from_slice(&u32s(&[0x00FF_FFFF, bad]));
+            recs.extend_from_slice(&emf_rec(53, &p)); // EMR_EXTFLOODFILL
+        }
+        let mut p = i32s(&[0, 0, 4, 3]); // bounds
+        p.extend_from_slice(&u32s(&[2, 1, 3])); // nVer, nTri, ulMode invalid
+        recs.extend_from_slice(&emf_rec(118, &p)); // EMR_GRADIENTFILL
+        let mut p = i32s(&[3, 2]);
+        p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+        recs.extend_from_slice(&emf_rec(15, &p)); // SETPIXELV red (3,2)
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            white, white, white, white, //
+            white, white, white, white, //
+            white, white, white, red,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // WMF META_EXTFLOODFILL mode 2/0xFFFF likewise
+        // fills nothing; a later pixel still draws.
+        let mut recs = wmf_solid_brush(0, 0x00FF_FFFF); // white
+        let mut p = 0x00F0_0021u32.to_le_bytes().to_vec(); // PATCOPY
+        for n in [2i16, 4, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes()); // height, width, y, x
+        }
+        recs.extend_from_slice(&wmf_record(0x061D, &p)); // META_PATBLT
+        recs.extend_from_slice(&wmf_solid_brush(1, 0x00FF_0000)); // blue
+        for bad in [2u16, 0xFFFF] {
+            let mut p = bad.to_le_bytes().to_vec();
+            p.extend_from_slice(&0x00FF_FFFFu32.to_le_bytes()); // colour
+            for n in [0i16, 0] {
+                p.extend_from_slice(&n.to_le_bytes()); // Y, X
+            }
+            recs.extend_from_slice(&wmf_record(0x0548, &p)); // META_EXTFLOODFILL
+        }
+        let mut p = 0x0000_00FFu32.to_le_bytes().to_vec();
+        for n in [1i16, 3] {
+            p.extend_from_slice(&n.to_le_bytes()); // Y, X
+        }
+        recs.extend_from_slice(&wmf_record(0x041F, &p)); // META_SETPIXEL red (3,1)
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &recs)).unwrap();
+        let want: Vec<u8> = [white, white, white, white, white, white, white, red].concat();
+        assert_eq!(img.rgb24, want);
     }
 
     /// Colour-space records (ENG-4): EMR_CREATECOLORSPACEW
@@ -32608,18 +32835,9 @@ mod tests {
             let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
             assert_eq!(decoded.rgb24, want, "clip start x={start_x}");
         }
-        // Malformed records fail cleanly: an ext mode outside
-        // the FloodFill enumeration, and truncated records.
-        let mut recs = Vec::new();
-        recs.extend_from_slice(&wmf_solid_brush(0, 0x00FF_0000));
-        let mut p = Vec::new();
-        p.extend_from_slice(&2u16.to_le_bytes());
-        p.extend_from_slice(&0u32.to_le_bytes());
-        for n in [0i16, 0] {
-            p.extend_from_slice(&n.to_le_bytes());
-        }
-        recs.extend_from_slice(&wmf_record(0x0548, &p));
-        assert!(decode_to_rgb24(&wrap_wmf(&recs)).is_none());
+        // Truncated records fail cleanly. (An ext mode
+        // outside the FloodFill enumeration draws nothing:
+        // see decode_to_rgb24_metafile_mode_enum_range.)
         for (function, params) in [
             (0x0548u16, [0u8, 0, 0, 0, 0, 0].as_slice()), // mode+colour, no Y/X
             (0x0419, [0u8, 0, 0, 0].as_slice()),          // colour, no YStart/XStart
@@ -33138,12 +33356,9 @@ mod tests {
             let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
             assert_eq!(decoded.rgb24, want, "clip start x={start_x}");
         }
-        // Malformed records fail cleanly: a FloodFillMode
-        // outside the enumeration, and a truncated record.
-        let mut recs = Vec::new();
-        brush(&mut recs, 0x00FF_0000);
-        flood(&mut recs, 0, 0, 0x0000_0000, 2);
-        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        // A truncated record fails cleanly. (A FloodFillMode
+        // outside the enumeration draws nothing: see
+        // decode_to_rgb24_metafile_mode_enum_range.)
         let mut recs = Vec::new();
         brush(&mut recs, 0x00FF_0000);
         let mut p = Vec::new();
@@ -33276,18 +33491,11 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
         let row: Vec<u8> = [[32, 32, 32], [96, 96, 96], bk, bk].concat();
         assert_eq!(decoded.rgb24, [row.clone(), row.clone(), row].concat());
-        // Malformed records fail cleanly: a mode outside the
-        // enumeration, a vertex index >= nVer, truncated
-        // vertex data, and a rectangle record missing its
-        // VertexPadding.
-        let mut recs = Vec::new();
-        gradient(
-            &mut recs,
-            3,
-            &[(0, 0, 0, 0, 0, 0), (4, 3, 0, 0, 0, 0)],
-            &[0, 1],
-        );
-        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        // Malformed records fail cleanly: a vertex index
+        // >= nVer, truncated vertex data, and a rectangle
+        // record missing its VertexPadding. (A mode
+        // outside the enumeration draws nothing: see
+        // decode_to_rgb24_metafile_mode_enum_range.)
         let mut recs = Vec::new();
         gradient(
             &mut recs,
@@ -34845,13 +35053,9 @@ mod tests {
         let mut recs = emf_rec(67, &i32s(&[5])); // RGN_COPY
         recs.extend_from_slice(&rect(0, 0, 4, 3));
         assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
-        // EXTSELECTCLIPRGN with an unknown combine mode fails.
-        let mut p = Vec::new();
-        p.extend_from_slice(&0u32.to_le_bytes());
-        p.extend_from_slice(&99u32.to_le_bytes());
-        let mut recs = emf_rec(75, &p);
-        recs.extend_from_slice(&rect(0, 0, 4, 3));
-        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        // (EXTSELECTCLIPRGN with an unknown combine mode
+        // keeps the clip: see
+        // decode_to_rgb24_metafile_mode_enum_range.)
     }
 
     /// Region objects (ENG-4): WMF META_CREATEREGION scan-band
@@ -35273,10 +35477,9 @@ mod tests {
         recs.extend_from_slice(&emf_rec(59, &[])); // nested BEGINPATH
         recs.extend_from_slice(&emf_rec(60, &[]));
         assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
-        let mut recs = bg();
-        recs.extend_from_slice(&triangle_path());
-        recs.extend_from_slice(&emf_rec(67, &i32s(&[99]))); // bad combine mode
-        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        // (SELECTCLIPPATH with a bad combine mode keeps
+        // clip and path: see
+        // decode_to_rgb24_metafile_mode_enum_range.)
         let mut recs = bg();
         recs.extend_from_slice(&triangle_path());
         // WIDENPATH with the cosmetic width-1 pen selected by
