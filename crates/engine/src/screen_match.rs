@@ -14722,13 +14722,42 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // EMR_SAVEDC / EMR_RESTOREDC
             33 => state.save_dc(),
             34 => state.restore_dc(rd_i32(rec, 8)? as i64, false)?,
-            // EMR_SETARCDIRECTION
-            57 => state.dc.arc_direction = rd_u32(rec, 8)?,
-            // EMR_SETBKMODE / SETPOLYFILLMODE / SETROP2 /
-            // SETTEXTCOLOR / SETBKCOLOR / SETBRUSHORGEX
-            18 => state.dc.bk_mode = rd_u32(rec, 8)?,
-            19 => state.dc.polyfill = rd_u32(rec, 8)?,
-            20 => state.dc.rop2 = rd_u32(rec, 8)?,
+            // EMR_SETARCDIRECTION (MS-EMF 2.3.11.9,
+            // ArcDirection 2.1.2) / EMR_SETBKMODE
+            // (2.3.11.11, BackgroundMode 2.1.4) /
+            // EMR_SETPOLYFILLMODE (2.3.11.22,
+            // PolygonFillMode 2.1.27) / EMR_SETROP2
+            // (2.3.11.23, [MS-WMF] Binary Raster Op
+            // 2.1.1.2): an out-of-range mode is a failed
+            // GDI setter call (SetArcDirection/SetBkMode/
+            // SetPolyFillMode/SetROP2) and leaves the
+            // previous mode unchanged, as with
+            // EMR_SETMAPMODE/SETSTRETCHBLTMODE above.
+            57 => {
+                let mode = rd_u32(rec, 8)?;
+                if matches!(mode, 1 | 2) {
+                    state.dc.arc_direction = mode;
+                }
+            }
+            18 => {
+                let mode = rd_u32(rec, 8)?;
+                if matches!(mode, 1 | 2) {
+                    state.dc.bk_mode = mode;
+                }
+            }
+            19 => {
+                let mode = rd_u32(rec, 8)?;
+                if matches!(mode, 1 | 2) {
+                    state.dc.polyfill = mode;
+                }
+            }
+            20 => {
+                let mode = rd_u32(rec, 8)?;
+                if (1..=16).contains(&mode) {
+                    state.dc.rop2 = mode;
+                }
+            }
+            // EMR_SETTEXTCOLOR / SETBKCOLOR / SETBRUSHORGEX
             24 => {
                 if let Some(color) = metafile_color(rd_u32(rec, 8)?, state.dc.palette.as_deref()) {
                     state.dc.text_color = color;
@@ -15530,9 +15559,17 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     return None;
                 }
             }
-            // EMR_SETLAYOUT: LAYOUT_RTL mirrors drawing.
+            // EMR_SETLAYOUT (MS-EMF 2.3.11.17): only
+            // LAYOUT_LTR (0), LAYOUT_RTL (1) and
+            // LAYOUT_BITMAPORIENTATIONPRESERVED (8) are
+            // defined. The preserved bit alone is still
+            // left-to-right (it only disables bitmap
+            // mirroring when RTL), so 0 and 8 are inert;
+            // RTL mirrors drawing and is not reproduced,
+            // and undefined bits fail cleanly rather than
+            // risk mirrored output.
             115 => {
-                if rd_u32(rec, 8)? != 0 {
+                if !matches!(rd_u32(rec, 8)?, 0 | 8) {
                     return None;
                 }
             }
@@ -16305,9 +16342,28 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // draw time and anchors to device coordinates, not
             // shape bounds)
             0x0207 => state.dc.brush_org = (p(1)?, p(0)?),
-            0x0102 => state.dc.bk_mode = rd_u16(rec, 6)? as u32,
-            0x0104 => state.dc.rop2 = rd_u16(rec, 6)? as u32,
-            0x0106 => state.dc.polyfill = rd_u16(rec, 6)? as u32,
+            // META_SETBKMODE / SETROP2 / SETPOLYFILLMODE:
+            // as EMF, an out-of-range mode is a failed
+            // GDI setter call and leaves the mode
+            // unchanged.
+            0x0102 => {
+                let mode = rd_u16(rec, 6)? as u32;
+                if matches!(mode, 1 | 2) {
+                    state.dc.bk_mode = mode;
+                }
+            }
+            0x0104 => {
+                let mode = rd_u16(rec, 6)? as u32;
+                if (1..=16).contains(&mode) {
+                    state.dc.rop2 = mode;
+                }
+            }
+            0x0106 => {
+                let mode = rd_u16(rec, 6)? as u32;
+                if matches!(mode, 1 | 2) {
+                    state.dc.polyfill = mode;
+                }
+            }
             0x0201 => {
                 if let Some(color) = metafile_color(rd_u32(rec, 6)?, state.dc.palette.as_deref()) {
                     state.dc.bk_color = color;
@@ -16486,9 +16542,13 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     state.dc.mapping.set_mode(mode);
                 }
             }
-            // META_SETLAYOUT: LAYOUT_RTL mirrors drawing.
+            // META_SETLAYOUT ([MS-WMF] Layout enumeration):
+            // as EMR_SETLAYOUT, LTR (0) and
+            // BITMAPORIENTATIONPRESERVED alone (8) are
+            // inert; RTL mirrors drawing and undefined
+            // bits fail cleanly.
             0x0149 => {
-                if rd_u16(rec, 6).is_some_and(|v| v != 0) {
+                if !matches!(rd_u16(rec, 6)?, 0 | 8) {
                     return None;
                 }
             }
@@ -19078,6 +19138,256 @@ mod tests {
             let mut mixed = emf_stretch_dibits(&dib_2x1());
             mixed.extend_from_slice(&rec);
             assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+        }
+    }
+
+    /// Drawing-state enum range (ENG-4): EMR_SETBKMODE
+    /// (18, MS-EMF 2.3.11.11, BackgroundMode 2.1.4:
+    /// TRANSPARENT 1 / OPAQUE 2), EMR_SETPOLYFILLMODE
+    /// (19, 2.3.11.22, PolygonFillMode 2.1.27: ALTERNATE
+    /// 1 / WINDING 2), EMR_SETROP2 (20, 2.3.11.23,
+    /// [MS-WMF] Binary Raster Op 2.1.1.2: R2_BLACK 1 ..
+    /// R2_WHITE 16), EMR_SETARCDIRECTION (57, 2.3.11.9,
+    /// ArcDirection 2.1.2: AD_COUNTERCLOCKWISE 1 /
+    /// AD_CLOCKWISE 2) and their WMF counterparts
+    /// META_SETBKMODE/SETROP2/SETPOLYFILLMODE
+    /// (0x0102/0x0104/0x0106). The record fields are "in"
+    /// their enumerations; playback is the matching GDI
+    /// setter (SetBkMode/SetPolyFillMode/SetROP2/
+    /// SetArcDirection), which fails on an out-of-range
+    /// value and leaves the previous mode unchanged --
+    /// the same rule already applied to SETMAPMODE,
+    /// SETSTRETCHBLTMODE and SETMITERLIMIT. EMR_SETLAYOUT
+    /// (115, 2.3.11.17) / META_SETLAYOUT (0x0149): only
+    /// LAYOUT_LTR 0, LAYOUT_RTL 1 and
+    /// LAYOUT_BITMAPORIENTATIONPRESERVED 8 are defined;
+    /// 8 alone is still left-to-right (it only disables
+    /// bitmap mirroring when RTL), so it is inert, while
+    /// RTL (1 or 9) mirrors drawing and fails cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_state_enum_range() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        fn u32s(ns: &[u32]) -> Vec<u8> {
+            ns.iter().flat_map(|n| n.to_le_bytes()).collect()
+        }
+        fn i32s(ns: &[i32]) -> Vec<u8> {
+            ns.iter().flat_map(|n| n.to_le_bytes()).collect()
+        }
+        let (red, green, black) = ([255, 0, 0], [0, 255, 0], [0, 0, 0]);
+        let pixel = |x: i32, y: i32, colorref: u32| {
+            let mut p = i32s(&[x, y]);
+            p.extend_from_slice(&colorref.to_le_bytes());
+            emf_rec(15, &p) // EMR_SETPIXELV
+        };
+
+        // ROP2 + LAYOUT: R2_NOT survives invalid 0/17/MAX,
+        // LAYOUT_BITMAPORIENTATIONPRESERVED alone does not
+        // mirror, then R2_COPYPEN copies again.
+        let mut recs = pixel(1, 0, 0x0000_00C8); // (200,0,0)
+        recs.extend_from_slice(&emf_rec(20, &u32s(&[6]))); // R2_NOT
+        for bad in [0, 17, u32::MAX] {
+            recs.extend_from_slice(&emf_rec(20, &u32s(&[bad])));
+        }
+        recs.extend_from_slice(&emf_rec(115, &u32s(&[8]))); // SETLAYOUT preserved-only
+        recs.extend_from_slice(&pixel(1, 0, 0x00C8_0000)); // blue, inverted dest wins
+        recs.extend_from_slice(&emf_rec(115, &u32s(&[0]))); // LAYOUT_LTR
+        recs.extend_from_slice(&emf_rec(20, &u32s(&[13]))); // R2_COPYPEN
+        recs.extend_from_slice(&pixel(3, 2, 0x0000_C800)); // (0,200,0)
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black,
+            [55, 255, 255],
+            black,
+            black, //
+            black,
+            black,
+            black,
+            black, //
+            black,
+            black,
+            black,
+            [0, 200, 0],
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+        // RTL layout, with or without the preserved bit,
+        // still fails cleanly.
+        for layout in [1, 9] {
+            let mut recs = emf_rec(115, &u32s(&[layout]));
+            recs.extend_from_slice(&pixel(0, 0, 0x0000_00FF));
+            assert!(
+                decode_to_rgb24(&wrap_emf(&recs)).is_none(),
+                "layout {layout}"
+            );
+        }
+
+        // BKMODE: TRANSPARENT survives invalid 0/3/MAX, so
+        // the HS_CROSS gaps stay untouched; OPAQUE likewise
+        // keeps filling them with the bk colour.
+        for (mode, gap) in [(1, black), (2, green)] {
+            let mut recs = emf_rec(18, &u32s(&[mode])); // SETBKMODE
+            for bad in [0, 3, u32::MAX] {
+                recs.extend_from_slice(&emf_rec(18, &u32s(&[bad])));
+            }
+            recs.extend_from_slice(&emf_rec(25, &0x0000_FF00u32.to_le_bytes())); // bk green
+            recs.extend_from_slice(&emf_rec(13, &i32s(&[-4, -4]))); // brush origin
+            recs.extend_from_slice(&emf_rec(37, &0x8000_0008u32.to_le_bytes())); // NULL_PEN
+            recs.extend_from_slice(&emf_rec(39, &u32s(&[1, 2, 0x0000_00FF, 4]))); // HS_CROSS red
+            recs.extend_from_slice(&emf_rec(37, &u32s(&[1])));
+            recs.extend_from_slice(&emf_rec(43, &i32s(&[0, 0, 4, 3]))); // RECTANGLE
+            let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+            let want: Vec<u8> = [
+                red, red, red, red, //
+                red, gap, gap, gap, //
+                red, gap, gap, gap,
+            ]
+            .concat();
+            assert_eq!(img.rgb24, want, "bk mode {mode}");
+        }
+
+        // POLYFILLMODE: WINDING survives invalid 0/3/MAX,
+        // so the double-traced square still fills.
+        let mut recs = emf_rec(19, &u32s(&[2])); // WINDING
+        for bad in [0, 3, u32::MAX] {
+            recs.extend_from_slice(&emf_rec(19, &u32s(&[bad])));
+        }
+        recs.extend_from_slice(&emf_rec(37, &0x8000_0008u32.to_le_bytes())); // NULL_PEN
+        recs.extend_from_slice(&emf_rec(39, &u32s(&[1, 0, 0x0000_00FF, 0]))); // solid red
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[1])));
+        let mut p = i32s(&[0, 0, 3, 3]);
+        p.extend_from_slice(&8u32.to_le_bytes());
+        p.extend_from_slice(&i32s(&[0, 0, 3, 0, 3, 3, 0, 3, 0, 0, 3, 0, 3, 3, 0, 3]));
+        recs.extend_from_slice(&emf_rec(3, &p)); // EMR_POLYGON
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            red, red, red, black, //
+            red, red, red, black, //
+            red, red, red, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // ARCDIRECTION: AD_CLOCKWISE survives invalid
+        // 0/3/MAX; the east-to-north arc goes the long way
+        // round (NE ring pixels excluded).
+        let mut p = u32s(&[1, 0]);
+        p.extend_from_slice(&i32s(&[1, 0]));
+        p.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+        let mut recs = emf_rec(38, &p); // CREATEPEN green
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[1])));
+        recs.extend_from_slice(&emf_rec(57, &u32s(&[2]))); // AD_CLOCKWISE
+        for bad in [0, 3, u32::MAX] {
+            recs.extend_from_slice(&emf_rec(57, &u32s(&[bad])));
+        }
+        recs.extend_from_slice(&emf_rec(45, &i32s(&[0, 0, 4, 4, 4, 2, 2, 0]))); // EMR_ARC
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black, green, black, black, //
+            green, black, black, black, //
+            green, black, black, green,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // WMF counterparts: META_SETROP2 R2_NOT survives
+        // invalid 0/17, META_SETLAYOUT preserved-only is
+        // inert, META_SETPOLYFILLMODE WINDING survives
+        // invalid 0/3, META_SETBKMODE TRANSPARENT survives
+        // invalid 0/3 (hatched gaps untouched).
+        let words = |ns: &[i16]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let wmf_pixel = |x: i16, y: i16, colorref: u32| {
+            let mut p = colorref.to_le_bytes().to_vec();
+            p.extend_from_slice(&words(&[y, x]));
+            wmf_record(0x041F, &p) // META_SETPIXEL
+        };
+        let mut recs = wmf_pixel(1, 0, 0x0000_00C8);
+        recs.extend_from_slice(&wmf_record(0x0104, &words(&[6]))); // R2_NOT
+        for bad in [0, 17] {
+            recs.extend_from_slice(&wmf_record(0x0104, &words(&[bad])));
+        }
+        recs.extend_from_slice(&wmf_record(0x0149, &words(&[8]))); // SETLAYOUT preserved
+        recs.extend_from_slice(&wmf_pixel(1, 0, 0x00C8_0000));
+        recs.extend_from_slice(&wmf_record(0x0104, &words(&[13]))); // R2_COPYPEN
+        recs.extend_from_slice(&wmf_pixel(3, 1, 0x0000_C800));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &recs)).unwrap();
+        let want: Vec<u8> = [
+            black,
+            [55, 255, 255],
+            black,
+            black, //
+            black,
+            black,
+            black,
+            [0, 200, 0],
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+        let mut recs = wmf_record(0x0149, &words(&[9])); // RTL + preserved
+        recs.extend_from_slice(&wmf_pixel(0, 0, 0x0000_00FF));
+        assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &recs)).is_none());
+
+        let mut recs = wmf_record(0x0106, &words(&[2])); // WINDING
+        for bad in [0, 3] {
+            recs.extend_from_slice(&wmf_record(0x0106, &words(&[bad])));
+        }
+        let mut p = words(&[5, 1, 0]); // PS_NULL pen
+        p.extend_from_slice(&0u32.to_le_bytes());
+        recs.extend_from_slice(&wmf_record(0x02FA, &p));
+        recs.extend_from_slice(&wmf_record(0x012D, &words(&[0])));
+        recs.extend_from_slice(&wmf_solid_brush(1, 0x0000_00FF)); // red
+        let pts = [
+            (0i16, 0i16),
+            (3, 0),
+            (3, 3),
+            (0, 3),
+            (0, 0),
+            (3, 0),
+            (3, 3),
+            (0, 3),
+        ];
+        let mut p = words(&[pts.len() as i16]);
+        for (x, y) in pts {
+            p.extend_from_slice(&words(&[x, y]));
+        }
+        recs.extend_from_slice(&wmf_record(0x0324, &p)); // META_POLYGON
+        let img = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((img.width, img.height), (3, 3));
+        assert!(img.rgb24.chunks_exact(3).all(|px| px == red));
+
+        let mut recs = wmf_record(0x0102, &words(&[1])); // TRANSPARENT
+        for bad in [0, 3] {
+            recs.extend_from_slice(&wmf_record(0x0102, &words(&[bad])));
+        }
+        recs.extend_from_slice(&wmf_record(0x0201, &0x0000_FF00u32.to_le_bytes())); // bk green
+        let mut p = words(&[5, 1, 0]); // PS_NULL pen
+        p.extend_from_slice(&0u32.to_le_bytes());
+        recs.extend_from_slice(&wmf_record(0x02FA, &p));
+        recs.extend_from_slice(&wmf_record(0x012D, &words(&[0])));
+        let mut p = words(&[2]); // BS_HATCHED
+        p.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // red
+        p.extend_from_slice(&words(&[0])); // HS_HORIZONTAL
+        recs.extend_from_slice(&wmf_record(0x02FC, &p));
+        recs.extend_from_slice(&wmf_record(0x012D, &words(&[1])));
+        recs.extend_from_slice(&wmf_record(0x041B, &words(&[8, 8, 0, 0]))); // RECTANGLE
+        let img = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((img.width, img.height), (8, 8));
+        for y in 0..8 {
+            for x in 0..8 {
+                let px = &img.rgb24[(y * 8 + x) * 3..(y * 8 + x) * 3 + 3];
+                assert_eq!(px, if y == 4 { red } else { black }, "({x},{y})");
+            }
         }
     }
 
