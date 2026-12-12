@@ -3869,10 +3869,25 @@ impl MetafileState {
         self.replace_slot(index, object);
     }
 
-    /// EMF creation names its handle-table index explicitly.
+    /// EMF creation names its handle-table index explicitly
+    /// (MS-EMF 2.3.7 object creation records). Indexes start
+    /// at 1, index 0 is reserved for the metafile itself, and
+    /// indexes with the most-significant bit set refer to
+    /// stock objects (MS-EMF 3.1.1.1); the table holds
+    /// Handles + 1 entries and Handles is a 16-bit Header
+    /// field (MS-EMF 2.2.9), so no index above 0xFFFF names a
+    /// table slot either. A creation record naming any of
+    /// those creates no table object — the created handle
+    /// has nowhere to be stored — leaving prior selections
+    /// and the stock objects standing while playback
+    /// continues, as a failed index-naming call does; the
+    /// record body has already been validated by the caller,
+    /// so a structurally short body stays malformed.
+    /// Recreating a live index replaces its slot (see
+    /// `replace_slot`).
     fn set(&mut self, index: usize, object: MetafileObject) -> Option<()> {
-        if index > 0x10000 {
-            return None; // hostile handle index
+        if index == 0 || index > 0xFFFF {
+            return Some(());
         }
         if index >= self.objects.len() {
             self.objects.resize_with(index + 1, || None);
@@ -32773,8 +32788,9 @@ mod tests {
         }
         recs.extend_from_slice(&emf_rec(100, &u32s(&[5, 0xDEAD_BEEF]))); // still there
                                                                          // Invalid FILLRGN/FRAMERGN brushes draw nothing:
-                                                                         // missing, pen, deleted, reserved 0 (green brush
-                                                                         // stored there), stock pen/palette/unknown/DC_PEN.
+                                                                         // missing, pen, deleted, reserved 0 (the green
+                                                                         // creation there stored nothing), stock
+                                                                         // pen/palette/unknown/DC_PEN.
         let rgn_data = |rect: (i32, i32, i32, i32)| {
             let mut p = u32s(&[32, 1, 1, 16, 0, 0, 4, 3]);
             for n in [rect.0, rect.1, rect.2, rect.3] {
@@ -32949,6 +32965,167 @@ mod tests {
         let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
         assert_eq!(px(&img, 1, 2), [128, 0, 0]);
         assert_eq!(px(&img, 3, 0), red);
+    }
+
+    /// Creation-record index semantics (MS-EMF 2.3.7.1-2.3.7.9
+    /// + 3.1.1.1 + Header 2.2.9, MS-WMF 3.1.4.1): EMF object
+    /// indexes start at 1, index 0 is reserved for the
+    /// metafile itself, indexes with the most-significant bit
+    /// set refer to stock objects, and the table holds
+    /// Handles + 1 entries with Handles a 16-bit field, so no
+    /// creation index above 0xFFFF can name a table slot. A
+    /// creation record naming 0, a stock-flag value, or an
+    /// index past the table therefore creates no table object
+    /// (the GDI creation call's handle has nowhere to be
+    /// stored): prior selections and stock objects stand and
+    /// playback continues, exactly as a failed index-naming
+    /// call does. The largest table index, 0xFFFF, still
+    /// creates and selects normally, recreating a live index
+    /// replaces its slot (the selected copy keeps painting,
+    /// pinned in the SaveDC test below), and a structurally
+    /// short creation body stays malformed whatever its
+    /// index. WMF creation records carry no index at all:
+    /// each object takes the lowest available index starting
+    /// at 0, so slot 0 is a valid WMF object.
+    #[test]
+    fn decode_to_rgb24_metafile_creation_index() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let u32s = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * img.width as usize + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, blue, green, white, black) = (
+            [255, 0, 0],
+            [0, 0, 255],
+            [0, 255, 0],
+            [255, 255, 255],
+            [0, 0, 0],
+        );
+
+        // EMF: red brush ih=1 and blue pen ih=2 selected.
+        let mut recs = emf_rec(39, &u32s(&[1, 0, 0x0000_00FF, 0])); // CREATEBRUSHINDIRECT
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[1])));
+        recs.extend_from_slice(&emf_rec(38, &u32s(&[2, 0, 1, 0, 0x00FF_0000]))); // CREATEPEN
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[2])));
+        // Green creations at every invalid index form, across
+        // every creation record type: reserved 0, stock-flag
+        // values naming the very stock object they would
+        // clobber, one past the largest table index, and
+        // larger non-stock values.
+        for ih in [0u32, 0x8000_0000, 0x0001_0000, 0x7FFF_FFFF] {
+            recs.extend_from_slice(&emf_rec(39, &u32s(&[ih, 0, 0x0000_FF00, 0])));
+        }
+        for ih in [0u32, 0x8000_0007, 0x0001_0001] {
+            recs.extend_from_slice(&emf_rec(38, &u32s(&[ih, 0, 1, 0, 0x0000_FF00])));
+            // EXTCREATEPEN: ih, off/cb Bmi, off/cb Bits, style,
+            // width, brush style, colour, hatch, entry count.
+            recs.extend_from_slice(&emf_rec(
+                95,
+                &u32s(&[ih, 0, 0, 0, 0, 0, 1, 0, 0x0000_FF00, 0, 0]),
+            ));
+            // CREATEMONOBRUSH / CREATEDIBPATTERNBRUSHPT with an
+            // empty DIB (an unsupported brush if it were stored).
+            recs.extend_from_slice(&emf_rec(93, &u32s(&[ih, 0, 0, 0, 0, 0])));
+            recs.extend_from_slice(&emf_rec(94, &u32s(&[ih, 0, 0, 0, 0, 0])));
+            // CREATECOLORSPACE / EXTCREATEFONTINDIRECTW.
+            recs.extend_from_slice(&emf_rec(99, &u32s(&[ih])));
+            let mut font = u32s(&[ih]);
+            font.resize(4 + 92, 0); // ihFont + LOGFONTW
+            recs.extend_from_slice(&emf_rec(82, &font));
+            // CREATEPALETTE with one green entry.
+            let mut p = u32s(&[ih]);
+            p.extend_from_slice(&0x0300u16.to_le_bytes());
+            p.extend_from_slice(&1u16.to_le_bytes());
+            p.extend_from_slice(&[0, 255, 0, 0]);
+            recs.extend_from_slice(&emf_rec(49, &p));
+        }
+        // CREATECOLORSPACEW at a stock-flag index: ihCS, a
+        // 588-byte LogColorSpaceW, dwFlags, cbData.
+        let mut p = u32s(&[0x8000_0014]);
+        p.resize(4 + 588, 0);
+        p.extend_from_slice(&u32s(&[0, 0]));
+        recs.extend_from_slice(&emf_rec(122, &p));
+        // Selecting the invalid indexes fails too, so the red
+        // brush and blue pen still paint the first rectangle.
+        for ih in [0u32, 0x0001_0000, 0x0001_0001] {
+            recs.extend_from_slice(&emf_rec(37, &u32s(&[ih])));
+        }
+        let rect = |l: i32, t: i32, r: i32, b: i32| {
+            let mut p = Vec::new();
+            for n in [l, t, r, b] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            emf_rec(43, &p) // EMR_RECTANGLE
+        };
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        // The stock objects were not clobbered: WHITE_BRUSH
+        // still fills white over the right column's top, and
+        // BLACK_PEN still outlines black over its bottom cell
+        // (blue before).
+        let fill_rgn = |ih: u32, rect: (i32, i32, i32, i32)| {
+            let mut data = u32s(&[32, 1, 1, 16, 0, 0, 4, 3]);
+            for n in [rect.0, rect.1, rect.2, rect.3] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            let mut p = u32s(&[0, 0, 4, 3, data.len() as u32, ih]);
+            p.extend_from_slice(&data);
+            emf_rec(71, &p) // EMR_FILLRGN
+        };
+        recs.extend_from_slice(&fill_rgn(0x8000_0000, (3, 0, 4, 2)));
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[0x8000_0007])));
+        recs.extend_from_slice(&rect(2, 2, 4, 4));
+        // The largest table index still creates and fills: a
+        // green brush at 0xFFFF paints the bottom-left cells.
+        recs.extend_from_slice(&emf_rec(39, &u32s(&[0xFFFF, 0, 0x0000_FF00, 0])));
+        recs.extend_from_slice(&fill_rgn(0xFFFF, (0, 2, 2, 3)));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(px(&img, 1, 1), red); // selections kept
+        assert_eq!(px(&img, 0, 1), blue); // pen kept
+        assert_eq!(px(&img, 3, 1), white); // stock brush intact
+        assert_eq!(px(&img, 3, 2), black); // stock pen intact
+        assert_eq!(px(&img, 1, 2), green); // ih=0xFFFF brush
+        assert_eq!(px(&img, 2, 2), black); // stock pen outline
+
+        // A structurally short creation body stays malformed
+        // even at an invalid index.
+        for bad in [
+            emf_rec(39, &u32s(&[0])),              // brush fields missing
+            emf_rec(38, &u32s(&[0x8000_0007, 0])), // pen fields missing
+            emf_rec(49, &u32s(&[0x0001_0000])),    // palette body missing
+            emf_rec(122, &u32s(&[0])),             // colour space body missing
+        ] {
+            let mut mixed = recs.clone();
+            mixed.extend_from_slice(&bad);
+            assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+        }
+
+        // WMF: creation records carry no index, so the first
+        // object takes slot 0 and selecting 0 paints with it.
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF); // red, slot 0
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x00FF_0000)); // blue, slot 1
+        let mut p = Vec::new();
+        for n in [3i16, 3, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x041B, &p)); // RECTANGLE
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 1, 1), red);
+        assert_eq!(px(&img, 2, 1), blue);
+        assert_eq!(px(&img, 3, 1), black); // untouched
     }
 
     /// Delete-object semantics (MS-EMF 2.3.8.3 + 3.1.1.1,
