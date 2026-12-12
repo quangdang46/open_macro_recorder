@@ -14363,12 +14363,55 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // State records that cannot draw on their own:
             // SETMAPPERFLAGS, SETTEXTALIGN,
             // SETCOLORADJUSTMENT, REALIZEPALETTE, SETICMMODE,
-            // PIXELFORMAT, FORCEUFIMAPPING, SETICMPROFILEA/W,
-            // SETLINKEDUFIS, SETTEXTJUSTIFICATION,
-            // COLORMATCHTOTARGETW. (Font mapping state only
+            // FORCEUFIMAPPING, SETLINKEDUFIS,
+            // SETTEXTJUSTIFICATION. (Font mapping state only
             // matters for text, which fails below when it has
             // characters.)
-            16 | 22 | 23 | 52 | 98 | 104 | 109 | 112 | 113 | 119 | 120 => {}
+            16 | 22 | 23 | 52 | 98 | 109 | 119 | 120 => {}
+            // EMR_PIXELFORMAT (104, MS-EMF 2.3.11.5): a
+            // fixed 40-byte PixelFormatDescriptor
+            // (2.2.22). OpenGL surface state, inert here,
+            // but the body must be present and well-formed:
+            // nSize is the structure size (40), nVersion
+            // MUST be 1, iPixelType is PFD_TYPE_RGBA (0)
+            // or PFD_TYPE_COLORINDEX (1), and
+            // PFD_DOUBLEBUFFER (0x01) and
+            // PFD_SUPPORT_GDI (0x10) MUST NOT both be set.
+            // The other byte fields/masks do not affect
+            // GDI rasterization (iLayerType/dwLayerMask MAY
+            // be ignored, dwDamageMask SHOULD be), and
+            // extra bytes past the pfd MUST be ignored
+            // (MS-EMF 2.3).
+            104 => {
+                if rec.len() < 48
+                    || rd_u16(rec, 8)? != 40
+                    || rd_u16(rec, 10)? != 1
+                    || rec[16] > 1
+                    || rd_u32(rec, 12)? & 0x11 == 0x11
+                {
+                    return None;
+                }
+            }
+            // EMR_SETICMPROFILEA/W (112/113, MS-EMF
+            // 2.3.11.15/2.3.11.16): dwFlags, cbName, cbData,
+            // then Data of cbName + cbData bytes (ASCII
+            // name for A, UTF16-LE for W, so its cbName is
+            // even). ICM profile state, inert here like
+            // EMR_COLORMATCHTOTARGETW below; bytes past
+            // cbName + cbData are AlignmentPadding / extra
+            // data and MUST be ignored (MS-EMF 2.3), while
+            // a length running past Size is malformed.
+            112 | 113 => {
+                let cb_name = rd_u32(rec, 12)? as usize;
+                let cb_data = rd_u32(rec, 16)? as usize;
+                if (kind == 113 && cb_name % 2 != 0)
+                    || cb_name
+                        .checked_add(cb_data)
+                        .is_none_or(|total| total > rec.len().saturating_sub(20))
+                {
+                    return None;
+                }
+            }
             // EMR_SETCOLORSPACE (100, MS-EMF 2.3.8.7): ihCS
             // either carries the stock flag with a ColorSpace
             // enumeration value (inert ICM state) or names a
@@ -18673,6 +18716,151 @@ mod tests {
         let mut mixed = emf_stretch_dibits(&dib_2x1());
         mixed.extend_from_slice(&zero_driver);
         assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+    }
+
+    /// EMR_PIXELFORMAT (104, MS-EMF 2.3.11.5) and
+    /// EMR_SETICMPROFILEA/W (112/113, MS-EMF
+    /// 2.3.11.15/2.3.11.16) body validation (ENG-4):
+    /// PIXELFORMAT carries a fixed 40-byte
+    /// PixelFormatDescriptor (2.2.22) whose nSize is the
+    /// structure size, nVersion MUST be 1, iPixelType is
+    /// PFD_TYPE_RGBA (0) or PFD_TYPE_COLORINDEX (1), and
+    /// PFD_DOUBLEBUFFER (0x01) and PFD_SUPPORT_GDI
+    /// (0x10) MUST NOT both be set; the remaining byte
+    /// fields and masks are inert here (iLayerType /
+    /// dwLayerMask MAY be ignored, dwDamageMask SHOULD
+    /// be). SETICMPROFILEA/W carry dwFlags, cbName,
+    /// cbData and a Data array of cbName + cbData bytes
+    /// (ASCII name for A, UTF16-LE for W, so its cbName
+    /// is even); the profile itself is ICM state and
+    /// never draws. MS-EMF 2.3: AlignmentPadding and
+    /// extra data at the end of a record MUST be
+    /// ignored, so a tail past the pfd / past
+    /// cbName + cbData is inert, while a Size too small
+    /// for the fixed fields or a length running past
+    /// Size is malformed.
+    #[test]
+    fn decode_to_rgb24_metafile_pixelformat_seticmprofile() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        // pfd with asymmetric filler in every inert byte /
+        // mask field, then an optional tail.
+        let pixel_format =
+            |n_size: u16, n_version: u16, flags: u32, pixel_type: u8, tail: &[u8]| {
+                let mut pfd = [0u8; 40];
+                for (i, byte) in pfd.iter_mut().enumerate() {
+                    *byte = (i as u8).wrapping_mul(37).wrapping_add(11);
+                }
+                pfd[0..2].copy_from_slice(&n_size.to_le_bytes());
+                pfd[2..4].copy_from_slice(&n_version.to_le_bytes());
+                pfd[4..8].copy_from_slice(&flags.to_le_bytes());
+                pfd[8] = pixel_type;
+                let mut body = pfd.to_vec();
+                body.extend_from_slice(tail);
+                emf_rec(104, &body)
+            };
+        // SETICMPROFILEA/W: dwFlags, cbName, cbData, Data,
+        // then an optional tail past cbName + cbData.
+        let set_icm = |kind: u32, name: &[u8], data: &[u8], tail: &[u8]| {
+            let mut body = Vec::new();
+            for n in [0xDEAD_BEEFu32, name.len() as u32, data.len() as u32] {
+                body.extend_from_slice(&n.to_le_bytes());
+            }
+            body.extend_from_slice(name);
+            body.extend_from_slice(data);
+            body.extend_from_slice(tail);
+            emf_rec(kind, &body)
+        };
+        let bk = [0, 0, 0];
+        let want: Vec<u8> = [
+            bk,
+            bk,
+            bk,
+            bk,
+            bk,
+            [10, 20, 30],
+            [200, 100, 50],
+            bk,
+            bk,
+            bk,
+            bk,
+            bk,
+        ]
+        .concat();
+        // Well-formed inert forms around the blit: RGBA +
+        // DRAW_TO_WINDOW|OPENGL, COLORINDEX +
+        // DOUBLEBUFFER alone, SUPPORT_GDI alone, a
+        // reserved dwFlags bit, a tail past the pfd;
+        // ASCII profile with odd cbName, UTF16 profile,
+        // empty name/data, and tails past cbName + cbData
+        // (including 1-3 byte AlignmentPadding).
+        let mut records = emf_stretch_dibits(&dib_2x1());
+        for rec in [
+            pixel_format(40, 1, 0x24, 0, &[]),
+            pixel_format(40, 1, 0x01, 1, &[0xFF; 8]),
+            pixel_format(40, 1, 0x10, 0, &[]),
+            pixel_format(40, 1, 0x8000_0024, 0, &[]),
+            set_icm(112, b"a.icm", &[1, 2, 3], &[0xA5; 4]),
+            set_icm(113, b"p\0\0\0", &[9, 8, 7, 6, 5], &[0xA5; 3]),
+            set_icm(112, &[], &[], &[]),
+            set_icm(113, &[], &[1], &[0xA5; 3]),
+            set_icm(112, b"x", &[], &[0xA5; 3]),
+        ] {
+            records.extend_from_slice(&rec);
+        }
+        let img = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.rgb24, want);
+        // Malformed forms fail cleanly even after a
+        // drawing record: truncated pfd, nSize other than
+        // the 40-byte structure, nVersion other than the
+        // MUST-be-1 value, an undefined iPixelType,
+        // DOUBLEBUFFER + SUPPORT_GDI together; truncated
+        // SETICMPROFILE header, cbName/cbData running
+        // past Size (including overflow), odd UTF16
+        // cbName.
+        let short = |kind: u32, size: u32| {
+            let mut v = vec![0u8; size as usize];
+            v[0..4].copy_from_slice(&kind.to_le_bytes());
+            v[4..8].copy_from_slice(&size.to_le_bytes());
+            v
+        };
+        let mut icm_overrun_name = set_icm(112, b"a.icm", &[], &[]);
+        icm_overrun_name[12..16].copy_from_slice(&100u32.to_le_bytes());
+        let mut icm_overrun_data = set_icm(113, b"p\0", &[1, 2], &[]);
+        icm_overrun_data[16..20].copy_from_slice(&100u32.to_le_bytes());
+        let mut icm_huge = set_icm(112, &[], &[], &[]);
+        icm_huge[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        icm_huge[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut icm_odd_w = set_icm(113, b"p\0\0", &[], &[0xA5]);
+        icm_odd_w[12..16].copy_from_slice(&3u32.to_le_bytes());
+        for rec in [
+            short(104, 8),
+            short(104, 12),
+            short(104, 44),
+            pixel_format(0, 1, 0x24, 0, &[]),
+            pixel_format(39, 1, 0x24, 0, &[]),
+            pixel_format(41, 1, 0x24, 0, &[]),
+            pixel_format(40, 0, 0x24, 0, &[]),
+            pixel_format(40, 2, 0x24, 0, &[]),
+            pixel_format(40, 1, 0x24, 2, &[]),
+            pixel_format(40, 1, 0x11, 0, &[]),
+            short(112, 8),
+            short(113, 16),
+            icm_overrun_name,
+            icm_overrun_data,
+            icm_huge,
+            icm_odd_w,
+        ] {
+            let mut mixed = emf_stretch_dibits(&dib_2x1());
+            mixed.extend_from_slice(&rec);
+            assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+        }
     }
 
     /// Colour-space records (ENG-4): EMR_CREATECOLORSPACEW
@@ -29883,7 +30071,13 @@ mod tests {
         recs.extend_from_slice(&emf_rec(37, &u32s(&[1]))); // SELECTOBJECT font
         recs.extend_from_slice(&emf_rec(109, &[0u8; 8])); // FORCEUFIMAPPING
         recs.extend_from_slice(&emf_rec(119, &u32s(&[0]))); // SETLINKEDUFIS
-        recs.extend_from_slice(&emf_rec(104, &[0u8; 40])); // PIXELFORMAT
+                                                            // PIXELFORMAT: a well-formed pfd (nSize 40,
+                                                            // nVersion 1, DRAW_TO_WINDOW|OPENGL, RGBA).
+        let mut pfd = [0u8; 40];
+        pfd[0..2].copy_from_slice(&40u16.to_le_bytes());
+        pfd[2..4].copy_from_slice(&1u16.to_le_bytes());
+        pfd[4..8].copy_from_slice(&0x24u32.to_le_bytes());
+        recs.extend_from_slice(&emf_rec(104, &pfd));
         recs.extend_from_slice(&emf_rec(40, &u32s(&[1]))); // DELETEOBJECT font
         recs.extend_from_slice(&emf_stretch_dibits(&dib_2x1()));
         let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
