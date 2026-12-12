@@ -25845,6 +25845,373 @@ mod tests {
         }
     }
 
+    /// EMF+ custom-line-cap exactness (ENG-4): a
+    /// standalone EmfPlusCustomLineCap graphics object
+    /// (MS-EMFPLUS 2.2.1.2, ObjectType 9 in 2.1.1.21,
+    /// carried by EmfPlusObject 2.3.5.1) is Version +
+    /// Type (CustomLineCapDataType 2.1.1.9: Default 0 /
+    /// AdjustableArrow 1) + the type's data
+    /// (EmfPlusCustomLineCapData 2.2.2.13, 48 fixed
+    /// bytes plus flag-determined optional data, or
+    /// EmfPlusCustomLineCapArrowData 2.2.2.12, 52
+    /// bytes). No record references a custom cap by
+    /// object id -- a pen embeds its caps in
+    /// CustomStartCapData / CustomEndCapData
+    /// (2.2.2.15 / 2.2.2.11, size-prefixed, in
+    /// EmfPlusPenOptionalData 2.2.2.34 order) -- so a
+    /// type-9 object, valid or malformed, is inert
+    /// while unused and fails cleanly if a record
+    /// names its id as another object type. The same
+    /// inert-until-used rule covers a pen whose
+    /// embedded cap is malformed: bad version or type,
+    /// non-positive or non-finite Width/Height/
+    /// WidthScale, non-finite MiddleInset, unfilled
+    /// arrow, a hot spot other than the MUST-be-{0,0}
+    /// value (2.2.2.12), a cap truncated inside the
+    /// pen, or a Default cap (outside the filled-arrow
+    /// subset) all leave the pen unsupported.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_custom_line_cap_exactness() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize((v.len() + 3) & !3, 0xA5);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        // Header, green Clear, then the given records,
+        // on a 16x12 canvas.
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFF00_C800])));
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, blue) = ([200, 0, 0], [0, 200, 0], [0, 0, 200]);
+        let ver = 0xDBC0_1002u32;
+        // Inline blue fill of (2,1,1,1): the asymmetric
+        // suffix that must land after an inert object.
+        let mut fill_inline = dwords(&[0xFF00_00C8, 1]);
+        fill_inline.extend_from_slice(&floats(&[2.0, 1.0, 1.0, 1.0]));
+        let fill_inline = plus(0x400A, 0x8000, &fill_inline);
+        // FillRects with brush object 0, DrawLines with
+        // pen object 0: the two ways to "use" an id.
+        let mut fill_brush = dwords(&[0, 1]);
+        fill_brush.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+        let fill_brush = plus(0x400A, 0, &fill_brush);
+        let mut line = dwords(&[2]);
+        line.extend_from_slice(&floats(&[4.0, 6.0, 10.0, 6.0]));
+        let line = plus(0x400D, 0, &line);
+        // A filled 3x2 adjustable-arrow cap object
+        // (60 bytes: Version, Type 1, ArrowData).
+        let arrow = |version: u32, kind: u32| {
+            let mut v = dwords(&[version, kind]);
+            v.extend_from_slice(&floats(&[3.0, 2.0, 0.0]));
+            v.extend_from_slice(&dwords(&[1, 0, 0, 0]));
+            v.extend_from_slice(&floats(&[10.0, 1.0, 0.0, 0.0, 0.0, 0.0]));
+            v
+        };
+        // A Default cap object with no optional data
+        // (56 bytes: Version, Type 0, the 48 fixed
+        // CustomLineCapData bytes, flags zero).
+        let default_cap = {
+            let mut v = dwords(&[ver, 0, 0, 0]);
+            v.extend_from_slice(&floats(&[0.0]));
+            v.extend_from_slice(&dwords(&[0, 0, 0]));
+            v.extend_from_slice(&floats(&[10.0, 1.0, 0.0, 0.0, 0.0, 0.0]));
+            v
+        };
+        assert_eq!(arrow(ver, 1).len(), 60);
+        assert_eq!(default_cap.len(), 56);
+        // Standalone type-9 objects: valid, malformed,
+        // truncated and trailing forms alike are inert
+        // unused (the suffix fill lands, nothing else
+        // paints) and fail used as a brush or a pen,
+        // since no record references a cap by id.
+        let mut caps: Vec<(&str, Vec<u8>)> = vec![
+            ("valid arrow", arrow(ver, 1)),
+            ("valid arrow v1", arrow(0xDBC0_1001, 1)),
+            ("valid default", default_cap.clone()),
+            ("empty", Vec::new()),
+            ("one byte", vec![0xA5]),
+            ("three bytes", vec![0xA5; 3]),
+            ("version only", dwords(&[ver])),
+            ("version and type", dwords(&[ver, 1])),
+            ("bad version", arrow(0xDBC0_1003, 1)),
+            ("zero version", arrow(0, 1)),
+            ("unknown type 2", arrow(ver, 2)),
+            ("unknown type -1", arrow(ver, u32::MAX)),
+            ("arrow truncated 59", arrow(ver, 1)[..59].to_vec()),
+            ("arrow truncated 32", arrow(ver, 1)[..32].to_vec()),
+            ("default truncated", default_cap[..55].to_vec()),
+        ];
+        let mut long = arrow(ver, 1);
+        long.push(0xA5);
+        caps.push(("arrow trailing byte", long));
+        let mut long = arrow(ver, 1);
+        long.extend_from_slice(&dwords(&[0xA5A5_A5A5]));
+        caps.push(("arrow trailing dword", long));
+        let mut long = default_cap.clone();
+        long.extend_from_slice(&dwords(&[0xA5A5_A5A5]));
+        caps.push(("default trailing dword", long));
+        // Field mutations inside an otherwise exact
+        // arrow: Width NaN (offset 8), FillState 0
+        // (offset 20), a nonzero FillHotSpot (44).
+        for (name, off, value) in [
+            ("width NaN", 8usize, f32::NAN.to_bits()),
+            ("unfilled", 20, 0),
+            ("hot spot nonzero", 44, 1.0f32.to_bits()),
+        ] {
+            let mut data = arrow(ver, 1);
+            data[off..off + 4].copy_from_slice(&value.to_le_bytes());
+            caps.push((name, data));
+        }
+        for (name, data) in &caps {
+            let img = scene(&[plus(0x4008, 0x0900, data), fill_inline.clone()])
+                .unwrap_or_else(|| panic!("{name} unused inert"));
+            assert_eq!(
+                (px(&img, 2, 1), px(&img, 11, 4), px(&img, 0, 0)),
+                (blue, green, green),
+                "{name} unused"
+            );
+            assert!(
+                scene(&[plus(0x4008, 0x0900, data), fill_brush.clone()]).is_none(),
+                "{name} used as brush"
+            );
+            assert!(
+                scene(&[plus(0x4008, 0x0900, data), line.clone()]).is_none(),
+                "{name} used as pen"
+            );
+        }
+        // Replacement by id (3.1.2): a type-9 object
+        // replaces a brush at the same id and breaks
+        // its use; redefining the brush restores it,
+        // and a cap at another id disturbs nothing.
+        let brush = plus(0x4008, 0x0100, &dwords(&[ver, 0, 0xFFC8_0000]));
+        let cap0 = plus(0x4008, 0x0900, &arrow(ver, 1));
+        let img = scene(&[brush.clone(), fill_brush.clone()]).unwrap();
+        assert_eq!((px(&img, 1, 1), px(&img, 3, 2)), (red, green));
+        assert!(scene(&[brush.clone(), cap0, fill_brush.clone()]).is_none());
+        let img = scene(&[
+            brush.clone(),
+            plus(0x4008, 0x0900, &arrow(ver, 1)),
+            brush,
+            fill_brush.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 1, 1), red);
+        let img = scene(&[
+            plus(0x4008, 0x0100, &dwords(&[ver, 0, 0xFFC8_0000])),
+            plus(0x4008, 0x0901, &arrow(ver, 1)),
+            fill_brush.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 1, 1), red);
+        // A continued type-9 object (TotalObjectSize
+        // across two fragments) is likewise inert
+        // unused and fails used as a brush.
+        let fragment = |flags: u16, total: u32, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&0x4008u16.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((16 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&total.to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize((v.len() + 3) & !3, 0xA5);
+            v
+        };
+        let whole = arrow(ver, 1);
+        let img = scene(&[
+            fragment(0x8900, 60, &whole[..28]),
+            fragment(0x0900, 60, &whole[28..]),
+            fill_inline.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 2, 1), blue);
+        assert!(scene(&[
+            fragment(0x8900, 60, &whole[..28]),
+            fragment(0x0900, 60, &whole[28..]),
+            fill_brush,
+        ])
+        .is_none());
+        // Pen-embedded caps. Width-2 red pen, optional
+        // data per flags, solid embedded brush last.
+        let pen = |flags: u32, optional: &[u8]| {
+            let mut v = dwords(&[ver, 0, flags, 0]);
+            v.extend_from_slice(&floats(&[2.0]));
+            v.extend_from_slice(optional);
+            v.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            v
+        };
+        let embedded = |cap: &[u8]| {
+            let mut v = dwords(&[cap.len() as u32]);
+            v.extend_from_slice(cap);
+            v
+        };
+        let pen_scene = |flags: u32, optional: &[u8], draw: bool| {
+            let mut records = vec![plus(0x4008, 0x0200, &pen(flags, optional))];
+            if draw {
+                records.push(line.clone());
+            } else {
+                records.push(fill_inline.clone());
+            }
+            scene(&records)
+        };
+        // Valid baseline, asymmetric: the filled 3x2
+        // end arrow paints (11,4) and (13,6), not
+        // (14,6) or the start side (3,6) -- with the
+        // EndCap field present (0x1004) and with only
+        // the PenDataCustomEndCap flag (0x1000), which
+        // alone determines the data's presence.
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&embedded(&arrow(ver, 1)));
+        for (flags, optional) in [(0x1004, optional), (0x1000, embedded(&arrow(ver, 1)))] {
+            let img = pen_scene(flags, &optional, true).unwrap();
+            assert_eq!(
+                (
+                    px(&img, 11, 4),
+                    px(&img, 13, 6),
+                    px(&img, 14, 6),
+                    px(&img, 3, 6)
+                ),
+                (red, red, green, green),
+                "flags {flags:#x} baseline"
+            );
+        }
+        // Graphics version 1 in the embedded cap
+        // paints the same arrow.
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&embedded(&arrow(0xDBC0_1001, 1)));
+        let img = pen_scene(0x1004, &optional, true).unwrap();
+        assert_eq!((px(&img, 11, 4), px(&img, 14, 6)), (red, green));
+        // Malformed embedded caps: drawn fails, unused
+        // stays inert with the suffix fill landing.
+        // Dword offsets in the 60-byte arrow object:
+        // Width 8, Height 12, MiddleInset 16,
+        // FillState 20, WidthScale 40, hot spots
+        // 44/48/52/56.
+        let mut bad: Vec<(&str, Vec<u8>)> = vec![
+            ("bad version", arrow(0xDBC0_1003, 1)),
+            ("zero version", arrow(0, 1)),
+            ("unknown type 2", arrow(ver, 2)),
+            ("unknown type -1", arrow(ver, u32::MAX)),
+            ("default cap", default_cap),
+        ];
+        for (name, off, value) in [
+            ("width zero", 8usize, 0.0f32),
+            ("width negative", 8, -1.0),
+            ("width NaN", 8, f32::NAN),
+            ("width infinite", 8, f32::INFINITY),
+            ("height zero", 12, 0.0),
+            ("height negative", 12, -2.0),
+            ("height NaN", 12, f32::NAN),
+            ("inset NaN", 16, f32::NAN),
+            ("inset infinite", 16, f32::INFINITY),
+            ("inset -infinite", 16, f32::NEG_INFINITY),
+            ("width scale zero", 40, 0.0),
+            ("width scale negative", 40, -1.0),
+            ("width scale NaN", 40, f32::NAN),
+            ("width scale infinite", 40, f32::INFINITY),
+            ("fill hot spot x", 44, 1.0),
+            ("fill hot spot y", 48, -1.0),
+            ("line hot spot x", 52, 0.5),
+            ("line hot spot y", 56, 2.0),
+        ] {
+            let mut data = arrow(ver, 1);
+            data[off..off + 4].copy_from_slice(&value.to_bits().to_le_bytes());
+            bad.push((name, data));
+        }
+        let mut unfilled = arrow(ver, 1);
+        unfilled[20..24].copy_from_slice(&0u32.to_le_bytes());
+        bad.push(("unfilled", unfilled));
+        for (name, cap) in &bad {
+            let mut optional = dwords(&[0xFF]);
+            optional.extend_from_slice(&embedded(cap));
+            assert!(pen_scene(0x1004, &optional, true).is_none(), "{name} drawn");
+            let img = pen_scene(0x1004, &optional, false)
+                .unwrap_or_else(|| panic!("{name} unused inert"));
+            assert_eq!(
+                (px(&img, 2, 1), px(&img, 11, 4)),
+                (blue, green),
+                "{name} unused"
+            );
+        }
+        // A cap truncated inside the pen (size dword
+        // still 60, the embedded brush shifted into
+        // the cap bytes), a complete cap with the
+        // brush cut short, custom data under a
+        // non-Custom EndCap field, a malformed start
+        // cap, and a malformed second cap likewise.
+        let mut truncated = dwords(&[0xFF, 60]);
+        truncated.extend_from_slice(&arrow(ver, 1)[..20]);
+        let mut square_field = dwords(&[1]);
+        square_field.extend_from_slice(&embedded(&arrow(ver, 1)));
+        let mut both = dwords(&[0xFF, 0xFF]);
+        both.extend_from_slice(&embedded(&arrow(ver, 1)));
+        both.extend_from_slice(&embedded(&arrow(0, 1)));
+        for (name, flags, optional) in [
+            ("cap truncated in pen", 0x1004, truncated),
+            ("square EndCap field", 0x1004, square_field),
+            ("start cap bad version", 0x0802, {
+                let mut v = dwords(&[0xFF]);
+                v.extend_from_slice(&embedded(&arrow(0, 1)));
+                v
+            }),
+            ("second cap bad version", 0x1806, both),
+        ] {
+            assert!(pen_scene(flags, &optional, true).is_none(), "{name} drawn");
+            assert!(
+                pen_scene(flags, &optional, false).is_some(),
+                "{name} unused inert"
+            );
+        }
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&embedded(&arrow(ver, 1)));
+        let mut data = pen(0x1004, &optional);
+        data.truncate(data.len() - 4);
+        assert!(scene(&[plus(0x4008, 0x0200, &data), line.clone()]).is_none());
+        assert!(scene(&[plus(0x4008, 0x0200, &data), fill_inline]).is_some());
+    }
+
     /// EMF+ pen caps (ENG-4): StartCap/EndCap
     /// Flat/Square/Round/Triangle (plus SquareAnchor,
     /// sized like Square) shape the ends of an open line
