@@ -2192,15 +2192,25 @@ enum MetafileBrush {
     /// (MS-EMFPLUS WrapMode 2.1.1.33), and a mapped
     /// point in a tile's gap outside the boundary
     /// likewise paints nothing.
-    /// When `boundary_colors` is
+    /// The boundary is one flattened polygon per path
+    /// figure (each closing back to its first vertex),
+    /// filled under the boundary path's recorded
+    /// alternate/winding rule (`winding`): nested figures
+    /// are holes under alternate, and under winding when
+    /// their orientation cancels the outer figure's. A
+    /// degenerate figure (under three vertices) has no
+    /// interior and paints nothing. When
+    /// `boundary_colors` is
     /// present it holds one unrounded colour per
-    /// flattened boundary vertex (the discrete boundary
-    /// points' surrounding colours, interpolated along
-    /// curved segments by the curve parameter), and
-    /// the boundary colour where the ray meets an edge
-    /// interpolates linearly between that edge's vertex
-    /// colours (in gamma space when `gamma`); otherwise
-    /// `surround` is the one boundary colour. `stops`
+    /// flattened boundary vertex, figure by figure (the
+    /// discrete boundary points' surrounding colours,
+    /// consumed in path order across figures and
+    /// interpolated along curved segments by the curve
+    /// parameter), and the boundary colour where the ray
+    /// meets an edge interpolates linearly between that
+    /// edge's vertex colours (in gamma space when
+    /// `gamma`); otherwise `surround` is the one boundary
+    /// colour. `stops`
     /// (preset colours) or
     /// `blend` (blend factors, the fraction of the
     /// centre colour) remap that position when present,
@@ -2210,8 +2220,9 @@ enum MetafileBrush {
     /// the colour and composites source-over unless
     /// `copy`.
     PathGradient {
-        boundary: Arc<Vec<(f64, f64)>>,
-        boundary_colors: Option<Arc<Vec<([f64; 3], f64)>>>,
+        boundary: Arc<Vec<Vec<(f64, f64)>>>,
+        boundary_colors: Option<Arc<Vec<Vec<([f64; 3], f64)>>>>,
+        winding: bool,
         center_point: (f64, f64),
         center: ([u8; 3], u8),
         surround: ([u8; 3], u8),
@@ -2573,6 +2584,7 @@ fn brush_pixel(
         MetafileBrush::PathGradient {
             boundary,
             boundary_colors,
+            winding,
             center_point,
             center,
             surround,
@@ -2596,8 +2608,9 @@ fn brush_pixel(
                 // tiles reversed on a flipped axis, as the
                 // linear-gradient and texture brushes wrap
                 // their defining rectangles.
-                let (mut lo, mut hi) = (boundary[0], boundary[0]);
-                for vertex in boundary.iter() {
+                let first = boundary.iter().flatten().next()?;
+                let (mut lo, mut hi) = (*first, *first);
+                for vertex in boundary.iter().flatten() {
                     lo.0 = lo.0.min(vertex.0);
                     lo.1 = lo.1.min(vertex.1);
                     hi.0 = hi.0.max(vertex.0);
@@ -2631,79 +2644,107 @@ fn brush_pixel(
             // a tiling WrapMode its mapped position in
             // the tile, whose gaps outside the boundary
             // stay unpainted. The boundary itself paints.
-            // The interior is the winding-number interior,
-            // so a self-intersecting boundary paints the
-            // regions it winds around (its exact GDI+
-            // interior rule is unpinned, DOC-20).
-            let mut winding = 0i32;
+            // Every figure casts together under the
+            // boundary path's recorded fill rule (see the
+            // variant doc): alternate counts crossing
+            // parity, winding the signed winding number, so
+            // a nested figure is a hole under alternate and
+            // fills under winding unless its orientation
+            // cancels. Degenerate figures (under three
+            // vertices) have no interior and are skipped.
+            let mut winding_number = 0i32;
+            let mut crossings = 0i32;
             let mut on_boundary = false;
-            for i in 0..boundary.len() {
-                let a = boundary[i];
-                let b = boundary[(i + 1) % boundary.len()];
-                let edge = (b.0 - a.0, b.1 - a.1);
-                let rel = (point.0 - a.0, point.1 - a.1);
-                let cross = edge.0 * rel.1 - edge.1 * rel.0;
-                let along = rel.0 * edge.0 + rel.1 * edge.1;
-                if cross == 0.0
-                    && edge != (0.0, 0.0)
-                    && (0.0..=edge.0 * edge.0 + edge.1 * edge.1).contains(&along)
-                {
-                    on_boundary = true;
-                    break;
-                }
-                if a.1 <= point.1 {
-                    if b.1 > point.1 && cross > 0.0 {
-                        winding += 1;
+            'figures: for figure in boundary.iter().filter(|figure| figure.len() >= 3) {
+                for i in 0..figure.len() {
+                    let a = figure[i];
+                    let b = figure[(i + 1) % figure.len()];
+                    let edge = (b.0 - a.0, b.1 - a.1);
+                    let rel = (point.0 - a.0, point.1 - a.1);
+                    let cross = edge.0 * rel.1 - edge.1 * rel.0;
+                    let along = rel.0 * edge.0 + rel.1 * edge.1;
+                    if cross == 0.0
+                        && edge != (0.0, 0.0)
+                        && (0.0..=edge.0 * edge.0 + edge.1 * edge.1).contains(&along)
+                    {
+                        on_boundary = true;
+                        break 'figures;
                     }
-                } else if b.1 <= point.1 && cross < 0.0 {
-                    winding -= 1;
+                    if a.1 <= point.1 {
+                        if b.1 > point.1 && cross > 0.0 {
+                            winding_number += 1;
+                        }
+                    } else if b.1 <= point.1 && cross < 0.0 {
+                        winding_number -= 1;
+                    }
+                    if (a.1 <= point.1) != (b.1 <= point.1) {
+                        let cross_x = a.0 + (point.1 - a.1) * edge.0 / edge.1;
+                        if cross_x > point.0 {
+                            crossings += 1;
+                        }
+                    }
                 }
             }
-            if !on_boundary && winding == 0 {
+            let inside = if *winding {
+                winding_number != 0
+            } else {
+                crossings % 2 != 0
+            };
+            if !on_boundary && !inside {
                 return None;
             }
             // Where center + s*dir meets the boundary
-            // polygon (the pixel itself is s = 1 for
-            // dir = point - center), with the edge met
-            // and the fraction along it: the first
-            // crossing at or past the pixel (s >= 1), so
-            // a centre outside the boundary -- which the
-            // ray enters before reaching the pixel --
-            // still measures the pixel against the far
-            // (exit) crossing, the colours positioned as
-            // if the fill reached the centre point. With
-            // no crossing ahead (the pixel past the far
-            // boundary), the last crossing behind it
-            // holds the boundary colour. A ray through a
-            // vertex meets both adjoining edges at that
-            // vertex, whose colour is the same either
-            // way, so ties keep the first edge met.
-            let ray = |dir: (f64, f64)| -> Option<(f64, usize, f64)> {
-                let mut best: Option<(f64, usize, f64)> = None;
-                for i in 0..boundary.len() {
-                    let a = boundary[i];
-                    let b = boundary[(i + 1) % boundary.len()];
-                    let edge = (b.0 - a.0, b.1 - a.1);
-                    let det = dir.0 * edge.1 - dir.1 * edge.0;
-                    if det == 0.0 {
+            // figures (the pixel itself is s = 1 for
+            // dir = point - center), with the figure and
+            // edge met and the fraction along it: the
+            // first crossing at or past the pixel
+            // (s >= 1), so a centre outside the boundary
+            // -- or in a hole, or in another figure --
+            // which the ray enters before reaching the
+            // pixel, still measures the pixel against the
+            // far (exit) crossing of the figure it sits
+            // in, the colours positioned as if the fill
+            // reached the centre point; which intersection
+            // GDI+ itself measures against across figures
+            // is unpinned (DOC-20). With no crossing ahead
+            // (the pixel past the far boundary), the last
+            // crossing behind it holds the boundary
+            // colour. A ray through a vertex meets both
+            // adjoining edges at that vertex, whose colour
+            // is the same either way, so ties keep the
+            // first edge met. Degenerate figures are
+            // skipped, as in the interior test.
+            let ray = |dir: (f64, f64)| -> Option<(f64, usize, usize, f64)> {
+                let mut best: Option<(f64, usize, usize, f64)> = None;
+                for (f, figure) in boundary.iter().enumerate() {
+                    if figure.len() < 3 {
                         continue;
                     }
-                    let rel = (a.0 - center_point.0, a.1 - center_point.1);
-                    let s = (rel.0 * edge.1 - rel.1 * edge.0) / det;
-                    let t = (rel.0 * dir.1 - rel.1 * dir.0) / det;
-                    let better = best.is_none_or(|(prev, _, _)| {
-                        if s >= 1.0 && prev >= 1.0 {
-                            s < prev
-                        } else if s >= 1.0 {
-                            true
-                        } else if prev >= 1.0 {
-                            false
-                        } else {
-                            s > prev
+                    for i in 0..figure.len() {
+                        let a = figure[i];
+                        let b = figure[(i + 1) % figure.len()];
+                        let edge = (b.0 - a.0, b.1 - a.1);
+                        let det = dir.0 * edge.1 - dir.1 * edge.0;
+                        if det == 0.0 {
+                            continue;
                         }
-                    });
-                    if s > 0.0 && (0.0..=1.0).contains(&t) && better {
-                        best = Some((s, i, t));
+                        let rel = (a.0 - center_point.0, a.1 - center_point.1);
+                        let s = (rel.0 * edge.1 - rel.1 * edge.0) / det;
+                        let t = (rel.0 * dir.1 - rel.1 * dir.0) / det;
+                        let better = best.is_none_or(|(prev, _, _, _)| {
+                            if s >= 1.0 && prev >= 1.0 {
+                                s < prev
+                            } else if s >= 1.0 {
+                                true
+                            } else if prev >= 1.0 {
+                                false
+                            } else {
+                                s > prev
+                            }
+                        });
+                        if s > 0.0 && (0.0..=1.0).contains(&t) && better {
+                            best = Some((s, f, i, t));
+                        }
                     }
                 }
                 best
@@ -2715,7 +2756,7 @@ fn brush_pixel(
                 1.0
             } else {
                 match hit {
-                    Some((outer, _, _)) => {
+                    Some((outer, _, _, _)) => {
                         // The focus inner boundary is the
                         // boundary scaled about the centre,
                         // so along this ray it is met where
@@ -2723,7 +2764,7 @@ fn brush_pixel(
                         // meets the outer boundary.
                         let inner = match focus {
                             Some((fx, fy)) => {
-                                ray((dir.0 / fx, dir.1 / fy)).map_or(0.0, |(s, _, _)| s)
+                                ray((dir.0 / fx, dir.1 / fy)).map_or(0.0, |(s, _, _, _)| s)
                             }
                             None => 0.0,
                         };
@@ -2771,9 +2812,9 @@ fn brush_pixel(
             // the whole fan interpolates in one space), or
             // the single surrounding colour.
             let boundary_color = match (boundary_colors, hit) {
-                (Some(colors), Some((_, edge, t))) => {
-                    let a = colors[edge];
-                    let b = colors[(edge + 1) % colors.len()];
+                (Some(colors), Some((_, figure, edge, t))) => {
+                    let a = colors[figure][edge];
+                    let b = colors[figure][(edge + 1) % colors[figure].len()];
                     let rgb = std::array::from_fn(|i| {
                         if *gamma {
                             let ga = (a.0[i] / 255.0).powf(2.2);
@@ -11041,15 +11082,20 @@ enum EmfPlusBrush {
         center: ([u8; 3], u8),
         surround: ([u8; 3], u8),
         /// One unrounded colour per flattened boundary
-        /// vertex when the boundary colour varies;
-        /// `None` when `surround` is the one boundary
-        /// colour.
-        boundary_colors: Option<Arc<Vec<([f64; 3], f64)>>>,
+        /// vertex, figure by figure, when the boundary
+        /// colour varies; `None` when `surround` is the
+        /// one boundary colour.
+        boundary_colors: Option<Arc<Vec<Vec<([f64; 3], f64)>>>>,
         center_point: (f64, f64),
-        /// Boundary polygon in brush space (a path figure
-        /// flattened, or closed-cardinal-spline boundary
-        /// points flattened at the GDI+ default tension).
-        boundary: Arc<Vec<(f64, f64)>>,
+        /// Boundary figures in brush space (the boundary
+        /// path's figures flattened, or one
+        /// closed-cardinal-spline figure flattened at the
+        /// GDI+ default tension), filled under the path's
+        /// recorded alternate/winding rule (`winding`;
+        /// the spline form records none and keeps the
+        /// winding interior).
+        boundary: Arc<Vec<Vec<(f64, f64)>>>,
+        winding: bool,
         transform: Option<[f64; 6]>,
         stops: Option<Arc<Vec<(f64, ([u8; 3], u8))>>>,
         blend: Option<Arc<Vec<(f64, f64)>>>,
@@ -11506,6 +11552,7 @@ impl EmfPlusState {
                 boundary_colors,
                 center_point,
                 boundary,
+                winding,
                 transform,
                 stops,
                 blend,
@@ -11539,6 +11586,7 @@ impl EmfPlusState {
                 Some(MetafileBrush::PathGradient {
                     boundary: boundary.clone(),
                     boundary_colors: boundary_colors.clone(),
+                    winding: *winding,
                     center_point: *center_point,
                     center: *center,
                     surround: *surround,
@@ -13115,15 +13163,28 @@ impl EmfPlusState {
     /// surrounding colours are the colours of discrete
     /// boundary points (MS-EMFPLUS 2.2.2.29, which
     /// states no MUST relating their count to the
-    /// boundary point count): discrete point i -- a
-    /// straight vertex, a spline knot, or a Bezier
+    /// boundary point count; each colour corresponds to
+    /// a point in the boundary path): discrete point i
+    /// -- a straight vertex, a spline knot, or a Bezier
     /// on-curve point (control points are not on the
-    /// boundary and consume no colour) -- takes colour
-    /// min(i, count - 1) in order, so fewer colours
-    /// repeat the last over the remaining points,
-    /// colours past the last point are unused, and an
-    /// effective single colour collapses to one
-    /// boundary colour. Along a straight edge the
+    /// boundary and consume no colour), counted in path
+    /// order across every figure of a multi-figure
+    /// boundary -- takes colour min(i, count - 1), so
+    /// fewer colours repeat the last over the remaining
+    /// points, colours past the last point are unused,
+    /// and an effective single colour collapses to one
+    /// boundary colour. The boundary path's figures
+    /// fill under its recorded alternate/winding rule
+    /// (EmfPlusPath PathPointFlags F, MS-EMFPLUS
+    /// 2.2.1.6; an open figure closes implicitly, a
+    /// nested figure is a hole under alternate), the
+    /// centre may sit in a hole or another figure, and
+    /// degenerate 1-2 point figures consume colours
+    /// but paint nothing (which intersection a ray
+    /// measures against across figures, and a boundary
+    /// with no figure of 3+ points failing when used,
+    /// are unpinned -- DOC-20). Along a straight edge
+    /// the
     /// boundary colour interpolates linearly between
     /// its endpoint colours, and along a curved segment
     /// by the curve parameter (in gamma space when
@@ -13206,6 +13267,7 @@ impl EmfPlusState {
         fn bezier(
             line: &mut Vec<(f64, f64)>,
             colors: &mut Vec<([f64; 3], f64)>,
+            base: usize,
             p0: (f64, f64),
             p1: (f64, f64),
             p2: (f64, f64),
@@ -13233,128 +13295,188 @@ impl EmfPlusState {
                 if line.last() != Some(&point) || i == steps {
                     line.push(point);
                     colors.push(lerp_color(from, to, t));
-                    if line.len() > 0x40000 {
+                    if base + line.len() > 0x40000 {
                         return None;
                     }
                 }
             }
             Some(())
         }
-        // The flattened boundary and one unrounded colour
-        // per flattened vertex. The discrete points the
-        // surrounding colours name are the path's
-        // on-curve points (start, line and Bezier
-        // endpoints -- control points are not on the
-        // boundary and consume no colour) or the spline
+        // The flattened boundary figures and one
+        // unrounded colour per flattened vertex, figure
+        // by figure. The discrete points the surrounding
+        // colours name are the path's on-curve points
+        // (start, line and Bezier endpoints -- control
+        // points are not on the boundary and consume no
+        // colour), counted across figures, or the spline
         // knots, in order; a duplicate or repeated point
         // keeps its place (and its colour) as a
         // zero-length edge.
-        type VertexColors = Vec<([f64; 3], f64)>;
-        let (boundary, vertex_colors): (Vec<(f64, f64)>, VertexColors) = if flags & 0x01 != 0 {
-            let size = rd_i32(data, off)? as usize;
-            off += 4;
-            let path = data.get(off..off.checked_add(size)?)?;
-            off += size;
-            let EmfPlusObject::Path { points, types, .. } = Self::parse_path(path)? else {
-                return None;
-            };
-            // One figure only: a second start (or a marker
-            // bit) is outside the subset.
-            let mut line: Vec<(f64, f64)> = Vec::new();
-            let mut colors: Vec<([f64; 3], f64)> = Vec::new();
-            // Index of the next discrete (on-curve) point.
-            let mut discrete = 0usize;
-            let mut i = 0;
-            while i < types.len() {
-                let kind = types[i];
-                if kind & 0x40 != 0 {
+        type VertexColors = Vec<Vec<([f64; 3], f64)>>;
+        let (boundary, vertex_colors, winding): (Vec<Vec<(f64, f64)>>, VertexColors, bool) =
+            if flags & 0x01 != 0 {
+                let size = rd_i32(data, off)? as usize;
+                off += 4;
+                let path = data.get(off..off.checked_add(size)?)?;
+                off += size;
+                let EmfPlusObject::Path {
+                    points,
+                    types,
+                    winding,
+                } = Self::parse_path(path)?
+                else {
+                    return None;
+                };
+                // Every figure of the boundary path: a start
+                // point opens a figure (closing any open one
+                // implicitly), CloseSubpath (0x80) ends it,
+                // and the dash (0x10) and marker (0x20) bits
+                // do not move geometry (MS-EMFPLUS 2.1.2.6);
+                // the point type proper (low nibble) is
+                // start/line/Bezier only (2.1.1.22), and a
+                // line or Bezier with no open figure -- or
+                // CloseSubpath on a Bezier control point --
+                // is malformed.
+                let mut figures: Vec<Vec<(f64, f64)>> = Vec::new();
+                let mut figure_colors: VertexColors = Vec::new();
+                let mut current: Option<(Vec<(f64, f64)>, Vec<([f64; 3], f64)>)> = None;
+                // Flattened vertices in completed figures,
+                // for the bezier flattening cap.
+                let mut flattened = 0usize;
+                // Index of the next discrete (on-curve)
+                // point, continuing across figures.
+                let mut discrete = 0usize;
+                let mut i = 0;
+                while i < types.len() {
+                    let kind = types[i];
+                    if kind & 0x40 != 0 {
+                        return None;
+                    }
+                    match kind & 0x0F {
+                        0 => {
+                            if let Some((line, colors)) = current.take() {
+                                flattened += line.len();
+                                figures.push(line);
+                                figure_colors.push(colors);
+                            }
+                            let mut line = vec![points[i]];
+                            let mut colors = vec![color_at(discrete)];
+                            discrete += 1;
+                            i += 1;
+                            if kind & 0x80 != 0 {
+                                flattened += line.len();
+                                figures.push(std::mem::take(&mut line));
+                                figure_colors.push(std::mem::take(&mut colors));
+                            } else {
+                                current = Some((line, colors));
+                            }
+                        }
+                        1 => {
+                            let (line, colors) = current.as_mut()?;
+                            line.push(points[i]);
+                            colors.push(color_at(discrete));
+                            discrete += 1;
+                            i += 1;
+                            if kind & 0x80 != 0 {
+                                let (line, colors) = current.take()?;
+                                flattened += line.len();
+                                figures.push(line);
+                                figure_colors.push(colors);
+                            }
+                        }
+                        3 => {
+                            if kind & 0x80 != 0
+                                || i + 2 >= types.len()
+                                || types[i + 1] & 0x4F != 3
+                                || types[i + 2] & 0x0F != 3
+                            {
+                                return None;
+                            }
+                            let (line, colors) = current.as_mut()?;
+                            let from = *line.last()?;
+                            bezier(
+                                line,
+                                colors,
+                                flattened,
+                                from,
+                                points[i],
+                                points[i + 1],
+                                points[i + 2],
+                                color_at(discrete - 1),
+                                color_at(discrete),
+                                &lerp_color,
+                            )?;
+                            discrete += 1;
+                            let closed = types[i + 2] & 0x80 != 0;
+                            i += 3;
+                            if closed {
+                                let (line, colors) = current.take()?;
+                                flattened += line.len();
+                                figures.push(line);
+                                figure_colors.push(colors);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                if let Some((line, colors)) = current.take() {
+                    figures.push(line);
+                    figure_colors.push(colors);
+                }
+                (figures, figure_colors, winding)
+            } else {
+                let count = rd_u32(data, off)? as usize;
+                off += 4;
+                if !(3..=4096).contains(&count) {
                     return None;
                 }
-                match kind & 0x07 {
-                    0 if line.is_empty() && i == 0 => {
-                        line.push(points[i]);
-                        colors.push(color_at(discrete));
-                        discrete += 1;
-                        i += 1;
-                    }
-                    1 if !line.is_empty() => {
-                        line.push(points[i]);
-                        colors.push(color_at(discrete));
-                        discrete += 1;
-                        i += 1;
-                    }
-                    3 if !line.is_empty() => {
-                        if i + 2 >= types.len()
-                            || types[i + 1] & 0x47 != 3
-                            || types[i + 2] & 0x07 != 3
-                        {
-                            return None;
-                        }
-                        let from = *line.last()?;
-                        bezier(
-                            &mut line,
-                            &mut colors,
-                            from,
-                            points[i],
-                            points[i + 1],
-                            points[i + 2],
-                            color_at(discrete - 1),
-                            color_at(discrete),
-                            &lerp_color,
-                        )?;
-                        discrete += 1;
-                        i += 3;
-                    }
-                    _ => return None,
+                let mut points = Vec::with_capacity(count);
+                for i in 0..count {
+                    points.push((
+                        emf_plus_f32(data, off + i * 8)?,
+                        emf_plus_f32(data, off + i * 8 + 4)?,
+                    ));
                 }
-            }
-            (line, colors)
-        } else {
-            let count = rd_u32(data, off)? as usize;
-            off += 4;
-            if !(3..=4096).contains(&count) {
-                return None;
-            }
-            let mut points = Vec::with_capacity(count);
-            for i in 0..count {
-                points.push((
-                    emf_plus_f32(data, off + i * 8)?,
-                    emf_plus_f32(data, off + i * 8 + 4)?,
-                ));
-            }
-            off += count * 8;
-            // Closed cardinal spline at the GDI+ default
-            // tension 0.5, as `cardinal_line` flattens it.
-            let k = 0.5 / 3.0;
-            let tangent = |i: usize| {
-                let prev = points[(i + count - 1) % count];
-                let next = points[(i + 1) % count];
-                (next.0 - prev.0, next.1 - prev.1)
+                off += count * 8;
+                // Closed cardinal spline at the GDI+ default
+                // tension 0.5, as `cardinal_line` flattens it.
+                // The spline form records no fill rule; it
+                // keeps the winding interior.
+                let k = 0.5 / 3.0;
+                let tangent = |i: usize| {
+                    let prev = points[(i + count - 1) % count];
+                    let next = points[(i + 1) % count];
+                    (next.0 - prev.0, next.1 - prev.1)
+                };
+                let mut line = vec![points[0]];
+                let mut colors = vec![color_at(0)];
+                for i in 0..count {
+                    let j = (i + 1) % count;
+                    let (a, b) = (points[i], points[j]);
+                    let (ta, tb) = (tangent(i), tangent(j));
+                    // The closing segment interpolates back to
+                    // the first knot's colour.
+                    bezier(
+                        &mut line,
+                        &mut colors,
+                        0,
+                        a,
+                        (a.0 + k * ta.0, a.1 + k * ta.1),
+                        (b.0 - k * tb.0, b.1 - k * tb.1),
+                        b,
+                        color_at(i),
+                        color_at(j),
+                        &lerp_color,
+                    )?;
+                }
+                (vec![line], vec![colors], true)
             };
-            let mut line = vec![points[0]];
-            let mut colors = vec![color_at(0)];
-            for i in 0..count {
-                let j = (i + 1) % count;
-                let (a, b) = (points[i], points[j]);
-                let (ta, tb) = (tangent(i), tangent(j));
-                // The closing segment interpolates back to
-                // the first knot's colour.
-                bezier(
-                    &mut line,
-                    &mut colors,
-                    a,
-                    (a.0 + k * ta.0, a.1 + k * ta.1),
-                    (b.0 - k * tb.0, b.1 - k * tb.1),
-                    b,
-                    color_at(i),
-                    color_at(j),
-                    &lerp_color,
-                )?;
-            }
-            (line, colors)
-        };
-        if boundary.len() < 3
-            || !boundary.iter().all(|p| {
+        // At least one figure must enclose an area; every
+        // vertex (degenerate figures included, they still
+        // bound the tiling rectangle) stays finite and
+        // bounded against hostile values.
+        if !boundary.iter().any(|figure| figure.len() >= 3)
+            || !boundary.iter().flatten().all(|p| {
                 p.0.is_finite() && p.1.is_finite() && p.0.abs() <= 1.0e7 && p.1.abs() <= 1.0e7
             })
         {
@@ -13371,8 +13493,16 @@ impl EmfPlusState {
         // colour, several equal ones, or differing only
         // past the last discrete point) collapses to
         // `surround`.
-        debug_assert_eq!(boundary.len(), vertex_colors.len());
-        let boundary_colors = if vertex_colors.iter().all(|color| *color == vertex_colors[0]) {
+        debug_assert!(boundary
+            .iter()
+            .zip(&vertex_colors)
+            .all(|(figure, colors)| figure.len() == colors.len()));
+        let first_color = vertex_colors[0][0];
+        let boundary_colors = if vertex_colors
+            .iter()
+            .flatten()
+            .all(|color| *color == first_color)
+        {
             None
         } else {
             Some(Arc::new(vertex_colors))
@@ -13467,6 +13597,7 @@ impl EmfPlusState {
             boundary_colors,
             center_point,
             boundary: Arc::new(boundary),
+            winding,
             transform,
             stops,
             blend,
@@ -32194,9 +32325,9 @@ mod tests {
     /// the boundary's discrete points in order, the
     /// last repeating past the count and colours past
     /// the last point unused), a
-    /// single-figure
-    /// boundary path or closed-cardinal-spline boundary
-    /// points, a centre anywhere, and the
+    /// boundary path (multi-figure boundaries have
+    /// their own fixture) or closed-cardinal-spline
+    /// boundary points, a centre anywhere, and the
     /// optional transform / preset colours / blend
     /// factors / focus scales / gamma correction, with
     /// alpha interpolated and composited source-over.
@@ -32775,6 +32906,443 @@ mod tests {
         for brush in &bad {
             assert!(scene(brush, false).is_some(), "unused: {brush:02x?}");
             assert!(scene(brush, true).is_none(), "used: {brush:02x?}");
+        }
+    }
+
+    /// EMF+ path-gradient multi-figure boundary (ENG-4).
+    /// Spec verified on Microsoft Learn: a PathGradientBrush
+    /// has a boundary path and centre point, surround colours
+    /// correspond to points in the path, and by default it does
+    /// not paint outside the boundary path (Creating a Path
+    /// Gradient); PathPointType start/line/Bezier with
+    /// CloseSubpath flagging a subpath endpoint, dash/marker
+    /// bits not moving geometry (MS-EMFPLUS 2.1.1.22, 2.1.2.6,
+    /// 2.2.2.31); a path's figures fill under its recorded
+    /// alternate/winding mode, an open figure closing by a
+    /// straight line to its first point, nested figures being
+    /// holes under alternate (FillMode). Surround colours are
+    /// consumed by discrete on-curve points in path order,
+    /// continuing across figures (control points consume
+    /// none), as the single-figure fixtures established.
+    /// Unpinned by spec (DOC-20): which boundary intersection
+    /// a ray through several figures measures against when
+    /// the centre sits in a hole/another figure (here: the
+    /// first crossing at or past the pixel, as for a centre
+    /// outside a single figure), focus scaling of a
+    /// multi-figure boundary, degenerate (1-2 point) figures
+    /// painting nothing while still consuming colours, and a
+    /// boundary with no figure of 3+ points failing when used.
+    /// Malformed multi-figure boundaries are inert until used.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_path_gradient_multi_figure() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // BoundaryData: size plus an EmfPlusPath (version,
+        // count, flags -- 0x2000 winding -- points, types).
+        let boundary = |points: &[(f32, f32)], types: &[u8], winding: bool| {
+            let mut path = dwords(&[
+                0xDBC0_1002,
+                points.len() as u32,
+                if winding { 0x2000 } else { 0 },
+            ]);
+            for &(x, y) in points {
+                path.extend_from_slice(&floats(&[x, y]));
+            }
+            path.extend_from_slice(types);
+            while path.len() % 4 != 0 {
+                path.push(0);
+            }
+            let mut v = dwords(&[path.len() as u32]);
+            v.extend_from_slice(&path);
+            v
+        };
+        let brush_data = |flags: u32,
+                          wrap: u32,
+                          center: u32,
+                          center_point: [f32; 2],
+                          surround: &[u32],
+                          boundary: &[u8],
+                          optional: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 3, flags | 0x01, wrap, center]);
+            data.extend_from_slice(&floats(&center_point));
+            data.extend_from_slice(&dwords(&[surround.len() as u32]));
+            data.extend_from_slice(&dwords(surround));
+            data.extend_from_slice(boundary);
+            data.extend_from_slice(optional);
+            data
+        };
+        let fill = |id: u32| {
+            let mut data = dwords(&[id, 1]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+            plus(0x400A, 0, &data)
+        };
+        // Magenta ground (object 1); the brush under test is
+        // object 0, defined either way, filled over the
+        // ground only when `used`.
+        let scene = |data: &[u8], used: bool| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0100, data));
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0101,
+                &dwords(&[0xDBC0_1002, 0, 0xFFFF_00FF]),
+            ));
+            stream.extend_from_slice(&fill(1));
+            if used {
+                stream.extend_from_slice(&fill(0));
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let row = |img: &Rgb24Image, y: usize| {
+            [px(img, 0, y), px(img, 1, y), px(img, 2, y), px(img, 3, y)]
+        };
+        let gray = |v: u8| [v, v, v];
+        let ground = [255, 0, 255];
+        // Two disjoint figures: A (0,0)-(2,3), B (3,0)-(4,3),
+        // centre (1, 1.5) white. Differing surround colours
+        // continue across the figure break: A's vertices are
+        // black/green/yellow/cyan, B's magenta/red/blue/white
+        // in path order (a dash+marker bit on one line moves
+        // nothing). Pixel (0,1) meets A's left edge at its
+        // cyan/black midpoint, halfway to the centre; (1,1)
+        // meets A's right edge (green/yellow midpoint), not
+        // B beyond it; (2,1) is the gap; (3,1) meets B's
+        // right edge at its red/blue midpoint, 1/6 of the
+        // way from that boundary colour to white.
+        let two_rects = boundary(
+            &[
+                (0.0, 0.0),
+                (2.0, 0.0),
+                (2.0, 3.0),
+                (0.0, 3.0),
+                (3.0, 0.0),
+                (4.0, 0.0),
+                (4.0, 3.0),
+                (3.0, 3.0),
+            ],
+            &[0, 0x31, 1, 0x81, 0, 1, 1, 0x81],
+            false,
+        );
+        let eight = [
+            0xFF00_0000,
+            0xFF00_FF00,
+            0xFFFF_FF00,
+            0xFF00_FFFF,
+            0xFFFF_00FF,
+            0xFFFF_0000,
+            0xFF00_00FF,
+            0xFFFF_FFFF,
+        ];
+        let img = scene(
+            &brush_data(0, 4, 0xFFFF_FFFF, [1.0, 1.5], &eight, &two_rects, &[]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            row(&img, 1),
+            [[128, 191, 191], [191, 255, 128], ground, [149, 43, 149]]
+        );
+        // Figure order matters: B first with the same colour
+        // list puts green/yellow on B's right edge instead.
+        let swapped = boundary(
+            &[
+                (3.0, 0.0),
+                (4.0, 0.0),
+                (4.0, 3.0),
+                (3.0, 3.0),
+                (0.0, 0.0),
+                (2.0, 0.0),
+                (2.0, 3.0),
+                (0.0, 3.0),
+            ],
+            &[0, 1, 1, 0x81, 0, 1, 1, 0x81],
+            false,
+        );
+        let img = scene(
+            &brush_data(0, 4, 0xFFFF_FFFF, [1.0, 1.5], &eight, &swapped, &[]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(px(&img, 3, 1), [149, 255, 43]);
+        // Gamma correction composes over the multi-figure
+        // boundary (left-edge midpoint in gamma space).
+        let img = scene(
+            &brush_data(0x80, 4, 0xFFFF_FFFF, [1.0, 1.5], &eight, &two_rects, &[]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(px(&img, 0, 1), [186, 224, 224]);
+        // Preset colours + focus scales compose: pixel (3,1)
+        // is 1/3 of the way from B's focus-scaled inner
+        // boundary to its outer edge, so the black->red
+        // preset segment gives 170; A's edge pixels sit on
+        // its focus inner boundary, solid centre colour.
+        let mut optional = dwords(&[3]);
+        optional.extend_from_slice(&floats(&[0.0, 0.5, 1.0]));
+        optional.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_0000, 0xFFFF_FFFF]));
+        optional.extend_from_slice(&dwords(&[2]));
+        optional.extend_from_slice(&floats(&[0.5, 0.5]));
+        let img = scene(
+            &brush_data(
+                0x04 | 0x40,
+                4,
+                0xFFFF_FFFF,
+                [1.0, 1.5],
+                &[0xFF00_0000],
+                &two_rects,
+                &optional,
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(row(&img, 1), [gray(255), gray(255), ground, [170, 0, 0]]);
+        // Nested figures, centre (2, 1.5) in the inner
+        // figure: alternate leaves the hole unpainted (the
+        // ring still measures to the outer boundary), winding
+        // with the same orientation fills it (measuring to
+        // the inner boundary), winding with the inner figure
+        // reversed cancels back to a hole.
+        let nested = |inner: [(f32, f32); 4], winding: bool| {
+            let mut points = vec![(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)];
+            points.extend_from_slice(&inner);
+            boundary(&points, &[0, 1, 1, 0x81, 0, 1, 1, 0x81], winding)
+        };
+        let inner = [(1.0, 0.75), (3.0, 0.75), (3.0, 2.25), (1.0, 2.25)];
+        let inner_rev = [(1.0, 0.75), (1.0, 2.25), (3.0, 2.25), (3.0, 0.75)];
+        for (boundary, hole) in [
+            (nested(inner, false), ground),
+            (nested(inner, true), gray(128)),
+            (nested(inner_rev, true), ground),
+            (nested(inner_rev, false), ground),
+        ] {
+            let img = scene(
+                &brush_data(
+                    0,
+                    4,
+                    0xFFFF_FFFF,
+                    [2.0, 1.5],
+                    &[0xFF00_0000],
+                    &boundary,
+                    &[],
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(px(&img, 0, 1), gray(64));
+            assert_eq!(px(&img, 1, 0), gray(85));
+            assert_eq!(px(&img, 1, 1), hole);
+            assert_eq!(px(&img, 2, 1), hole);
+            assert_eq!(px(&img, 3, 1), gray(64));
+        }
+        // Degenerate figures consume colours but paint
+        // nothing; an open figure closes implicitly. A
+        // 1-point figure (yellow, unused) precedes the open
+        // triangle (0,0) green, (4,0) dark red, (4,3) dark
+        // blue -- its closing edge is the diagonal -- and a
+        // 2-point figure through pixel (0,2)'s centre
+        // follows. Centre (3,1), centre colour grey 200.
+        // Pixel (2,1) meets the diagonal 3/7 from dark blue
+        // to green, 3/10 of the way to the centre colour;
+        // (3,0) meets the dark-red corner halfway in; (0,2)
+        // stays ground despite the segment through it.
+        let degenerate = boundary(
+            &[
+                (3.5, 0.25),
+                (0.0, 0.0),
+                (4.0, 0.0),
+                (4.0, 3.0),
+                (0.25, 2.5),
+                (0.75, 2.5),
+            ],
+            &[0x80, 0, 1, 1, 0, 0x81],
+            false,
+        );
+        let img = scene(
+            &brush_data(
+                0,
+                4,
+                0xFFC8_C8C8,
+                [3.0, 1.0],
+                &[0xFFFF_FF00, 0xFF00_C800, 0xFFC8_0000, 0xFF00_00C8],
+                &degenerate,
+                &[],
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(px(&img, 2, 1), [60, 120, 140]);
+        assert_eq!(px(&img, 3, 0), [200, 100, 100]);
+        assert_eq!(px(&img, 0, 2), ground);
+        // A Bezier second figure: A as before, B from (3,0)
+        // curving to (3,3) through controls (4,0)/(4,3),
+        // closing straight down x=3. B's start/end colours
+        // are the 5th/6th surround colours (controls consume
+        // none); pixel (3,1)'s ray from centre (0.5, 1.5)
+        // meets the curve at (3.75, 1.5), its red/blue
+        // midpoint, 1/13 of the way to white.
+        let bezier_second = boundary(
+            &[
+                (0.0, 0.0),
+                (2.0, 0.0),
+                (2.0, 3.0),
+                (0.0, 3.0),
+                (3.0, 0.0),
+                (4.0, 0.0),
+                (4.0, 3.0),
+                (3.0, 3.0),
+            ],
+            &[0, 1, 1, 0x81, 0, 3, 3, 0x83],
+            false,
+        );
+        let img = scene(
+            &brush_data(
+                0,
+                4,
+                0xFFFF_FFFF,
+                [0.5, 1.5],
+                &[
+                    0xFF00_0000,
+                    0xFF00_FF00,
+                    0xFFFF_FF00,
+                    0xFF00_FFFF,
+                    0xFFFF_0000,
+                    0xFF00_00FF,
+                ],
+                &bezier_second,
+                &[],
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(px(&img, 3, 1), [137, 20, 137]);
+        // Tiling over a multi-figure boundary repeats the
+        // whole bounding rectangle (0..3 wide), gaps
+        // included: Tile brings figure A back at x=3,
+        // TileFlipX mirrors the second tile onto figure B,
+        // Clamp leaves x=3 unpainted.
+        let tiling = boundary(
+            &[
+                (0.0, 0.0),
+                (1.0, 0.0),
+                (1.0, 3.0),
+                (0.0, 3.0),
+                (2.0, 0.0),
+                (3.0, 0.0),
+                (3.0, 3.0),
+                (2.0, 3.0),
+            ],
+            &[0, 1, 1, 0x81, 0, 1, 1, 0x81],
+            false,
+        );
+        for (wrap, last) in [(0, gray(255)), (1, gray(51)), (4, ground)] {
+            let img = scene(
+                &brush_data(
+                    0,
+                    wrap,
+                    0xFFFF_FFFF,
+                    [0.5, 1.5],
+                    &[0xFF00_0000],
+                    &tiling,
+                    &[],
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(row(&img, 1), [gray(255), ground, gray(51), last]);
+        }
+        // Malformed multi-figure boundaries: inert unused,
+        // failing cleanly when used.
+        let bad_boundaries = [
+            // A line after CloseSubpath with no new start.
+            boundary(
+                &[(0.0, 0.0), (2.0, 0.0), (2.0, 3.0), (3.0, 0.0)],
+                &[0, 1, 0x81, 1],
+                false,
+            ),
+            // An unknown point type (8) starting figure two.
+            boundary(
+                &[(0.0, 0.0), (2.0, 0.0), (2.0, 3.0), (0.0, 3.0), (3.0, 0.0)],
+                &[0, 1, 1, 0x81, 0x08],
+                false,
+            ),
+            // A truncated Bezier triple in figure two.
+            boundary(
+                &[
+                    (0.0, 0.0),
+                    (2.0, 0.0),
+                    (2.0, 3.0),
+                    (0.0, 3.0),
+                    (3.0, 0.0),
+                    (4.0, 0.0),
+                    (4.0, 3.0),
+                ],
+                &[0, 1, 1, 0x81, 0, 3, 3],
+                false,
+            ),
+            // CloseSubpath on a Bezier control point.
+            boundary(
+                &[
+                    (0.0, 0.0),
+                    (2.0, 0.0),
+                    (2.0, 3.0),
+                    (0.0, 3.0),
+                    (3.0, 0.0),
+                    (4.0, 0.0),
+                    (4.0, 3.0),
+                    (3.0, 3.0),
+                ],
+                &[0, 1, 1, 0x81, 0, 0x83, 3, 0x83],
+                false,
+            ),
+            // No figure with area (1-point + 2-point only),
+            // and an empty path.
+            boundary(
+                &[(1.0, 1.0), (2.0, 1.0), (3.0, 1.0)],
+                &[0x80, 0, 0x81],
+                false,
+            ),
+            boundary(&[], &[], false),
+        ];
+        for boundary in &bad_boundaries {
+            let data = brush_data(0, 4, 0xFFFF_FFFF, [1.0, 1.5], &[0xFF00_0000], boundary, &[]);
+            assert!(scene(&data, false).is_some());
+            assert!(scene(&data, true).is_none());
         }
     }
 
@@ -34069,9 +34637,10 @@ mod tests {
     /// count is bounded only by the object data holding
     /// that many colours, not by an arbitrary cap. A
     /// zero count names no boundary colour and stays
-    /// unsupported, as does a multi-figure boundary;
-    /// malformed counts and trailing bytes are inert
-    /// until the brush is used.
+    /// unsupported; malformed counts and trailing bytes
+    /// are inert until the brush is used. A multi-figure
+    /// boundary counts its discrete points across
+    /// figures (its own fixture covers the geometry).
     /// Alpha, an outside centre, preset/blend tables,
     /// gamma, tiling gaps and outside-boundary painting
     /// compose with the clamped mapping unchanged.
@@ -34315,16 +34884,27 @@ mod tests {
                 [white, green, white, green]
             ]
         );
-        // Unsupported/malformed forms are inert until
-        // used: no colour, a hostile or over-claimed
-        // count, truncated colours, trailing bytes, and
-        // a multi-figure boundary.
+        // A multi-figure boundary: the clamped last
+        // colour carries into the second figure (its
+        // pixel meets the (0,3) vertex a quarter of the
+        // way to the centre).
         let two_figures = boundary_typed(
             &[
                 1.0, 0.0, 3.0, 0.0, 3.0, 2.0, 1.0, 2.0, 0.0, 2.0, 1.0, 2.0, 1.0, 3.0, 0.0, 3.0,
             ],
             &[0, 1, 1, 0x81, 0, 1, 1, 0x81],
         );
+        assert_eq!(
+            rows(&brush(0x01, 4, [2.0, 1.0], &[r], &two_figures, &[])),
+            [[g, mr, mr, g], [g, mr, mr, g], [[255, 64, 64], g, g, g]]
+        );
+        assert_eq!(
+            rows(&brush(0x01, 4, [2.0, 1.0], &[r, gr], &two_figures, &[])),
+            [[g, mr, mg, g], [g, mg, mg, g], [[64, 255, 64], g, g, g]]
+        );
+        // Unsupported/malformed forms are inert until
+        // used: no colour, a hostile or over-claimed
+        // count, truncated colours, and trailing bytes.
         let mut hostile = on_rect(&[r]);
         hostile[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
         let mut over_claimed = on_rect(&[r, gr]);
@@ -34337,8 +34917,6 @@ mod tests {
             over_claimed,
             on_rect(&[r, gr])[..36].to_vec(),
             trailing,
-            brush(0x01, 4, [2.0, 1.0], &[r], &two_figures, &[]),
-            brush(0x01, 4, [2.0, 1.0], &[r, gr], &two_figures, &[]),
         ] {
             let img = scene(&bad, &fill_rect(1, [0.0, 0.0, 4.0, 3.0])).unwrap();
             assert_eq!([img.rgb24[0], img.rgb24[1], img.rgb24[2]], g, "unused");
