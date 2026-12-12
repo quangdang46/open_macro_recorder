@@ -15290,9 +15290,19 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }
             // EMR_POLYDRAW (56) / EMR_POLYDRAW16 (92, MS-EMF
             // 2.3.5.20/21): bounds, count, PointL/PointS points,
-            // then one type byte per point (PT_CLOSEFIGURE 1,
-            // PT_LINETO 2, PT_BEZIERTO 4, PT_MOVETO 6; close may
-            // combine with line/bezier). A PT_LINETO draws from
+            // then one type byte per point (Point enumeration
+            // 2.1.26: PT_CLOSEFIGURE 1, PT_LINETO 2,
+            // PT_BEZIERTO 4, PT_MOVETO 6; close may combine
+            // only with line/bezier, bezier types occur in
+            // triples). A type sequence outside that
+            // enumeration (a reserved bit, PT_MOVETO combined
+            // with close, an incomplete bezier triple, close
+            // with no open figure, zero points) is a failed
+            // PolyDraw call: nothing draws, the current
+            // position and any open path stay unchanged, and
+            // playback continues. A truncated points/types
+            // array is structural and fails the decode. A
+            // PT_LINETO draws from
             // the current position and a PT_BEZIERTO triple
             // starts there (MS-EMF Point enumeration 2.1.26), so
             // a record not starting with PT_MOVETO -- or a
@@ -15305,6 +15315,50 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 let point_size = if sixteen { 4 } else { 8 };
                 let types_off = 28usize.checked_add(points.len().checked_mul(point_size)?)?;
                 let types = rec.get(types_off..types_off.checked_add(points.len())?)?;
+                // Validate the whole type sequence first, so
+                // an invalid one draws nothing at all: the
+                // points are then dropped and the loop below
+                // is a no-op leaving cur/path untouched.
+                let mut valid = !points.is_empty();
+                let (mut have_figure, mut closed) = (false, false);
+                let mut i = 0usize;
+                while valid && i < types.len() {
+                    match types[i] {
+                        6 => {
+                            have_figure = true;
+                            closed = false;
+                            i += 1;
+                        }
+                        2 | 3 => {
+                            have_figure = true;
+                            closed = types[i] == 3;
+                            i += 1;
+                        }
+                        4 | 5 => {
+                            if i + 2 >= types.len()
+                                || types[i] != 4
+                                || types[i + 1] != 4
+                                || !matches!(types[i + 2], 4 | 5)
+                            {
+                                valid = false;
+                            } else {
+                                have_figure = true;
+                                closed = types[i + 2] == 5;
+                                i += 3;
+                            }
+                        }
+                        1 => {
+                            if !have_figure || closed {
+                                valid = false;
+                            } else {
+                                closed = true;
+                                i += 1;
+                            }
+                        }
+                        _ => valid = false,
+                    }
+                }
+                let points = if valid { points } else { Vec::new() };
                 let xform = state.dc.mapping.xform()?;
                 let mut figures: Vec<MetafilePathFigure> = Vec::new();
                 let mut cur = state.dc.cur;
@@ -15382,9 +15436,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         _ => return None,
                     }
                 }
-                if figures.is_empty() {
-                    return None;
-                }
+                // Empty only for the failed-call case above.
                 state.dc.cur = cur;
                 let figures: Vec<MetafilePathFigure> = figures
                     .into_iter()
@@ -15403,7 +15455,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     for figure in figures {
                         state.path_add_figure(figure.points, figure.closed)?;
                     }
-                } else {
+                } else if !figures.is_empty() {
                     draws.push(state.path_draw(figures, false, true, Some(xform))?);
                 }
             }
@@ -16221,11 +16273,23 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // META_EOF
             0x0000 => break,
             // State records that cannot draw on their own:
-            // REALIZEPALETTE, SETRELABS, SETTEXTCHAREXTRA,
-            // SETTEXTALIGN, SETTEXTJUSTIFICATION,
-            // SETMAPPERFLAGS (font mapper; text with characters
-            // fails below).
-            0x0035 | 0x0105 | 0x0108 | 0x012E | 0x020A | 0x0231 => {}
+            // REALIZEPALETTE (no parameters), SETRELABS,
+            // SETTEXTCHAREXTRA, SETTEXTALIGN (a
+            // TextAlignmentMode mask, [MS-WMF] 2.1.2.3/2.1.2.4;
+            // alignment state cannot affect the reproduced
+            // records, so any mask is inert),
+            // SETTEXTJUSTIFICATION (two words) and
+            // SETMAPPERFLAGS (font mapper; text with
+            // characters fails below). The parameter words
+            // must still be present; extra words are ignored.
+            0x0035 => {}
+            0x0105 | 0x0108 | 0x012E | 0x0231 => {
+                rd_u16(rec, 6)?;
+            }
+            0x020A => {
+                rd_u16(rec, 6)?;
+                rd_u16(rec, 8)?;
+            }
             // META_SETSTRETCHBLTMODE: mode word; out of range
             // is a failed call, mode unchanged (as EMF).
             0x0107 => {
@@ -16249,9 +16313,16 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     function == 0x0436,
                 )?;
             }
-            // META_RESIZEPALETTE: new entry count for the DC
-            // palette.
-            0x0139 => state.resize_palette(None, rd_u16(rec, 6)? as usize)?,
+            // META_RESIZEPALETTE (MS-WMF 2.3.5.9): new entry
+            // count for the DC palette. As with
+            // EMR_RESIZEPALETTE, a count outside 1..=0x400 is
+            // ignored and the palette is unchanged.
+            0x0139 => {
+                let count = rd_u16(rec, 6)? as usize;
+                if (1..=0x400).contains(&count) {
+                    state.resize_palette(None, count)?;
+                }
+            }
             // Object creation allocates the lowest free slot.
             // CREATEFONTINDIRECT cannot affect the reproduced
             // records; CREATEBITMAP / CREATEBITMAPINDIRECT
@@ -19615,6 +19686,218 @@ mod tests {
         recs.extend_from_slice(&wmf_record(0x041F, &p)); // META_SETPIXEL red (3,1)
         let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &recs)).unwrap();
         let want: Vec<u8> = [white, white, white, white, white, white, white, red].concat();
+        assert_eq!(img.rgb24, want);
+    }
+
+    /// PolyDraw point types and palette/text-align state
+    /// (ENG-4): EMR_POLYDRAW (56, MS-EMF 2.3.5.20) /
+    /// EMR_POLYDRAW16 (92, 2.3.5.21) abTypes values come
+    /// from the Point enumeration (2.1.26: PT_CLOSEFIGURE
+    /// 1, PT_LINETO 2, PT_BEZIERTO 4, PT_MOVETO 6, close
+    /// combining only with line/bezier, bezier in triples).
+    /// A type sequence outside that enumeration is a failed
+    /// PolyDraw call: nothing draws, the current position
+    /// and any open path are unchanged, and playback
+    /// continues, as with an out-of-range flood/gradient
+    /// mode. A truncated points/types array stays
+    /// structural and fails the decode. EMR_SETTEXTALIGN
+    /// (22, 2.3.11.25) / META_SETTEXTALIGN carry a
+    /// TextAlignmentMode mask ([MS-WMF] 2.1.2.3/2.1.2.4);
+    /// alignment state cannot affect the reproduced
+    /// records, so any mask is inert, but the WMF inert
+    /// state records must still carry their parameter
+    /// words. META_RESIZEPALETTE (MS-WMF 2.3.5.9) shares
+    /// the EMR_RESIZEPALETTE (MS-EMF 2.3.8.4) rule: a
+    /// count outside 1..=0x400 is ignored, palette
+    /// unchanged. There is no SETGRAPHICSMODE record in
+    /// either RecordType enumeration.
+    #[test]
+    fn decode_to_rgb24_metafile_polydraw_type_range() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let u32s = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let i32s = |ns: &[i32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let (red, black) = ([255, 0, 0], [0, 0, 0]);
+        let red_pen = || {
+            let mut p = u32s(&[2, 0]);
+            p.extend_from_slice(&i32s(&[1, 0]));
+            p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+            let mut recs = emf_rec(38, &p); // CREATEPEN red
+            recs.extend_from_slice(&emf_rec(37, &u32s(&[2])));
+            recs
+        };
+        let polydraw16 = |points: &[(i16, i16)], types: &[u8]| {
+            let mut p = i32s(&[0, 0, 3, 2]); // bounds
+            p.extend_from_slice(&(points.len() as u32).to_le_bytes());
+            for &(x, y) in points {
+                p.extend_from_slice(&x.to_le_bytes());
+                p.extend_from_slice(&y.to_le_bytes());
+            }
+            p.extend_from_slice(types);
+            while p.len() % 4 != 0 {
+                p.push(0);
+            }
+            emf_rec(92, &p) // EMR_POLYDRAW16
+        };
+
+        // Invalid type sequences draw nothing and leave the
+        // current position at the MoveTo (0,2): the LineTo
+        // after them paints row 2, and a valid PolyDraw
+        // then paints row 0.
+        let mut recs = red_pen();
+        recs.extend_from_slice(&emf_rec(22, &u32s(&[0xFFFF_FFFF]))); // SETTEXTALIGN
+        recs.extend_from_slice(&emf_rec(27, &i32s(&[0, 2]))); // MOVETOEX
+        for (points, types) in [
+            (&[(0, 0), (3, 0)][..], &[6u8, 7][..]),  // MOVETO|CLOSEFIGURE
+            (&[(0, 1), (3, 1)][..], &[6, 0x0A][..]), // reserved bit
+            (&[(1, 1), (2, 1)][..], &[4, 4][..]),    // incomplete bezier
+            (&[(3, 2)][..], &[1][..]),               // close with no figure
+            (&[][..], &[][..]),                      // zero points
+            (&[(0, 0), (1, 0), (2, 0)][..], &[6, 5, 2][..]), // close mid-bezier
+        ] {
+            recs.extend_from_slice(&polydraw16(points, types));
+        }
+        recs.extend_from_slice(&emf_rec(54, &i32s(&[2, 2]))); // LINETO
+        recs.extend_from_slice(&polydraw16(&[(0, 0), (3, 0)], &[6, 2]));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            red, red, red, black, //
+            black, black, black, black, //
+            red, red, black, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // Inside a path bracket an invalid PolyDraw adds no
+        // figure; the valid figure strokes alone.
+        let mut recs = red_pen();
+        recs.extend_from_slice(&emf_rec(59, &[])); // BEGINPATH
+        recs.extend_from_slice(&emf_rec(27, &i32s(&[0, 1]))); // MOVETOEX
+        recs.extend_from_slice(&emf_rec(54, &i32s(&[3, 1]))); // LINETO
+        recs.extend_from_slice(&polydraw16(&[(0, 0), (3, 0)], &[6, 7]));
+        recs.extend_from_slice(&emf_rec(60, &[])); // ENDPATH
+        recs.extend_from_slice(&emf_rec(64, &[])); // STROKEPATH
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black, black, black, black, //
+            red, red, red, black, //
+            black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // A truncated abTypes array is structural.
+        let mut recs = red_pen();
+        let mut p = i32s(&[0, 0, 3, 2]);
+        p.extend_from_slice(&2u32.to_le_bytes());
+        for (x, y) in [(0i16, 0i16), (3, 0)] {
+            p.extend_from_slice(&x.to_le_bytes());
+            p.extend_from_slice(&y.to_le_bytes());
+        }
+        p.extend_from_slice(&[2u8]);
+        while p.len() % 4 != 0 {
+            p.push(0);
+        }
+        recs.extend_from_slice(&emf_rec(92, &p));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+
+        // WMF inert state records missing their parameter
+        // words are malformed; with them, any text-align
+        // mask is inert and drawing proceeds.
+        let words = |ns: &[i16]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let wmf_pixel = |x: i16, y: i16, colorref: u32| {
+            let mut p = colorref.to_le_bytes().to_vec();
+            p.extend_from_slice(&words(&[y, x]));
+            wmf_record(0x041F, &p) // META_SETPIXEL
+        };
+        for (function, params) in [
+            (0x0105u16, &[][..]),       // SETRELABS
+            (0x0108, &[][..]),          // SETTEXTCHAREXTRA
+            (0x012E, &[][..]),          // SETTEXTALIGN
+            (0x020A, &words(&[7])[..]), // SETTEXTJUSTIFICATION
+            (0x0231, &[][..]),          // SETMAPPERFLAGS
+        ] {
+            let mut recs = wmf_record(function, params);
+            recs.extend_from_slice(&wmf_pixel(0, 0, 0x0000_00FF));
+            assert!(
+                decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &recs)).is_none(),
+                "function {function:#x}"
+            );
+        }
+        let mut recs = wmf_record(0x012E, &words(&[-1])); // SETTEXTALIGN
+        recs.extend_from_slice(&wmf_record(0x0231, &words(&[1]))); // SETMAPPERFLAGS
+        recs.extend_from_slice(&wmf_pixel(0, 0, 0x0000_00FF));
+        recs.extend_from_slice(&wmf_pixel(3, 1, 0x0000_FF00));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &recs)).unwrap();
+        let want: Vec<u8> = [
+            red,
+            black,
+            black,
+            black, //
+            black,
+            black,
+            black,
+            [0, 255, 0],
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // WMF RESIZEPALETTE counts 0 and 0x401 are ignored:
+        // entry 1 keeps its colour and entry 2 stays
+        // undefined until a valid resize to 3.
+        let mut p = words(&[0x0300, 2]);
+        p.extend_from_slice(&[10, 20, 30, 0]);
+        p.extend_from_slice(&[200, 100, 50, 0]);
+        let mut recs = wmf_record(0x00F7, &p); // CREATEPALETTE, slot 0
+        recs.extend_from_slice(&wmf_record(0x0234, &words(&[0]))); // SELECTPALETTE
+        recs.extend_from_slice(&wmf_record(0x0139, &words(&[0]))); // RESIZEPALETTE 0
+        recs.extend_from_slice(&wmf_record(0x0139, &words(&[0x401]))); // 1025
+        recs.extend_from_slice(&wmf_pixel(1, 0, 0x0100_0001));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &recs)).unwrap();
+        assert_eq!(&img.rgb24[3..6], [200, 100, 50]);
+        let mut bad = recs.clone();
+        bad.extend_from_slice(&wmf_pixel(2, 0, 0x0100_0002));
+        assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &bad)).is_none());
+        recs.extend_from_slice(&wmf_record(0x0139, &words(&[3]))); // RESIZEPALETTE 3
+        let mut p = words(&[2, 1]);
+        p.extend_from_slice(&[70, 80, 90, 0]);
+        recs.extend_from_slice(&wmf_record(0x0037, &p)); // SETPALENTRIES entry 2
+        recs.extend_from_slice(&wmf_pixel(2, 0, 0x0100_0002));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &recs)).unwrap();
+        let want: Vec<u8> = [
+            black,
+            [200, 100, 50],
+            [70, 80, 90],
+            black, //
+            black,
+            black,
+            black,
+            black,
+        ]
+        .concat();
         assert_eq!(img.rgb24, want);
     }
 
@@ -33229,10 +33512,11 @@ mod tests {
         let want: Vec<u8> = [r, r, r, bk, bk, bk, bk, bk, r, r, bk, bk].concat();
         assert_eq!(decoded.rgb24, want);
 
-        // Malformed POLYDRAW16 fails cleanly: a type byte
-        // outside the Point enumeration, and a truncated
-        // abTypes array.
-        for types in [&[7u8][..], &[2u8][..]] {
+        // A truncated abTypes array fails cleanly. A type
+        // byte outside the Point enumeration is a failed
+        // PolyDraw call instead (see
+        // decode_to_rgb24_metafile_polydraw_type_range).
+        for types in [&[2u8][..]] {
             let mut recs = red_pen();
             let mut p = Vec::new();
             for n in [0i32, 0, 3, 2] {
