@@ -16267,7 +16267,17 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // the record) is inert; any attached OpenGL data
             // fails cleanly instead of returning a partial
             // image (real GDI+ playback behaviour for GLS
-            // data is unverified, DOC-20).
+            // data is unverified, DOC-20). Bounds only
+            // "defines a bounding rectangle in logical
+            // units, for output produced by executing the
+            // OpenGL function": unlike the bitmap/region
+            // records it carries no clip-intersection
+            // no-effect sentence, so it is never read --
+            // it neither clips nor culls, a disjoint Bounds
+            // does not suppress the cbData > 0 failure, and
+            // a record ending inside Bounds is malformed
+            // because cbData follows it (pinned in
+            // decode_to_rgb24_metafile_gls_bounded_bounds).
             102 | 103 => {
                 let cb_off = if kind == 102 { 8 } else { 24 };
                 if rd_u32(rec, cb_off)? != 0 {
@@ -19691,6 +19701,171 @@ mod tests {
         let mut mixed = emf_stretch_dibits(&dib_2x1());
         mixed.extend_from_slice(&zero_driver);
         assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+    }
+
+    /// EMR_GLSBOUNDEDRECORD (103, MS-EMF 2.3.9.1) Bounds
+    /// semantics (ENG-4): Bounds is a RectL that "defines
+    /// a bounding rectangle in logical units, for output
+    /// produced by executing the OpenGL function". It
+    /// carries no clip-intersection no-effect sentence
+    /// (contrast the bitmap records of 2.3.1 and the
+    /// region records), so it is neither a clip nor a
+    /// cull test: with cbData == 0 (no OpenGL data
+    /// attached) the record is inert whatever Bounds
+    /// says -- covering, disjoint on either side,
+    /// inverted, a point, empty, touching only the
+    /// corner, spanning the i32 extremes, or covering
+    /// only the left half of the following blit -- and
+    /// it leaves the DC clip untouched in both
+    /// directions. With cbData > 0 the attached OpenGL
+    /// function may draw and the decode fails cleanly
+    /// whatever Bounds says, a disjoint Bounds included:
+    /// Bounds suppresses no failure. Bounds is not at
+    /// the end of the record (cbData follows it), so a
+    /// Size ending inside Bounds, or holding Bounds
+    /// alone, is malformed rather than covered by the
+    /// 2.3 unused-end-field truncation allowance; extra
+    /// trailing bytes past a cbData == 0 are ignored
+    /// like any record tail. Whether real GDI culls a
+    /// GLS record whose Bounds misses the clip as an
+    /// optimisation is not spec-pinned (DOC-20).
+    #[test]
+    fn decode_to_rgb24_metafile_gls_bounded_bounds() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        // Bounds, then an explicit cbData (kept separate
+        // from the bytes actually present), Data, tail.
+        let gls = |bounds: [i32; 4], cb_data: u32, data: &[u8], tail: &[u8]| {
+            let mut body = Vec::new();
+            for n in bounds {
+                body.extend_from_slice(&n.to_le_bytes());
+            }
+            body.extend_from_slice(&cb_data.to_le_bytes());
+            body.extend_from_slice(data);
+            body.extend_from_slice(tail);
+            emf_rec(103, &body)
+        };
+        let bk = [0, 0, 0];
+        // The 2x1 blit at (1,1) on the 4x3 canvas.
+        let want: Vec<u8> = [
+            bk,
+            bk,
+            bk,
+            bk,
+            bk,
+            [10, 20, 30],
+            [200, 100, 50],
+            bk,
+            bk,
+            bk,
+            bk,
+            bk,
+        ]
+        .concat();
+        let bounds_variants: [[i32; 4]; 9] = [
+            [0, 0, 3, 2],                             // covering the canvas
+            [10, 10, 12, 11],                         // disjoint, past the canvas
+            [-12, -11, -10, -10],                     // disjoint, negative
+            [3, 2, 0, 0],                             // inverted
+            [2, 2, 2, 2],                             // a single point
+            [0, 0, 0, 0],                             // empty corner
+            [3, 2, 9, 9],                             // touches only the corner
+            [i32::MIN, i32::MIN, i32::MAX, i32::MAX], // i32 extremes
+            [0, 0, 1, 2],                             // left half of the blit only
+        ];
+        // cbData == 0 before and after the blit: inert,
+        // and Bounds does not become a clip for the blit.
+        for bounds in bounds_variants {
+            let recs = [
+                gls(bounds, 0, &[], &[]),
+                emf_stretch_dibits(&dib_2x1()),
+                gls(bounds, 0, &[], &[]),
+            ]
+            .concat();
+            let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+            assert_eq!((img.width, img.height), (4, 3), "bounds {bounds:?}");
+            assert_eq!(img.rgb24, want, "bounds {bounds:?}");
+        }
+        // An over-long tail past cbData == 0 (bytes that
+        // would be OpenGL data if cbData named them) is
+        // ignored like any extra trailing data.
+        let recs = [
+            emf_stretch_dibits(&dib_2x1()),
+            gls([10, 10, 12, 11], 0, &[], &[0xA5; 20]),
+        ]
+        .concat();
+        assert_eq!(decode_to_rgb24(&wrap_emf(&recs)).unwrap().rgb24, want);
+        // The DC clip still bounds the blit and Bounds
+        // neither widens nor narrows it: clip to x >= 2
+        // keeps only the blit's right pixel whether
+        // Bounds is disjoint on the left or covering;
+        // a clip excluding the blit stays excluded under
+        // covering Bounds.
+        let clip_right = emf_rec(30, &[2, 0, 4, 3].map(i32::to_le_bytes).concat());
+        let clipped_want: Vec<u8> =
+            [bk, bk, bk, bk, bk, bk, [200, 100, 50], bk, bk, bk, bk, bk].concat();
+        for bounds in [[-9, 0, -5, 2], [0, 0, 3, 2], [i32::MIN, 0, i32::MAX, 2]] {
+            let recs = [
+                clip_right.clone(),
+                gls(bounds, 0, &[], &[]),
+                emf_stretch_dibits(&dib_2x1()),
+            ]
+            .concat();
+            assert_eq!(
+                decode_to_rgb24(&wrap_emf(&recs)).unwrap().rgb24,
+                clipped_want,
+                "clip + bounds {bounds:?}"
+            );
+        }
+        // (A first, unclipped blit keeps the image
+        // non-empty; a red SETPIXELV at (2,1) under the
+        // excluding clip must not repaint it.)
+        let clip_left = emf_rec(30, &[0, 0, 1, 3].map(i32::to_le_bytes).concat());
+        let red_px = emf_rec(15, &[2, 1, 0x0000_00FF].map(i32::to_le_bytes).concat());
+        let recs = [
+            emf_stretch_dibits(&dib_2x1()),
+            clip_left,
+            gls([0, 0, 3, 2], 0, &[], &[]),
+            red_px,
+        ]
+        .concat();
+        assert_eq!(decode_to_rgb24(&wrap_emf(&recs)).unwrap().rgb24, want);
+        // cbData > 0 fails whatever Bounds says -- a
+        // disjoint or inverted Bounds is no cull -- and
+        // whether or not the named Data is present.
+        for bounds in bounds_variants {
+            for rec in [
+                gls(bounds, 4, &[1, 2, 3, 4], &[]),
+                gls(bounds, 1, &[1], &[0, 0, 0]),
+                gls(bounds, 4, &[], &[]), // Data named, none present
+                gls(bounds, u32::MAX, &[1, 2, 3, 4], &[]),
+            ] {
+                let recs = [emf_stretch_dibits(&dib_2x1()), rec].concat();
+                assert!(
+                    decode_to_rgb24(&wrap_emf(&recs)).is_none(),
+                    "bounds {bounds:?} with cbData > 0"
+                );
+            }
+        }
+        // A Size ending inside Bounds, or holding Bounds
+        // alone with no cbData, is malformed: cbData
+        // follows Bounds, so the truncation allowance
+        // for unused end fields does not cover it.
+        for size in [8u32, 12, 16, 20, 24] {
+            let mut rec = vec![0u8; size as usize];
+            rec[0..4].copy_from_slice(&103u32.to_le_bytes());
+            rec[4..8].copy_from_slice(&size.to_le_bytes());
+            let recs = [emf_stretch_dibits(&dib_2x1()), rec].concat();
+            assert!(
+                decode_to_rgb24(&wrap_emf(&recs)).is_none(),
+                "truncated GLSBOUNDEDRECORD size {size}"
+            );
+        }
     }
 
     /// EMR_PIXELFORMAT (104, MS-EMF 2.3.11.5) and
