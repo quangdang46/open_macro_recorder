@@ -672,15 +672,17 @@ fn metafile_escape_inert(function: u32, data: &[u8]) -> bool {
         // GETVECTORPENSIZE, GETVECTORBRUSHSIZE,
         // ENABLEDUPLEX, GETSETPAPERBINS, GETSETPRINTORIENT,
         // ENUMPAPERBINS, ENUMPAPERMETRICS,
-        // GETSETPAPERMETRICS, POSTSCRIPT_IGNORE, MOUSETRAILS.
+        // GETSETPAPERMETRICS, POSTSCRIPT_IGNORE, MOUSETRAILS,
+        // GETDEVICEUNITS.
         1 | 2 | 3 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 17 | 18 | 20 | 24 | 26 | 27
-            | 28 | 29 | 30 | 31 | 34 | 35 | 38 | 39
-            // GETEXTENDEDTEXTMETRICS, GETPAIRKERNTABLE,
-            // GETFACENAME, QUERYDIBSUPPORT, OPEN_CHANNEL,
-            // CLOSE_CHANNEL, POSTSCRIPT_IDENTIFY,
-            // CHECKJPEGFORMAT, CHECKPNGFORMAT,
-            // GET_PS_FEATURESETTING.
-            | 256 | 257 | 513 | 3073 | 4110 | 4112 | 4117 | 4119 | 4120 | 4121
+            | 28 | 29 | 30 | 31 | 34 | 35 | 38 | 39 | 42
+            // GETEXTENDEDTEXTMETRICS, GETPAIRKERNTABLE
+            // (0x0102, MS-WMF 2.1.1.17 / 2.3.6.20),
+            // GETFACENAME, METAFILE_DRIVER, QUERYDIBSUPPORT,
+            // OPEN_CHANNEL, CLOSE_CHANNEL,
+            // POSTSCRIPT_IDENTIFY, CHECKJPEGFORMAT,
+            // CHECKPNGFORMAT, GET_PS_FEATURESETTING.
+            | 256 | 258 | 513 | 2049 | 3073 | 4110 | 4112 | 4117 | 4119 | 4120 | 4121
     )
 }
 
@@ -17869,7 +17871,11 @@ mod tests {
         let mut records = wmf_stretch_dib(&dib_2x1(), 2, 1);
         // MFCOMMENT, QUERYESCSUPPORT, STARTDOC, ENDDOC,
         // GETPHYSPAGESIZE, POSTSCRIPT_IGNORE, CHECKPNGFORMAT,
-        // QUERYDIBSUPPORT: no raster effect.
+        // QUERYDIBSUPPORT, and the query escapes
+        // GETDEVICEUNITS (0x002A), GETPAIRKERNTABLE (0x0102)
+        // and METAFILE_DRIVER (0x0801) from the MS-WMF
+        // 2.1.1.17 MetafileEscapes enumeration: no raster
+        // effect.
         for (function, data) in [
             (15u16, &b"hello\0"[..]),
             (8, &[25, 0]),
@@ -17879,6 +17885,9 @@ mod tests {
             (38, b"%!PS ignored\0"),
             (4120, &[0, 0, 0, 0]),
             (3073, &[0, 0]),
+            (42, &[]),
+            (258, &[]),
+            (2049, &[]),
         ] {
             records.extend_from_slice(&wmf_escape(function, data));
         }
@@ -17909,6 +17918,7 @@ mod tests {
             wmf_escape(19, b"raw printer data\0"), // PASSTHROUGH
             wmf_escape(4, &[0u8; 8]),              // SETCOLORTABLE
             wmf_escape(21, &[0, 0]),               // SETLINECAP
+            wmf_escape(257, &[0, 0]),              // not in MS-WMF 2.1.1.17
             wmf_escape(9999, &[0, 0]),             // unknown
             wmf_escape(15, &embedded_emf),
             // ByteCount past the record data.
@@ -17992,6 +18002,7 @@ mod tests {
         records.extend_from_slice(&public_comment(3));
         records.extend_from_slice(&public_comment(0x40));
         records.extend_from_slice(&emf_ext_escape(8, &[25, 0, 0, 0]));
+        records.extend_from_slice(&emf_ext_escape(258, &[])); // GETPAIRKERNTABLE
         records.extend_from_slice(&emf_draw_escape(8, &[25, 0, 0, 0]));
         records.extend_from_slice(&emf_named_escape(8, &driver, &[25, 0, 0, 0]));
         records.extend_from_slice(&emf_gls(false, &[]));
