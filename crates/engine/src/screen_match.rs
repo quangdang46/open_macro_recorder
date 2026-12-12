@@ -11665,10 +11665,12 @@ impl EmfPlusState {
             }) => (pixels.clone(), *width, *height),
             _ => return None,
         };
-        // The E flag (DrawImagePoints only) applies the
-        // effect from the most recent
-        // EmfPlusSerializableObject record, which MUST
-        // have been specified earlier (2.3.4.9). Only the
+        // The E flag (DrawImagePoints only; the same bit
+        // of EmfPlusDrawImage is a reserved X bit that
+        // MUST be ignored, 2.3.4.8) applies the effect
+        // from the most recent EmfPlusSerializableObject
+        // record, which MUST have been specified earlier
+        // (2.3.4.9). Only the
         // ColorLookupTableEffect subset (2.2.3.5) is
         // exact per channel: Blue/Green/Red/Alpha tables
         // in that buffer order replace each RGBA channel
@@ -32105,6 +32107,407 @@ mod tests {
         let mut extra = blur;
         extra.extend_from_slice(&points(true));
         assert!(scene(&extra).is_none());
+    }
+
+    /// EMF+ serializable-object effect exactness (ENG-4,
+    /// MS-EMFPLUS 2.3.5.2 + 2.2.3.9/2.2.3.10 + 2.3.4.8/
+    /// 2.3.4.9): the effect a serializable record defines
+    /// is not graphics state, so Save/Restore
+    /// (2.3.7.5/2.3.7.4) and containers (2.3.7.1-2.3.7.3)
+    /// neither clear nor resurrect it — the most recent
+    /// record wins across them, and an E draw only needs
+    /// an earlier record (2.3.4.9). ObjectGUID is the
+    /// GUID packet representation ([MS-DTYP] 2.3.4.2) and
+    /// MUST correspond to an ImageEffects identifier
+    /// (2.1.3.1), so the curly-braced string form of a
+    /// known GUID is malformed. SharpenEffect Radius
+    /// (2.2.3.10) and RedEyeCorrectionEffect RectL areas
+    /// (2.2.3.9) carry no MUST range, so extreme finite
+    /// values are well-formed (only Amount is bounded,
+    /// 0..=100); a malformed record is malformed at the
+    /// record itself, even after a valid lookup and an
+    /// effected draw, unlike an unnamed object. The
+    /// 0x2000 bit of EmfPlusDrawImage is a reserved X
+    /// bit that MUST be ignored (2.3.4.8), as are the X
+    /// bits of DrawImagePoints (2.3.4.9).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_serializable_effect_exactness() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let ints = |ns: &[i32]| dwords(&ns.iter().map(|n| *n as u32).collect::<Vec<_>>());
+        let floats = |ns: &[f32]| dwords(&ns.iter().map(|n| n.to_bits()).collect::<Vec<_>>());
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // 2x2 32bppARGB, as in the lookup-effect fixture:
+        // (10,20,30,255) (200,100,50,255) /
+        // (0,255,128,255) (90,80,70,128).
+        let mut image_data = dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]);
+        image_data.extend_from_slice(&dwords(&[
+            0xFF0A_141E,
+            0xFFC8_6432,
+            0xFF00_FF80,
+            0x805A_5046,
+        ]));
+        let image = plus(0x4008, 0x0500, &image_data);
+        let serializable = |guid: &[u8], buffer: &[u8]| {
+            let mut data = guid.to_vec();
+            data.extend_from_slice(&(buffer.len() as u32).to_le_bytes());
+            data.extend_from_slice(buffer);
+            plus(0x4038, 0, &data)
+        };
+        // The eleven ImageEffects GUIDs (2.1.3.1) in packet
+        // form: Blur, BrightnessContrast, ColorBalance,
+        // ColorCurve, ColorLookupTable, ColorMatrix,
+        // HueSaturationLightness, Levels,
+        // RedEyeCorrection, Sharpen, Tint.
+        let guids: [[u8; 16]; 11] = [
+            [
+                0xA4, 0x80, 0x3C, 0x63, 0x43, 0x18, 0x2B, 0x48, 0x9E, 0xF2, 0xBE, 0x28, 0x34, 0xC5,
+                0xFD, 0xD4,
+            ],
+            [
+                0xE1, 0xDB, 0xA1, 0xD3, 0xC4, 0x8E, 0x17, 0x4C, 0x9F, 0x4C, 0xEA, 0x97, 0xAD, 0x1C,
+                0x34, 0x3D,
+            ],
+            [
+                0x7D, 0x59, 0x7E, 0x53, 0x1E, 0x25, 0xDA, 0x48, 0x96, 0x64, 0x29, 0xCA, 0x49, 0x6B,
+                0x70, 0xF8,
+            ],
+            [
+                0x22, 0x00, 0x6A, 0xDD, 0xE4, 0x58, 0x67, 0x4A, 0x9D, 0x9B, 0xD4, 0x8E, 0xB8, 0x81,
+                0xA5, 0x3D,
+            ],
+            [
+                0xA9, 0x72, 0xCE, 0xA7, 0x7F, 0x0F, 0xD7, 0x40, 0xB3, 0xCC, 0xD0, 0xC0, 0x2D, 0x5C,
+                0x32, 0x12,
+            ],
+            [
+                0x15, 0x26, 0x8F, 0x71, 0x33, 0x79, 0xE3, 0x40, 0xA5, 0x11, 0x5F, 0x68, 0xFE, 0x14,
+                0xDD, 0x74,
+            ],
+            [
+                0xC3, 0xD6, 0x2D, 0x8B, 0x07, 0xEB, 0x87, 0x4D, 0xA5, 0xF0, 0x71, 0x08, 0xE2, 0x6A,
+                0x9C, 0x5F,
+            ],
+            [
+                0xEC, 0x54, 0xC3, 0x99, 0x31, 0x2A, 0x3A, 0x4F, 0x8C, 0x34, 0x17, 0xA8, 0x03, 0xB3,
+                0x3A, 0x25,
+            ],
+            [
+                0x05, 0x9D, 0xD2, 0x74, 0xA4, 0x69, 0x66, 0x42, 0x95, 0x49, 0x3C, 0xC5, 0x28, 0x36,
+                0xB6, 0x32,
+            ],
+            [
+                0xEE, 0xF3, 0xCB, 0x63, 0x26, 0xC5, 0x2C, 0x40, 0x8F, 0x71, 0x62, 0xC5, 0x40, 0xBF,
+                0x51, 0x42,
+            ],
+            [
+                0x00, 0xAF, 0x77, 0x10, 0x48, 0x28, 0x41, 0x44, 0x94, 0x89, 0x44, 0xAD, 0x4C, 0x2D,
+                0x7A, 0x2C,
+            ],
+        ];
+        // Transforming lookup tables (blue inverted, green
+        // xor 0x55, red xor 0xAA, alpha forced opaque) and
+        // identity tables except alpha 128 -> 64, as in
+        // the lookup-effect fixture.
+        let mut tables = vec![0u8; 1024];
+        for v in 0..256usize {
+            tables[v] = 255 - v as u8;
+            tables[256 + v] = v as u8 ^ 0x55;
+            tables[512 + v] = v as u8 ^ 0xAA;
+            tables[768 + v] = 255;
+        }
+        let lookup = serializable(&guids[4], &tables);
+        let mut alpha_tables: Vec<u8> = (0..4).flat_map(|_| 0..=255u8).collect();
+        alpha_tables[768 + 128] = 64;
+        let alpha_lookup = serializable(&guids[4], &alpha_tables);
+        let blur = serializable(&guids[0], &[floats(&[2.5]), dwords(&[1])].concat());
+        // DrawImagePoints parallelogram (0,0) (2,0) (1,2),
+        // sheared, with caller-chosen flags; DrawImage
+        // dest (0,0,2,2) likewise. Image object 0.
+        let points = |flags: u16| {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&dwords(&[3]));
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 0.0, 1.0, 2.0]));
+            plus(0x401B, flags, &data)
+        };
+        let draw_image = |flags: u16| {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            plus(0x401A, flags, &data)
+        };
+        let scene = |extra: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFF00_0000])));
+            stream.extend_from_slice(&image);
+            stream.extend_from_slice(extra);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let row = |img: &Rgb24Image, y: usize| {
+            [px(img, 0, y), px(img, 1, y), px(img, 2, y), px(img, 3, y)]
+        };
+        let black = [0, 0, 0];
+        // Effected sheared draw, pixel-exact (as pinned by
+        // the lookup-effect fixture).
+        let assert_effected = |img: &Rgb24Image| {
+            assert_eq!((img.width, img.height), (4, 3));
+            assert_eq!(row(img, 0), [[160, 65, 225], [98, 49, 205], black, black]);
+            assert_eq!(row(img, 1), [black, [170, 170, 127], [240, 5, 185], black]);
+            assert_eq!(row(img, 2), [black; 4]);
+        };
+        // Raw sheared draw: no effect applied.
+        let assert_raw_points = |img: &Rgb24Image| {
+            assert_eq!(px(img, 0, 0), [10, 20, 30]);
+            assert_eq!(px(img, 1, 0), [200, 100, 50]);
+            assert_eq!(px(img, 2, 1), [45, 40, 35]);
+        };
+        let save = |id: u32| plus(0x4025, 0, &dwords(&[id]));
+        let restore = |id: u32| plus(0x4026, 0, &dwords(&[id]));
+        let begin_no_params = |id: u32| plus(0x4028, 0, &dwords(&[id]));
+        let end_container = |id: u32| plus(0x4029, 0, &dwords(&[id]));
+        // BeginContainer identity: DestRect = SrcRect =
+        // (0,0,4,3), page unit pixel (flag low byte 2).
+        let begin_container = |id: u32| {
+            let mut data = floats(&[0.0, 0.0, 4.0, 3.0, 0.0, 0.0, 4.0, 3.0]);
+            data.extend_from_slice(&dwords(&[id]));
+            plus(0x4027, 2, &data)
+        };
+        // Persistence: the lookup survives Save/Restore and
+        // containers opened/closed around its definition
+        // or the E draw, nesting, and a GetDC interlude.
+        for extra in [
+            [lookup.clone(), save(7), restore(7), points(0x2000)].concat(),
+            [save(7), lookup.clone(), restore(7), points(0x2000)].concat(),
+            [
+                lookup.clone(),
+                begin_no_params(9),
+                points(0x2000),
+                end_container(9),
+                points(0x2000),
+            ]
+            .concat(),
+            [
+                begin_no_params(9),
+                lookup.clone(),
+                end_container(9),
+                points(0x2000),
+            ]
+            .concat(),
+            [
+                lookup.clone(),
+                begin_container(11),
+                points(0x2000),
+                end_container(11),
+            ]
+            .concat(),
+            [
+                begin_container(11),
+                lookup.clone(),
+                end_container(11),
+                points(0x2000),
+            ]
+            .concat(),
+            [
+                save(1),
+                begin_no_params(2),
+                lookup.clone(),
+                end_container(2),
+                restore(1),
+                points(0x2000),
+            ]
+            .concat(),
+            [lookup.clone(), plus(0x4004, 0, &[]), points(0x2000)].concat(),
+        ] {
+            assert_effected(&scene(&extra).unwrap());
+        }
+        // Most recent wins across Restore: the identity
+        // lookup defined inside the saved block is not
+        // rolled back to the transforming one.
+        let extra = [
+            lookup.clone(),
+            save(7),
+            alpha_lookup.clone(),
+            restore(7),
+            points(0x2000),
+        ]
+        .concat();
+        let img = scene(&extra).unwrap();
+        assert_eq!(px(&img, 0, 0), [10, 20, 30]);
+        assert_eq!(px(&img, 2, 1), [23, 20, 18]);
+        // A non-lookup effect defined inside a saved block
+        // or container likewise stays current after it
+        // closes, so the E draw fails cleanly.
+        for extra in [
+            [save(7), blur.clone(), restore(7), points(0x2000)].concat(),
+            [
+                lookup.clone(),
+                save(7),
+                blur.clone(),
+                restore(7),
+                points(0x2000),
+            ]
+            .concat(),
+            [
+                begin_no_params(9),
+                blur.clone(),
+                end_container(9),
+                points(0x2000),
+            ]
+            .concat(),
+        ] {
+            assert!(scene(&extra).is_none());
+        }
+        // String-form GUIDs: Data1/Data2/Data3 written
+        // big-endian as in the curly-braced form
+        // (2.1.3.1) instead of packet form. Every known
+        // effect with its boundary-valid buffer fails,
+        // even though only the GUID form is wrong.
+        let mut matrix = vec![0f32; 25];
+        for i in 0..5 {
+            matrix[i * 5 + i] = 1.0;
+        }
+        let valid: [Vec<u8>; 11] = [
+            [floats(&[255.0]), dwords(&[1])].concat(),
+            ints(&[-255, 100]),
+            ints(&[-100, 0, 100]),
+            dwords(&[6, 3, 255]),
+            tables.clone(),
+            floats(&matrix),
+            ints(&[-180, 100, -100]),
+            ints(&[100, -100, 100]),
+            ints(&[2, 0, 0, 2, 2, 1, 1, 3, 3]),
+            floats(&[2.0, 100.0]),
+            ints(&[180, -100]),
+        ];
+        for (guid, buffer) in guids.iter().zip(&valid) {
+            let mut string_form = *guid;
+            string_form[0..4].reverse();
+            string_form[4..6].reverse();
+            string_form[6..8].reverse();
+            let extra = [serializable(&string_form, buffer), points(0)].concat();
+            assert!(scene(&extra).is_none(), "string-form GUID must fail");
+        }
+        // SharpenEffect Radius has no MUST range
+        // (2.2.3.10): negative, zero, huge finite radii
+        // are well-formed — inert beside a raw draw, and
+        // current for an E draw (which fails cleanly as
+        // a non-lookup effect). Non-finite radius/amount
+        // stays malformed.
+        for (radius, amount) in [
+            (-1.0f32, 0.0f32),
+            (-0.0, 100.0),
+            (0.0, 0.0),
+            (1.0e30, 50.0),
+            (f32::MAX, 100.0),
+        ] {
+            let sharpen = serializable(&guids[9], &floats(&[radius, amount]));
+            let extra = [sharpen.clone(), points(0)].concat();
+            assert_raw_points(&scene(&extra).unwrap());
+            let extra = [sharpen, points(0x2000)].concat();
+            assert!(scene(&extra).is_none());
+        }
+        for (radius, amount) in [
+            (f32::NAN, 50.0f32),
+            (2.0, f32::NAN),
+            (f32::NEG_INFINITY, 50.0),
+        ] {
+            let extra = [
+                serializable(&guids[9], &floats(&[radius, amount])),
+                points(0),
+            ]
+            .concat();
+            assert!(scene(&extra).is_none());
+        }
+        // RedEyeCorrectionEffect areas are plain RectL
+        // values with no MUST range (2.2.3.9): extreme,
+        // zero-size and inverted rectangles are
+        // well-formed the same way.
+        for areas in [
+            ints(&[1, i32::MIN, i32::MIN, i32::MAX, i32::MAX]),
+            ints(&[1, 5, 5, 0, 0]),
+            ints(&[1, 3, 3, 1, 1]),
+            ints(&[3, -5, -5, -1, -1, 0, 0, 0, 0, 100, 100, -100, -100]),
+        ] {
+            let redeye = serializable(&guids[8], &areas);
+            let extra = [redeye.clone(), points(0)].concat();
+            assert_raw_points(&scene(&extra).unwrap());
+            let extra = [redeye, points(0x2000)].concat();
+            assert!(scene(&extra).is_none());
+        }
+        // A malformed serializable record fails at the
+        // record itself: after a valid lookup and an
+        // effected draw, between lookup and E draw, and
+        // beside a raw draw alike — it neither stays
+        // inert nor leaves the earlier effect usable.
+        let mut declared = guids[4].to_vec();
+        declared.extend_from_slice(&1020u32.to_le_bytes());
+        declared.extend_from_slice(&tables);
+        let bad_records = [
+            serializable(&[0u8; 16], &[]),
+            plus(0x4038, 0, &guids[4]),
+            plus(0x4038, 0, &declared),
+            serializable(&guids[0], &[floats(&[256.0]), dwords(&[0])].concat()),
+            serializable(&guids[4], &tables[..1020]),
+        ];
+        for bad in bad_records {
+            for extra in [
+                [lookup.clone(), points(0x2000), bad.clone()].concat(),
+                [lookup.clone(), bad.clone(), points(0x2000)].concat(),
+                [lookup.clone(), bad.clone(), points(0)].concat(),
+            ] {
+                assert!(scene(&extra).is_none());
+            }
+        }
+        // DrawImage has no E bit: 0x2000 (and every other
+        // X bit, 0xBF00) MUST be ignored (2.3.4.8), so
+        // the image draws raw whether the current effect
+        // is a lookup, another effect, or none.
+        for extra in [
+            [lookup.clone(), draw_image(0x2000)].concat(),
+            [blur.clone(), draw_image(0x2000)].concat(),
+            draw_image(0x2000),
+            [lookup.clone(), draw_image(0xBF00)].concat(),
+        ] {
+            let img = scene(&extra).unwrap();
+            assert_eq!(row(&img, 0), [[10, 20, 30], [200, 100, 50], black, black]);
+            assert_eq!(row(&img, 1), [[0, 255, 128], [45, 40, 35], black, black]);
+            assert_eq!(row(&img, 2), [black; 4]);
+        }
+        // DrawImagePoints X bits (0x9700) MUST be ignored
+        // (2.3.4.9): raw without E, effected with E.
+        let extra = [lookup.clone(), points(0x9700)].concat();
+        assert_raw_points(&scene(&extra).unwrap());
+        let extra = [lookup.clone(), points(0x9700 | 0x2000)].concat();
+        assert_effected(&scene(&extra).unwrap());
     }
 
     /// EMF+ ImageAttributes (ENG-4): the object is exactly
