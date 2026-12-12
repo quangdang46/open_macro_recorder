@@ -5085,8 +5085,22 @@ impl MetafileJoinCut {
 /// is truncated by the plane at `limit * width` of
 /// miter length and a miter-clipped join bevels, as on
 /// a polyline; within it both keep the sharp corner.
-/// The same cut the polyline stroke builds for an
-/// isotropic pen; `None` for a collinear vertex or a
+/// Under an anisotropic tip (Microsoft Learn
+/// Pen.Transform: an elliptical tip obtained by
+/// applying the matrix to the default circular tip)
+/// the bevel diagonal joins the outer wall corners at
+/// half each adjoining segment's support width and a
+/// round join keeps the tip ellipse centred on the
+/// vertex, as on a polyline; a miter join past its
+/// limit still returns its nominal cut so the caller
+/// can fail cleanly (the limit is a ratio to the line
+/// width, which an elliptical tip makes
+/// direction-dependent, DOC-20). A compound line
+/// (Microsoft Learn Pen.CompoundArray: fractions of
+/// the distance across the pen width) does not move
+/// this boundary; its stripes only select pixels
+/// inside it. The same cut the polyline stroke builds;
+/// `None` for a collinear vertex or a
 /// miter/miter-clipped vertex within its limit, which
 /// has no outer corner to cut.
 fn arc_join_cut(
@@ -5096,6 +5110,7 @@ fn arc_join_cut(
     join: u32,
     half: f64,
     miter_limit: f64,
+    tip: Option<[f64; 4]>,
 ) -> Option<MetafileJoinCut> {
     let cross = u.0 * w.1 - u.1 * w.0;
     if cross.abs() < 1e-9 {
@@ -5120,10 +5135,35 @@ fn arc_join_cut(
     // `polyline`: 1 / cos(half the angle between the
     // segments).
     let ratio = 1.0 / cos_half;
+    // The bevel plane through the outer wall corners,
+    // each at half its segment's stroked width (half
+    // the nominal width, or half the tip's support
+    // width rounded as `segment` rounds its stamp
+    // width), as in `polyline`; with equal halves it
+    // is the bisector plane at `half * cos_half`.
+    let seg_half = |dir: (f64, f64)| match tip {
+        Some(tip) => tip_support_width(tip, dir) as f64 / 2.0,
+        None => half,
+    };
+    let corners = [
+        (normals[0].0 * seg_half(u), normals[0].1 * seg_half(u)),
+        (normals[1].0 * seg_half(w), normals[1].1 * seg_half(w)),
+    ];
+    let edge = (corners[1].0 - corners[0].0, corners[1].1 - corners[0].1);
+    let edge_len = edge.0.hypot(edge.1);
+    let bevel = if edge_len < 1e-9 {
+        (bisector, half * cos_half)
+    } else {
+        let mut normal = (-edge.1 / edge_len, edge.0 / edge_len);
+        if normal.0 * bisector.0 + normal.1 * bisector.1 < 0.0 {
+            normal = (-normal.0, -normal.1);
+        }
+        (normal, normal.0 * corners[0].0 + normal.1 * corners[0].1)
+    };
     let (plane, limit) = match join {
-        1 => (bisector, half * cos_half),
+        1 => bevel,
         2 => (bisector, half),
-        3 if ratio > miter_limit => (bisector, half * cos_half),
+        3 if ratio > miter_limit => bevel,
         0 if ratio > miter_limit => (
             bisector,
             (miter_limit * 2.0 * half - half / cos_half).max(half * cos_half),
@@ -5137,7 +5177,15 @@ fn arc_join_cut(
         plane,
         mode: join,
         limit,
-        tip_inv: None,
+        // A round join under a tip keeps the tip
+        // ellipse; the tip matrix is non-singular
+        // (checked when the pen was parsed and scaled
+        // by the non-zero device width), so the inverse
+        // exists.
+        tip_inv: match (join, tip) {
+            (2, Some(tip)) => Some(tip_inverse(tip)?),
+            _ => None,
+        },
     })
 }
 
@@ -7348,11 +7396,27 @@ fn rasterize_metafile_shape(
                 // arc/chord vertices, and a connecting
                 // line's junction with the arc tangent --
                 // through `arc_join_cut`, for an EMF+ pen
-                // with no anisotropic tip or compound
-                // line, and for a GDI geometric pen's
+                // and for a GDI geometric pen's
                 // PS_JOIN_BEVEL/ROUND. An open arc has no
                 // vertex, so the join is a no-op there
-                // under any alignment. Under a non-centre
+                // under any alignment, tip or compound
+                // line. A compound line (Microsoft Learn
+                // Pen.CompoundArray: fractions of the
+                // distance across the pen width) does not
+                // move the join boundary -- its stripes
+                // only select pixels inside it, as on a
+                // polyline -- so a compound join cuts at
+                // centre alignment and at the offset
+                // vertex on the outside ring alike. An
+                // anisotropic tip (Microsoft Learn
+                // Pen.Transform: an elliptical tip from
+                // the default circular tip through the
+                // matrix) at centre alignment bevels
+                // through the outer wall corners at half
+                // each adjoining segment's support width
+                // and rounds to the tip ellipse centred
+                // on the vertex, as on a polyline. Under
+                // a non-centre
                 // alignment that strokes the outside ring
                 // (Outset on a pie, Left on a
                 // clockwise sweep, Right on a
@@ -7372,19 +7436,26 @@ fn rasterize_metafile_shape(
                 // miter plane is measured from there. A
                 // bevel/round/miter-clipped join on the
                 // inside ring (Inset, Right clockwise,
-                // Left counterclockwise), with a tip or a
-                // compound line, and a miter join past
-                // its limit under those, still fail
-                // cleanly: on the inside ring the offset
-                // arc meets the offset closing line at a
-                // parametric angle far from the
-                // theoretical vertex once the width is
-                // comparable to the radius, and no
-                // official source pins whether the join
-                // is measured at that offset vertex, at
-                // the theoretical vertex, or not at all
-                // (the pen then has no material on the
-                // join's outer side) -- DOC-20.
+                // Left counterclockwise), a bevel/round
+                // join under a tip at a non-centre
+                // alignment, and a miter join past its
+                // limit on the inside ring or under a
+                // tip, still fail cleanly: on the inside
+                // ring the offset arc meets the offset
+                // closing line at a parametric angle far
+                // from the theoretical vertex once the
+                // width is comparable to the radius, and
+                // no official source pins whether the
+                // join is measured at that offset
+                // vertex, at the theoretical vertex, or
+                // not at all (the pen then has no
+                // material on the join's outer side); an
+                // aligned tip's offset vertex shifts by
+                // each segment's support width, which no
+                // official source pins for the arc
+                // tangent; and a miter limit is a ratio
+                // to the line width, which an elliptical
+                // tip makes direction-dependent -- DOC-20.
                 // PenAlignment
                 // (MS-EMFPLUS: the pen inside/outside/to
                 // the left/right of the theoretical line,
@@ -7521,8 +7592,15 @@ fn rasterize_metafile_shape(
                         && ((paint.style.alignment != 0
                             && arc.kind != MetafileArcKind::Arc
                             && !ring_outside)
-                            || paint.style.tip.is_some()
-                            || !paint.style.compound.is_empty()
+                            // A tip join cuts only at
+                            // centre alignment on a closed
+                            // figure (an open arc has no
+                            // vertex); a compound join
+                            // cuts wherever the plain join
+                            // does.
+                            || (paint.style.tip.is_some()
+                                && paint.style.alignment != 0
+                                && arc.kind != MetafileArcKind::Arc)
                             || arc.sweep == 0.0 && arc.kind != MetafileArcKind::Arc))
                     || (dash_cap_on
                         && ((paint.width >= (r - l).min(b - t) && !ring_outside)
@@ -7593,10 +7671,11 @@ fn rasterize_metafile_shape(
                     let miter_limit = paint.style.miter_limit;
                     // A miter cut (join 0 past its limit)
                     // on the inside ring under a non-centre
-                    // alignment, under a tip or under a
-                    // compound line is unpinned (see
-                    // above); the other joins are gated
-                    // before this point. A GDI geometric
+                    // alignment or under a tip is unpinned
+                    // (see above); under a compound line it
+                    // clips at the same plane as without
+                    // one. The other joins are gated before
+                    // this point. A GDI geometric
                     // PS_JOIN_MITER pen bevels past the DC
                     // miter limit (join 3 above).
                     let aligned_outside = emf_plus_pen
@@ -7608,20 +7687,21 @@ fn rasterize_metafile_shape(
                         && ((paint.style.alignment != 0
                             && arc.kind != MetafileArcKind::Arc
                             && !ring_outside)
-                            || paint.style.tip.is_some()
-                            || !paint.style.compound.is_empty());
-                    let mut cut = |vertex: (f64, f64),
-                                   u: Option<(f64, f64)>,
-                                   w: Option<(f64, f64)>| {
-                        if let (Some(u), Some(w)) = (u, w) {
-                            if let Some(cut) = arc_join_cut(vertex, u, w, join, half, miter_limit) {
-                                if miter_cut_unsupported {
-                                    join_cut_unsupported = true;
+                            || (paint.style.tip.is_some() && arc.kind != MetafileArcKind::Arc));
+                    let tip = paint.style.tip;
+                    let mut cut =
+                        |vertex: (f64, f64), u: Option<(f64, f64)>, w: Option<(f64, f64)>| {
+                            if let (Some(u), Some(w)) = (u, w) {
+                                if let Some(cut) =
+                                    arc_join_cut(vertex, u, w, join, half, miter_limit, tip)
+                                {
+                                    if miter_cut_unsupported {
+                                        join_cut_unsupported = true;
+                                    }
+                                    cv.join_cuts.push(cut);
                                 }
-                                cv.join_cuts.push(cut);
                             }
-                        }
-                    };
+                        };
                     // Offset-figure vertex where a closing
                     // segment a -> b, its centreline
                     // shifted half the width to `side` of
@@ -17485,19 +17565,181 @@ mod tests {
             let img = draw(0x208, 4.0, &dwords(&[1, alignment]), &arc).unwrap();
             assert_eq!(px(&img, x, 8), red);
         }
+        // A compound line (Microsoft Learn
+        // Pen.CompoundArray: the fractions are starting
+        // points of parallel lines/spaces as fractions of
+        // the distance across the pen width) does not move
+        // the join boundary (Microsoft Learn LineJoin:
+        // Bevel a diagonal corner, Round a circular arc
+        // between the lines): the stripes only select
+        // which pixels inside that boundary paint, as on
+        // a polyline. Compound {0, 0.5} at width 5 on the
+        // same pie paints the north/west halves of the
+        // closing radii, so the three corner pixels are
+        // in a line stripe: miter and round keep them,
+        // bevel cuts them and keeps the pixels inside
+        // the diagonal, exactly as without the compound
+        // line above.
+        let compound_join = |join: u32, width: f32| {
+            let mut optional = dwords(&[join, 2]);
+            optional.extend_from_slice(&floats(&[0.0, 0.5]));
+            draw(0x408, width, &optional, &pie).unwrap()
+        };
+        let img = compound_join(0, 5.0);
+        assert_eq!(
+            (px(&img, 12, 3), px(&img, 4, 3), px(&img, 4, 11)),
+            (red, red, red)
+        );
+        let img = compound_join(1, 5.0);
+        assert_eq!(
+            (
+                px(&img, 12, 3),
+                px(&img, 12, 4),
+                px(&img, 4, 3),
+                px(&img, 4, 4),
+                px(&img, 5, 3),
+                px(&img, 4, 11),
+                px(&img, 4, 10),
+                px(&img, 5, 11),
+            ),
+            (green, red, green, red, red, green, red, red)
+        );
+        let img = compound_join(2, 5.0);
+        assert_eq!(
+            (px(&img, 12, 3), px(&img, 4, 3), px(&img, 4, 11)),
+            (red, red, red)
+        );
+        // Past the miter limit under a compound line:
+        // width 6, limit 1.2 (ratio sqrt(2) at the centre
+        // vertex) -- MiterClipped bevels, cutting (3, 2)
+        // and (3, 3), while Miter clips at
+        // 1.2 * 6 - 3 / cos(45deg) = 2.96 along the
+        // bisector, cutting (3, 2) at 3.54 and keeping
+        // (3, 3) at 2.83 (Microsoft Learn LineJoin).
+        let mut optional = dwords(&[3]);
+        optional.extend_from_slice(&floats(&[1.2]));
+        optional.extend_from_slice(&dwords(&[2]));
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        let img = draw(0x418, 6.0, &optional, &pie).unwrap();
+        assert_eq!((px(&img, 3, 2), px(&img, 3, 3)), (green, green));
+        let mut optional = dwords(&[0]);
+        optional.extend_from_slice(&floats(&[1.2]));
+        optional.extend_from_slice(&dwords(&[2]));
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        let img = draw(0x418, 6.0, &optional, &pie).unwrap();
+        assert_eq!((px(&img, 3, 2), px(&img, 3, 3)), (green, red));
+        // Compound on the outside ring (Outset, width 4)
+        // cuts at the offset vertex as without it: the
+        // offset radii meet at (4, 3) and compound
+        // {0, 0.5} paints the north/west halves, so miter
+        // keeps (2, 1) and bevel cuts it, keeping (2, 2).
+        let mut optional = dwords(&[0, 3, 2]);
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        let img = draw(0x608, 4.0, &optional, &pie).unwrap();
+        assert_eq!(px(&img, 2, 1), red);
+        let mut optional = dwords(&[1, 3, 2]);
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        let img = draw(0x608, 4.0, &optional, &pie).unwrap();
+        assert_eq!((px(&img, 2, 1), px(&img, 2, 2)), (green, red));
+        // An anisotropic tip (Microsoft Learn
+        // Pen.Transform: an elliptical tip obtained by
+        // applying the matrix to the default circular
+        // tip) at centre alignment: diag(2, 1) at width
+        // 2 is the tip ellipse of semi-axes (2, 1), the
+        // closing radii stroke at support widths 4
+        // (northbound) and 2 (eastbound), and the bevel
+        // diagonal joins the outer wall corners at half
+        // those support widths, as on a polyline. At the
+        // centre vertex (6, 5) the diagonal through
+        // (4, 5)/(6, 4) cuts (4, 4), which the round
+        // join's tip ellipse and a miter both keep; at
+        // the end vertex (6, 10) bevel cuts (4, 10) and
+        // (5, 11) while round keeps (4, 10) inside the
+        // tip ellipse and cuts (5, 11) outside it.
+        let tip_join = |join: u32| {
+            let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            optional.extend_from_slice(&dwords(&[join]));
+            draw(0x09, 2.0, &optional, &pie).unwrap()
+        };
+        let img = tip_join(0);
+        assert_eq!(
+            (
+                px(&img, 4, 4),
+                px(&img, 4, 11),
+                px(&img, 4, 10),
+                px(&img, 5, 11)
+            ),
+            (red, red, red, red)
+        );
+        let img = tip_join(1);
+        assert_eq!(
+            (
+                px(&img, 4, 4),
+                px(&img, 5, 4),
+                px(&img, 4, 5),
+                px(&img, 4, 11),
+                px(&img, 4, 10),
+                px(&img, 5, 11),
+                px(&img, 5, 10),
+            ),
+            (green, red, red, green, green, green, red)
+        );
+        let img = tip_join(2);
+        assert_eq!(
+            (
+                px(&img, 4, 4),
+                px(&img, 4, 10),
+                px(&img, 4, 11),
+                px(&img, 5, 11)
+            ),
+            (red, red, green, green)
+        );
+        // Tip and compound together at centre alignment
+        // cut the same bevel diagonal inside the line
+        // stripe.
+        let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        optional.extend_from_slice(&dwords(&[1, 2]));
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        let img = draw(0x409, 2.0, &optional, &pie).unwrap();
+        assert_eq!((px(&img, 4, 4), px(&img, 5, 4)), (green, red));
+        // An open arc has no vertex, so a bevel join
+        // under a tip or a compound line is a no-op on
+        // its ring.
+        let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        optional.extend_from_slice(&dwords(&[1]));
+        let img = draw(0x09, 2.0, &optional, &arc).unwrap();
+        assert_eq!((px(&img, 9, 8), px(&img, 12, 3)), (red, green));
+        let mut optional = dwords(&[1, 2]);
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        let img = draw(0x408, 4.0, &optional, &arc).unwrap();
+        assert_eq!(px(&img, 9, 8), red);
         // A bevel/miter-clipped join on the inside ring
-        // (Inset here), or with a compound line, and a
-        // miter join past its limit under Inset, still
-        // fail cleanly (DOC-20, see the arc outline).
+        // (Inset here, or Right on this clockwise pie
+        // under a compound line), a bevel join under a
+        // tip at a non-centre alignment (the offset
+        // vertex then shifts by each segment's support
+        // width, which no official source pins for the
+        // arc tangent), and a miter join past its limit
+        // under Inset or under a tip (the limit is a
+        // ratio to the line width, which an elliptical
+        // tip makes direction-dependent) still fail
+        // cleanly (DOC-20, see the arc outline).
         assert!(draw(0x208, 4.0, &dwords(&[1, 1]), &pie).is_none());
         assert!(draw(0x208, 4.0, &dwords(&[3, 1]), &pie).is_none());
+        let mut optional = dwords(&[1, 4, 2]);
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        assert!(draw(0x608, 4.0, &optional, &pie).is_none());
+        let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        optional.extend_from_slice(&dwords(&[1, 3]));
+        assert!(draw(0x209, 2.0, &optional, &pie).is_none());
         let mut optional = dwords(&[0]);
         optional.extend_from_slice(&floats(&[1.2]));
         optional.extend_from_slice(&dwords(&[1]));
         assert!(draw(0x218, 5.0, &optional, &pie).is_none());
-        let mut optional = dwords(&[1, 2]);
-        optional.extend_from_slice(&floats(&[0.0, 0.5]));
-        assert!(draw(0x408, 4.0, &optional, &pie).is_none());
+        let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        optional.extend_from_slice(&dwords(&[0]));
+        optional.extend_from_slice(&floats(&[1.2]));
+        assert!(draw(0x19, 2.0, &optional, &pie).is_none());
         // Malformed / unsupported optional data fails
         // cleanly: unknown Join or PenAlignment, a
         // non-positive MiterLimit, an infinite DashOffset,
@@ -21446,16 +21688,19 @@ mod tests {
         // A miter-clipped join (its bevel-fallback
         // trigger ratio is a multiple of the line
         // width, which the tip makes
-        // direction-dependent), a square cap with
-        // a bevel or round join, and a bevel or round
-        // join on an arc outline under the tip still
-        // fail cleanly.
+        // direction-dependent) and a square cap with
+        // a bevel or round join still fail cleanly.
+        // A bevel or round join on an open arc outline
+        // under the tip is a no-op (no vertex; a pie's
+        // vertices cut in the optional-data fixture).
         assert!(draw(0x09, &dwords(&[3]), &ell).is_none());
         assert!(draw(0x0B, &dwords(&[1, 1]), &ell).is_none());
         assert!(draw(0x0B, &dwords(&[1, 2]), &ell).is_none());
         let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 20.0, 12.0]));
-        assert!(draw(0x09, &dwords(&[1]), &arc).is_none());
-        assert!(draw(0x09, &dwords(&[2]), &arc).is_none());
+        for join in [1, 2] {
+            let img = draw(0x09, &dwords(&[join]), &arc).unwrap();
+            assert_eq!((px(&img, 12, 13), px(&img, 12, 2)), (red, green));
+        }
         // A sharp turn past the miter limit fails cleanly
         // under a miter join; the explicit bevel join
         // strokes it.
