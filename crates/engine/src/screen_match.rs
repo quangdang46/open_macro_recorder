@@ -13785,6 +13785,19 @@ impl EmfPlusState {
             if data_size > body.len() {
                 return None;
             }
+            // EmfPlusHeader (2.3.3.3, Size 0x1C/DataSize
+            // 0x10), EmfPlusEndOfFile (2.3.3.1, Size MUST be
+            // 0x0C/DataSize MUST be 0), EmfPlusGetDC
+            // (2.3.3.2, Size 0x0C/DataSize 0) and
+            // EmfPlusComment (2.3.2.1, Size MUST be
+            // DataSize + 0x0C) leave no room inside Size
+            // past DataSize beyond the sub-dword alignment
+            // padding an unaligned PrivateData length
+            // needs; a whole trailing dword is malformed
+            // framing, not padding to skip.
+            if matches!(kind, 0x4001..=0x4004) && size != (12 + data_size + 3) & !3 {
+                return None;
+            }
             let body = &body[..data_size];
             if self.ended {
                 return None;
@@ -22280,6 +22293,105 @@ mod tests {
                     assert!(decode_to_rgb24(&wrap_emf(&comment(&bad))).is_none());
                 }
             }
+        }
+    }
+
+    /// EMF+ control/comment record Size framing (ENG-4,
+    /// MS-EMFPLUS 2.3.3.3 / 2.3.3.1 / 2.3.3.2 / 2.3.2.1):
+    /// EmfPlusHeader is Size 0x1C / DataSize 0x10,
+    /// EmfPlusEndOfFile Size MUST be 0x0C / DataSize MUST
+    /// be 0, EmfPlusGetDC Size 0x0C / DataSize 0, and
+    /// EmfPlusComment Size MUST be DataSize + 0x0C with a
+    /// DataSize-length PrivateData. A whole trailing dword
+    /// inside Size past DataSize is therefore malformed on
+    /// all four, not alignment padding (the sub-dword
+    /// padding an unaligned PrivateData length needs stays
+    /// inert, as pinned above).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_control_size_framing() {
+        // One EMF+ record with explicit Size/DataSize; the
+        // payload is zero-padded out to Size.
+        let raw = |kind: u16, size: u32, data_size: u32, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            v.extend_from_slice(&size.to_le_bytes());
+            v.extend_from_slice(&data_size.to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize(size as usize, 0);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header_data = dwords(&[0xDBC0_1002, 1, 96, 96]);
+        let header = raw(0x4001, 28, 16, &header_data);
+        let eof = raw(0x4002, 12, 0, &[]);
+        // Inline FillRects of the compressed rect (1,0,2,2).
+        let mut fill_data = dwords(&[0xFF11_2233, 1]);
+        for n in [1i16, 0, 2, 2] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill = raw(0x400A, 28, 16, &fill_data);
+        let c = [17, 34, 51];
+        let bk = [0, 0, 0];
+        let want: Vec<u8> = [bk, c, c, bk, bk, c, c, bk, bk, bk, bk, bk].concat();
+        // Exact framing paints pixel-exact, including an
+        // unaligned 5-byte comment (Size 20: 3 padding
+        // bytes) and a GetDC whose GDI fallback is then
+        // ended by EndOfFile in the same comment.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&raw(0x4003, 20, 5, &[1, 2, 3, 4, 5]));
+        stream.extend_from_slice(&fill);
+        stream.extend_from_slice(&raw(0x4004, 12, 0, &[]));
+        stream.extend_from_slice(&eof);
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.rgb24, want);
+        // A trailing dword inside Size past DataSize on
+        // any of the four records fails the whole decode,
+        // even after the valid fill has painted.
+        for bad in [
+            raw(0x4002, 16, 0, &[]),
+            raw(0x4002, 20, 0, &[]),
+            raw(0x4004, 16, 0, &[]),
+            raw(0x4003, 20, 4, &dwords(&[7])),
+            raw(0x4003, 24, 5, &[1, 2, 3, 4, 5]),
+            raw(0x4003, 16, 0, &[]),
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&fill);
+            stream.extend_from_slice(&bad);
+            assert!(
+                decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none(),
+                "trailing dword kind {:#06x}",
+                u16::from_le_bytes([bad[0], bad[1]])
+            );
+        }
+        // The same on the header itself (Size 32/36 over
+        // DataSize 16).
+        for size in [32u32, 36] {
+            let mut stream = raw(0x4001, size, 16, &header_data);
+            stream.extend_from_slice(&fill);
+            stream.extend_from_slice(&eof);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
     }
 
