@@ -672,17 +672,20 @@ fn metafile_escape_inert(function: u32, data: &[u8]) -> bool {
         // GETVECTORPENSIZE, GETVECTORBRUSHSIZE,
         // ENABLEDUPLEX, GETSETPAPERBINS, GETSETPRINTORIENT,
         // ENUMPAPERBINS, ENUMPAPERMETRICS,
-        // GETSETPAPERMETRICS, POSTSCRIPT_IGNORE, MOUSETRAILS,
-        // GETDEVICEUNITS.
+        // GETSETPAPERMETRICS, POSTSCRIPT_IGNORE,
+        // GETDEVICEUNITS. (39 MOUSETRAILS is a Win32 display
+        // escape, not a MetafileEscapes value, so it fails
+        // like any other undefined function.)
         1 | 2 | 3 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 17 | 18 | 20 | 24 | 26 | 27
-            | 28 | 29 | 30 | 31 | 34 | 35 | 38 | 39 | 42
+            | 28 | 29 | 30 | 31 | 34 | 35 | 38 | 42
             // GETEXTENDEDTEXTMETRICS, GETPAIRKERNTABLE
             // (0x0102, MS-WMF 2.1.1.17 / 2.3.6.20),
             // GETFACENAME, METAFILE_DRIVER, QUERYDIBSUPPORT,
-            // OPEN_CHANNEL, CLOSE_CHANNEL,
+            // OPENCHANNEL, DOWNLOADHEADER (0x100F, PostScript
+            // procedure download), CLOSECHANNEL,
             // POSTSCRIPT_IDENTIFY, CHECKJPEGFORMAT,
             // CHECKPNGFORMAT, GET_PS_FEATURESETTING.
-            | 256 | 258 | 513 | 2049 | 3073 | 4110 | 4112 | 4117 | 4119 | 4120 | 4121
+            | 256 | 258 | 513 | 2049 | 3073 | 4110 | 4111 | 4112 | 4117 | 4119 | 4120 | 4121
     )
 }
 
@@ -14967,14 +14970,28 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // whether anything can draw is decided by
             // iEscape, so only the escapes that cannot affect
             // the raster are skipped (see
-            // metafile_escape_inert) and drawing escapes
-            // (DRAWPATTERNRECT, PASSTHROUGH, ...) fail cleanly
-            // in both forms.
+            // metafile_escape_inert), SETMITERLIMIT sets the
+            // DC miter limit as in the WMF form, and drawing
+            // escapes (DRAWPATTERNRECT, PASSTHROUGH, ...) fail
+            // cleanly in both forms.
             105 | 106 => {
                 let function = rd_u32(rec, 8)?;
                 let data_len = rd_u32(rec, 12)? as usize;
                 let data = rec.get(16..16usize.checked_add(data_len)?)?;
-                if !metafile_escape_inert(function, data) {
+                if function == 23 {
+                    // SETMITERLIMIT (MS-WMF 2.3.6.42): cjIn
+                    // MUST be 4, MiterLimit a 32-bit signed
+                    // integer; below 1 SetMiterLimit fails
+                    // and the limit is kept. Same handling
+                    // as the WMF META_ESCAPE form.
+                    if data_len != 4 {
+                        return None;
+                    }
+                    let limit = i32::from_le_bytes(data.try_into().ok()?);
+                    if limit >= 1 {
+                        state.dc.miter_limit = limit as f64;
+                    }
+                } else if !metafile_escape_inert(function, data) {
                     return None;
                 }
             }
@@ -14983,7 +15000,9 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // Unicode DriverName of cjDriver bytes, then cjIn
             // bytes of Data for that named printer driver.
             // Same inert-function rule as the other escape
-            // forms; malformed driver name/lengths fail.
+            // forms, except SETMITERLIMIT is not honoured
+            // (it targets the named driver, not the playback
+            // DC); malformed driver name/lengths fail.
             110 => {
                 let function = rd_u32(rec, 8)?;
                 let driver_len = rd_u32(rec, 12)? as usize;
@@ -17909,6 +17928,10 @@ mod tests {
             (42, &[]),
             (258, &[]),
             (2049, &[]),
+            // DOWNLOADHEADER (0x100F): PostScript procedure
+            // download for the printer, no GDI raster effect
+            // (like OPENCHANNEL/CLOSECHANNEL either side).
+            (4111, b"%!PS header\0"),
         ] {
             records.extend_from_slice(&wmf_escape(function, data));
         }
@@ -17940,7 +17963,8 @@ mod tests {
             wmf_escape(4, &[0u8; 8]),              // SETCOLORTABLE
             wmf_escape(21, &[0, 0]),               // SETLINECAP
             wmf_escape(257, &[0, 0]),              // not in MS-WMF 2.1.1.17
-            wmf_escape(9999, &[0, 0]),             // unknown
+            wmf_escape(39, &[0, 0]), // MOUSETRAILS: Win32 display escape, not in 2.1.1.17
+            wmf_escape(9999, &[0, 0]), // unknown
             wmf_escape(15, &embedded_emf),
             // ByteCount past the record data.
             wmf_record(0x0626, &[15, 0, 100, 0, 1, 2]),
@@ -18024,6 +18048,14 @@ mod tests {
         records.extend_from_slice(&public_comment(0x40));
         records.extend_from_slice(&emf_ext_escape(8, &[25, 0, 0, 0]));
         records.extend_from_slice(&emf_ext_escape(258, &[])); // GETPAIRKERNTABLE
+                                                              // DOWNLOADHEADER
+        records.extend_from_slice(&emf_ext_escape(4111, b"%!PS header\0"));
+        // SETMITERLIMIT escape (23, MS-WMF 2.3.6.42) in the
+        // EXTESCAPE/DRAWESCAPE forms sets the DC miter limit
+        // like the WMF form (pixel effect pinned in the
+        // geometric-pen miter fixture).
+        records.extend_from_slice(&emf_ext_escape(23, &1i32.to_le_bytes()));
+        records.extend_from_slice(&emf_draw_escape(23, &2i32.to_le_bytes()));
         records.extend_from_slice(&emf_draw_escape(8, &[25, 0, 0, 0]));
         records.extend_from_slice(&emf_named_escape(8, &driver, &[25, 0, 0, 0]));
         records.extend_from_slice(&emf_gls(false, &[]));
@@ -18054,6 +18086,14 @@ mod tests {
             emf_ext_escape(25, &[0u8; 12]),
             emf_draw_escape(25, &[0u8; 12]), // DRAWPATTERNRECT
             emf_named_escape(19, &driver, b"raw\0"), // PASSTHROUGH
+            emf_ext_escape(39, &[0, 0]),     // MOUSETRAILS, not in MS-WMF 2.1.1.17
+            emf_draw_escape(39, &[0, 0]),
+            emf_named_escape(39, &driver, &[0, 0]),
+            // SETMITERLIMIT with cjIn != 4 is malformed; in
+            // NAMEDESCAPE it targets the named printer driver,
+            // not the playback DC, so it is not honoured.
+            emf_ext_escape(23, &[1, 0]),
+            emf_named_escape(23, &driver, &1i32.to_le_bytes()),
             emf_gls(false, &[1, 2, 3, 4]),
             emf_gls(true, &[1, 2, 3, 4]),
             named_odd_driver,
@@ -32268,6 +32308,28 @@ mod tests {
             let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
             assert_eq!(px(&decoded, 1, 1), *corner, "polyline miter {limit:?}");
             assert_eq!(px(&decoded, 2, 2), black, "polyline body {limit:?}");
+        }
+        // The SETMITERLIMIT escape (iEscape 23, MS-WMF
+        // 2.3.6.42: cjIn MUST be 4, a 32-bit signed limit)
+        // carried by EMR_EXTESCAPE (106, MS-EMF 2.3.6.2)
+        // sets the same DC limit as EMR_SETMITERLIMIT: the
+        // L polyline's outer corner (1,1) bevels away at
+        // limit 1, while a limit below 1 fails and keeps
+        // the default (corner stays).
+        for (escape_limit, corner) in [(1i32, &blue), (0, &black)] {
+            let mut recs = bg();
+            recs.extend_from_slice(&ext_pen(3, 0x1_0000 | 0x200 | 0x2000, 4));
+            let mut esc = i32s(&[23, 4]);
+            esc.extend_from_slice(&escape_limit.to_le_bytes());
+            recs.extend_from_slice(&emf_rec(106, &esc)); // EXTESCAPE SETMITERLIMIT
+            recs.extend_from_slice(&emf_rec(4, &i32s(&[3, 3, 7, 7, 3, 3, 7, 3, 3, 7, 3]))); // POLYLINE
+            let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+            assert_eq!(px(&decoded, 1, 1), *corner, "escape miter {escape_limit}");
+            assert_eq!(
+                px(&decoded, 2, 2),
+                black,
+                "escape miter body {escape_limit}"
+            );
         }
         // The same limit bevels a PS_JOIN_MITER chord
         // vertex past it: the chord above at width 6
