@@ -12872,9 +12872,16 @@ impl EmfPlusState {
     /// top-level metafile (dispatch is by the declared
     /// type, so bytes of the other family fail cleanly).
     /// The size must account for the object data bar
-    /// alignment padding and stay under a byte cap, and
-    /// the shared depth guard bounds nesting; the raster
-    /// is opaque, like every metafile decode here.
+    /// the alignment padding to a multiple of four:
+    /// trailing bytes are that padding exactly, or
+    /// absent (an unaligned DataSize the record Size
+    /// pads) -- any other trailing count is trailing
+    /// object data, not padding. The size stays under
+    /// a byte cap, and the shared depth guard bounds
+    /// nesting; the raster is opaque, like every
+    /// metafile decode here. (Both callers place the
+    /// image at a dword-aligned offset in the object
+    /// data, so the padding is computed from here.)
     fn emf_plus_metafile_image(data: &[u8]) -> Option<(Arc<Vec<u8>>, i64, i64)> {
         const MAX_METAFILE_IMAGE_BYTES: usize = 1 << 26;
         let mtype = rd_u32(data, 0)?;
@@ -12883,8 +12890,9 @@ impl EmfPlusState {
             return None;
         }
         let bytes = data.get(8..8usize.checked_add(size)?)?;
-        if data.len() - 8 - size > 3 {
-            return None; // trailing bytes past padding
+        let trailing = data.len() - 8 - size;
+        if trailing != 0 && (trailing > 3 || data.len() % 4 != 0) {
+            return None; // trailing bytes are not the padding
         }
         let _depth = metafile_depth_guard()?;
         let img = match mtype {
@@ -31622,7 +31630,8 @@ mod tests {
     /// metafile decoder (opaque), for DrawImage /
     /// DrawImagePoints and the texture brush alike. An
     /// unknown MetafileDataType, a size that does not match
-    /// the object data (bar alignment padding), bytes that do
+    /// the object data (bar exactly the alignment padding),
+    /// bytes that do
     /// not match the declared type, undecodable bytes, or
     /// nesting past the depth cap fails cleanly (AC27).
     #[test]
@@ -31752,6 +31761,61 @@ mod tests {
         .unwrap();
         assert_eq!(row(&img, 0), [a, b, a, b]);
         assert_eq!(row(&img, 2), [a, b, a, b]);
+        // The object data ends at MetafileDataSize plus
+        // the alignment padding to a multiple of four
+        // (MS-EMFPLUS 2.2.2.27 MetafileDataSize, 2.3.5.1
+        // DataSize), or with no padding under an
+        // unaligned DataSize: both paint pixel-exact,
+        // but one to three trailing bytes that are not
+        // that padding -- short of it, past it, or after
+        // an already aligned size -- are trailing object
+        // data, not padding, and fail cleanly when
+        // drawn, even after a valid draw.
+        // The inner EMF size is dword-aligned (no padding
+        // due); the placeable WMF size is 2 mod 4 (two
+        // padding bytes due), so the two together pin
+        // every trailing count.
+        assert_eq!(inner_emf.len() % 4, 0);
+        assert_eq!(inner_wmf_placeable.len() % 4, 2);
+        for (mtype, bytes, src, at) in [
+            (3, &inner_emf, [0.0, 0.0, 4.0, 3.0], (1, 1)),
+            (2, &inner_wmf_placeable, [0.0, 0.0, 2.0, 1.0], (0, 0)),
+        ] {
+            let padding = (4 - bytes.len() % 4) % 4;
+            for trailing in 0..=3usize {
+                let mut padded = bytes.clone();
+                padded.extend_from_slice(&[0xA5; 3][..trailing]);
+                let object = image_sized(mtype, bytes.len() as u32, &padded);
+                let drawn = scene(&object, &draw(src, src));
+                if trailing == padding || trailing == 0 {
+                    let img = drawn.expect("exact alignment padding paints");
+                    assert_eq!(px(&img, at.0, at.1), a, "padding {padding} pixel");
+                } else {
+                    assert!(drawn.is_none(), "trailing {trailing} past size");
+                    // After a valid effected draw the bad
+                    // object still fails the whole decode.
+                    let mut extra = plus(0x400A, 0x8000, &{
+                        let mut d = dwords(&[0xFFC8_0000, 1]);
+                        d.extend_from_slice(&floats(&[3.0, 2.0, 1.0, 1.0]));
+                        d
+                    });
+                    extra.extend_from_slice(&draw(src, src));
+                    assert!(scene(&object, &extra).is_none(), "trailing after draw");
+                }
+            }
+        }
+        // The same exactness inside a texture brush: one
+        // trailing byte after the aligned inner EMF is
+        // not padding and the brush fails when used.
+        let mut brush_data = dwords(&[0xDBC0_1002, 2, 0, 0]);
+        brush_data.extend_from_slice(&dwords(&[0xDBC0_1002, 2, 3, inner_emf.len() as u32]));
+        brush_data.extend_from_slice(&inner_emf);
+        brush_data.push(0xA5);
+        assert!(scene(
+            &plus(0x4008, 0x0100, &brush_data),
+            &plus(0x400A, 0, &fill_data),
+        )
+        .is_none());
         // Malformed forms fail cleanly when drawn.
         for bad in [
             image(0, &inner_emf),           // unknown MetafileDataType
