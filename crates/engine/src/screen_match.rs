@@ -13968,7 +13968,8 @@ impl EmfPlusState {
                         ));
                     }
                 }
-                // EmfPlusFillPolygon: BrushId, Count, PointData.
+                // EmfPlusFillPolygon (2.3.4.19): BrushId, Count,
+                // PointData (DataSize 8 + Count points).
                 // Flags are S/C/P only; unlike FillClosedCurve
                 // there is no winding flag, the fill is always
                 // alternate, and the reserved bits must be
@@ -14204,7 +14205,7 @@ impl EmfPlusState {
                     }
                     draws.push(draw);
                 }
-                // EmfPlusDrawClosedCurve: Tension, Count,
+                // EmfPlusDrawClosedCurve (2.3.4.4): Tension, Count,
                 // PointData; pen in flags (C/P as DrawLines).
                 0x4017 => {
                     let tension = emf_plus_f32(body, 0)?;
@@ -14237,7 +14238,7 @@ impl EmfPlusState {
                         Some(pen),
                     ));
                 }
-                // EmfPlusDrawCurve: Tension, Offset,
+                // EmfPlusDrawCurve (2.3.4.5): Tension, Offset,
                 // NumSegments, Count, PointData; pen in
                 // flags. No relative point form (only C).
                 0x4018 => {
@@ -14274,7 +14275,7 @@ impl EmfPlusState {
                     )?;
                     draws.push(self.shape(MetafileGeom::Lines(vec![line]), None, Some(pen)));
                 }
-                // EmfPlusDrawBeziers: Count, PointData; pen
+                // EmfPlusDrawBeziers (2.3.4.3): Count, PointData; pen
                 // in flags. Count is 3n+1 (start, then
                 // control/control/end per segment).
                 0x4019 => {
@@ -14296,8 +14297,10 @@ impl EmfPlusState {
                     let line = Self::bezier_line(&segments)?;
                     draws.push(self.shape(MetafileGeom::Lines(vec![line]), None, Some(pen)));
                 }
-                // EmfPlusDrawImage / EmfPlusDrawImagePoints:
-                // an uncompressed-bitmap image object scaled
+                // EmfPlusDrawImage (2.3.4.8, DataSize MUST
+                // be 0x20 compressed / 0x28 float) /
+                // EmfPlusDrawImagePoints (2.3.4.9): an
+                // uncompressed-bitmap image object scaled
                 // from SrcRect into the destination rect or
                 // parallelogram (see draw_image).
                 0x401A | 0x401B => {
@@ -14313,7 +14316,10 @@ impl EmfPlusState {
                 // themselves) once the named brush, font and
                 // string-format objects check out and the
                 // layout rect is finite. DataSize is
-                // 28 + 2*Length plus alignment padding.
+                // 28 + 2*Length plus the AlignmentPadding
+                // that makes it a multiple of 4, so a zero
+                // Length is exactly 28 with no padding;
+                // 29..=31 is not a padded form of it.
                 0x401C => {
                     self.empty_text_refs(flags, rd_u32(body, 0)?)?;
                     let format_id = rd_u32(body, 4)? as usize;
@@ -14323,7 +14329,7 @@ impl EmfPlusState {
                             Some(Some(EmfPlusObject::StringFormat))
                         )
                         || rd_u32(body, 8)? != 0
-                        || !(28..32).contains(&body.len())
+                        || body.len() != 28
                     {
                         return None;
                     }
@@ -33930,6 +33936,325 @@ mod tests {
         assert!(scene(&[
             fill(0xFFC8_0000, [0, 0, 1, 1]),
             plus(0x402D, 0, &long),
+            fill(0xFF00_00C8, [1, 1, 1, 1]),
+        ])
+        .is_none());
+    }
+
+    /// EMF+ drawing-record DataSize exactness (ENG-4): the
+    /// drawing records not covered by the rect/path/points/
+    /// state fixtures -- DrawImage (2.3.4.8, DataSize MUST
+    /// be 0x20 compressed / 0x28 float), DrawImagePoints
+    /// (2.3.4.9), FillPolygon (2.3.4.19, 8 + Count points),
+    /// FillClosedCurve (2.3.4.15, 12 + points),
+    /// DrawClosedCurve (2.3.4.4, 8 + points), DrawCurve
+    /// (2.3.4.5, 16 + points), DrawBeziers (2.3.4.3,
+    /// 4 + points), DrawString (2.3.4.14, DataSize =
+    /// 28 + 2*Length + AlignmentPadding to a multiple of
+    /// 4, so a zero Length is exactly 28 with no padding)
+    /// and DrawDriverString (2.3.4.6, 16 + 10*GlyphCount,
+    /// +24 with a matrix) -- must paint on the exact body
+    /// and fail the whole decode on trailing or truncated
+    /// bytes, rather than painting from a prefix.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_drawing_datasize() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            // Size is 32-bit aligned; DataSize is the exact
+            // byte count handed to the record handler.
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize((v.len() + 3) & !3, 0xA5);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // Brush 0 (solid blue), pen 1 (width 1, red),
+        // image 2 (2x2: red, green / blue, half-alpha
+        // white), font 3 ("Arial" 12pt bold), string
+        // format 4 (defaults, one tab stop, one range).
+        let brush = plus(0x4008, 0x0100, &dwords(&[0xDBC0_1002, 0, 0xFF00_00C8]));
+        let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+        pen_data.extend_from_slice(&floats(&[1.0]));
+        pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+        let pen = plus(0x4008, 0x0201, &pen_data);
+        let mut image_data = dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]);
+        image_data.extend_from_slice(&dwords(&[
+            0xFFFF_0000,
+            0xFF00_FF00,
+            0xFF00_00FF,
+            0x80FF_FFFF,
+        ]));
+        let image = plus(0x4008, 0x0502, &image_data);
+        let mut font_data = dwords(&[0xDBC0_1002]);
+        font_data.extend_from_slice(&floats(&[12.0]));
+        font_data.extend_from_slice(&dwords(&[3, 1, 0, 5]));
+        for c in "Arial".encode_utf16() {
+            font_data.extend_from_slice(&c.to_le_bytes());
+        }
+        font_data.extend_from_slice(&[0, 0]);
+        let font = plus(0x4008, 0x0603, &font_data);
+        let mut format_data = dwords(&[0xDBC0_1002, 0, 0, 0, 0, 0, 0]);
+        format_data.extend_from_slice(&floats(&[0.0]));
+        format_data.extend_from_slice(&dwords(&[0]));
+        format_data.extend_from_slice(&floats(&[0.0, 0.0, 1.03]));
+        format_data.extend_from_slice(&dwords(&[0, 1, 1]));
+        format_data.extend_from_slice(&floats(&[4.0]));
+        format_data.extend_from_slice(&dwords(&[0, 0]));
+        let format = plus(0x4008, 0x0704, &format_data);
+        let base = || {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            for object in [&brush, &pen, &image, &font, &format] {
+                stream.extend_from_slice(object);
+            }
+            stream
+        };
+        // FillRects, inline colour, one compressed rect.
+        let fill = |color: u32, rect: [i16; 4]| {
+            let mut data = dwords(&[color, 1]);
+            for n in rect {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data)
+        };
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = base();
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, blue, white) = ([200, 0, 0], [0, 200, 0], [0, 0, 200], [255, 255, 255]);
+        // DrawImage bodies: ImageAttributesID, SrcUnit,
+        // SrcRect (whole 2x2), then the destination rect
+        // (2,0,2,2) float or compressed.
+        let mut image_float = dwords(&[0, 2]);
+        image_float.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0, 2.0, 0.0, 2.0, 2.0]));
+        let mut image_compressed = dwords(&[0, 2]);
+        image_compressed.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+        for n in [2i16, 0, 2, 2] {
+            image_compressed.extend_from_slice(&n.to_le_bytes());
+        }
+        let mut image_points = dwords(&[0, 2]);
+        image_points.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+        image_points.extend_from_slice(&dwords(&[3]));
+        image_points.extend_from_slice(&floats(&[2.0, 0.0, 4.0, 0.0, 2.0, 2.0]));
+        // Zero-character DrawString: brush 0, format 4,
+        // Length 0, layout rect over the canvas; font 3
+        // in the flags. It paints nothing, so the suffix
+        // fill is what must land.
+        let mut string_data = dwords(&[0, 4, 0]);
+        string_data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+        let mut driver_matrix = dwords(&[0, 1, 1, 0]);
+        driver_matrix.extend_from_slice(&floats(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        let square = [0.0f32, 0.0, 2.0, 0.0, 2.0, 2.0, 0.0, 2.0];
+        // (name, kind, flags, exact body, suffix,
+        // painted pixel, colour). Every scene leaves the
+        // south-east corner white.
+        let cases: Vec<(
+            &str,
+            u16,
+            u16,
+            Vec<u8>,
+            Vec<Vec<u8>>,
+            (usize, usize),
+            [u8; 3],
+        )> = vec![
+            (
+                "DrawImage float",
+                0x401A,
+                2,
+                image_float.clone(),
+                vec![],
+                (3, 0),
+                [0, 255, 0],
+            ),
+            (
+                "DrawImage compressed",
+                0x401A,
+                0x4002,
+                image_compressed.clone(),
+                vec![],
+                (2, 1),
+                [0, 0, 255],
+            ),
+            (
+                "DrawImagePoints float",
+                0x401B,
+                2,
+                image_points,
+                vec![],
+                (3, 0),
+                [0, 255, 0],
+            ),
+            (
+                "DrawString zero",
+                0x401C,
+                3,
+                string_data.clone(),
+                vec![fill(0xFF00_00C8, [2, 1, 1, 1])],
+                (2, 1),
+                blue,
+            ),
+            (
+                "DrawDriverString zero",
+                0x4036,
+                3,
+                dwords(&[0, 1, 0, 0]),
+                vec![fill(0xFF00_00C8, [2, 1, 1, 1])],
+                (2, 1),
+                blue,
+            ),
+            (
+                "DrawDriverString zero matrix",
+                0x4036,
+                3,
+                driver_matrix,
+                vec![fill(0xFF00_00C8, [2, 1, 1, 1])],
+                (2, 1),
+                blue,
+            ),
+            (
+                "FillPolygon",
+                0x400C,
+                0x8000,
+                {
+                    let mut data = dwords(&[0xFF00_C800, 3]);
+                    data.extend_from_slice(&floats(&[0.0, 0.0, 3.0, 0.0, 0.0, 2.0]));
+                    data
+                },
+                vec![],
+                (0, 0),
+                green,
+            ),
+            (
+                "FillClosedCurve",
+                0x4016,
+                0x8000,
+                {
+                    let mut data = dwords(&[0xFF00_C800]);
+                    data.extend_from_slice(&floats(&[0.0]));
+                    data.extend_from_slice(&dwords(&[4]));
+                    data.extend_from_slice(&floats(&square));
+                    data
+                },
+                vec![],
+                (1, 1),
+                green,
+            ),
+            (
+                "DrawClosedCurve",
+                0x4017,
+                1,
+                {
+                    let mut data = floats(&[0.0]);
+                    data.extend_from_slice(&dwords(&[4]));
+                    data.extend_from_slice(&floats(&square));
+                    data
+                },
+                vec![],
+                (0, 0),
+                red,
+            ),
+            (
+                "DrawCurve",
+                0x4018,
+                1,
+                {
+                    let mut data = floats(&[0.0]);
+                    data.extend_from_slice(&dwords(&[0, 2, 3]));
+                    data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 0.0, 3.0, 0.0]));
+                    data
+                },
+                vec![],
+                (1, 0),
+                red,
+            ),
+            (
+                "DrawBeziers",
+                0x4019,
+                1,
+                {
+                    let mut data = dwords(&[4]);
+                    data.extend_from_slice(&floats(&[0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 0.0]));
+                    data
+                },
+                vec![],
+                (1, 0),
+                red,
+            ),
+        ];
+        for (name, kind, flags, body, suffix, (x, y), colour) in &cases {
+            let mut records = vec![plus(*kind, *flags, body)];
+            records.extend(suffix.iter().cloned());
+            let decoded = scene(&records).unwrap_or_else(|| panic!("{name} exact"));
+            assert_eq!(px(&decoded, *x, *y), *colour, "{name} exact");
+            assert_eq!(px(&decoded, 3, 2), white, "{name} exact SE");
+            for extra in [1usize, 4, 8] {
+                let mut long = body.clone();
+                long.extend_from_slice(&vec![0xA5; extra]);
+                let mut records = vec![plus(*kind, *flags, &long)];
+                records.extend(suffix.iter().cloned());
+                assert!(scene(&records).is_none(), "{name} trailing {extra} bytes");
+            }
+            let mut records = vec![plus(*kind, *flags, &body[..body.len() - 1])];
+            records.extend(suffix.iter().cloned());
+            assert!(scene(&records).is_none(), "{name} truncated");
+        }
+        // The C bit must agree with the DrawImage body
+        // length: a float body under C and a compressed
+        // body without it are both malformed.
+        assert!(scene(&[plus(0x401A, 0x4002, &image_float)]).is_none());
+        assert!(scene(&[plus(0x401A, 2, &image_compressed)]).is_none());
+        // A Count that disagrees with the point bytes, a
+        // nonzero Length/GlyphCount at the zero-text body
+        // size (glyphs are not reproduced), all fail.
+        let mut polygon = dwords(&[0xFF00_C800, 4]);
+        polygon.extend_from_slice(&floats(&[0.0, 0.0, 3.0, 0.0, 0.0, 2.0]));
+        assert!(scene(&[plus(0x400C, 0x8000, &polygon)]).is_none());
+        let mut chars = string_data.clone();
+        chars[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(scene(&[plus(0x401C, 3, &chars)]).is_none());
+        assert!(scene(&[plus(0x4036, 3, &dwords(&[0, 1, 0, 1]))]).is_none());
+        // A malformed drawing record after valid drawing
+        // leaves no partial image.
+        let mut long = string_data.clone();
+        long.push(0xA5);
+        assert!(scene(&[
+            fill(0xFFC8_0000, [0, 0, 1, 1]),
+            plus(0x401C, 3, &long),
             fill(0xFF00_00C8, [1, 1, 1, 1]),
         ])
         .is_none());
