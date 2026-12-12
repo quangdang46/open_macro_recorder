@@ -12594,10 +12594,15 @@ impl EmfPlusState {
     /// Parse EmfPlusPath object data (a path object, or the
     /// inline path of a region path node): version,
     /// PathPointCount, PathPointFlags, PathPoints,
-    /// PathPointTypes. Flags: C 0x4000 compressed i16
-    /// points, F 0x2000 winding fill (clear: alternate),
-    /// R 0x1000 RLE point types, P 0x0800 relative i8
-    /// points; otherwise float points. With R set the
+    /// PathPointTypes. Two flag layouts decode, sharing no
+    /// bits: the low-word layout GDI+ writes (C 0x4000
+    /// compressed i16 points, F 0x2000 winding fill --
+    /// clear: alternate -- R 0x1000 RLE point types, P
+    /// 0x0800 relative i8 points) and the layout MS-EMFPLUS
+    /// 2.2.1.6 currently publishes (R 0x0010_0000, relative
+    /// points and RLE types at once with C undefined and
+    /// ignored, and C 0x0002_0000 compressed i16 points);
+    /// otherwise float points. With RLE types the
     /// types array mixes plain EmfPlusPathPointType bytes
     /// with EmfPlusPathPointTypeRLE pairs (MS-EMFPLUS
     /// 2.2.2.32: header byte with the 0x40 bit set, 0x80
@@ -12615,12 +12620,17 @@ impl EmfPlusState {
         }
         let count = rd_u32(data, 4)? as usize;
         let flags = rd_u32(data, 8)?;
-        if count > 0x100000 || flags & !0x7800 != 0 {
+        if count > 0x100000 || flags & !0x0012_7800 != 0 {
             return None;
         }
-        let per = if flags & 0x0800 != 0 {
+        // Spec-layout R (0x0010_0000) is relative points
+        // and RLE types together; low-layout P/R split the
+        // two. Relative wins over compressed either way
+        // (C is undefined when relative).
+        let relative = flags & 0x0010_0800 != 0;
+        let per = if relative {
             2
-        } else if flags & 0x4000 != 0 {
+        } else if flags & 0x0002_4000 != 0 {
             4
         } else {
             8
@@ -12629,7 +12639,7 @@ impl EmfPlusState {
         if data.len() < types_at {
             return None;
         }
-        let types = if flags & 0x1000 != 0 {
+        let types = if flags & 0x0010_1000 != 0 {
             let mut types = Vec::with_capacity(count);
             let mut at = types_at;
             while types.len() < count {
@@ -37992,6 +38002,156 @@ mod tests {
         let mut extra = rle_bad;
         extra.extend_from_slice(&fill_path);
         assert!(scene(&extra).is_none(), "used: RLE type 9");
+    }
+
+    /// EMF+ EmfPlusPath PathPointFlags layouts (ENG-4):
+    /// MS-EMFPLUS 2.2.1.6 as currently published defines
+    /// only two bits in the 32-bit field -- R (diagram bit
+    /// 11, value 0x0010_0000), which makes PathPoints
+    /// relative EmfPlusPointR and PathPointTypes RLE
+    /// (2.2.2.32) at once, and C (diagram bit 14, value
+    /// 0x0002_0000), compressed i16 points, undefined and
+    /// MUST be ignored when R is set. Files written by
+    /// GDI+ instead carry the low-word layout C 0x4000 /
+    /// F 0x2000 winding / R 0x1000 RLE-only / P 0x0800
+    /// relative-only (the same bit positions as the
+    /// drawing-record Flags). The two layouts share no
+    /// bits, so both decode; any other bit is malformed
+    /// (inert until used, then failing cleanly).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_path_point_flags_layouts() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let path_data = |flags: u32, count: u32, points: &[u8], types: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, count, flags]);
+            data.extend_from_slice(points);
+            data.extend_from_slice(types);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            data
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let fill_path = plus(0x4014, 0x8002, &dwords(&[0xFF00_00C8]));
+        let fill_region = plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8]));
+        let scene = |extra: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(extra);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let blue = [0, 0, 200];
+        let white = [255, 255, 255];
+        // Asymmetric pentagon (0,0)-(3,0)-(3,1)-(1,2)-(0,2)
+        // as compressed i16 points, plain types.
+        let mut i16_points = Vec::new();
+        for n in [0i16, 0, 3, 0, 3, 1, 1, 2, 0, 2] {
+            i16_points.extend_from_slice(&n.to_le_bytes());
+        }
+        let plain_types = [0u8, 1, 1, 1, 0x81];
+        // Spec-layout C and low-layout C decode identically:
+        // (2,1) is right of the (3,1)-(1,2) edge.
+        for flags in [0x0002_0000u32, 0x4000] {
+            let mut extra = plus(
+                0x4008,
+                0x0302,
+                &path_data(flags, 5, &i16_points, &plain_types),
+            );
+            extra.extend_from_slice(&fill_path);
+            let img = scene(&extra).unwrap();
+            assert_eq!(px(&img, 2, 0), blue, "flags {flags:#x}");
+            assert_eq!(px(&img, 0, 1), blue, "flags {flags:#x}");
+            assert_eq!(px(&img, 2, 1), white, "flags {flags:#x}");
+            assert_eq!(px(&img, 3, 2), white, "flags {flags:#x}");
+        }
+        // Relative pentagon (1,0)-(4,0)-(4,1)-(2,2)-(1,2):
+        // i8 deltas, types [0,1,1,1,0x81] RLE-encoded as a
+        // plain start, a line run of three, plain close.
+        // (3,1) is right of the (4,1)-(2,2) edge.
+        let deltas = [1i8, 0, 3, 0, 0, 1, -2, 1, -1, 0]
+            .iter()
+            .map(|n| *n as u8)
+            .collect::<Vec<_>>();
+        let rle_types = [0u8, 0x43, 1, 0x81];
+        // Spec R alone (relative + RLE at once), spec R|C
+        // (C ignored, still relative + RLE), and low P|R
+        // all decode the same bytes identically.
+        for flags in [0x0010_0000u32, 0x0012_0000, 0x1800] {
+            let mut extra = plus(0x4008, 0x0302, &path_data(flags, 5, &deltas, &rle_types));
+            extra.extend_from_slice(&fill_path);
+            let img = scene(&extra).unwrap();
+            assert_eq!(px(&img, 3, 0), blue, "flags {flags:#x}");
+            assert_eq!(px(&img, 1, 1), blue, "flags {flags:#x}");
+            assert_eq!(px(&img, 0, 0), white, "flags {flags:#x}");
+            assert_eq!(px(&img, 3, 1), white, "flags {flags:#x}");
+        }
+        // The spec layout also applies to a region inline
+        // path (same parse_path).
+        let inline = path_data(0x0010_0000, 5, &deltas, &rle_types);
+        let mut node = dwords(&[0x1000_0001, inline.len() as u32]);
+        node.extend_from_slice(&inline);
+        let mut region_data = dwords(&[0xDBC0_1002, 0]);
+        region_data.extend_from_slice(&node);
+        let mut extra = plus(0x4008, 0x0402, &region_data);
+        extra.extend_from_slice(&fill_region);
+        let img = scene(&extra).unwrap();
+        assert_eq!(px(&img, 3, 0), blue);
+        assert_eq!(px(&img, 3, 1), white);
+        // Spec R with an RLE run past the point count fails
+        // cleanly when used.
+        let mut extra = plus(
+            0x4008,
+            0x0302,
+            &path_data(0x0010_0000, 5, &deltas, &[0, 0x46, 1]),
+        );
+        extra.extend_from_slice(&fill_path);
+        assert!(scene(&extra).is_none(), "spec R run past count");
+        // Bits outside both layouts stay malformed: inert
+        // while unused, failing cleanly when used.
+        let mut float_points = Vec::new();
+        for n in [0.0f32, 0.0, 3.0, 0.0, 3.0, 1.0, 1.0, 2.0, 0.0, 2.0] {
+            float_points.extend_from_slice(&n.to_le_bytes());
+        }
+        for flags in [0x0004_0000u32, 0x8000, 0x0000_0001, 0x8000_0000] {
+            let object = plus(
+                0x4008,
+                0x0302,
+                &path_data(flags, 5, &float_points, &plain_types),
+            );
+            assert!(scene(&object).is_some(), "inert flags {flags:#x}");
+            let mut extra = object;
+            extra.extend_from_slice(&fill_path);
+            assert!(scene(&extra).is_none(), "used flags {flags:#x}");
+        }
     }
 
     /// EMF+ clip path (ENG-4): EmfPlusSetClipPath combines
