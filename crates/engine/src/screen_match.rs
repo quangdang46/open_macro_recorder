@@ -16991,19 +16991,26 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
 /// (nextInChain, ObjectType 6, ObjectCount, RegionSize,
 /// ScanCount, maxScan, bounding rect) then scan bands, each
 /// Count, Top, Bottom, Count x-coordinates as (left, right)
-/// pairs, Count2. Rects stay in logical coordinates. A
-/// malformed object allocates as unsupported, like a malformed
-/// pattern brush.
+/// pairs, Count2. ScanCount is the number of scan objects
+/// composing the region (MS-WMF 2.2.1.5), so it bounds the
+/// bands: words past the counted bands are trailing extra
+/// data and never read, and a ScanCount claiming bands the
+/// record does not hold is malformed. Rects stay in logical
+/// coordinates. A malformed object allocates as unsupported,
+/// like a malformed pattern brush.
 fn wmf_region_object(rec: &[u8]) -> MetafileObject {
     let parse = || -> Option<MetafileRects> {
         let params = rec.get(6..)?;
         if params.len() < 22 || rd_u16(params, 2)? != 6 {
             return None;
         }
+        let scan_count = rd_i16(params, 10)?;
+        if scan_count < 0 {
+            return None;
+        }
         let mut rects = Vec::new();
         let mut off = 22usize;
-        // A trailing padding WORD may follow the last band.
-        while params.len() - off >= 8 {
+        for _ in 0..scan_count {
             let count = rd_u16(params, off)? as usize;
             if count % 2 != 0 {
                 return None;
@@ -17027,9 +17034,6 @@ fn wmf_region_object(rec: &[u8]) -> MetafileObject {
                 }
             }
             off = count2_off + 2;
-        }
-        if params.len() - off > 2 {
-            return None; // trailing junk, not just padding
         }
         Some(rects)
     };
@@ -23347,6 +23351,435 @@ mod tests {
         set2[4..8].copy_from_slice(&size.to_le_bytes());
         let recs = cat(&[palette, set2]);
         assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+    }
+
+    /// WMF record framing / trailing-WORD extra data across
+    /// the record groups (ENG-4, MS-WMF 2.3 + 2.3.2): every
+    /// non-control record is RecordSize (a 32-bit count of
+    /// 16-bit WORDs in the whole record, so the minimum
+    /// framed record is 3 WORDs) + RecordFunction + rdParam,
+    /// and playback advances by RecordSize. Unlike MS-EMF
+    /// 2.3, MS-WMF states no extra-data rule, so words past
+    /// a record's defined body are tolerated and never read
+    /// -- the decoder's established leniency (fixed-size
+    /// state records already ignore extra words) -- while
+    /// an inner count/length (polygon points, palette
+    /// entries, escape ByteCount, region ScanCount) bounds
+    /// its body inside RecordSize and claiming bytes past
+    /// it is malformed. The one spec-defined exception is
+    /// the without-source blit forms (2.3.1.1.2 / 2.3.1.2.2
+    /// / 2.3.1.3.2 / 2.3.1.5.2), which SHOULD be
+    /// differentiated by RecordSize == (RecordFunction >>
+    /// 8) + 3 WORDs: one trailing WORD there re-reads the
+    /// record as the with-source form (fields unshifted,
+    /// tail as the source start). META_EOF (2.3.2.1) ends
+    /// playback whatever its RecordSize or what follows,
+    /// undocumented record types MUST be ignored while
+    /// playback continues (2.3), and the META_HEADER
+    /// FileSize/MaxRecord fields are descriptive (2.3.2.2;
+    /// NumberOfObjects sizing the object table per 3.1.4.1
+    /// is pinned in decode_to_rgb24_metafile_header_object_count).
+    /// A malformed/truncated tail (RecordSize under 3
+    /// WORDs, past the stream, or a partial record header)
+    /// after a complete drawing operation is tolerated
+    /// like the lenient BMP/PNG paths; with nothing drawn
+    /// it still fails. Whether real GDI/GDI+ tolerates
+    /// every such tail is not spec-pinned (DOC-20).
+    #[test]
+    fn decode_to_rgb24_wmf_record_size_trailing_word() {
+        fn words(ns: &[i16]) -> Vec<u8> {
+            ns.iter().flat_map(|n| n.to_le_bytes()).collect()
+        }
+        fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
+            parts.concat()
+        }
+        let (red, blue, bk) = ([255, 0, 0], [0, 0, 255], [0, 0, 0]);
+        // Asymmetric scene on the 4x3 placeable canvas: red
+        // brush, null pen, rect (1,0)-(3,2) paints cols 1-2
+        // of rows 0-1 only.
+        let null_pen = |slot: u16| {
+            let mut p = words(&[5, 1, 0]); // PS_NULL, width, reserved
+            p.extend_from_slice(&0u32.to_le_bytes());
+            cat(&[
+                wmf_record(0x02FA, &p),
+                wmf_record(0x012D, &slot.to_le_bytes()),
+            ])
+        };
+        let setup = cat(&[wmf_solid_brush(0, 0x0000_00FF), null_pen(1)]);
+        let rect_asym = wmf_record(0x041B, &words(&[2, 3, 0, 1])); // bottom, right, top, left
+        let rect_full = wmf_record(0x041B, &words(&[3, 4, 0, 0]));
+        let want: Vec<u8> = [
+            bk, red, red, bk, //
+            bk, red, red, bk, //
+            bk, bk, bk, bk,
+        ]
+        .concat();
+        let check = |name: &str, recs: &[u8]| {
+            let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, recs))
+                .unwrap_or_else(|| panic!("{name}: decode failed"));
+            assert_eq!((img.width, img.height), (4, 3), "{name}");
+            assert_eq!(img.rgb24, want, "{name}");
+        };
+
+        // Drawing: RECTANGLE tail is a second, full rect;
+        // POLYGON tail point would extend the fill to col 0
+        // of row 2 if counted (count stays 4).
+        check(
+            "rectangle tail",
+            &cat(&[
+                setup.clone(),
+                wmf_record(0x041B, &words(&[2, 3, 0, 1, 3, 4, 0, 0])),
+            ]),
+        );
+        check(
+            "polygon tail point",
+            &cat(&[
+                setup.clone(),
+                wmf_record(0x0106, &words(&[2, 1])), // SETPOLYFILLMODE winding, tail alternate
+                wmf_record(0x0324, &words(&[4, 1, 0, 3, 0, 3, 2, 1, 2, 0, 2])),
+            ]),
+        );
+        // Clipping: INTERSECTCLIPRECT tail is a second,
+        // smaller clip; OFFSETCLIPRGN tail would shift it.
+        check(
+            "clip tails",
+            &cat(&[
+                setup.clone(),
+                wmf_record(0x0416, &words(&[2, 3, 0, 1, 1, 1, 0, 0])),
+                wmf_record(0x0220, &words(&[0, 0, 1, 1])), // OFFSETCLIPRGN y, x
+                rect_full.clone(),
+            ]),
+        );
+        // Object/select/delete: CREATEBRUSHINDIRECT tail
+        // redefines the brush green, SELECTOBJECT tail
+        // selects the green slot 0, DELETEOBJECT tail names
+        // the red slot 1; red still paints.
+        let brush_obj = |colorref: u32, tail: &[i16]| {
+            let mut p = words(&[0]); // BS_SOLID
+            p.extend_from_slice(&colorref.to_le_bytes());
+            p.extend_from_slice(&words(&[0])); // hatch
+            p.extend_from_slice(&words(tail));
+            wmf_record(0x02FC, &p)
+        };
+        check(
+            "brush/select/delete tails",
+            &cat(&[
+                brush_obj(0x0000_FF00, &[]),              // green, slot 0
+                brush_obj(0x0000_00FF, &[0, 0, -256, 0]), // red, slot 1, green tail
+                wmf_record(0x012D, &words(&[1, 0])),      // select red, tail green
+                null_pen(2),
+                wmf_record(0x01F0, &words(&[0, 1])), // delete green, tail red
+                rect_asym.clone(),
+            ]),
+        );
+        // Transform: window/viewport org/ext and scale tails
+        // would shift or rescale the rect if read.
+        check(
+            "transform tails",
+            &cat(&[
+                setup.clone(),
+                wmf_record(0x020B, &words(&[0, 0, 1, 1])), // SETWINDOWORG y, x
+                wmf_record(0x020C, &words(&[3, 4, 6, 8])), // SETWINDOWEXT
+                wmf_record(0x020D, &words(&[0, 0, 1, 1])), // SETVIEWPORTORG
+                wmf_record(0x020E, &words(&[3, 4, 6, 8])), // SETVIEWPORTEXT
+                wmf_record(0x020F, &words(&[0, 0, 1, 1])), // OFFSETWINDOWORG
+                wmf_record(0x0211, &words(&[0, 0, 1, 1])), // OFFSETVIEWPORTORG
+                wmf_record(0x0410, &words(&[1, 1, 1, 1, 1, 2, 1, 2])), // SCALEWINDOWEXT
+                wmf_record(0x0412, &words(&[1, 1, 1, 1, 1, 2, 1, 2])), // SCALEVIEWPORTEXT
+                rect_asym.clone(),
+            ]),
+        );
+        // State: SAVEDC/RESTOREDC tails; the small clip saved
+        // away is restored before the rect paints.
+        check(
+            "savedc/restoredc tails",
+            &cat(&[
+                setup.clone(),
+                wmf_record(0x001E, &words(&[0x7FFF])), // SAVEDC
+                wmf_record(0x0416, &words(&[1, 1, 0, 0])),
+                wmf_record(0x0127, &words(&[-1, 0])), // RESTOREDC
+                rect_asym.clone(),
+            ]),
+        );
+        // Text: zero-character TEXTOUT/EXTTEXTOUT; the
+        // ETO_OPAQUE rect fills with the red bk colour and
+        // the glyph-bearing tail text never fails the decode.
+        let mut bk_red = wmf_record(0x0201, &{
+            let mut p = 0x0000_00FFu32.to_le_bytes().to_vec();
+            p.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+            p
+        });
+        bk_red.extend_from_slice(&wmf_record(0x0521, &words(&[0, 0, 0, 0, 5, 0, 0]))); // TEXTOUT
+        bk_red.extend_from_slice(&wmf_record(
+            0x0A32,
+            &words(&[0, 1, 0, 2, 1, 0, 3, 2, 0, 0, 5, 2, 0, 0, 4, 3]),
+        )); // EXTTEXTOUT y, x, count, options, rect, tail
+        check("text tails", &bk_red);
+        // Escape: MFCOMMENT ByteCount 0 with the embedded-EMF
+        // magic only in the tail; SETMITERLIMIT with a tail.
+        check(
+            "escape tails",
+            &cat(&[
+                setup.clone(),
+                wmf_record(0x0626, &words(&[15, 0, 0x4D57, 0x4346])),
+                wmf_record(0x0626, &words(&[23, 4, 1, 0, 0x7FFF])),
+                rect_asym.clone(),
+            ]),
+        );
+        // Blit: PATBLT tail is a second, full-canvas blit;
+        // STRETCHDIB / DIBBITBLT / BITBLT sources are bounded
+        // by their DIB/Bitmap16 headers, tail words past the
+        // bits never paint.
+        let mut p = 0x00F0_0021u32.to_le_bytes().to_vec(); // PATCOPY
+        p.extend_from_slice(&words(&[2, 2, 0, 1])); // height, width, y, x
+        p.extend_from_slice(&0x00F0_0021u32.to_le_bytes());
+        p.extend_from_slice(&words(&[3, 4, 0, 0]));
+        check(
+            "patblt tail",
+            &cat(&[setup.clone(), wmf_record(0x061D, &p)]),
+        );
+        let a = [10, 20, 30];
+        let b = [200, 100, 50];
+        let want_dib: Vec<u8> = [
+            bk, a, b, bk, //
+            bk, bk, bk, bk, //
+            bk, bk, bk, bk,
+        ]
+        .concat();
+        // META_DIBBITBLT: rop, ySrc, xSrc, height, width, yDest, xDest, DIB.
+        let mut p = 0x00CC_0020u32.to_le_bytes().to_vec();
+        p.extend_from_slice(&words(&[0, 0, 1, 2, 0, 1]));
+        p.extend_from_slice(&dib_2x1());
+        p.extend_from_slice(&words(&[0x7FFF, 0x7FFF]));
+        let img =
+            decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &wmf_record(0x0940, &p))).unwrap();
+        assert_eq!(img.rgb24, want_dib, "dibbitblt tail");
+        // META_BITBLT with a 24bpp Bitmap16, same dest.
+        let mut p = 0x00CC_0020u32.to_le_bytes().to_vec();
+        p.extend_from_slice(&words(&[0, 0, 1, 2, 0, 1]));
+        p.extend_from_slice(&words(&[0, 2, 1, 8])); // type, width, height, widthBytes
+        p.extend_from_slice(&[1, 24]); // planes, bitsPixel
+        p.extend_from_slice(&[30, 20, 10, 50, 100, 200, 0, 0]);
+        p.extend_from_slice(&words(&[0x7FFF, 0x7FFF]));
+        let img =
+            decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &wmf_record(0x0922, &p))).unwrap();
+        assert_eq!(img.rgb24, want_dib, "bitblt bitmap16 tail");
+        // META_STRETCHDIB: rop, usage, srcH, srcW, ySrc, xSrc,
+        // destH, destW, yDest, xDest, DIB.
+        let mut p = 0x00CC_0020u32.to_le_bytes().to_vec();
+        p.extend_from_slice(&words(&[0, 1, 2, 0, 0, 1, 2, 0, 1]));
+        p.extend_from_slice(&dib_2x1());
+        p.extend_from_slice(&words(&[0x7FFF, 0x7FFF]));
+        let img =
+            decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &wmf_record(0x0F43, &p))).unwrap();
+        assert_eq!(img.rgb24, want_dib, "stretchdib tail");
+
+        // Palette/font objects: CREATEPALETTE count bounds
+        // its entries (the green tail entry is not entry 1),
+        // SETPALENTRIES count bounds its entries (entry 0
+        // becomes blue, the green tail applies nowhere),
+        // CREATEFONTINDIRECT tail is skipped and the font
+        // still takes slot 0.
+        let mut recs = wmf_record(0x02FB, &[0u8; 54]); // font + tail, slot 0
+        let mut p = words(&[0x0300, 1]);
+        p.extend_from_slice(&[255, 0, 0, 0]); // entry 0 red
+        p.extend_from_slice(&[0, 255, 0, 0]); // tail entry green
+        recs.extend_from_slice(&wmf_record(0x00F7, &p)); // CREATEPALETTE slot 1
+        recs.extend_from_slice(&wmf_record(0x0234, &words(&[1, 0]))); // SELECTPALETTE, tail
+        recs.extend_from_slice(&wmf_solid_brush(2, 0x0000_00FF));
+        recs.extend_from_slice(&null_pen(3));
+        recs.extend_from_slice(&rect_asym);
+        let mut p = words(&[0, 1]); // start, count
+        p.extend_from_slice(&[0, 0, 255, 0]); // entry 0 blue
+        p.extend_from_slice(&[0, 255, 0, 0]); // tail green
+        recs.extend_from_slice(&wmf_record(0x0037, &p)); // SETPALENTRIES
+        let mut p = 0x0100_0000u32.to_le_bytes().to_vec(); // palette index 0
+        p.extend_from_slice(&words(&[2, 3])); // y, x
+        recs.extend_from_slice(&wmf_record(0x041F, &p)); // SETPIXEL
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        let mut want_px = want.clone();
+        want_px[33..36].copy_from_slice(&blue);
+        assert_eq!(img.rgb24, want_px, "palette/font tails");
+
+        // Region object: ScanCount (2.2.1.5) bounds the scan
+        // bands; junk words or a whole fake second band past
+        // the counted band never widen or void the region.
+        let region = |scan_count: i16, tail: &[i16]| {
+            let mut p = words(&[0, 6]); // nextInChain, ObjectType
+            p.extend_from_slice(&0u32.to_le_bytes()); // ObjectCount
+            p.extend_from_slice(&words(&[0, scan_count, 0])); // RegionSize, ScanCount, maxScan
+            p.extend_from_slice(&words(&[0, 0, 4, 3])); // bounding rect
+            p.extend_from_slice(&words(&[2, 0, 2, 1, 3, 2])); // band: count, top, bottom, x pair, count
+            p.extend_from_slice(&words(tail));
+            wmf_record(0x06FF, &p)
+        };
+        for (name, tail) in [
+            ("region junk tail", &[0x7FFFi16, 0x7FFF][..]),
+            ("region fake band tail", &[2, 0, 3, 0, 4, 2][..]),
+        ] {
+            check(
+                name,
+                &cat(&[
+                    wmf_solid_brush(0, 0x0000_00FF),
+                    null_pen(1),
+                    region(1, tail),                     // slot 2
+                    wmf_record(0x012C, &words(&[2, 0])), // SELECTCLIPREGION, tail
+                    rect_full.clone(),
+                ]),
+            );
+        }
+        // ScanCount claiming a band the record does not hold
+        // is a failed creation: selecting it clips nothing.
+        check(
+            "region scan count past record",
+            &cat(&[
+                wmf_solid_brush(0, 0x0000_00FF),
+                null_pen(1),
+                region(2, &[]),
+                wmf_record(0x012C, &words(&[2])),
+                rect_asym.clone(),
+            ]),
+        );
+
+        // Undocumented record types are ignored by
+        // RecordSize and playback continues (2.3).
+        check(
+            "undocumented record tail",
+            &cat(&[
+                setup.clone(),
+                wmf_record(0x0F99, &words(&[3, 4, 0, 0])),
+                wmf_record(0x0F99, &[]),
+                rect_asym.clone(),
+            ]),
+        );
+        // Descriptive header fields do not gate playback:
+        // FileSize/MaxRecord smaller than the actual records.
+        let mut wmf = wrap_wmf_frame((0, 0, 4, 3), 96, &cat(&[setup.clone(), rect_asym.clone()]));
+        wmf[28..32].copy_from_slice(&9u32.to_le_bytes()); // FileSize WORDs
+        wmf[34..38].copy_from_slice(&3u32.to_le_bytes()); // MaxRecord WORDs
+        assert_eq!(
+            decode_to_rgb24(&wmf).unwrap().rgb24,
+            want,
+            "header descriptive"
+        );
+
+        // META_EOF with trailing words still ends playback;
+        // records and garbage after it, and a missing EOF,
+        // change nothing.
+        let base = wrap_wmf_frame((0, 0, 4, 3), 96, &cat(&[setup.clone(), rect_asym.clone()]));
+        let no_eof = &base[..base.len() - 6];
+        assert_eq!(decode_to_rgb24(no_eof).unwrap().rgb24, want, "missing EOF");
+        let mut wmf = no_eof.to_vec();
+        wmf.extend_from_slice(&wmf_record(0x0000, &words(&[0x7FFF, 0x7FFF])));
+        wmf.extend_from_slice(&rect_full);
+        assert_eq!(
+            decode_to_rgb24(&wmf).unwrap().rgb24,
+            want,
+            "EOF trailing + record after"
+        );
+        let mut wmf = base.clone();
+        wmf.extend_from_slice(&[0xA5; 7]);
+        assert_eq!(
+            decode_to_rgb24(&wmf).unwrap().rgb24,
+            want,
+            "garbage after EOF"
+        );
+
+        // Without-source blits are differentiated by exact
+        // RecordSize: one trailing WORD re-reads the record
+        // as the with-source form. BITBLT SRCCOPY then has
+        // no valid Bitmap16 source and fails cleanly;
+        // DIBBITBLT PATCOPY paints the unshifted dest
+        // (Reserved word becomes the height).
+        let mut p = 0x00CC_0020u32.to_le_bytes().to_vec();
+        p.extend_from_slice(&words(&[0, 0, 0x7FFF, 1, 2, 0, 0, 0x7FFF]));
+        let recs = cat(&[setup.clone(), rect_asym.clone(), wmf_record(0x0922, &p)]);
+        assert!(
+            decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).is_none(),
+            "bitblt without-bitmap + tail"
+        );
+        let mut p = 0x00F0_0021u32.to_le_bytes().to_vec(); // PATCOPY
+        p.extend_from_slice(&words(&[0, 0, 2, 2, 2, 0, 1])); // ySrc, xSrc, Reserved, h, w, yDest, xDest
+        check(
+            "dibbitblt without-dib exact size",
+            &cat(&[setup.clone(), wmf_record(0x0940, &p)]),
+        );
+        p.extend_from_slice(&words(&[0x7FFF]));
+        let recs = cat(&[setup.clone(), wmf_record(0x0940, &p)]);
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(
+            (img.width, img.height),
+            (4, 4),
+            "dibbitblt without-dib + tail"
+        );
+        assert_eq!(&img.rgb24[36..39], &red, "dibbitblt without-dib + tail");
+
+        // Malformed/truncated tails after a valid draw keep
+        // the image; with nothing drawn they fail. Raw tails
+        // are appended past the wrapped META_EOF position.
+        let raw = |size_words: u32, function: u16, params: &[i16]| {
+            let mut v = size_words.to_le_bytes().to_vec();
+            v.extend_from_slice(&function.to_le_bytes());
+            v.extend_from_slice(&words(params));
+            v
+        };
+        for (name, tail) in [
+            ("RecordSize 0", raw(0, 0x041B, &[3, 4, 0, 0])),
+            ("RecordSize 1", raw(1, 0x041B, &[3, 4, 0, 0])),
+            ("RecordSize 2", raw(2, 0x041B, &[3, 4, 0, 0])),
+            ("RecordSize past stream", raw(0xFFFF, 0x041B, &[3, 4, 0, 0])),
+            ("RecordSize huge", raw(0xFFFF_FFFF, 0x041B, &[3, 4, 0, 0])),
+            ("partial record header", vec![0xA5; 5]),
+            ("one trailing byte", vec![0xA5]),
+        ] {
+            let mut wmf = no_eof.to_vec();
+            wmf.extend_from_slice(&tail);
+            assert_eq!(
+                decode_to_rgb24(&wmf).unwrap().rgb24,
+                want,
+                "{name} after draw"
+            );
+            let empty = wrap_wmf_frame((0, 0, 4, 3), 96, &[]);
+            let mut wmf = empty[..empty.len() - 6].to_vec();
+            wmf.extend_from_slice(&tail);
+            assert!(decode_to_rgb24(&wmf).is_none(), "{name} before draw");
+        }
+
+        // Bodies short for their function, and inner counts
+        // claiming bytes past RecordSize, fail cleanly even
+        // after a valid draw (the next record's bytes are
+        // never borrowed).
+        for (name, rec) in [
+            (
+                "rectangle body short",
+                wmf_record(0x041B, &words(&[2, 3, 0])),
+            ),
+            (
+                "polygon points past record",
+                wmf_record(0x0324, &words(&[4, 1, 0, 3, 0])),
+            ),
+            (
+                "polypolygon points past record",
+                wmf_record(0x0538, &words(&[1, 4, 1, 0, 3, 0])),
+            ),
+            ("setpalentries past record", {
+                let mut p = words(&[0, 2]); // start, count 2, one entry present
+                p.extend_from_slice(&[255, 0, 0, 0]);
+                wmf_record(0x0037, &p)
+            }),
+            (
+                "escape ByteCount past record",
+                wmf_record(0x0626, &words(&[15, 100, 0])),
+            ),
+            ("selectobject body missing", wmf_record(0x012D, &[])),
+            ("setwindowext body short", wmf_record(0x020C, &words(&[3]))),
+        ] {
+            let recs = cat(&[setup.clone(), rect_asym.clone(), rec]);
+            assert!(
+                decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).is_none(),
+                "{name}"
+            );
+        }
     }
 
     /// EMR_COMMENT_PUBLIC group/unicode records (ENG-4,
