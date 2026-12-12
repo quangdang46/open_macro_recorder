@@ -12823,10 +12823,12 @@ impl EmfPlusState {
             let height = emf_plus_f32(data, base + 12)?;
             let middle_inset = emf_plus_f32(data, base + 16)?;
             let filled = rd_u32(data, base + 20)?;
-            // LineStartCap/LineEndCap/LineJoin stroke the
+            // LineStartCap/LineEndCap/LineJoin/
+            // LineMiterLimit (base + 24..40) stroke the
             // unfilled outline only; a filled arrow's
-            // shape does not depend on them.
-            let miter_limit = emf_plus_f32(data, base + 36)?;
+            // shape does not depend on them, and
+            // MS-EMFPLUS states no range for the miter
+            // limit, so none of them is validated here.
             let width_scale = emf_plus_f32(data, base + 40)?;
             let hot_spots = [
                 emf_plus_f32(data, base + 44)?,
@@ -12838,7 +12840,6 @@ impl EmfPlusState {
                 || !(0.0 < height && height <= 1.0e6)
                 || middle_inset.abs() > 1.0e6
                 || filled == 0
-                || !(0.0 < miter_limit && miter_limit <= 1.0e6)
                 || !(0.0 < width_scale && width_scale <= 1.0e6)
                 || hot_spots.iter().any(|v| *v != 0.0)
             {
@@ -20185,6 +20186,46 @@ mod tests {
                 "inset {inset}"
             );
         }
+        // Both custom caps at once, in PenOptionalData
+        // order (CustomStartCapData before
+        // CustomEndCapData): a small 1x1 start arrow
+        // (2 wide, 2 high at pen width 2) and the big
+        // 3x2 end arrow. Swapping the two data blocks
+        // would paint (3,4) and leave (11,4) green.
+        let mut optional = dwords(&[0xFF, 0xFF]);
+        optional.extend_from_slice(&arrow(1, 1.0, 1.0, 0.0, 1, 1.0));
+        optional.extend_from_slice(&arrow(1, 3.0, 2.0, 0.0, 1, 1.0));
+        let img = draw(0x1806, 2.0, &optional, &east2).unwrap();
+        assert_eq!(
+            (
+                px(&img, 3, 5),
+                px(&img, 3, 4),
+                px(&img, 11, 4),
+                px(&img, 13, 6),
+                px(&img, 14, 6)
+            ),
+            (red, green, red, red, green)
+        );
+        // The stroke fields of a filled arrow
+        // (LineStartCap/LineEndCap/LineJoin/
+        // LineMiterLimit, MS-EMFPLUS
+        // EmfPlusCustomLineCapArrowData) describe the
+        // unfilled outline only, and the spec states no
+        // range for LineMiterLimit, so a filled arrow
+        // with round/triangle stroke caps, a bevel
+        // stroke join and a zero miter limit paints the
+        // same 6x4 arrow (Width 1.5, Height 1,
+        // WidthScale 2 at pen width 2) instead of
+        // failing the decode.
+        let mut optional = dwords(&[0xFF, 60, 0xDBC0_1002, 1]);
+        optional.extend_from_slice(&floats(&[1.5, 1.0, 0.0]));
+        optional.extend_from_slice(&dwords(&[1, 2, 3, 1]));
+        optional.extend_from_slice(&floats(&[0.0, 2.0, 0.0, 0.0, 0.0, 0.0]));
+        let img = draw(0x1004, 2.0, &optional, &east2).unwrap();
+        assert_eq!(
+            (px(&img, 11, 4), px(&img, 13, 6), px(&img, 14, 6)),
+            (red, red, green)
+        );
         // Still unsupported, failing cleanly: the
         // Default (fill/stroke path) custom cap, an
         // unfilled arrow, and custom data under a
