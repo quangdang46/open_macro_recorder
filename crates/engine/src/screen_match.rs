@@ -28745,6 +28745,204 @@ mod tests {
         }
     }
 
+    /// WMF Y-before-X field order (MS-WMF drawing/state
+    /// records), pinned with asymmetric values so an X/Y or
+    /// width/height swap changes the raster: META_SETPIXEL
+    /// (2.3.3.19 ColorRef, Y, X), META_POLYPOLYGON (2.3.3.16
+    /// PolyPolygon object: counts, then PointS x/y pairs),
+    /// META_ROUNDRECT (2.3.3.18 Height, Width, Bottom, Right,
+    /// Top, Left), META_EXTTEXTOUT (2.3.3.5 Y, X, StringLength,
+    /// fwOpts, Rect Object left/top/right/bottom),
+    /// META_FRAMEREGION (2.3.3.8 Region, Brush, Height, Width),
+    /// and the mapping records META_SETWINDOWORG /
+    /// META_OFFSETWINDOWORG / META_OFFSETVIEWPORTORG (Y, X /
+    /// YOffset, XOffset) and META_SCALEWINDOWEXT /
+    /// META_SCALEVIEWPORTEXT (yDenom, yNum, xDenom, xNum).
+    #[test]
+    fn decode_to_rgb24_wmf_y_before_x_field_order() {
+        let i16s = |ns: &[i16]| {
+            let mut p = Vec::new();
+            for n in ns {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let at = (y * img.width as usize + x) * 3;
+            [img.rgb24[at], img.rgb24[at + 1], img.rgb24[at + 2]]
+        };
+        let red = [255, 0, 0];
+        let green = [0, 255, 0];
+        let white = [255, 255, 255];
+        let black = [0, 0, 0];
+        // Null pen in the given slot.
+        let null_pen = |slot: u16| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&5u16.to_le_bytes()); // PS_NULL
+            p.extend_from_slice(&1i16.to_le_bytes());
+            p.extend_from_slice(&0i16.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            let mut v = wmf_record(0x02FA, &p);
+            v.extend_from_slice(&wmf_record(0x012D, &slot.to_le_bytes()));
+            v
+        };
+        // RECTANGLE (l, t)-(r, b): bottom, right, top, left.
+        let rect = |l: i16, t: i16, r: i16, b: i16| wmf_record(0x041B, &i16s(&[b, r, t, l]));
+
+        // SETPIXEL: white 4x2 ground, red pixel at Y=1, X=3.
+        let mut recs = wmf_solid_brush(0, 0x00FF_FFFF);
+        recs.extend_from_slice(&null_pen(1));
+        recs.extend_from_slice(&rect(0, 0, 4, 2));
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // red
+        p.extend_from_slice(&i16s(&[1, 3])); // Y, X
+        recs.extend_from_slice(&wmf_record(0x041F, &p)); // META_SETPIXEL
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 3, 1), red);
+        assert_eq!(px(&img, 1, 0), white);
+        assert_eq!(px(&img, 3, 0), white);
+
+        // POLYPOLYGON: a 3x1 bar over a 1x2 bar, points (x, y).
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF);
+        recs.extend_from_slice(&null_pen(1));
+        let mut p = i16s(&[2, 4, 4]); // polygons, points each
+        for (x, y) in [
+            (0, 0),
+            (3, 0),
+            (3, 1),
+            (0, 1),
+            (0, 2),
+            (1, 2),
+            (1, 4),
+            (0, 4),
+        ] {
+            p.extend_from_slice(&i16s(&[x, y]));
+        }
+        recs.extend_from_slice(&wmf_record(0x0538, &p)); // META_POLYPOLYGON
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 3, 4), 96, &recs)).unwrap();
+        let want: Vec<u8> = [
+            red, red, red, black, black, black, red, black, black, red, black, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // ROUNDRECT (0,0)-(12,4), corner Height=2, Width=12:
+        // the wide, shallow corner leaves (0,0) and (11,0)
+        // empty; swapped, the tall corner would fill them.
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF);
+        recs.extend_from_slice(&null_pen(1));
+        recs.extend_from_slice(&wmf_record(0x061C, &i16s(&[2, 12, 4, 12, 0, 0])));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 12, 4), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 0, 0), black);
+        assert_eq!(px(&img, 11, 0), black);
+        assert_eq!(px(&img, 5, 0), red);
+        assert_eq!(px(&img, 0, 2), red);
+        assert_eq!(px(&img, 6, 3), red);
+
+        // EXTTEXTOUT zero-count opaque rect (1,0)-(4,1) in bk
+        // red: Rect Object order is left, top, right, bottom.
+        let mut recs = wmf_record(0x0201, &0x0000_00FFu32.to_le_bytes()); // SETBKCOLOR
+        recs.extend_from_slice(&wmf_record(
+            0x0A32,
+            &i16s(&[0, 0, 0, 2, 1, 0, 4, 1]), // Y, X, count, ETO_OPAQUE, rect
+        ));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 0, 0), black);
+        assert_eq!(px(&img, 3, 0), red);
+        assert_eq!(px(&img, 1, 1), black);
+
+        // FRAMEREGION Height=1, Width=2 over a 5x4 region on
+        // green: only the x=2 column, rows 1..3, stays green.
+        let mut recs = wmf_solid_brush(0, 0x0000_FF00);
+        recs.extend_from_slice(&null_pen(1));
+        recs.extend_from_slice(&rect(0, 0, 5, 4));
+        let mut p = Vec::new();
+        p.extend_from_slice(&0i16.to_le_bytes()); // nextInChain
+        p.extend_from_slice(&6u16.to_le_bytes()); // ObjectType
+        p.extend_from_slice(&0u32.to_le_bytes()); // ObjectCount
+        p.extend_from_slice(&i16s(&[0, 1, 0])); // RegionSize, ScanCount, maxScan
+        p.extend_from_slice(&i16s(&[0, 0, 5, 4])); // bounding rect
+        p.extend_from_slice(&i16s(&[2, 0, 4, 0, 5, 2])); // scan band
+        recs.extend_from_slice(&wmf_record(0x06FF, &p)); // CREATEREGION, slot 2
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u16.to_le_bytes()); // BS_SOLID
+        p.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // red
+        p.extend_from_slice(&0u16.to_le_bytes()); // hatch
+        recs.extend_from_slice(&wmf_record(0x02FC, &p)); // brush, slot 3
+        recs.extend_from_slice(&wmf_record(0x0429, &i16s(&[2, 3, 1, 2]))); // FRAMEREGION
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 5, 4), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 2, 1), green);
+        assert_eq!(px(&img, 2, 2), green);
+        assert_eq!(px(&img, 1, 1), red);
+        assert_eq!(px(&img, 3, 2), red);
+        assert_eq!(px(&img, 2, 0), red);
+
+        // Mapping records. Base: MM_ANISOTROPIC, window ext
+        // (y=2, x=4), viewport ext (y=2, x=4), scale 1.
+        let mapping = |extra: &[u8]| {
+            let mut recs = wmf_record(0x0103, &8u16.to_le_bytes()); // SETMAPMODE
+            recs.extend_from_slice(&wmf_record(0x020C, &i16s(&[2, 4]))); // SETWINDOWEXT
+            recs.extend_from_slice(&wmf_record(0x020E, &i16s(&[2, 4]))); // SETVIEWPORTEXT
+            recs.extend_from_slice(extra);
+            recs.extend_from_slice(&wmf_solid_brush(0, 0x0000_00FF));
+            recs.extend_from_slice(&null_pen(1));
+            recs
+        };
+        // SETWINDOWORG (Y=1, X=2): rect (2,1)-(4,3) lands at
+        // device (0,0)-(2,2).
+        let mut recs = mapping(&wmf_record(0x020B, &i16s(&[1, 2])));
+        recs.extend_from_slice(&rect(2, 1, 4, 3));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 1, 1), red);
+        assert_eq!(px(&img, 2, 0), black);
+        assert_eq!(px(&img, 0, 2), black);
+        // OFFSETWINDOWORG (YOffset=1, XOffset=2) from org
+        // (0,0): same landing as SETWINDOWORG above.
+        let mut extra = wmf_record(0x020B, &i16s(&[0, 0]));
+        extra.extend_from_slice(&wmf_record(0x020F, &i16s(&[1, 2])));
+        let mut recs = mapping(&extra);
+        recs.extend_from_slice(&rect(2, 1, 4, 3));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 0, 1), red);
+        assert_eq!(px(&img, 2, 0), black);
+        // OFFSETVIEWPORTORG (YOffset=1, XOffset=3): the 1x1
+        // rect at the logical origin lands at device (3,1).
+        let mut extra = wmf_record(0x020B, &i16s(&[0, 0]));
+        extra.extend_from_slice(&wmf_record(0x020D, &i16s(&[0, 0]))); // SETVIEWPORTORG
+        extra.extend_from_slice(&wmf_record(0x0211, &i16s(&[1, 3])));
+        let mut recs = mapping(&extra);
+        recs.extend_from_slice(&rect(0, 0, 1, 1));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 5, 3), 96, &recs)).unwrap();
+        assert_eq!((img.width, img.height), (5, 3));
+        assert_eq!(px(&img, 3, 1), red);
+        assert_eq!(px(&img, 1, 1), black);
+        // SCALEWINDOWEXT (yDenom=1, yNum=2, xDenom=2, xNum=1):
+        // window ext becomes (x=2, y=4), so rect (0,0)-(2,2)
+        // covers device 4x1.
+        let mut extra = wmf_record(0x020B, &i16s(&[0, 0]));
+        extra.extend_from_slice(&wmf_record(0x0410, &i16s(&[1, 2, 2, 1])));
+        let mut recs = mapping(&extra);
+        recs.extend_from_slice(&rect(0, 0, 2, 2));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 3, 0), red);
+        assert_eq!(px(&img, 0, 1), black);
+        // SCALEVIEWPORTEXT (yDenom=2, yNum=1, xDenom=1,
+        // xNum=2) over square 2x2 extents: viewport becomes
+        // (x=4, y=1), so rect (0,0)-(2,2) covers device 4x1.
+        let mut recs = wmf_record(0x0103, &8u16.to_le_bytes());
+        recs.extend_from_slice(&wmf_record(0x020C, &i16s(&[2, 2]))); // SETWINDOWEXT
+        recs.extend_from_slice(&wmf_record(0x020E, &i16s(&[2, 2]))); // SETVIEWPORTEXT
+        recs.extend_from_slice(&wmf_record(0x020B, &i16s(&[0, 0])));
+        recs.extend_from_slice(&wmf_record(0x0412, &i16s(&[2, 1, 1, 2])));
+        recs.extend_from_slice(&wmf_solid_brush(0, 0x0000_00FF));
+        recs.extend_from_slice(&null_pen(1));
+        recs.extend_from_slice(&rect(0, 0, 2, 2));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 3, 0), red);
+        assert_eq!(px(&img, 0, 1), black);
+    }
+
     /// EMF vector: EMR_CREATEBRUSHINDIRECT/EMR_CREATEPEN +
     /// EMR_SELECTOBJECT (incl. stock NULL_PEN), EMR_RECTANGLE,
     /// EMR_POLYGON16, EMR_MOVETOEX/EMR_LINETO on the header-bounds
