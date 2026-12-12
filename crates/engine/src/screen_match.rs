@@ -12631,7 +12631,8 @@ impl EmfPlusState {
     /// a negative stride, an unknown flag or WrapMode, a
     /// singular transform, hostile dimensions, or pixel
     /// data short of / longer than the stride rows (bar
-    /// alignment padding) returns `None`, stored
+    /// exactly the alignment padding, present or
+    /// absent) returns `None`, stored
     /// unsupported and failing cleanly if the brush is used.
     fn texture_brush(data: &[u8]) -> Option<EmfPlusBrush> {
         let flags = rd_u32(data, 8)?;
@@ -12709,7 +12710,10 @@ impl EmfPlusState {
     /// negative stride, hostile
     /// dimensions, undecodable compressed bytes, or pixel
     /// data short of / longer than the stride rows (bar
-    /// alignment padding) returns `None`.
+    /// exactly the alignment padding, present or
+    /// absent) returns `None`. The PixelFormat
+    /// reserved X bits (22-31) are ignored, as
+    /// MS-EMFPLUS 2.2.2.2 requires.
     fn emf_plus_image(data: &[u8], off: usize) -> Option<(Arc<Vec<u8>>, i64, i64)> {
         if !emf_plus_version_ok(data, off) {
             return None;
@@ -12727,7 +12731,10 @@ impl EmfPlusState {
         let width = rd_i32(data, off + 8)? as i64;
         let height = rd_i32(data, off + 12)? as i64;
         let stride = rd_i32(data, off + 16)? as i64;
-        let format = rd_u32(data, off + 20)?;
+        // The PixelFormat reserved X bits (22-31,
+        // MS-EMFPLUS 2.2.2.2) MUST be ignored; the
+        // remaining flag/index bits name the format.
+        let format = rd_u32(data, off + 20)? & !0xFFC0_0000;
         let bits_per_pixel: i64 = match format {
             0x0026_200A | 0x0002_2009 => 32, // 32bppARGB / 32bppRGB
             0x0002_1808 => 24,               // 24bppRGB
@@ -12772,7 +12779,13 @@ impl EmfPlusState {
             .checked_mul(height as usize - 1)?
             .checked_add(row_bytes)?;
         let available = data.len().checked_sub(pixels_at)?;
-        if available != (needed + 3) & !3 {
+        // PixelData ends at the last row's row bytes,
+        // bar exactly the alignment padding to a
+        // multiple of four, present or absent (the
+        // exact-DataSize form the compressed and
+        // metafile image data already take); partial
+        // padding or trailing bytes are malformed.
+        if available != needed && available != (needed + 3) & !3 {
             return None;
         }
         let mut pixels = vec![0u8; (width * height * 4) as usize];
@@ -31897,6 +31910,323 @@ mod tests {
         extra.extend_from_slice(&draw(0, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]));
         assert!(scene(&extra).is_some());
         assert!(with_attrs(0, 0, [0.0, 0.0, 0.0, 2.0], [0.0, 0.0, 2.0, 2.0]).is_none());
+    }
+
+    /// EMF+ image / image-attributes object exactness
+    /// (ENG-4): EmfPlusImage (MS-EMFPLUS 2.2.1.4:
+    /// Version, Type, ImageData), EmfPlusBitmap (2.2.2.2:
+    /// Width, Height, Stride, PixelFormat, Type,
+    /// BitmapData), EmfPlusBitmapData (2.2.2.3: the
+    /// EmfPlusPalette 2.2.2.28 Colors when the format's
+    /// I flag is set, then PixelData), and
+    /// EmfPlusImageAttributes (2.2.1.5: 24 bytes, the
+    /// Reserved1/Reserved2 fields MUST be ignored). The
+    /// PixelFormat reserved X bits (2.2.2.2, bits 22-31)
+    /// MUST be ignored, so a supported format carrying
+    /// them draws the same pixels; the non-reserved
+    /// flag/index bits still have to name a supported
+    /// format exactly. PixelData ends at the last row's
+    /// row bytes, bar exactly the alignment padding to
+    /// a multiple of four or that padding absent (the
+    /// exact-DataSize form the compressed and metafile
+    /// image data already take) -- partial padding or
+    /// trailing bytes are malformed. A malformed image
+    /// or attributes object is inert until a draw (or a
+    /// texture-brush fill) uses it, then fails cleanly
+    /// with no partial image.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_image_object_exactness() {
+        // Records are 4-byte aligned; DataSize is the
+        // exact object-data length (padding excluded).
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            while v.len() % 4 != 0 {
+                v.push(0);
+            }
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| dwords(&ns.iter().map(|n| n.to_bits()).collect::<Vec<_>>());
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // EmfPlusImage data: Version, Type, then the
+        // EmfPlusBitmap fields and BitmapData payload.
+        let bitmap = |w: i32, h: i32, stride: i32, format: u32, payload: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 1, w as u32, h as u32, stride as u32, format, 0]);
+            data.extend_from_slice(payload);
+            data
+        };
+        let image_obj = |data: &[u8]| plus(0x4008, 0x0500, data);
+        let draw = |attr: u32, src: [f32; 4], dest: [f32; 4]| {
+            let mut data = dwords(&[attr, 2]);
+            data.extend_from_slice(&floats(&src));
+            data.extend_from_slice(&floats(&dest));
+            plus(0x401A, 0, &data)
+        };
+        let scene = |objects: &[u8], extra: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFF00_0000])));
+            stream.extend_from_slice(objects);
+            stream.extend_from_slice(extra);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let row = |img: &Rgb24Image, y: usize| {
+            [px(img, 0, y), px(img, 1, y), px(img, 2, y), px(img, 3, y)]
+        };
+        let black = [0, 0, 0];
+        // 3x2 32bppARGB, asymmetric: (10,20,30) (40,50,60)
+        // (70,80,90) / (100,110,120) (130,140,150 at half
+        // alpha) (160,170,180).
+        let argb = dwords(&[
+            0xFF0A_141E,
+            0xFF28_323C,
+            0xFF46_505A,
+            0xFF64_6E78,
+            0x8082_8C96,
+            0xFFA0_AAB4,
+        ]);
+        let argb_rows = [
+            [[10, 20, 30], [40, 50, 60], [70, 80, 90], black],
+            [[100, 110, 120], [65, 70, 75], [160, 170, 180], black],
+        ];
+        // The reserved X bits (all of them, or one) do
+        // not change the format: same pixels drawn, and
+        // the same through a texture-brush fill.
+        for format in [0x0026_200A, 0xFFE6_200A, 0x0066_200A] {
+            let img = scene(
+                &image_obj(&bitmap(3, 2, 12, format, &argb)),
+                &draw(0, [0.0, 0.0, 3.0, 2.0], [0.0, 0.0, 3.0, 2.0]),
+            )
+            .unwrap();
+            assert_eq!(row(&img, 0), argb_rows[0], "format {format:#x}");
+            assert_eq!(row(&img, 1), argb_rows[1], "format {format:#x}");
+            assert_eq!(row(&img, 2), [black; 4]);
+        }
+        let mut brush_data = dwords(&[0xDBC0_1002, 2, 0, 0]);
+        brush_data.extend_from_slice(&bitmap(3, 2, 12, 0xFFE6_200A, &argb));
+        let mut fill_data = dwords(&[0, 1]);
+        fill_data.extend_from_slice(&floats(&[0.0, 0.0, 3.0, 2.0]));
+        let img = scene(
+            &plus(0x4008, 0x0100, &brush_data),
+            &plus(0x400A, 0, &fill_data),
+        )
+        .unwrap();
+        assert_eq!(row(&img, 0), argb_rows[0]);
+        assert_eq!(row(&img, 1), argb_rows[1]);
+        // 24bppRGB 3x1, stride 12: PixelData is the 9 row
+        // bytes, with the 3 alignment-padding bytes
+        // present or absent alike.
+        let rgb = [30, 20, 10, 60, 50, 40, 90, 80, 70];
+        for payload in [rgb.to_vec(), [rgb.as_slice(), &[0xA5; 3]].concat()] {
+            let img = scene(
+                &image_obj(&bitmap(3, 1, 12, 0x0002_1808, &payload)),
+                &draw(0, [0.0, 0.0, 3.0, 1.0], [0.0, 0.0, 3.0, 1.0]),
+            )
+            .unwrap();
+            assert_eq!(
+                row(&img, 0),
+                [[10, 20, 30], [40, 50, 60], [70, 80, 90], black]
+            );
+        }
+        // 8bppIndexed 3x1 with X bits set: palette of two
+        // entries, indices 1/0/1, the single padding byte
+        // after the 3 index bytes present or absent.
+        let mut indexed = dwords(&[1, 2, 0xFF0A_141E, 0xFFC8_6432]);
+        indexed.extend_from_slice(&[1, 0, 1]);
+        for payload in [indexed.clone(), [indexed.as_slice(), &[0xA5]].concat()] {
+            let img = scene(
+                &image_obj(&bitmap(3, 1, 4, 0xFFC3_0803, &payload)),
+                &draw(0, [0.0, 0.0, 3.0, 1.0], [0.0, 0.0, 3.0, 1.0]),
+            )
+            .unwrap();
+            assert_eq!(
+                row(&img, 0),
+                [[200, 100, 50], [10, 20, 30], [200, 100, 50], black]
+            );
+        }
+        // ImageAttributes Reserved1/Reserved2 junk is
+        // ignored: WrapModeClamp still paints the opaque
+        // yellow ClampColor outside the 2x2 image.
+        let good = image_obj(&bitmap(
+            2,
+            2,
+            8,
+            0x0026_200A,
+            &dwords(&[0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0x80FF_FFFF]),
+        ));
+        let mut objects = good.clone();
+        objects.extend_from_slice(&plus(
+            0x4008,
+            0x0801,
+            &dwords(&[0xDBC0_1002, 0xDEAD_BEEF, 4, 0xFFFF_FF00, 1, 0x1234_5678]),
+        ));
+        let img = scene(
+            &objects,
+            &draw(1, [-1.0, 0.0, 4.0, 2.0], [0.0, 0.0, 4.0, 2.0]),
+        )
+        .unwrap();
+        assert_eq!(
+            row(&img, 0),
+            [[255, 255, 0], [255, 0, 0], [0, 255, 0], [255, 255, 0]]
+        );
+        assert_eq!(
+            row(&img, 1),
+            [[255, 255, 0], [0, 0, 255], [128, 128, 128], [255, 255, 0]]
+        );
+        // Malformed image objects: inert unused, failing
+        // cleanly when drawn.
+        let argb22 = dwords(&[0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0x80FF_FFFF]);
+        let palette = |flags: u32, count: u32, entries: &[u32], indices: &[u8]| {
+            let mut payload = dwords(&[flags, count]);
+            payload.extend_from_slice(&dwords(entries));
+            payload.extend_from_slice(indices);
+            payload
+        };
+        let bad_images: Vec<Vec<u8>> = vec![
+            vec![],
+            dwords(&[0xDBC0_1002]),
+            dwords(&[0xDBC0_1002, 1]),
+            dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A]), // no BitmapDataType
+            bitmap(2, 2, 8, 0x0026_200A, &[]),               // no pixels
+            {
+                // ImageDataTypeUnknown with bitmap data.
+                let mut data = bitmap(2, 2, 8, 0x0026_200A, &argb22);
+                data[4..8].copy_from_slice(&0u32.to_le_bytes());
+                data
+            },
+            {
+                let mut data = bitmap(2, 2, 8, 0x0026_200A, &argb22);
+                data[4..8].copy_from_slice(&3u32.to_le_bytes());
+                data
+            },
+            {
+                // Unknown BitmapDataType.
+                let mut data = bitmap(2, 2, 8, 0x0026_200A, &argb22);
+                data[24..28].copy_from_slice(&2u32.to_le_bytes());
+                data
+            },
+            bitmap(2, 2, 8, 0, &argb22),           // PixelFormatUndefined
+            bitmap(2, 2, 8, 0xFFCE_200B, &argb22), // PARGB, X bits or not
+            bitmap(2, 2, 8, 0x0006_200A, &argb22), // ARGB without canonical bit
+            bitmap(2, 2, 8, 0x0006_2009, &argb22), // 32bppRGB with alpha bit
+            bitmap(0, 2, 8, 0x0026_200A, &argb22),
+            bitmap(-1, 2, 8, 0x0026_200A, &argb22),
+            bitmap(2, 0, 8, 0x0026_200A, &argb22),
+            bitmap(2, 1, 6, 0x0002_1808, &[0; 12]), // stride not a multiple of 4
+            bitmap(2, 2, 4, 0x0026_200A, &argb22),  // stride short of the row
+            bitmap(2, 2, -8, 0x0026_200A, &argb22), // negative stride
+            bitmap(2, 2, 8, 0x0026_200A, &[argb22.as_slice(), &[0]].concat()),
+            bitmap(2, 2, 8, 0x0026_200A, &[argb22.as_slice(), &[0; 4]].concat()),
+            bitmap(3, 1, 12, 0x0002_1808, &[rgb.as_slice(), &[0xA5]].concat()),
+            bitmap(
+                3,
+                1,
+                12,
+                0x0002_1808,
+                &[rgb.as_slice(), &[0xA5; 2]].concat(),
+            ),
+            bitmap(3, 1, 4, 0x0003_0803, &palette(0, 0, &[], &[0, 0, 0, 0])),
+            bitmap(
+                3,
+                1,
+                4,
+                0x0003_0803,
+                &palette(0x08, 2, &[0xFF0A_141E, 0xFFC8_6432], &[1, 0, 1, 0]),
+            ),
+            bitmap(
+                2,
+                1,
+                4,
+                0x0003_0101,
+                &palette(
+                    0,
+                    3,
+                    &[0xFF0A_141E, 0xFFC8_6432, 0xFF00_FF00],
+                    &[0x80, 0, 0, 0],
+                ),
+            ),
+            bitmap(
+                3,
+                1,
+                4,
+                0x0003_0803,
+                &palette(0, 2, &[0xFF0A_141E], &[1, 0, 1, 0]),
+            ),
+            bitmap(
+                3,
+                1,
+                4,
+                0x0003_0803,
+                &palette(0, 2, &[0xFF0A_141E, 0xFFC8_6432], &[2, 0, 0, 0]),
+            ),
+        ];
+        for bad in &bad_images {
+            let object = image_obj(bad);
+            assert!(scene(&object, &[]).is_some(), "unused: {bad:02x?}");
+            assert!(
+                scene(
+                    &object,
+                    &draw(0, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0])
+                )
+                .is_none(),
+                "used: {bad:02x?}"
+            );
+        }
+        // Malformed attributes objects likewise: inert
+        // when no draw names them, failing when named.
+        let bad_attrs: Vec<Vec<u8>> = vec![
+            vec![],
+            dwords(&[0xDBC0_1002]),
+            dwords(&[0xDBC0_1002, 0, 0, 0, 0]),
+            dwords(&[0xDBC0_1002, 0, 0, 0, 0, 0, 0]),
+            dwords(&[0xDBC0_1002, 0, 5, 0, 0, 0]),
+            dwords(&[0xDBC0_1002, 0, 0, 0, 2, 0]),
+            dwords(&[0xDBC0_1003, 0, 0, 0, 0, 0]),
+        ];
+        for bad in &bad_attrs {
+            let mut objects = good.clone();
+            objects.extend_from_slice(&plus(0x4008, 0x0801, bad));
+            assert!(
+                scene(
+                    &objects,
+                    &draw(0, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0])
+                )
+                .is_some(),
+                "unnamed: {bad:02x?}"
+            );
+            assert!(
+                scene(
+                    &objects,
+                    &draw(1, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0])
+                )
+                .is_none(),
+                "named: {bad:02x?}"
+            );
+        }
     }
 
     /// EMF+ compressed image (ENG-4): EmfPlusBitmap with
