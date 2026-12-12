@@ -3995,8 +3995,9 @@ impl MetafileState {
     /// the end (or a zero count) sets nothing, and neither
     /// fails playback; with no palette selected the WMF
     /// records have no destination and leave the default
-    /// palette in place. Naming a nonexistent or
-    /// non-palette object (EMF) stays malformed.
+    /// palette in place. Naming a nonexistent, deleted or
+    /// non-palette object, or reserved index 0 (EMF), is
+    /// likewise a failed call setting nothing.
     fn set_palette_entries(
         &mut self,
         index: Option<usize>,
@@ -4005,9 +4006,9 @@ impl MetafileState {
         animate: bool,
     ) -> Option<()> {
         let current = match index {
-            Some(i) => match self.objects.get(i).and_then(|slot| slot.as_ref())? {
-                MetafileObject::Palette(palette) => palette.clone(),
-                _ => return None,
+            Some(i) => match self.objects.get(i).and_then(|slot| slot.as_ref()) {
+                Some(MetafileObject::Palette(palette)) if i != 0 => palette.clone(),
+                _ => return Some(()),
             },
             None => match self.dc.palette.clone() {
                 Some(palette) => palette,
@@ -4050,21 +4051,25 @@ impl MetafileState {
     }
 
     /// Resize a palette (RESIZEPALETTE), truncating or
-    /// extending with black entries.
+    /// extending with black entries. Naming a nonexistent,
+    /// deleted or non-palette object, or reserved index 0
+    /// (EMF), is a failed ResizePalette call; with no
+    /// palette selected the WMF record likewise has no
+    /// destination and leaves the default palette in place
+    /// instead of manufacturing a black one.
     fn resize_palette(&mut self, index: Option<usize>, count: usize) -> Option<()> {
         if count > 0x10000 {
             return None; // hostile palette size
         }
         let current = match index {
-            Some(i) => match self.objects.get(i).and_then(|slot| slot.as_ref())? {
-                MetafileObject::Palette(palette) => palette.clone(),
-                _ => return None,
+            Some(i) => match self.objects.get(i).and_then(|slot| slot.as_ref()) {
+                Some(MetafileObject::Palette(palette)) if i != 0 => palette.clone(),
+                _ => return Some(()),
             },
-            None => self
-                .dc
-                .palette
-                .clone()
-                .unwrap_or_else(|| Arc::new(Vec::new())),
+            None => match self.dc.palette.clone() {
+                Some(palette) => palette,
+                None => return Some(()),
+            },
         };
         let mut next = (*current).clone();
         next.resize(count, ([0, 0, 0], 0));
@@ -9929,7 +9934,10 @@ impl MetafileMapping {
 /// palette failing, an out-of-range EMR_RESIZEPALETTE
 /// ignored as Windows playback does, entry ranges past
 /// the palette end applying partially as the GDI call
-/// does, and deleting the
+/// does, an index naming no palette (or, for the other
+/// object-index records — colour-space set/delete, region
+/// fill/frame/clip — no object of the named type) failing
+/// that call only with prior state kept, and deleting the
 /// selected palette restoring the default; the default
 /// palette's static colours when none is selected), solid/null/
 /// dashed-cosmetic, PS_USERSTYLE, and wide geometric dashed pen and solid/null/hatched/pattern brush
@@ -10268,12 +10276,17 @@ fn emf_rgn_data(data: &[u8], xform: MetafileXform) -> Option<MetafileClip> {
 }
 
 /// Brush named by an EMF record: handle-table index, or a stock
-/// brush with the 0x80000000 flag.
+/// brush with the 0x80000000 flag. `None` names no brush —
+/// a nonexistent, deleted or wrong-type index, reserved
+/// index 0, or a stock value that is not a brush — so the
+/// naming call fails and draws nothing.
 fn emf_brush(state: &MetafileState, index: u32) -> Option<MetafileBrush> {
     if index & 0x8000_0000 != 0 {
         stock_brush(index & 0x7FFF_FFFF, state.dc.dc_brush_color)
-    } else {
+    } else if index != 0 {
         state.brush_object(index as usize)
+    } else {
+        None
     }
 }
 
@@ -14505,22 +14518,23 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // either carries the stock flag with a ColorSpace
             // enumeration value (inert ICM state) or names a
             // logical colour space object in the object
-            // table; naming any other object, or a missing
-            // index, is malformed. Font objects share the
-            // `Other` slot with colour spaces, so naming one
-            // cannot be told apart here (deferred, AC27).
+            // table; naming any other object, a missing or
+            // deleted index, or reserved index 0 is a failed
+            // SetColorSpace call leaving the current colour
+            // space. Font objects share the `Other` slot with
+            // colour spaces, so naming one cannot be told
+            // apart here (deferred, AC27).
             100 => {
                 let index = rd_u32(rec, 8)?;
-                if index & 0x8000_0000 == 0 {
-                    if !matches!(
+                if index != 0
+                    && matches!(
                         state
                             .objects
                             .get(index as usize)
                             .and_then(|slot| slot.as_ref()),
                         Some(MetafileObject::Other)
-                    ) {
-                        return None;
-                    }
+                    )
+                {
                     state.dc.other_index = Some(index as usize);
                 }
             }
@@ -14528,17 +14542,20 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // deletes the logical colour space object at
             // ihCS from the object table, so the index is
             // cleared exactly as EMR_DELETEOBJECT clears it;
-            // a stock-flag value or a non-colour-space object
-            // deletes nothing and is malformed.
+            // a stock-flag value, reserved index 0, a missing
+            // or deleted index, or a non-colour-space object
+            // is a failed DeleteColorSpace call deleting
+            // nothing.
             101 => {
                 let index = rd_u32(rec, 8)? as usize;
-                if !matches!(
-                    state.objects.get(index).and_then(|slot| slot.as_ref()),
-                    Some(MetafileObject::Other)
-                ) {
-                    return None;
+                if index != 0
+                    && matches!(
+                        state.objects.get(index).and_then(|slot| slot.as_ref()),
+                        Some(MetafileObject::Other)
+                    )
+                {
+                    state.delete(index);
                 }
-                state.delete(index);
             }
             // EMR_COLORMATCHTOTARGETW (121, MS-EMF 2.3.11.1):
             // dwAction, dwFlags, cbName, cbData, then the
@@ -14560,23 +14577,31 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }
             // EMR_COLORCORRECTPALETTE (111, MS-EMF 2.3.8.1):
             // ihPalette, nFirstEntry, nPalEntries, nReserved;
-            // Size is 0x18. ihPalette is an object-table
-            // index of a logical palette (no stock-flag form).
-            // Correcting entries applies WCS values, which
-            // this decoder does not reproduce, so only the
-            // zero-entry form (nothing to correct, whatever
-            // nFirstEntry, the undefined-and-unused nReserved,
-            // or the WCS state) is inert; a nonzero count
-            // still fails cleanly.
+            // Size is 0x18, trailing bytes ignored. ihPalette
+            // is an object-table index of a logical palette
+            // (no stock-flag form): naming a nonexistent,
+            // deleted or non-palette object, or reserved
+            // index 0, is a failed ColorCorrectPalette call
+            // correcting nothing, whatever the count.
+            // Correcting entries of a real palette applies
+            // WCS values, which this decoder does not
+            // reproduce, so only the zero-entry form (nothing
+            // to correct, whatever nFirstEntry, the
+            // undefined-and-unused nReserved, or the WCS
+            // state) is inert; a nonzero count on a valid
+            // palette still fails cleanly.
             111 => {
-                if rec.len() != 24 || rd_u32(rec, 16)? != 0 {
-                    return None;
-                }
                 let index = rd_u32(rec, 8)? as usize;
-                if !matches!(
-                    state.objects.get(index).and_then(|slot| slot.as_ref()),
-                    Some(MetafileObject::Palette(_))
-                ) {
+                rd_u32(rec, 12)?; // nFirstEntry
+                let count = rd_u32(rec, 16)?;
+                rd_u32(rec, 20)?; // nReserved
+                if count != 0
+                    && index != 0
+                    && matches!(
+                        state.objects.get(index).and_then(|slot| slot.as_ref()),
+                        Some(MetafileObject::Palette(_))
+                    )
+                {
                     return None;
                 }
             }
@@ -14626,8 +14651,11 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     state.select_palette(index as usize);
                 }
             }
-            // EMR_SETPALETTEENTRIES: ihPal, iStart, cEntries,
-            // then PALETTEENTRY quads.
+            // EMR_SETPALETTEENTRIES (MS-EMF 2.3.8.8): ihPal,
+            // iStart, cEntries, then PALETTEENTRY quads; an
+            // ihPal naming no palette is a failed call (see
+            // `set_palette_entries`), a body short of the
+            // declared entries stays malformed.
             50 => {
                 let count = rd_u32(rec, 16)? as usize;
                 let entries = parse_palette_entries(rec.get(20..)?, count)?;
@@ -14641,7 +14669,9 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // EMR_RESIZEPALETTE: ihPal, cEntries, which MUST
             // be in 1..=0x400 (MS-EMF 2.3.8.4); Windows
             // playback ignores an out-of-range record
-            // instead of resizing or failing.
+            // instead of resizing or failing, and an ihPal
+            // naming no palette is a failed call (see
+            // `resize_palette`).
             51 => {
                 let count = rd_u32(rec, 12)? as usize;
                 if (1..=0x400).contains(&count) {
@@ -14857,27 +14887,29 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     }
                 }
             }
-            // EMR_FILLRGN (71) / EMR_FRAMERGN (72) /
-            // EMR_INVERTRGN (73) / EMR_PAINTRGN (74): rclBounds,
-            // cbRgnData, then ihBrush (fill/frame only), szlStroke
-            // (frame only), and the RGNDATA rect list. Fill/frame
-            // use the named brush (handle-table or stock), paint
-            // the DC brush, invert XORs.
+            // EMR_FILLRGN (71, MS-EMF 2.3.5.10) / EMR_FRAMERGN
+            // (72, 2.3.5.11) / EMR_INVERTRGN (73) /
+            // EMR_PAINTRGN (74, 2.3.5.14): rclBounds,
+            // cbRgnData, then ihBrush (fill/frame only),
+            // szlStroke (frame only), and the RGNDATA rect
+            // list. Fill/frame use the named brush
+            // (handle-table or stock), paint the DC brush,
+            // invert XORs. An ihBrush naming no brush is a
+            // failed FillRgn/FrameRgn call drawing nothing
+            // (the region data is still validated first);
+            // invert/paint carry no index.
             71 | 72 | 73 | 74 => {
                 let cb = rd_u32(rec, 24)? as usize;
-                let (brush, data_off, op): (_, usize, _) = match kind {
-                    71 => (
-                        Some(emf_brush(&state, rd_u32(rec, 28)?)?),
-                        32,
-                        MetafileRegionOp::Fill,
-                    ),
+                let (ih_brush, data_off, op): (_, usize, _) = match kind {
+                    71 => (Some(rd_u32(rec, 28)?), 32, MetafileRegionOp::Fill),
                     72 => {
+                        let ih_brush = rd_u32(rec, 28)?;
                         let (fw, fh) = (rd_i32(rec, 32)? as i64, rd_i32(rec, 36)? as i64);
                         if fw < 0 || fh < 0 {
                             return None;
                         }
                         (
-                            Some(emf_brush(&state, rd_u32(rec, 28)?)?),
+                            Some(ih_brush),
                             40,
                             MetafileRegionOp::Frame((fw, 0), (0, fh)),
                         )
@@ -14896,6 +14928,13 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     MetafileClip::Rects(Vec::new())
                 } else {
                     emf_rgn_data(rec.get(data_off..data_off.checked_add(cb)?)?, xform)?
+                };
+                let brush = match ih_brush {
+                    Some(ih) => match emf_brush(&state, ih) {
+                        Some(brush) => Some(brush),
+                        None => continue,
+                    },
+                    None => None,
                 };
                 draws.push(state.region_draw(rects, op, brush, Some(xform))?);
             }
@@ -16337,7 +16376,10 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // META_RESIZEPALETTE (MS-WMF 2.3.5.9): new entry
             // count for the DC palette. As with
             // EMR_RESIZEPALETTE, a count outside 1..=0x400 is
-            // ignored and the palette is unchanged.
+            // ignored and the palette is unchanged; with no
+            // palette selected there is no destination and
+            // the default palette stays (see
+            // `resize_palette`).
             0x0139 => {
                 let count = rd_u16(rec, 6)? as usize;
                 if (1..=0x400).contains(&count) {
@@ -16425,34 +16467,49 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // missing index is a failed call (see `select`).
             0x012D => state.select(rd_u16(rec, 6)? as usize, state.dc.mapping.xform())?,
             0x01F0 => state.delete(rd_u16(rec, 6)? as usize),
-            // META_SELECTCLIPREGION: region becomes the clip.
+            // META_SELECTCLIPREGION (MS-WMF 2.3.4.9): region
+            // becomes the clip. Naming a nonexistent, deleted
+            // or non-region object is a failed SelectClipRgn
+            // call leaving the clip unchanged.
             0x012C => {
-                let rects = state.region_object(rd_u16(rec, 6)? as usize)?;
-                let xform = state.dc.mapping.xform()?;
-                state.dc.clip = Some(xform.region_clip(&rects)?);
+                if let Some(rects) = state.region_object(rd_u16(rec, 6)? as usize) {
+                    let xform = state.dc.mapping.xform()?;
+                    state.dc.clip = Some(xform.region_clip(&rects)?);
+                }
             }
             // META_FILLREGION (region, brush) / META_FRAMEREGION
             // (region, brush, height, width) / META_INVERTREGION
-            // / META_PAINTREGION (region; DC brush).
+            // / META_PAINTREGION (region; DC brush). Naming a
+            // nonexistent, deleted or wrong-type region or
+            // brush object is a failed FillRgn/FrameRgn/
+            // InvertRgn/PaintRgn call drawing nothing; the
+            // parameter words must still be present.
             0x0228 | 0x0429 | 0x012A | 0x012B => {
-                let rects = state.region_object(rd_u16(rec, 6)? as usize)?;
-                let (brush, op) = match function {
-                    0x0228 => (
-                        Some(state.brush_object(rd_u16(rec, 8)? as usize)?),
-                        MetafileRegionOp::Fill,
-                    ),
+                let region_index = rd_u16(rec, 6)? as usize;
+                let (brush_index, op) = match function {
+                    0x0228 => (Some(rd_u16(rec, 8)? as usize), MetafileRegionOp::Fill),
                     0x0429 => {
+                        let brush_index = rd_u16(rec, 8)? as usize;
                         let (fh, fw) = (p(2)?, p(3)?);
                         if fw < 0 || fh < 0 {
                             return None;
                         }
-                        (
-                            Some(state.brush_object(rd_u16(rec, 8)? as usize)?),
-                            MetafileRegionOp::Frame((fw, 0), (0, fh)),
-                        )
+                        (Some(brush_index), MetafileRegionOp::Frame((fw, 0), (0, fh)))
                     }
                     0x012A => (None, MetafileRegionOp::Invert),
                     _ => (None, MetafileRegionOp::Fill),
+                };
+                let (Some(rects), brush) = (
+                    state.region_object(region_index),
+                    match brush_index {
+                        Some(index) => match state.brush_object(index) {
+                            Some(brush) => Some(brush),
+                            None => continue,
+                        },
+                        None => None,
+                    },
+                ) else {
+                    continue;
                 };
                 let xform = state.dc.mapping.xform()?;
                 let op = match op {
@@ -20009,7 +20066,7 @@ mod tests {
         // Malformed forms fail cleanly: truncated
         // CREATECOLORSPACEW, cbData past the record, odd or
         // overrunning cbName, and COLORCORRECTPALETTE with
-        // entries to correct, a non-palette ihPalette, or a
+        // entries of a real palette to correct or a
         // truncated record.
         let mut truncated_cs = create_cs_w(2, &[]);
         truncated_cs.truncate(100);
@@ -20027,16 +20084,17 @@ mod tests {
             }
             emf_rec(111, &p)
         };
-        // Object-identity forms: ihPalette is an object-table
-        // index, so the stock-flag form names no palette;
-        // SETCOLORSPACE must name a colour-space object (not
-        // the brush at 1, not a missing index);
-        // DELETECOLORSPACE (101, MS-EMF 2.3.8.2) deletes the
-        // object-table slot, so the index can no longer be
-        // set afterwards, and naming a brush or a stock-flag
-        // value deletes nothing. Selecting the deleted index
-        // is only a failed SELECTOBJECT call: the red
-        // rectangle already drawn stands.
+        // Object-identity forms are failed calls, not
+        // malformed records: ihPalette is an object-table
+        // index, so the stock-flag form and the brush at 1
+        // name no palette to correct; SETCOLORSPACE naming
+        // the brush or a missing index sets nothing;
+        // DELETECOLORSPACE (101, MS-EMF 2.3.8.2) naming a
+        // brush or a stock-flag value deletes nothing, and
+        // after a real delete the index can no longer be
+        // set. Selecting the deleted index is likewise only
+        // a failed SELECTOBJECT call. The red rectangle
+        // already drawn stands through all of them.
         let mut deleted_cs_select = recs.clone();
         deleted_cs_select.extend_from_slice(&emf_rec(101, &2u32.to_le_bytes()));
         deleted_cs_select.extend_from_slice(&emf_rec(37, &2u32.to_le_bytes()));
@@ -20044,20 +20102,27 @@ mod tests {
         assert!(decoded.rgb24.chunks_exact(3).all(|px| px == [255, 0, 0]));
         let mut deleted_cs_set = emf_rec(101, &2u32.to_le_bytes());
         deleted_cs_set.extend_from_slice(&emf_rec(100, &2u32.to_le_bytes()));
+        for failed_call in [
+            correct(1, 0),
+            correct(0x8000_000F, 0),
+            emf_rec(100, &1u32.to_le_bytes()),
+            emf_rec(100, &9u32.to_le_bytes()),
+            emf_rec(101, &1u32.to_le_bytes()),
+            emf_rec(101, &0x8000_0014u32.to_le_bytes()),
+            deleted_cs_set,
+        ] {
+            let mut mixed = recs.clone();
+            mixed.extend_from_slice(&failed_call);
+            let decoded = decode_to_rgb24(&wrap_emf(&mixed)).unwrap();
+            assert!(decoded.rgb24.chunks_exact(3).all(|px| px == [255, 0, 0]));
+        }
         for bad in [
             truncated_cs,
             overrun_cs,
             odd_name,
             overrun_name,
             correct(3, 1),
-            correct(1, 0),
-            correct(0x8000_000F, 0),
             emf_rec(111, &[3, 0, 0, 0]),
-            emf_rec(100, &1u32.to_le_bytes()),
-            emf_rec(100, &9u32.to_le_bytes()),
-            emf_rec(101, &1u32.to_le_bytes()),
-            emf_rec(101, &0x8000_0014u32.to_le_bytes()),
-            deleted_cs_set,
         ] {
             let mut mixed = recs.clone();
             mixed.extend_from_slice(&bad);
@@ -32271,10 +32336,11 @@ mod tests {
     /// still only touches PC_RESERVED destination entries
     /// within the clamped range. With no palette selected
     /// (WMF) the records have no destination and must not
-    /// replace the default palette with an empty one.
-    /// Naming a nonexistent or non-palette object (EMF) and
-    /// a body too short for the declared count stay
-    /// malformed. EMF has no ANIMATEPALETTE record.
+    /// replace the default palette with an empty one, and
+    /// naming a nonexistent or non-palette object (EMF) is
+    /// a failed call setting nothing; a body too short for
+    /// the declared count stays malformed. EMF has no
+    /// ANIMATEPALETTE record.
     #[test]
     fn decode_to_rgb24_metafile_palette_entries_range() {
         fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
@@ -32352,16 +32418,17 @@ mod tests {
         assert_eq!(px(&img, 3, 2), [201, 202, 203]); // partial tail
         assert_eq!(px(&img, 3, 0), [0, 0, 0]);
 
-        // Malformed EMF forms fail cleanly: ihPal naming no
-        // object, ihPal naming a brush, a body short of the
-        // declared count, and a truncated header.
-        let mut bad = emf_palette(&base);
-        bad.extend_from_slice(&emf_set(7, 0, &[[1, 2, 3, 0]]));
-        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
-        let mut bad = emf_palette(&base);
-        bad.extend_from_slice(&emf_rec(39, &u32s(&[2, 0, 0x0000_00FF, 0]))); // brush ih=2
-        bad.extend_from_slice(&emf_set(2, 0, &[[1, 2, 3, 0]]));
-        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        // ihPal naming no object or a brush is a failed
+        // call: the selected palette keeps its entries.
+        let mut recs = emf_palette(&base);
+        recs.extend_from_slice(&emf_set(7, 0, &[[1, 2, 3, 0]]));
+        recs.extend_from_slice(&emf_rec(39, &u32s(&[2, 0, 0x0000_00FF, 0]))); // brush ih=2
+        recs.extend_from_slice(&emf_set(2, 0, &[[1, 2, 3, 0]]));
+        recs.extend_from_slice(&emf_pixel(0, 0, 1));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&img, 0, 1), [10, 20, 30]);
+        // Malformed EMF forms fail cleanly: a body short of
+        // the declared count, and a truncated header.
         let mut bad = emf_palette(&base);
         let mut p = u32s(&[1, 0, 2]); // declares 2, carries 1
         p.extend_from_slice(&[1, 2, 3, 0]);
@@ -32614,6 +32681,274 @@ mod tests {
         assert!(
             decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &wmf_record(0x0234, &[]))).is_none()
         );
+    }
+
+    /// Object-index semantics past SELECTOBJECT/SELECTPALETTE:
+    /// every other record naming an object-table index is the
+    /// corresponding GDI call during playback, so naming a
+    /// nonexistent, deleted or wrong-type object (or EMF
+    /// index 0, reserved for the metafile itself, MS-EMF
+    /// 3.1.1.1; or a stock value that is not the named type)
+    /// fails that call only — prior state stands, nothing is
+    /// drawn, playback continues. Covers EMR_SETCOLORSPACE
+    /// (2.3.8.7) / EMR_DELETECOLORSPACE (2.3.8.2) ihCS,
+    /// EMR_COLORCORRECTPALETTE (2.3.8.1) ihPalette (a valid
+    /// palette with entries to correct still fails cleanly:
+    /// the WCS correction is not reproduced),
+    /// EMR_SETPALETTEENTRIES (2.3.8.8) / EMR_RESIZEPALETTE
+    /// (2.3.8.4) ihPal, EMR_FILLRGN (2.3.5.10) / EMR_FRAMERGN
+    /// (2.3.5.11) ihBrush (EMR_INVERTRGN/EMR_PAINTRGN and
+    /// EMR_EXTSELECTCLIPRGN carry inline RGNDATA and
+    /// EMR_SELECTCLIPPATH only a mode, so EMF has no other
+    /// index form; there is no EMR_SELECTCLIPREGION), and
+    /// the WMF equivalents META_SELECTCLIPREGION (MS-WMF
+    /// 2.3.4.9), META_FILLREGION / META_FRAMEREGION /
+    /// META_INVERTREGION / META_PAINTREGION region+brush
+    /// indexes (WMF has no colour-space records, and its
+    /// palette records target the DC palette, so
+    /// META_RESIZEPALETTE with none selected is likewise a
+    /// no-op keeping the default palette). Truncated bodies
+    /// and malformed region data stay malformed; trailing
+    /// words are ignored.
+    #[test]
+    fn decode_to_rgb24_metafile_object_index_calls() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let u32s = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * img.width as usize + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, blue, white, black) = ([255, 0, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0]);
+
+        // EMF: palette ih=1 selected, red brush ih=2 and blue
+        // pen ih=3 selected, green brush ih=4 created and
+        // deleted, a green brush at reserved ih=0, colour
+        // space ih=5 created and set.
+        let mut p = u32s(&[1]);
+        p.extend_from_slice(&0x0300u16.to_le_bytes());
+        p.extend_from_slice(&2u16.to_le_bytes());
+        p.extend_from_slice(&[10, 20, 30, 0, 40, 50, 60, 0]);
+        let mut recs = emf_rec(49, &p); // CREATEPALETTE
+        recs.extend_from_slice(&emf_rec(48, &u32s(&[1]))); // SELECTPALETTE
+        recs.extend_from_slice(&emf_rec(39, &u32s(&[0, 0, 0x0000_FF00, 0]))); // green ih=0
+        recs.extend_from_slice(&emf_rec(39, &u32s(&[2, 0, 0x0000_00FF, 0]))); // red ih=2
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[2])));
+        recs.extend_from_slice(&emf_rec(38, &u32s(&[3, 0, 1, 0, 0x00FF_0000]))); // blue pen
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[3])));
+        recs.extend_from_slice(&emf_rec(39, &u32s(&[4, 0, 0x0000_FF00, 0]))); // green ih=4
+        recs.extend_from_slice(&emf_rec(40, &u32s(&[4]))); // DELETEOBJECT
+        recs.extend_from_slice(&emf_rec(99, &u32s(&[5]))); // CREATECOLORSPACE
+        recs.extend_from_slice(&emf_rec(100, &u32s(&[5]))); // SETCOLORSPACE
+        recs.extend_from_slice(&emf_rec(43, &u32s(&[0, 0, 3, 3]))); // RECTANGLE
+                                                                    // Invalid palette calls: missing, brush, reserved 0
+                                                                    // and stock-flag indexes set/resize/correct nothing.
+        for ih in [99u32, 2, 0, 0x8000_000F] {
+            let mut p = u32s(&[ih, 0, 1]);
+            p.extend_from_slice(&[1, 2, 3, 0]);
+            recs.extend_from_slice(&emf_rec(50, &p)); // SETPALETTEENTRIES
+            recs.extend_from_slice(&emf_rec(51, &u32s(&[ih, 1]))); // RESIZEPALETTE
+            recs.extend_from_slice(&emf_rec(111, &u32s(&[ih, 0, 2, 0]))); // COLORCORRECTPALETTE
+        }
+        // Valid palette, zero entries, trailing word ignored.
+        recs.extend_from_slice(&emf_rec(111, &u32s(&[1, 0, 0, 0, 0xDEAD_BEEF])));
+        // Invalid colour-space calls delete/set nothing: the
+        // brush, palette and colour space all survive.
+        for ih in [99u32, 2, 1, 0] {
+            recs.extend_from_slice(&emf_rec(100, &u32s(&[ih]))); // SETCOLORSPACE
+        }
+        for ih in [99u32, 2, 1, 0, 0x8000_0014] {
+            recs.extend_from_slice(&emf_rec(101, &u32s(&[ih]))); // DELETECOLORSPACE
+        }
+        recs.extend_from_slice(&emf_rec(100, &u32s(&[5, 0xDEAD_BEEF]))); // still there
+                                                                         // Invalid FILLRGN/FRAMERGN brushes draw nothing:
+                                                                         // missing, pen, deleted, reserved 0 (green brush
+                                                                         // stored there), stock pen/palette/unknown/DC_PEN.
+        let rgn_data = |rect: (i32, i32, i32, i32)| {
+            let mut p = u32s(&[32, 1, 1, 16, 0, 0, 4, 3]);
+            for n in [rect.0, rect.1, rect.2, rect.3] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p
+        };
+        let fill_rgn = |ih: u32, rect: (i32, i32, i32, i32)| {
+            let data = rgn_data(rect);
+            let mut p = u32s(&[0, 0, 4, 3, data.len() as u32, ih]);
+            p.extend_from_slice(&data);
+            emf_rec(71, &p) // EMR_FILLRGN
+        };
+        for ih in [
+            99u32,
+            3,
+            4,
+            0,
+            0x8000_0007,
+            0x8000_000F,
+            0x8000_0009,
+            0x8000_0013,
+        ] {
+            recs.extend_from_slice(&fill_rgn(ih, (1, 1, 3, 3)));
+        }
+        for ih in [99u32, 3] {
+            let data = rgn_data((0, 0, 4, 3));
+            let mut p = u32s(&[0, 0, 4, 3, data.len() as u32, ih, 1, 1]);
+            p.extend_from_slice(&data);
+            recs.extend_from_slice(&emf_rec(72, &p)); // EMR_FRAMERGN
+        }
+        // Valid stock-brush fill, palette-index pixel, then
+        // deleting the colour space for real: setting or
+        // deleting the deleted index is a failed call.
+        recs.extend_from_slice(&fill_rgn(0x8000_0000, (3, 0, 4, 1))); // WHITE_BRUSH
+        let mut p = u32s(&[3, 2]);
+        p.extend_from_slice(&0x0100_0001u32.to_le_bytes());
+        recs.extend_from_slice(&emf_rec(15, &p)); // SETPIXELV palette index 1
+        recs.extend_from_slice(&emf_rec(101, &u32s(&[5]))); // DELETECOLORSPACE
+        recs.extend_from_slice(&emf_rec(100, &u32s(&[5]))); // deleted
+        recs.extend_from_slice(&emf_rec(101, &u32s(&[5]))); // already deleted
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(px(&img, 1, 1), red); // brush + no invalid fill
+        assert_eq!(px(&img, 2, 1), blue); // pen kept
+        assert_eq!(px(&img, 3, 0), white); // valid stock fill
+        assert_eq!(px(&img, 3, 1), black); // untouched
+        assert_eq!(px(&img, 3, 2), [40, 50, 60]); // palette kept whole
+
+        // Malformed EMF bodies still fail cleanly, including
+        // an invalid index with a structurally short body or
+        // malformed region data.
+        let mut bad_rgn = fill_rgn(99, (0, 0, 1, 1));
+        bad_rgn[36] = 2; // RGNDATA iType, past bounds/cb/ihBrush/header size
+        for bad in [
+            emf_rec(100, &[]),
+            emf_rec(101, &[]),
+            emf_rec(111, &u32s(&[1, 0])),
+            emf_rec(50, &u32s(&[99, 0, 1])), // entry bytes missing
+            emf_rec(51, &u32s(&[99])),       // count missing
+            emf_rec(71, &u32s(&[0, 0, 4, 3, 48])), // ihBrush missing
+            emf_rec(72, &u32s(&[0, 0, 4, 3, 48, 99, 1])), // stroke height missing
+            bad_rgn,
+        ] {
+            let mut mixed = recs.clone();
+            mixed.extend_from_slice(&bad);
+            assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+        }
+
+        // WMF: palette slot 0 selected, red brush slot 1 and
+        // blue pen slot 2 selected, region slot 3 (column
+        // x=3), green brush slot 4 created and deleted.
+        let words = |ns: &[u16]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let mut p = words(&[0x0300, 2]);
+        p.extend_from_slice(&[10, 20, 30, 0, 40, 50, 60, 0]);
+        let mut recs = wmf_record(0x00F7, &p); // CREATEPALETTE slot 0
+        recs.extend_from_slice(&wmf_record(0x0234, &words(&[0]))); // SELECTPALETTE
+        recs.extend_from_slice(&wmf_solid_brush(1, 0x0000_00FF)); // red slot 1
+        recs.extend_from_slice(&wmf_solid_pen(2, 1, 0x00FF_0000)); // blue slot 2
+        let mut p = words(&[0, 6]);
+        p.extend_from_slice(&0u32.to_le_bytes());
+        for n in [0i16, 1, 0, 0, 0, 4, 3] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        for n in [2u16, 0, 3, 3, 4, 2] {
+            p.extend_from_slice(&n.to_le_bytes()); // band: count, top, bottom, x pair, count
+        }
+        recs.extend_from_slice(&wmf_record(0x06FF, &p)); // CREATEREGION slot 3
+        let brush_only = |colorref: u32| {
+            let mut p = words(&[0]);
+            p.extend_from_slice(&colorref.to_le_bytes());
+            p.extend_from_slice(&words(&[0]));
+            wmf_record(0x02FC, &p) // CREATEBRUSHINDIRECT, unselected
+        };
+        recs.extend_from_slice(&brush_only(0x0000_FF00)); // green slot 4
+        recs.extend_from_slice(&wmf_record(0x01F0, &words(&[4]))); // DELETEOBJECT
+                                                                   // Invalid clip-region calls leave the clip unset.
+        for ih in [99u16, 1, 0, 4] {
+            recs.extend_from_slice(&wmf_record(0x012C, &words(&[ih]))); // SELECTCLIPREGION
+        }
+        recs.extend_from_slice(&wmf_record(0x012C, &words(&[99, 0xBEEF]))); // trailing word
+                                                                            // Invalid region/brush pairs draw nothing.
+        for (region, brush) in [(99u16, 1u16), (1, 1), (3, 99), (3, 2), (3, 4), (0, 1)] {
+            recs.extend_from_slice(&wmf_record(0x0228, &words(&[region, brush])));
+            // FILLREGION
+        }
+        recs.extend_from_slice(&wmf_record(0x0228, &words(&[3, 99, 0xBEEF]))); // trailing
+        for (region, brush) in [(99u16, 1u16), (3, 99)] {
+            recs.extend_from_slice(&wmf_record(0x0429, &words(&[region, brush, 1, 1])));
+        }
+        for ih in [99u16, 1] {
+            recs.extend_from_slice(&wmf_record(0x012A, &words(&[ih]))); // INVERTREGION
+        }
+        for ih in [99u16, 2] {
+            recs.extend_from_slice(&wmf_record(0x012B, &words(&[ih]))); // PAINTREGION
+        }
+        // Rectangle over the whole canvas (clip really is
+        // unset), valid fill of the x=3 column with a fresh
+        // green brush (slot 4 reused), palette-index pixel.
+        let mut p = Vec::new();
+        for n in [3i16, 4, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x041B, &p)); // RECTANGLE
+        recs.extend_from_slice(&brush_only(0x0000_FF00)); // green slot 4 again
+        recs.extend_from_slice(&wmf_record(0x0228, &words(&[3, 4]))); // FILLREGION
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x0100_0001u32.to_le_bytes());
+        for n in [2i16, 3] {
+            p.extend_from_slice(&n.to_le_bytes()); // y, x
+        }
+        recs.extend_from_slice(&wmf_record(0x041F, &p)); // SETPIXEL palette index 1
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 0, 0), blue); // pen, unclipped
+        assert_eq!(px(&img, 1, 1), red);
+        assert_eq!(px(&img, 2, 1), red);
+        assert_eq!(px(&img, 3, 0), [0, 255, 0]); // valid region fill
+        assert_eq!(px(&img, 3, 2), [40, 50, 60]); // palette kept
+
+        // Malformed WMF bodies still fail cleanly.
+        for bad in [
+            wmf_record(0x012C, &[]),
+            wmf_record(0x0228, &words(&[3])),
+            wmf_record(0x0429, &words(&[3, 4, 1])),
+            wmf_record(0x012A, &[]),
+            wmf_record(0x012B, &[]),
+        ] {
+            let mut mixed = recs.clone();
+            mixed.extend_from_slice(&bad);
+            assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &mixed)).is_none());
+        }
+
+        // WMF RESIZEPALETTE with no palette selected has no
+        // destination: the default palette stays (index 1
+        // dark red, index 249 static red), instead of a
+        // manufactured black palette replacing it.
+        let mut recs = wmf_record(0x0139, &words(&[3])); // RESIZEPALETTE
+        for (index, x, y) in [(1u32, 1i16, 2i16), (249, 3, 0)] {
+            let mut p = Vec::new();
+            p.extend_from_slice(&(0x0100_0000 | index).to_le_bytes());
+            for n in [y, x] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            recs.extend_from_slice(&wmf_record(0x041F, &p)); // SETPIXEL
+        }
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 1, 2), [128, 0, 0]);
+        assert_eq!(px(&img, 3, 0), red);
     }
 
     /// Delete-object semantics (MS-EMF 2.3.8.3 + 3.1.1.1,
@@ -35741,8 +36076,9 @@ mod tests {
 
     /// Region objects (ENG-4): WMF META_CREATEREGION scan-band
     /// regions fill/paint/invert/frame and META_SELECTCLIPREGION
-    /// (or selecting the region) clips later drawing; a malformed
-    /// region object or a non-brush fill brush fails cleanly.
+    /// (or selecting the region) clips later drawing; naming a
+    /// malformed region object or a non-brush fill brush is a
+    /// failed call drawing nothing.
     #[test]
     fn decode_to_rgb24_wmf_region_objects() {
         let rect = |l: i16, t: i16, r: i16, b: i16| {
@@ -35859,8 +36195,18 @@ mod tests {
         let want: Vec<u8> = [blue, blue, red, red].repeat(3).concat();
         assert_eq!(decoded.rgb24, want);
 
-        // A region object with a wrong ObjectType, and FILLREGION
-        // naming a pen as its brush, fail the decode cleanly.
+        // A region object with a wrong ObjectType creates no
+        // region to name, and FILLREGION naming a pen as its
+        // brush names no brush: both are failed calls, and
+        // later drawing still plays.
+        let set_pixel = |colorref: u32, x: i16, y: i16| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&colorref.to_le_bytes());
+            for n in [y, x] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            wmf_record(0x041F, &p) // META_SETPIXEL
+        };
         let mut bad = region(&[(0, 1, &[(0, 1)])]);
         bad[8] = 7; // ObjectType low byte (after size+function+nextInChain)
         let mut recs = wmf_solid_brush(0, 0x00FF_0000);
@@ -35870,7 +36216,9 @@ mod tests {
             p.extend_from_slice(&n.to_le_bytes());
         }
         recs.extend_from_slice(&wmf_record(0x0228, &p)); // FILLREGION
-        assert!(decode_to_rgb24(&wrap_wmf(&recs)).is_none());
+        recs.extend_from_slice(&set_pixel(0x0000_00FF, 1, 0)); // red
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(&decoded.rgb24[3..6], [255, 0, 0]);
         let mut recs = wmf_solid_pen(0, 1, 0x0000_00FF); // pen, slot 0
         recs.extend_from_slice(&region(&[(0, 1, &[(0, 1)])])); // slot 1
         let mut p = Vec::new();
@@ -35878,14 +36226,17 @@ mod tests {
             p.extend_from_slice(&n.to_le_bytes()); // region, pen-as-brush
         }
         recs.extend_from_slice(&wmf_record(0x0228, &p)); // FILLREGION
-        assert!(decode_to_rgb24(&wrap_wmf(&recs)).is_none());
+        recs.extend_from_slice(&set_pixel(0x00FF_0000, 1, 0)); // blue
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(&decoded.rgb24[3..6], [0, 0, 255]);
     }
 
     /// Region records (ENG-4): EMF EMR_FILLRGN / EMR_FRAMERGN /
     /// EMR_INVERTRGN / EMR_PAINTRGN rasterize their RGNDATA rect
     /// lists (fill/frame with the named brush, paint with the DC
-    /// brush, invert XORs); an unknown brush handle or malformed
-    /// region data fails cleanly.
+    /// brush, invert XORs); an unknown brush handle is a failed
+    /// call drawing nothing, malformed region data fails
+    /// cleanly.
     #[test]
     fn decode_to_rgb24_emf_region_records() {
         fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
@@ -35980,14 +36331,19 @@ mod tests {
         .concat();
         assert_eq!(decoded.rgb24, want);
 
-        // FILLRGN naming an unknown brush handle fails.
+        // FILLRGN naming an unknown brush handle is a failed
+        // call: nothing fills, later drawing still plays.
         let data = rgn_data(&[(0, 0, 1, 1)]);
         let mut p = i32s(&[0, 0, 1, 1]);
         p.extend_from_slice(&(data.len() as u32).to_le_bytes());
         p.extend_from_slice(&99u32.to_le_bytes());
         p.extend_from_slice(&data);
-        let recs = emf_rec(71, &p);
-        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut recs = emf_rec(71, &p);
+        recs.extend_from_slice(&brush(1, 0x0000_00FF, true)); // red
+        recs.extend_from_slice(&emf_rec(43, &i32s(&[0, 0, 4, 3]))); // RECTANGLE
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let i = (4 + 1) * 3;
+        assert_eq!(&decoded.rgb24[i..i + 3], [255, 0, 0]);
         // Region data that is not RDH_RECTANGLES fails.
         let mut data = rgn_data(&[(0, 0, 1, 1)]);
         data[4] = 2; // iType
