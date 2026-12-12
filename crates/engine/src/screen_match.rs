@@ -5644,11 +5644,12 @@ impl MetafileJoinCut {
 /// the bevel diagonal joins the outer wall corners at
 /// half each adjoining segment's support width and a
 /// round join keeps the tip ellipse centred on the
-/// vertex, as on a polyline; a miter join past its
-/// limit still returns its nominal cut so the caller
-/// can fail cleanly (the limit is a ratio to the line
-/// width, which an elliptical tip makes
-/// direction-dependent, DOC-20). A compound line
+/// vertex, as on a polyline; a miter or
+/// miter-clipped join past its limit still returns
+/// its nominal cut so the caller can fail cleanly
+/// (the limit is a ratio to the line width, which an
+/// elliptical tip makes direction-dependent,
+/// DOC-20). A compound line
 /// (Microsoft Learn Pen.CompoundArray: fractions of
 /// the distance across the pen width) does not move
 /// this boundary; its stripes only select pixels
@@ -5805,7 +5806,11 @@ struct MetafileCapCut {
     /// DashedLineCapType names no size at all), which
     /// an elliptical tip makes direction-dependent
     /// with no official pin for which width sizes the
-    /// extension (DOC-20).
+    /// extension -- the nominal pen width, the support
+    /// width perpendicular to travel, and the cap
+    /// shape itself carried through the tip matrix
+    /// (a parallelogram for Square) are all consistent
+    /// with the cited text (DOC-20).
     tip_inv: Option<[f64; 4]>,
     /// Device (width, height, middle inset) of a filled
     /// adjustable arrow custom cap (cap 4); `None`
@@ -6416,19 +6421,22 @@ impl MetafileCanvas<'_> {
                 }
                 let ratio = 1.0 / cos_half;
                 if paint.style.tip.is_some()
-                    && paint.style.join == 0
+                    && matches!(paint.style.join, 0 | 3)
                     && ratio > paint.style.miter_limit
                 {
-                    // A miter join past its limit clips,
-                    // but the limit is a ratio to the line
+                    // A miter join past its limit clips
+                    // and a miter-clipped join bevels, but
+                    // the limit is a ratio to the line
                     // width and an elliptical tip makes
                     // that width direction-dependent, so
-                    // when the bevel would trigger is not
-                    // pinned (DOC-20); fail cleanly. An
-                    // explicit bevel join has no such
-                    // ratio: its diagonal joins the outer
-                    // wall corners, each at half its
-                    // segment's support width.
+                    // the clipped distance and when the
+                    // bevel would trigger are not pinned
+                    // (DOC-20); fail cleanly. Within the
+                    // limit both keep the sharp corner and
+                    // need no cut below. An explicit bevel
+                    // join has no such ratio: its diagonal
+                    // joins the outer wall corners, each
+                    // at half its segment's support width.
                     return None;
                 }
                 // Half the width stroked orthogonal to a
@@ -8017,8 +8025,11 @@ fn rasterize_metafile_shape(
                 // bevel/round/miter-clipped join on the
                 // inside ring (Inset, Right clockwise,
                 // Left counterclockwise, with or without a
-                // tip), and a miter join past its limit
-                // on the inside ring or under a tip, still
+                // tip), a miter join past its limit
+                // on the inside ring or under a tip, and a
+                // miter-clipped join past its limit under
+                // a tip (within it the sharp corner
+                // stands), still
                 // fail cleanly: on the inside ring the
                 // offset arc meets the offset closing line
                 // at a parametric angle far from the
@@ -8239,22 +8250,35 @@ fn rasterize_metafile_shape(
                     // A miter cut (join 0 past its limit)
                     // on the inside ring under a non-centre
                     // alignment or under a tip is unpinned
-                    // (see above); under a compound line it
-                    // clips at the same plane as without
-                    // one. The other joins are gated before
-                    // this point. A GDI geometric
-                    // PS_JOIN_MITER pen bevels past the DC
-                    // miter limit (join 3 above).
+                    // (see above), as is a miter-clipped
+                    // join's bevel fallback (join 3 past
+                    // its limit) under a tip, whose
+                    // trigger ratio's line width the tip
+                    // makes direction-dependent; within
+                    // the limit join 3 keeps the sharp
+                    // corner and `arc_join_cut` returns no
+                    // cut. Under a compound line a miter
+                    // cut clips at the same plane as
+                    // without one. The other joins are
+                    // gated before this point. A GDI
+                    // geometric PS_JOIN_MITER pen bevels
+                    // past the DC miter limit (join 3
+                    // above, never an EMF+ pen, so never
+                    // under a tip).
                     let aligned_outside = emf_plus_pen
                         && paint.style.alignment != 0
                         && arc.kind != MetafileArcKind::Arc
                         && ring_outside;
                     let miter_cut_unsupported = emf_plus_pen
-                        && join == 0
-                        && ((paint.style.alignment != 0
-                            && arc.kind != MetafileArcKind::Arc
-                            && !ring_outside)
-                            || (paint.style.tip.is_some() && arc.kind != MetafileArcKind::Arc));
+                        && ((join == 0
+                            && ((paint.style.alignment != 0
+                                && arc.kind != MetafileArcKind::Arc
+                                && !ring_outside)
+                                || (paint.style.tip.is_some()
+                                    && arc.kind != MetafileArcKind::Arc)))
+                            || (join == 3
+                                && paint.style.tip.is_some()
+                                && arc.kind != MetafileArcKind::Arc));
                     let tip = paint.style.tip;
                     let mut cut =
                         |vertex: (f64, f64), u: Option<(f64, f64)>, w: Option<(f64, f64)>| {
@@ -9950,10 +9974,13 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// outside the boundary), anchor caps, custom caps outside the filled
 /// adjustable-arrow subset, an
 /// anisotropic/sheared pen transform combined with
-/// caps/a dashed-line cap/a miter-clipped join
-/// (its bevel fallback's trigger ratio is a multiple
-/// of the line width; likewise a miter turn past the
-/// miter limit), compound lines with
+/// caps/a dashed-line cap (their shapes are sized by
+/// the line width, which the tip makes
+/// direction-dependent), a miter or miter-clipped
+/// turn past the miter limit under a tip (its
+/// clipped distance / bevel fallback's trigger ratio
+/// is a multiple of the line width; within the limit
+/// both keep the sharp corner), compound lines with
 /// Inset alignment, EMF+ caps on a
 /// connecting-line arc outline, the reserved
 /// MultiFormat records (0x4005..0x4007),
@@ -12298,20 +12325,27 @@ impl EmfPlusState {
     /// stroke width perpendicular to travel), plain or
     /// compound (compound fractions split that support
     /// width, Microsoft Learn Pen.CompoundArray),
-    /// miter join within its limit, bevel join (the
-    /// bevel diagonal joins the outer wall corners,
-    /// each at half its segment's support width --
-    /// Microsoft Learn LineJoin.Bevel, a diagonal
-    /// corner) or round join (the outer boundary is
-    /// the elliptical tip centred on the vertex,
-    /// tangent to both walls -- Microsoft Learn
-    /// LineJoin.Round, a circular arc, under the
-    /// Pen.Transform ellipse; a miter-clipped join's
-    /// bevel-fallback trigger, a miter join's clipped
-    /// distance and the miter-limit ratio are
-    /// multiples of the line width, which the tip
-    /// makes direction-dependent and unpinned,
-    /// DOC-20);
+    /// miter or miter-clipped join within its limit
+    /// (both keep the sharp corner there -- Microsoft
+    /// Learn LineJoin: MiterClipped produces a sharp
+    /// corner or a beveled corner depending on whether
+    /// the miter length exceeds the miter limit, and
+    /// Pen.MiterLimit makes the limit the maximum
+    /// allowed ratio of miter length to stroke width;
+    /// past the limit both fail cleanly, since that
+    /// ratio's line width, a miter join's clipped
+    /// distance and a miter-clipped join's
+    /// bevel-fallback trigger are multiples of the
+    /// line width, which the tip makes
+    /// direction-dependent and unpinned, DOC-20),
+    /// bevel join (the bevel diagonal joins the outer
+    /// wall corners, each at half its segment's
+    /// support width -- Microsoft Learn
+    /// LineJoin.Bevel, a diagonal corner) or round
+    /// join (the outer boundary is the elliptical tip
+    /// centred on the vertex, tangent to both walls --
+    /// Microsoft Learn LineJoin.Round, a circular arc,
+    /// under the Pen.Transform ellipse);
     /// a filled adjustable-arrow custom cap (centre
     /// alignment, no compound line; the Default
     /// fill/stroke-path custom cap and an unfilled
@@ -12595,14 +12629,11 @@ impl EmfPlusState {
             _ => Arc::default(),
         };
         if tip.is_some()
-            && (!matches!(start_cap, 0 | 2)
-                || !matches!(end_cap, 0 | 2)
-                || dash_cap != 0
-                || !matches!(join, 0 | 1 | 2))
+            && (!matches!(start_cap, 0 | 2) || !matches!(end_cap, 0 | 2) || dash_cap != 0)
         {
             // Only the flat/round-cap, flat-dashed-line-cap,
             // solid-or-dashed,
-            // plain-or-compound, miter/bevel/round-join
+            // plain-or-compound, any-join
             // anisotropic subset is reproduced: a compound fraction
             // is a fraction of the distance across the
             // width of the pen (Pen.CompoundArray), and
@@ -21875,9 +21906,12 @@ mod tests {
         let mut optional = tip.clone();
         optional.extend_from_slice(&dwords(&[2])); // alignment Left
         assert!(draw(0x201, 2.0, &optional, &east).is_some());
+        // A miter-clipped join under the tip strokes a
+        // straight line (no vertex to join); its turns
+        // are pinned in the anisotropic bevel fixture.
         let mut optional = tip.clone();
         optional.extend_from_slice(&dwords(&[3])); // join MiterClipped
-        assert!(draw(0x09, 2.0, &optional, &east).is_none());
+        assert!(draw(0x09, 2.0, &optional, &east).is_some());
         // A rotated or anisotropic world transform does not
         // commute with the tip; singular and huge matrices
         // and the zero-width hairline fail cleanly.
@@ -23062,13 +23096,19 @@ mod tests {
     /// tip centred on the vertex, tangent to both
     /// walls. Width 4, tip diag(2, 1): north/south
     /// segments stroke 8 thick, east/west 4, tip
-    /// semi-axes 4 and 2. A miter-clipped join (its
-    /// bevel-fallback trigger ratio is a multiple of
-    /// the line width), caps with a bevel/round join, a
-    /// bevel/round join on an arc outline under the tip
-    /// and a miter join past its limit (the limit ratio's line
-    /// width is direction-dependent) still fail
-    /// cleanly.
+    /// semi-axes 4 and 2. A miter-clipped join within
+    /// its miter limit keeps the sharp corner, as a
+    /// miter join does (Microsoft Learn LineJoin:
+    /// MiterClipped produces a sharp corner or a
+    /// beveled corner depending on whether the miter
+    /// length exceeds the miter limit; Pen.MiterLimit:
+    /// the limit is the maximum allowed ratio of miter
+    /// length to stroke width). Past the limit it
+    /// still fails cleanly, as a miter join does: the
+    /// bevel-fallback trigger is that ratio to the
+    /// line width, which the elliptical tip makes
+    /// direction-dependent. Caps with a bevel/round
+    /// join still fail cleanly.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic_bevel() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -23300,27 +23340,59 @@ mod tests {
         );
         let img = draw(0x09, &dwords(&[2]), &ellipse).unwrap();
         assert_eq!((px(&img, 2, 8), px(&img, 12, 8)), (red, green));
-        // A miter-clipped join (its bevel-fallback
-        // trigger ratio is a multiple of the line
-        // width, which the tip makes
-        // direction-dependent) and a square cap with
-        // a bevel or round join still fail cleanly.
-        // A bevel or round join on an open arc outline
-        // under the tip is a no-op (no vertex; a pie's
-        // vertices cut in the optional-data fixture).
-        assert!(draw(0x09, &dwords(&[3]), &ell).is_none());
+        // A miter-clipped join within its limit (the
+        // L turn's ratio is sqrt(2), under the default
+        // limit 10 and under an explicit limit 2) keeps
+        // the sharp corner exactly as a miter join
+        // does, on the open L and the closed rect; a
+        // square cap with a bevel or round join still
+        // fails cleanly. Past the limit -- an explicit
+        // limit 1 on the same L, whose ratio exceeds
+        // it -- the bevel fallback's trigger ratio is
+        // a multiple of the line width, which the tip
+        // makes direction-dependent, so it fails
+        // cleanly as a miter join past its limit does.
+        let img = draw(0x09, &dwords(&[3]), &ell).unwrap();
+        assert_eq!(
+            (px(&img, 4, 6), px(&img, 5, 6), px(&img, 4, 7)),
+            (red, red, red)
+        );
+        let img = draw(0x09, &dwords(&[3]), &rect).unwrap();
+        assert_eq!((px(&img, 4, 2), px(&img, 4, 3)), (red, red));
+        let mut optional = dwords(&[3]);
+        optional.extend_from_slice(&floats(&[2.0]));
+        assert!(draw(0x19, &optional, &ell).is_some());
+        let mut optional = dwords(&[3]);
+        optional.extend_from_slice(&floats(&[1.0]));
+        assert!(draw(0x19, &optional, &ell).is_none());
         assert!(draw(0x0B, &dwords(&[1, 1]), &ell).is_none());
         assert!(draw(0x0B, &dwords(&[1, 2]), &ell).is_none());
+        // A bevel, round or miter-clipped join on an
+        // open arc outline under the tip is a no-op (no
+        // vertex; a pie's vertices cut in the
+        // optional-data fixture), and a miter-clipped
+        // join is a no-op on the smooth ellipse ring.
+        // On a pie outline the centre vertex turns 90
+        // degrees: within the default limit it strokes,
+        // past an explicit limit 1 it fails cleanly.
         let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 20.0, 12.0]));
-        for join in [1, 2] {
+        for join in [1, 2, 3] {
             let img = draw(0x09, &dwords(&[join]), &arc).unwrap();
             assert_eq!((px(&img, 12, 13), px(&img, 12, 2)), (red, green));
         }
+        let img = draw(0x09, &dwords(&[3]), &ellipse).unwrap();
+        assert_eq!((px(&img, 2, 8), px(&img, 12, 8)), (red, green));
+        let pie = plus(0x4011, 0, &floats(&[0.0, 90.0, 2.0, 2.0, 20.0, 12.0]));
+        assert!(draw(0x09, &dwords(&[3]), &pie).is_some());
+        let mut optional = dwords(&[3]);
+        optional.extend_from_slice(&floats(&[1.0]));
+        assert!(draw(0x19, &optional, &pie).is_none());
         // A sharp turn past the miter limit fails cleanly
-        // under a miter join; the explicit bevel join
-        // strokes it.
+        // under a miter or miter-clipped join; the
+        // explicit bevel join strokes it.
         let sharp = lines(&[(2.0, 8.0), (20.0, 8.0), (4.0, 9.0)]);
         assert!(draw(0x01, &[], &sharp).is_none());
+        assert!(draw(0x09, &dwords(&[3]), &sharp).is_none());
         assert!(draw(0x09, &dwords(&[1]), &sharp).is_some());
         assert!(draw(0x09, &dwords(&[2]), &sharp).is_some());
     }
