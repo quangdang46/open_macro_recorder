@@ -12822,6 +12822,10 @@ impl EmfPlusState {
     /// allocation. A strict decode keeps alpha; a
     /// truncated PNG/BMP the strict decoder rejects falls
     /// back to the lenient row decoders as opaque.
+    /// Trailing bytes past the image end (alignment
+    /// padding included: the CompressedImageData array,
+    /// MS-EMFPLUS 2.2.2.10, has no size field) are ignored
+    /// by the codec, as Image.FromStream ignores them.
     fn emf_plus_compressed_image(bytes: &[u8]) -> Option<(Arc<Vec<u8>>, i64, i64)> {
         let format = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             ImageFormat::Png
@@ -13698,15 +13702,19 @@ impl EmfPlusState {
     fn object(&mut self, object_type: u32, data: &[u8]) -> Option<EmfPlusObject> {
         // Every graphics object (MS-EMFPLUS 2.2.1) starts
         // with an EmfPlusGraphicsVersion. A malformed
-        // version makes the object unsupported, inert
-        // until used, as other malformations of the
+        // version -- including data too short to hold one
+        // -- makes the object unsupported, inert until
+        // used, as other malformations of the
         // brush/pen/image/image-attributes/font/
         // string-format types do; path and region
         // malformations fail the decode at once, and so
         // does a bad version there (the path check itself
         // is in `parse_path`, the image check in
-        // `emf_plus_image`).
-        rd_u32(data, 0)?;
+        // `emf_plus_image`). ObjectTypeInvalid, a
+        // CustomLineCap (no record references one by id)
+        // and undefined ObjectTypes (2.1.1.21) have no
+        // layout to validate and likewise stay inert
+        // until used.
         let version_ok = emf_plus_version_ok(data, 0);
         Some(match object_type {
             1 | 2 if !version_ok => EmfPlusObject::Unsupported,
@@ -31609,6 +31617,21 @@ mod tests {
         .unwrap();
         assert_eq!(row(&img, 0), [red, green, red, green]);
         assert_eq!(row(&img, 1), [blue, [128, 128, 128], blue, [128, 128, 128]]);
+        // Trailing bytes past the image itself are part of
+        // the CompressedImageData array (MS-EMFPLUS
+        // 2.2.2.10: no size field, the compression type is
+        // determined from the data itself, and DataSize is
+        // 32-bit-aligned so alignment padding trails a
+        // compressed image whose length is not a multiple
+        // of four): the codec stops at the image end, as
+        // Image.FromStream does, so junk past a PNG/GIF/BMP
+        // paints the same pixels.
+        for bytes in [png, gif, bmp] {
+            let mut long = bytes.to_vec();
+            long.extend_from_slice(&[0xA5; 8]);
+            let img = scene(&image(1, 1, &long), &draw([0.0, 0.0, 2.0, 2.0])).unwrap();
+            assert_eq!(row(&img, 0), [red, green, black, black]);
+        }
         // Unsupported forms fail cleanly when drawn.
         for bad in [
             image(2, 1, png),             // metafile image, unknown MetafileDataType
@@ -36045,14 +36068,23 @@ mod tests {
     /// object data (MS-EMFPLUS 2.3.5.1), and each object
     /// type's layout (2.2.1) ends at a fixed size or at its
     /// variable fields plus AlignmentPadding to a multiple
-    /// of four -- solid/hatch/linear-gradient/texture
-    /// brush, pen (embedded solid brush last), path,
-    /// region, image, font, string format and image
-    /// attributes alike. Trailing bytes past that end, or a
-    /// truncated object, must not paint from the valid
-    /// prefix: the object is malformed and using it (or, for
-    /// path/region, defining it) fails the whole decode. A
-    /// continued object split across records still paints.
+    /// of four -- solid/hatch/linear-gradient/texture/
+    /// path-gradient brush, pen (embedded solid brush
+    /// last), path, region, image, font, string format and
+    /// image attributes alike. Trailing bytes past that
+    /// end, or a truncated object, must not paint from the
+    /// valid prefix: the object is malformed and using it
+    /// (or, for path/region, defining it) fails the whole
+    /// decode. A continued object split across records
+    /// still paints. An ObjectTypeInvalid (0), a
+    /// CustomLineCap (9, which no record references by id)
+    /// or an undefined ObjectType (10..=127) from the
+    /// ObjectType enumeration (2.1.1.21) has no 2.2.1
+    /// layout to validate, and an object too short to hold
+    /// even its EmfPlusGraphicsVersion is malformed like a
+    /// bad version: both stay inert until used (path and
+    /// region still fail at once), never failing a decode
+    /// that does not use them.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_object_datasize() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -36112,6 +36144,17 @@ mod tests {
         linear.extend_from_slice(&dwords(&[0xFFC8_0000, 0xFF00_00C8, 0, 0]));
         let mut texture = dwords(&[ver, 2, 0, 0, ver, 1, 1, 1, 4, 0x0026_200A, 0, 0xFF00_00C8]);
         texture.truncate(48);
+        // Path-gradient: red centre at (0.5, 0.5), blue
+        // boundary path around the whole 4x3 canvas, clamp.
+        // Pixel (1,1) lies 0.4 of the centre-to-boundary ray
+        // out, so 0.6 toward the centre: [120, 0, 80].
+        let mut boundary = dwords(&[ver, 4, 0]);
+        boundary.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 4.0, 3.0, 0.0, 3.0]));
+        boundary.extend_from_slice(&[0, 1, 1, 0x81]);
+        let mut path_gradient = dwords(&[ver, 3, 1, 4, 0xFFC8_0000]);
+        path_gradient.extend_from_slice(&floats(&[0.5, 0.5]));
+        path_gradient.extend_from_slice(&dwords(&[1, 0xFF00_00C8, boundary.len() as u32]));
+        path_gradient.extend_from_slice(&boundary);
         let mut pen = dwords(&[ver, 0, 0, 0]);
         pen.extend_from_slice(&floats(&[1.0]));
         pen.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
@@ -36195,6 +36238,15 @@ mod tests {
                 vec![fill_brush.clone()],
                 (1, 1),
                 blue,
+            ),
+            (
+                "path-gradient brush",
+                0x0100,
+                path_gradient.clone(),
+                vec![],
+                vec![fill_brush.clone()],
+                (1, 1),
+                [120, 0, 80],
             ),
             (
                 "pen",
@@ -36296,6 +36348,65 @@ mod tests {
             records.extend(uses.iter().cloned());
             assert!(scene(&records).is_none(), "{name} truncated");
         }
+        // The path-gradient centre is off-centre, so the
+        // exact object is asymmetric: the centre pixel is
+        // pure red, right of it 5/7 toward the centre
+        // along the horizontal ray, below it 0.6 along the
+        // vertical ray.
+        let img = scene(&[plus(0x4008, 0x0100, &path_gradient), fill_brush.clone()])
+            .expect("exact path-gradient brush");
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 1, 0), [143, 0, 57]);
+        assert_eq!(px(&img, 0, 1), [120, 0, 80]);
+        // Invalid, custom-line-cap and undefined object
+        // types, and known types too short for a version,
+        // are inert while unused -- even empty -- and fail
+        // only when a record uses them as that type. Path
+        // and region still fail at definition.
+        for object_type in [0u16, 1, 2, 5, 6, 7, 8, 9, 10, 127] {
+            for len in 0..4usize {
+                let img = scene(&[
+                    plus(0x4008, object_type << 8, &vec![0xA5; len]),
+                    fill_inline.clone(),
+                ])
+                .unwrap_or_else(|| panic!("unused type {object_type} len {len} inert"));
+                assert_eq!(px(&img, 2, 1), blue, "type {object_type} len {len}");
+                assert_eq!(px(&img, 0, 0), white, "type {object_type} len {len}");
+            }
+        }
+        for object_type in [0u16, 9, 10, 127] {
+            let img = scene(&[
+                plus(0x4008, object_type << 8, &[0xA5; 8]),
+                fill_inline.clone(),
+            ])
+            .unwrap_or_else(|| panic!("unused type {object_type} junk inert"));
+            assert_eq!(px(&img, 2, 1), blue, "type {object_type} junk");
+            // Using it as a brush fails the whole decode.
+            assert!(scene(&[
+                plus(0x4008, object_type << 8, &[0xA5; 8]),
+                fill_brush.clone(),
+            ])
+            .is_none());
+        }
+        for object_type in [3u16, 4] {
+            for len in 0..4usize {
+                assert!(scene(&[
+                    plus(0x4008, object_type << 8, &vec![0xA5; len]),
+                    fill_inline.clone(),
+                ])
+                .is_none());
+            }
+        }
+        // Short brush/pen/image objects fail when used.
+        assert!(scene(&[plus(0x4008, 0x0100, &[0xA5; 2]), fill_brush.clone()]).is_none());
+        let mut draw_lines = dwords(&[2]);
+        draw_lines.extend_from_slice(&floats(&[0.0, 1.0, 3.0, 1.0]));
+        assert!(scene(&[plus(0x4008, 0x0200, &[]), plus(0x400D, 0, &draw_lines),]).is_none());
+        assert!(scene(&[
+            plus(0x4008, 0x0500, &[0xA5; 3]),
+            plus(0x401A, 0, &draw_image)
+        ])
+        .is_none());
         // A continued solid brush (TotalObjectSize across
         // two fragments) paints; the same framing with
         // trailing bytes inside the total does not.
