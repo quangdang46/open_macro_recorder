@@ -200,7 +200,7 @@ fn decode_bmp_lenient(encoded: &[u8]) -> Option<Rgb24Image> {
 /// bare DIBs extracted from ICO entries (height already halved) and,
 /// via [`decode_bmp_lenient`], for `BM` files.
 /// Palette argument for DIB decoding (MS-WMF ColorUsage
-/// 2.1.1.6; MS-EMF DIBColors has only the first two):
+/// 2.1.1.6; MS-EMF DIBColors 2.1.9, same three values):
 /// `Rgb` is DIB_RGB_COLORS (colour table holds RGB entries);
 /// `PalColors` is DIB_PAL_COLORS (colour table holds 16-bit
 /// indices into the selected logical palette, or the default
@@ -1159,7 +1159,8 @@ fn dib_band_geometry(
 /// `None` is an absent mask (both buffers empty), which GDI
 /// treats as an all-ones mask. A present mask must be a 1bpp
 /// uncompressed DIB; its colour table is irrelevant (the bits
-/// are the mask), so DIB_PAL_COLORS usage is accepted as-is.
+/// are the mask), so any DIBColors usage (MS-EMF 2.1.9,
+/// including DIB_PAL_INDICES) is accepted as-is.
 fn decode_emf_mask(
     record: &[u8],
     usage: u32,
@@ -1172,7 +1173,7 @@ fn decode_emf_mask(
     if cb_bmi == 0 && cb_bits == 0 {
         return Some(None);
     }
-    if usage > 1 || cb_bmi == 0 || cb_bits == 0 {
+    if usage > 2 || cb_bmi == 0 || cb_bits == 0 {
         return None;
     }
     let bmi = record.get(off_bmi as usize..(off_bmi as usize).checked_add(cb_bmi as usize)?)?;
@@ -2859,7 +2860,9 @@ fn mono_pattern_image(
 /// Pattern brush from an EMF EMR_CREATEMONOBRUSH (93) /
 /// EMR_CREATEDIBPATTERNBRUSHPT (94) record: ihBrush, iUsage,
 /// off/cb Bmi, off/cb Bits, then the BMI and bits buffers.
-/// DIB_PAL_COLORS resolves through the palette selected at
+/// The usage is a DIBColors value (MS-EMF 2.1.9, so
+/// DIB_PAL_INDICES included); DIB_PAL_COLORS and
+/// DIB_PAL_INDICES resolve through the palette selected at
 /// creation time, as in GDI; malformed DIBs stay
 /// `Unsupported`, failing only if actually drawn with. The
 /// mono form reads the raw 1bpp bits (its colour table does
@@ -2875,14 +2878,14 @@ fn emf_pattern_brush(rec: &[u8], mono: bool, palette: Option<&MetafilePalette>) 
     ) else {
         return unsupported;
     };
-    if usage > 1 {
+    if usage > 2 {
         return unsupported;
     }
     if !mono {
-        let pal = if usage == 1 {
-            DibPal::PalColors(palette)
-        } else {
-            DibPal::Rgb
+        let pal = match usage {
+            1 => DibPal::PalColors(palette),
+            2 => DibPal::PalIndices(palette),
+            _ => DibPal::Rgb,
         };
         return match decode_emf_dib(rec, off_bmi, cb_bmi, off_bits, cb_bits, pal) {
             Some(img) => MetafileBrush::Pattern {
@@ -4206,26 +4209,25 @@ impl MetafileState {
         }
     }
 
-    /// DIB colour-table interpretation for an EMF blit usage
-    /// value (MS-EMF DIBColors: DIB_RGB_COLORS /
-    /// DIB_PAL_COLORS only) against the currently selected
+    /// DIB colour-table interpretation for a blit usage
+    /// value (MS-EMF DIBColors 2.1.9 / MS-WMF ColorUsage
+    /// 2.1.1.6: DIB_RGB_COLORS, DIB_PAL_COLORS and
+    /// DIB_PAL_INDICES -- no colour table, pixels are
+    /// palette indices) against the currently selected
     /// palette; an unknown usage fails.
     fn dib_pal(&self, usage: u32) -> Option<DibPal<'_>> {
         match usage {
             0 => Some(DibPal::Rgb),
             1 => Some(DibPal::PalColors(self.dc.palette.as_deref())),
+            2 => Some(DibPal::PalIndices(self.dc.palette.as_deref())),
             _ => None,
         }
     }
 
     /// As [`Self::dib_pal`] for a WMF ColorUsage field
-    /// (MS-WMF 2.1.1.6), which also defines DIB_PAL_INDICES:
-    /// no colour table, pixels are palette indices.
+    /// (MS-WMF 2.1.1.6, the same three values).
     fn wmf_dib_pal(&self, usage: u32) -> Option<DibPal<'_>> {
-        match usage {
-            2 => Some(DibPal::PalIndices(self.dc.palette.as_deref())),
-            _ => self.dib_pal(usage),
-        }
+        self.dib_pal(usage)
     }
 
     /// Select the palette object at `index` into the DC
@@ -43902,6 +43904,325 @@ mod tests {
             let mut recs = set_pixel(3, 0, 0x0000_00FF);
             recs.extend_from_slice(&esc);
             recs.extend_from_slice(&set_pixel(0, 2, 0x0000_FF00));
+            assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).is_none());
+        }
+    }
+
+    /// DIB_PAL_INDICES (usage 2) in EMF and in WMF
+    /// META_SETDIBTODEV bands / core headers. MS-EMF 2.1.9
+    /// DIBColors defines DIB_RGB_COLORS 0, DIB_PAL_COLORS 1
+    /// and DIB_PAL_INDICES 2 ("No color table exists. The
+    /// pixels in the DIB are indices into the current logical
+    /// palette in the playback device context"), and the
+    /// bitmap records' UsageSrc (2.3.1, e.g. EMR_BITBLT,
+    /// EMR_SETDIBITSTODEVICE, EMR_STRETCHDIBITS) and the
+    /// pattern-brush Usage (2.3.7.4/5
+    /// EMR_CREATEDIBPATTERNBRUSHPT / EMR_CREATEMONOBRUSH)
+    /// are values in that enumeration, so EMF usage 2 is
+    /// valid, not an error. MS-WMF 2.1.1.6 ColorUsage has
+    /// the same three values; META_SETDIBTODEV (2.3.1.4)
+    /// carries ColorUsage, ScanCount and StartScan, and its
+    /// DIB (2.2.2.9) header may be a BitmapCoreHeader
+    /// (2.2.2.2, HeaderSize 0x0C) as well as a
+    /// BitmapInfoHeader. An index the selected palette does
+    /// not define fails cleanly when a pixel uses it (no
+    /// partial image, even after a valid draw); indices no
+    /// pixel uses are inert. A usage past the enumeration
+    /// fails cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_pal_indices_emf_wmf_band() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let u32s = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let (a, b, c, d) = ([10, 20, 30], [200, 100, 50], [1, 2, 3], [250, 240, 230]);
+        let (red, green, black, white) = ([255, 0, 0], [0, 255, 0], [0, 0, 0], [255, 255, 255]);
+        // Logical palette [a, b, c, d], created and selected.
+        let emf_palette = {
+            let mut p = u32s(&[1]);
+            p.extend_from_slice(&0x0300u16.to_le_bytes());
+            p.extend_from_slice(&4u16.to_le_bytes());
+            for e in [a, b, c, d] {
+                p.extend_from_slice(&[e[0], e[1], e[2], 0]);
+            }
+            let mut v = emf_rec(49, &p); // CREATEPALETTE ih=1
+            v.extend_from_slice(&emf_rec(48, &u32s(&[1]))); // SELECTPALETTE
+            v
+        };
+        let wmf_palette = {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0x0300u16.to_le_bytes());
+            p.extend_from_slice(&4u16.to_le_bytes());
+            for e in [a, b, c, d] {
+                p.extend_from_slice(&[e[0], e[1], e[2], 0]);
+            }
+            let mut v = wmf_record(0x00F7, &p); // CREATEPALETTE slot 0
+            v.extend_from_slice(&wmf_record(0x0234, &0u16.to_le_bytes()));
+            v
+        };
+        // EMR_STRETCHDIBITS dest (0,0), src (0,0,w,h), separate
+        // BMI/bits buffers.
+        let emf_stretch = |usage: u32, bmi: &[u8], bits: &[u8], w: i32, h: i32| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&81u32.to_le_bytes());
+            v.extend_from_slice(&((80 + bmi.len() + bits.len()) as u32).to_le_bytes());
+            for n in [0i32, 0, 3, 2, 0, 0, 0, 0, w, h] {
+                v.extend_from_slice(&n.to_le_bytes()); // bounds, dest, src
+            }
+            v.extend_from_slice(&80u32.to_le_bytes()); // offBmiSrc
+            v.extend_from_slice(&(bmi.len() as u32).to_le_bytes());
+            v.extend_from_slice(&((80 + bmi.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+            v.extend_from_slice(&usage.to_le_bytes());
+            v.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+            for n in [w, h] {
+                v.extend_from_slice(&n.to_le_bytes()); // cxDest, cyDest
+            }
+            assert_eq!(v.len(), 80);
+            v.extend_from_slice(bmi);
+            v.extend_from_slice(bits);
+            v
+        };
+        // EMR_SETDIBITSTODEVICE dest (1,1), src (0,1,2,2), band
+        // start/scans over the bits buffer.
+        let emf_band = |usage: u32, bmi: &[u8], bits: &[u8], start: u32, scans: u32| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&80u32.to_le_bytes());
+            v.extend_from_slice(&((76 + bmi.len() + bits.len()) as u32).to_le_bytes());
+            for n in [0i32, 0, 3, 2, 1, 1, 0, 1, 2, 2] {
+                v.extend_from_slice(&n.to_le_bytes()); // bounds, dest, src
+            }
+            v.extend_from_slice(&76u32.to_le_bytes()); // offBmiSrc
+            v.extend_from_slice(&(bmi.len() as u32).to_le_bytes());
+            v.extend_from_slice(&((76 + bmi.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+            v.extend_from_slice(&usage.to_le_bytes());
+            v.extend_from_slice(&start.to_le_bytes()); // iStartScan
+            v.extend_from_slice(&scans.to_le_bytes()); // cScans
+            assert_eq!(v.len(), 76);
+            v.extend_from_slice(bmi);
+            v.extend_from_slice(bits);
+            v
+        };
+        // META_SETDIBTODEV: usage, numscans, startscan, srcY,
+        // srcX, extY, extX, destY, destX, then the DIB.
+        let wmf_setdib = |params: [i16; 9], dib: &[u8]| {
+            let mut p = Vec::new();
+            for n in params {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p.extend_from_slice(dib);
+            wmf_record(0x0D33, &p)
+        };
+        // 8bpp BitmapCoreHeader DIB, rows top-down, no table.
+        let core_dib = |w: u16, h: u16, rows: &[&[u8]]| {
+            let mut dib = Vec::new();
+            dib.extend_from_slice(&12u32.to_le_bytes()); // HeaderSize
+            dib.extend_from_slice(&w.to_le_bytes());
+            dib.extend_from_slice(&h.to_le_bytes());
+            dib.extend_from_slice(&1u16.to_le_bytes()); // planes
+            dib.extend_from_slice(&8u16.to_le_bytes()); // BitCount
+            for row in rows.iter().rev() {
+                dib.extend_from_slice(row);
+                dib.resize(dib.len() + 4 - row.len(), 0); // DWORD pad
+            }
+            dib
+        };
+
+        // EMF STRETCHDIBITS usage 2: 8bpp 3x2, BMI is the bare
+        // 40-byte header (no colour table; ColorsUsed=1 does
+        // not bound the identity table), pixels are indices.
+        let dib = dib_raw(3, 2, 8, 1, &[], &[&[1, 0, 2], &[3, 2, 0]]);
+        let mut recs = emf_palette.clone();
+        recs.extend_from_slice(&emf_stretch(2, &dib[..40], &dib[40..], 3, 2));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        let want: Vec<u8> = [
+            b, a, c, black, //
+            d, c, a, black, //
+            black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // Usage past DIBColors, and a pixel using an index
+        // the 4-entry palette does not define, fail the whole
+        // decode even after a valid draw.
+        for (usage, dib) in [
+            (3u32, dib.clone()),
+            (2, dib_raw(3, 2, 8, 0, &[], &[&[1, 100, 2], &[3, 2, 0]])),
+        ] {
+            let mut recs = emf_rec(15, &u32s(&[3, 0, 0x0000_00FF])); // SETPIXELV
+            recs.extend_from_slice(&emf_palette);
+            recs.extend_from_slice(&emf_stretch(usage, &dib[..40], &dib[40..], 3, 2));
+            assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        }
+
+        // EMF SETDIBITSTODEVICE usage 2, partial band: 2x4
+        // DIB, band scans 1..3 hold [1,2] then [2,3] in array
+        // order (scan 0 is the bottom row), drawn at (1,1).
+        let full = dib_raw(2, 4, 8, 0, &[], &[&[0, 1], &[2, 3], &[1, 2], &[3, 0]]);
+        let band_bits = [1u8, 2, 0, 0, 2, 3, 0, 0];
+        let mut recs = emf_palette.clone();
+        recs.extend_from_slice(&emf_band(2, &full[..40], &band_bits, 1, 2));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want_band: Vec<u8> = [
+            black, black, black, black, //
+            black, c, d, black, //
+            black, b, c, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want_band);
+
+        // EMF CREATEDIBPATTERNBRUSHPT usage 2 tiles palette
+        // indices; CREATEMONOBRUSH usage 2 is in the
+        // enumeration and its 1bpp bits paint text/bk as
+        // usual (no colour table follows the header).
+        let emf_pattern = |kind: u32, usage: u32, bmi: &[u8], bits: &[u8]| {
+            let mut p = Vec::new();
+            for n in [
+                2u32,
+                usage,
+                32,
+                bmi.len() as u32,
+                32 + bmi.len() as u32,
+                bits.len() as u32,
+            ] {
+                p.extend_from_slice(&n.to_le_bytes()); // ih, usage, off/cb
+            }
+            p.extend_from_slice(bmi);
+            p.extend_from_slice(bits);
+            emf_rec(kind, &p)
+        };
+        let emf_rect = emf_rec(43, &[0, 0, 4, 3].map(i32::to_le_bytes).concat());
+        let dib = dib_raw(2, 2, 8, 0, &[], &[&[1, 0], &[3, 2]]);
+        let mut recs = emf_palette.clone();
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[0x8000_0008]))); // NULL_PEN
+        recs.extend_from_slice(&emf_pattern(94, 2, &dib[..40], &dib[40..]));
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[2]))); // SELECTOBJECT
+        recs.extend_from_slice(&emf_rect);
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            b, a, b, a, //
+            d, c, d, c, //
+            b, a, b, a,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+        let dib = dib_raw(2, 2, 1, 0, &[], &[&[0b1000_0000], &[0b0100_0000]]);
+        let mut recs = emf_rec(24, &u32s(&[0x0000_00FF])); // text red
+        recs.extend_from_slice(&emf_rec(25, &u32s(&[0x0000_FF00]))); // bk green
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[0x8000_0008]))); // NULL_PEN
+        recs.extend_from_slice(&emf_pattern(93, 2, &dib[..40], &dib[40..]));
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[2])));
+        recs.extend_from_slice(&emf_rect);
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            green, red, green, red, //
+            red, green, red, green, //
+            green, red, green, red,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // EMF MASKBLT with usage 2 on both source and mask:
+        // foreground copies palette indices, background
+        // inverts the black canvas.
+        let src = dib_raw(4, 1, 8, 0, &[], &[&[1, 0, 2, 3]]);
+        let mask = mask_dib(&[&[1, 0, 1, 0]]);
+        let mut rec = emf_mask_plg(
+            78,
+            0x55CC_0020, // MAKEROP4(SRCCOPY, DSTINVERT)
+            (0, 0, 4, 1),
+            [(0, 0); 3],
+            &src,
+            (4, 1),
+            Some((&mask, 0, 0)),
+        );
+        rec[80..84].copy_from_slice(&2u32.to_le_bytes()); // UsageSrc
+        rec[108..112].copy_from_slice(&2u32.to_le_bytes()); // UsageMask
+        let mut recs = emf_palette.clone();
+        recs.extend_from_slice(&rec);
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            b, white, c, white, //
+            black, black, black, black, //
+            black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // WMF SETDIBTODEV usage 2, partial band over a
+        // contiguous info-header DIB: same band as the EMF
+        // scene, header height 4 with only scans 1..3 of
+        // bits present.
+        let mut band_dib = full[..40].to_vec();
+        band_dib.extend_from_slice(&band_bits);
+        let mut recs = wmf_palette.clone();
+        recs.extend_from_slice(&wmf_setdib([2, 2, 1, 1, 0, 2, 2, 1, 1], &band_dib));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.rgb24, want_band);
+
+        // WMF core-header usage 2, full scans: bits follow
+        // the 12-byte header directly (no colour table).
+        let dib = core_dib(3, 2, &[&[2, 1, 0], &[0, 3, 1]]);
+        let mut recs = wmf_palette.clone();
+        recs.extend_from_slice(&wmf_setdib([2, 2, 0, 0, 0, 2, 3, 0, 0], &dib));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        let want: Vec<u8> = [
+            c, b, a, black, //
+            a, d, b, black, //
+            black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // WMF core-header usage 2, partial band: 2x4 core
+        // DIB, band scan 2 alone holds [2,3], drawn at (1,1)
+        // with srcY=2.
+        let mut band_dib = core_dib(2, 4, &[&[0, 0], &[0, 0], &[0, 0], &[0, 0]]);
+        band_dib.truncate(12);
+        band_dib.extend_from_slice(&[2, 3, 0, 0]);
+        let mut recs = wmf_palette.clone();
+        recs.extend_from_slice(&wmf_setdib([2, 1, 2, 2, 0, 1, 2, 1, 1], &band_dib));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        let want: Vec<u8> = [
+            black, black, black, black, //
+            black, c, d, black, //
+            black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // WMF usage past ColorUsage, and an undefined index
+        // used inside the band, fail cleanly after a valid
+        // draw.
+        let wmf_px = {
+            let mut p = 0x0000_00FFu32.to_le_bytes().to_vec();
+            p.extend_from_slice(&0i16.to_le_bytes()); // y
+            p.extend_from_slice(&3i16.to_le_bytes()); // x
+            wmf_record(0x041F, &p) // META_SETPIXEL
+        };
+        let mut bad_band = full[..40].to_vec();
+        bad_band.extend_from_slice(&[100, 0, 0, 0, 2, 3, 0, 0]);
+        for rec in [
+            wmf_setdib([3, 2, 1, 1, 0, 2, 2, 1, 1], &band_dib),
+            wmf_setdib([2, 2, 1, 1, 0, 2, 2, 1, 1], &bad_band),
+        ] {
+            let mut recs = wmf_px.clone();
+            recs.extend_from_slice(&wmf_palette);
+            recs.extend_from_slice(&rec);
             assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).is_none());
         }
     }
