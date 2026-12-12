@@ -14341,17 +14341,60 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     }
                 }
             }
-            // EMR_EXTESCAPE: iEscape, cjIn, data. By intent it
-            // does not draw, but only the escapes that cannot
-            // affect the raster are skipped (see
-            // metafile_escape_inert); EMR_DRAWESCAPE (105)
-            // and EMR_NAMEDESCAPE (110) pass arbitrary driver
-            // data meant to draw and stay unsupported.
-            106 => {
+            // EMR_DRAWESCAPE (105, MS-EMF 2.3.6.1) and
+            // EMR_EXTESCAPE (106, MS-EMF 2.3.6.2): iEscape,
+            // cjIn, data (cjIn bytes MUST be present). The
+            // record form only picks the driver entry point;
+            // whether anything can draw is decided by
+            // iEscape, so only the escapes that cannot affect
+            // the raster are skipped (see
+            // metafile_escape_inert) and drawing escapes
+            // (DRAWPATTERNRECT, PASSTHROUGH, ...) fail cleanly
+            // in both forms.
+            105 | 106 => {
                 let function = rd_u32(rec, 8)?;
                 let data_len = rd_u32(rec, 12)? as usize;
                 let data = rec.get(16..16usize.checked_add(data_len)?)?;
                 if !metafile_escape_inert(function, data) {
+                    return None;
+                }
+            }
+            // EMR_NAMEDESCAPE (110, MS-EMF 2.3.6.3): iEscape,
+            // cjDriver (MUST be even), cjIn, a null-terminated
+            // Unicode DriverName of cjDriver bytes, then cjIn
+            // bytes of Data for that named printer driver.
+            // Same inert-function rule as the other escape
+            // forms; malformed driver name/lengths fail.
+            110 => {
+                let function = rd_u32(rec, 8)?;
+                let driver_len = rd_u32(rec, 12)? as usize;
+                let data_len = rd_u32(rec, 16)? as usize;
+                if driver_len % 2 != 0 || driver_len < 2 {
+                    return None;
+                }
+                let driver = rec.get(20..20usize.checked_add(driver_len)?)?;
+                // Null-terminated: the last UTF-16 unit is 0.
+                if driver[driver_len - 2..] != [0, 0] {
+                    return None;
+                }
+                let data_off = 20usize.checked_add(driver_len)?;
+                let data = rec.get(data_off..data_off.checked_add(data_len)?)?;
+                if !metafile_escape_inert(function, data) {
+                    return None;
+                }
+            }
+            // EMR_GLSRECORD (102, MS-EMF 2.3.9.2): cbData,
+            // Data. EMR_GLSBOUNDEDRECORD (103, MS-EMF
+            // 2.3.9.1): Bounds, cbData, Data. Both specify an
+            // OpenGL function, which may draw, so only the
+            // cbData == 0 form (spec: no data is attached to
+            // the record) is inert; any attached OpenGL data
+            // fails cleanly instead of returning a partial
+            // image (real GDI+ playback behaviour for GLS
+            // data is unverified, DOC-20).
+            102 | 103 => {
+                let cb_off = if kind == 102 { 8 } else { 24 };
+                if rd_u32(rec, cb_off)? != 0 {
                     return None;
                 }
             }
@@ -16935,9 +16978,18 @@ mod tests {
     /// (printer queries, MFCOMMENT/GDICOMMENT metadata, doc
     /// framing) are skipped like GDI+ playback, while escapes
     /// that could draw or recolour (DRAWPATTERNRECT,
-    /// PASSTHROUGH, SETCOLORTABLE, embedded EMF/WMF comments,
-    /// DRAWESCAPE/NAMEDESCAPE) still fail the decode cleanly
-    /// instead of returning a partial image (AC27).
+    /// PASSTHROUGH, SETCOLORTABLE, embedded EMF/WMF comments)
+    /// still fail the decode cleanly instead of returning a
+    /// partial image (AC27). EMR_DRAWESCAPE (105, MS-EMF
+    /// 2.3.6.1) and EMR_NAMEDESCAPE (110, MS-EMF 2.3.6.3:
+    /// iEscape, cjDriver even, cjIn, null-terminated Unicode
+    /// DriverName, Data) are inert only for the same
+    /// non-drawing escape functions as EMR_EXTESCAPE;
+    /// EMR_GLSRECORD (102, MS-EMF 2.3.9.2) and
+    /// EMR_GLSBOUNDEDRECORD (103, MS-EMF 2.3.9.1) are inert
+    /// only with cbData == 0 (no OpenGL function data
+    /// attached) — a GLS record carrying data specifies an
+    /// OpenGL function that may draw and still fails.
     #[test]
     fn decode_to_rgb24_metafile_escapes() {
         // WMF META_ESCAPE (0x0626): escape function, byte
@@ -17030,34 +17082,90 @@ mod tests {
             v.extend_from_slice(data);
             v
         };
+        // EMR_DRAWESCAPE (105) shares the EXTESCAPE layout;
+        // EMR_NAMEDESCAPE (110): iEscape, cjDriver, cjIn,
+        // DriverName (UTF-16, null-terminated), Data.
+        let emf_draw_escape = |function: u32, data: &[u8]| {
+            let mut v = emf_ext_escape(function, data);
+            v[0..4].copy_from_slice(&105u32.to_le_bytes());
+            v
+        };
+        let emf_named_escape = |function: u32, driver: &[u16], data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&110u32.to_le_bytes());
+            v.extend_from_slice(&((20 + driver.len() * 2 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&function.to_le_bytes());
+            v.extend_from_slice(&((driver.len() * 2) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            for unit in driver {
+                v.extend_from_slice(&unit.to_le_bytes());
+            }
+            v.extend_from_slice(data);
+            v
+        };
+        // EMR_GLSRECORD (102): cbData, Data.
+        // EMR_GLSBOUNDEDRECORD (103): Bounds, cbData, Data.
+        let emf_gls = |bounded: bool, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&(if bounded { 103u32 } else { 102 }).to_le_bytes());
+            let fixed = if bounded { 28 } else { 12 };
+            v.extend_from_slice(&((fixed + data.len()) as u32).to_le_bytes());
+            if bounded {
+                for n in [0i32, 0, 3, 2] {
+                    v.extend_from_slice(&n.to_le_bytes());
+                }
+            }
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let driver: Vec<u16> = "winspool\0".encode_utf16().collect();
         let mut records = emf_stretch_dibits(&dib_2x1());
         records.extend_from_slice(&emf_comment(b"plain comment\0\0\0"));
         // BEGINGROUP / ENDGROUP / UNICODE_STRING public
-        // comments and an inert EXTESCAPE are skipped.
+        // comments, inert EXTESCAPE/DRAWESCAPE/NAMEDESCAPE
+        // (QUERYESCSUPPORT) and empty GLS records are
+        // skipped; the surrounding blit still draws.
         records.extend_from_slice(&public_comment(2));
         records.extend_from_slice(&public_comment(3));
         records.extend_from_slice(&public_comment(0x40));
         records.extend_from_slice(&emf_ext_escape(8, &[25, 0, 0, 0]));
+        records.extend_from_slice(&emf_draw_escape(8, &[25, 0, 0, 0]));
+        records.extend_from_slice(&emf_named_escape(8, &driver, &[25, 0, 0, 0]));
+        records.extend_from_slice(&emf_gls(false, &[]));
+        records.extend_from_slice(&emf_gls(true, &[]));
         let decoded = decode_to_rgb24(&wrap_emf(&records)).unwrap();
         assert_eq!((decoded.width, decoded.height), (4, 3));
         // A bare embedded-WMF public comment (no Version/WMF
-        // buffer) and a bare
-        // multiformats comment (no OutputRect/formats) are
-        // malformed, an unknown public comment may draw, and
-        // DRAWESCAPE (105) /
-        // NAMEDESCAPE (110) pass arbitrary driver data: all
-        // fail cleanly, as does a drawing EXTESCAPE.
-        let mut draw_escape = emf_ext_escape(8, &[25, 0, 0, 0]);
-        draw_escape[0..4].copy_from_slice(&105u32.to_le_bytes());
-        let mut named_escape = emf_ext_escape(8, &[25, 0, 0, 0]);
-        named_escape[0..4].copy_from_slice(&110u32.to_le_bytes());
+        // buffer) and a bare multiformats comment (no
+        // OutputRect/formats) are malformed, an unknown
+        // public comment may draw, drawing escapes fail in
+        // all three escape record forms, a GLS record with
+        // OpenGL data may draw, and malformed escape/GLS
+        // records (length fields past the record, odd or
+        // unterminated cjDriver) all fail cleanly.
+        let mut named_odd_driver = emf_named_escape(8, &driver, &[25, 0, 0, 0]);
+        named_odd_driver[12..16].copy_from_slice(&3u32.to_le_bytes());
+        let mut named_no_nul = emf_named_escape(8, &driver, &[25, 0, 0, 0]);
+        let nul_at = 20 + (driver.len() - 1) * 2;
+        named_no_nul[nul_at..nul_at + 2].copy_from_slice(&0x78u16.to_le_bytes());
+        let mut named_overrun = emf_named_escape(8, &driver, &[25, 0, 0, 0]);
+        named_overrun[16..20].copy_from_slice(&100u32.to_le_bytes());
+        let mut gls_overrun = emf_gls(false, &[1, 2, 3, 4]);
+        gls_overrun[8..12].copy_from_slice(&100u32.to_le_bytes());
         for escape in [
             public_comment(0x8000_0001), // WINDOWS_METAFILE
             public_comment(0x4000_0004), // MULTIFORMATS
             public_comment(0x1234_5678), // unknown public id
             emf_ext_escape(25, &[0u8; 12]),
-            draw_escape,
-            named_escape,
+            emf_draw_escape(25, &[0u8; 12]), // DRAWPATTERNRECT
+            emf_named_escape(19, &driver, b"raw\0"), // PASSTHROUGH
+            emf_gls(false, &[1, 2, 3, 4]),
+            emf_gls(true, &[1, 2, 3, 4]),
+            named_odd_driver,
+            named_no_nul,
+            named_overrun,
+            gls_overrun,
         ] {
             let mut mixed = emf_stretch_dibits(&dib_2x1());
             mixed.extend_from_slice(&escape);
