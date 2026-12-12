@@ -14036,13 +14036,16 @@ impl EmfPlusState {
                         draws.push(self.shape(geom, None, Some(pen)));
                     }
                 }
-                // EmfPlusFillRegion: region id in the low flag
-                // byte, S flag + BrushId as FillRects. The
-                // region predicate clips a canvas-sized fill,
-                // intersected with the current clip, so empty
-                // and infinite regions need no special casing.
+                // EmfPlusFillRegion (MS-EMFPLUS 2.3.4.21):
+                // region id in the low flag byte, S flag +
+                // BrushId as FillRects; the X bits between
+                // them are reserved and MUST be ignored.
+                // The region predicate clips a canvas-sized
+                // fill, intersected with the current clip,
+                // so empty and infinite regions need no
+                // special casing.
                 0x4013 => {
-                    if flags & !0x80FF != 0 || body.len() != 4 {
+                    if body.len() != 4 {
                         return None;
                     }
                     let m = self.xform()?;
@@ -14062,14 +14065,13 @@ impl EmfPlusState {
                     }
                     draws.push(draw);
                 }
-                // EmfPlusFillPath: path id in the low flag
-                // byte, S flag + BrushId as FillRects. Figures
-                // close implicitly; the path's winding flag
-                // picks the fill rule.
+                // EmfPlusFillPath (MS-EMFPLUS 2.3.4.17):
+                // path id in the low flag byte, S flag +
+                // BrushId as FillRects; the X bits between
+                // them are reserved and MUST be ignored.
+                // Figures close implicitly; the path's
+                // winding flag picks the fill rule.
                 0x4014 => {
-                    if flags & !0x80FF != 0 {
-                        return None;
-                    }
                     let m = self.xform()?;
                     let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
                     let (figures, winding) = self.path_figures(flags, m)?;
@@ -14081,13 +14083,13 @@ impl EmfPlusState {
                     }
                     draws.push(draw);
                 }
-                // EmfPlusDrawPath: path id in the low flag
-                // byte, PenId (object-table index) in the body.
-                // Open figures stay open.
+                // EmfPlusDrawPath (MS-EMFPLUS 2.3.4.11):
+                // path id in the low flag byte, PenId
+                // (object-table index) in the body; the
+                // whole high flag byte is X bits, reserved
+                // and MUST be ignored. Open figures stay
+                // open.
                 0x4015 => {
-                    if flags & !0x00FF != 0 {
-                        return None;
-                    }
                     let m = self.xform()?;
                     // An anisotropic tip strokes the
                     // flattened figures segment by segment
@@ -30700,8 +30702,8 @@ mod tests {
     /// in the low flag byte) and clip via EmfPlusSetClipRegion
     /// (0x4034, combine mode in flag bits 8..11, region id in
     /// the low byte, no body). Path nodes, unknown node types,
-    /// a node-count mismatch, missing region objects, unknown
-    /// combine modes/flag bits fail cleanly.
+    /// a node-count mismatch, missing region objects, and
+    /// unknown combine modes fail cleanly.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_region() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -30892,10 +30894,10 @@ mod tests {
         // Outside the subset / malformed: a path node whose
         // PathLength runs past the region object, an unknown
         // node type, a node-count mismatch, a missing region
-        // object, an unknown combine mode, an unknown
-        // FillRegion flag bit all fail
+        // object, and an unknown combine mode all fail
         // cleanly. (Valid path nodes: see the path-region
-        // test below.)
+        // test below; reserved FillRegion flag bits are
+        // ignored, see the reserved-X-bits fixture.)
         let path_node = dwords(&[0x1000_0001, 400, 0xDBC0_1002, 0, 0]);
         let bad_region = |nodes: &[u8], count: u32| {
             let mut s = region(2, count, nodes);
@@ -30911,11 +30913,6 @@ mod tests {
             {
                 let mut s = left.clone();
                 s.extend_from_slice(&plus(0x4034, (6 << 8) | 2, &[]));
-                s
-            },
-            {
-                let mut s = left.clone();
-                s.extend_from_slice(&plus(0x4013, 0xC002, &dwords(&[0xFF00_00C8])));
                 s
             },
         ] {
@@ -31410,6 +31407,195 @@ mod tests {
         stream.extend_from_slice(&draw_path);
         stream.extend_from_slice(&plus(0x4037, 2, &dwords(&[0, 1])));
         assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+    }
+
+    /// EMF+ reserved X flag bits (ENG-4): EmfPlusFillPath
+    /// (MS-EMFPLUS 2.3.4.17) and EmfPlusFillRegion
+    /// (2.3.4.21) lay Flags out as S, seven X bits, then
+    /// the ObjectId byte; EmfPlusDrawPath (2.3.4.11) is
+    /// eight X bits over the ObjectId byte. X is
+    /// "Reserved and MUST be ignored" in all three, so
+    /// any subset of those bits paints exactly as the
+    /// same record with them clear, for both the inline
+    /// (S set) and object-brush (S clear) forms. The
+    /// semantic fields keep their meaning with X set:
+    /// an ObjectId past 63, a wrong-type object, or a
+    /// BrushId/PenId past 63 still fails the decode.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_reserved_x_bits() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, blue, fill, white) = (
+            [200, 0, 0],
+            [0, 200, 0],
+            [0, 0, 200],
+            [17, 34, 51],
+            [255, 255, 255],
+        );
+        // Brush object 0 (solid green), pen object 1 (red,
+        // width 1), path object 2 (an L: top bar to x=3,
+        // leg down column 0), region object 3 (the
+        // north-east and south-west corner pixels), and a
+        // decoy path object 4 over the south-east pixel
+        // that no record here names.
+        let base = || {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+            pen_data.extend_from_slice(&floats(&[1.0]));
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut path_data = dwords(&[0xDBC0_1002, 6, 0]);
+            path_data.extend_from_slice(&floats(&[
+                0.0, 0.0, 3.0, 0.0, 3.0, 1.0, 1.0, 1.0, 1.0, 3.0, 0.0, 3.0,
+            ]));
+            path_data.extend_from_slice(&[0, 1, 1, 1, 1, 0x81, 0, 0]);
+            let rect_node = |x: f32, y: f32| {
+                let mut v = dwords(&[0x1000_0000]);
+                v.extend_from_slice(&floats(&[x, y, 1.0, 1.0]));
+                v
+            };
+            let mut region_data = dwords(&[0xDBC0_1002, 2, 2]);
+            region_data.extend_from_slice(&rect_node(3.0, 0.0));
+            region_data.extend_from_slice(&rect_node(0.0, 2.0));
+            let mut decoy_data = dwords(&[0xDBC0_1002, 4, 0]);
+            decoy_data.extend_from_slice(&floats(&[3.0, 2.0, 4.0, 2.0, 4.0, 3.0, 3.0, 3.0]));
+            decoy_data.extend_from_slice(&[0, 1, 1, 0x81]);
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0100,
+                &dwords(&[0xDBC0_1002, 0, 0xFF00_C800]),
+            ));
+            stream.extend_from_slice(&plus(0x4008, 0x0201, &pen_data));
+            stream.extend_from_slice(&plus(0x4008, 0x0302, &path_data));
+            stream.extend_from_slice(&plus(0x4008, 0x0403, &region_data));
+            stream.extend_from_slice(&plus(0x4008, 0x0304, &decoy_data));
+            stream
+        };
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = base();
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // FillPath, inline and object brush: every X
+        // subset paints the baseline L, pixel for pixel.
+        for (s, brush_id, want) in [(0x8000u16, 0xFF11_2233u32, fill), (0, 0, green)] {
+            let baseline = scene(&[plus(0x4014, s | 2, &dwords(&[brush_id]))]).unwrap();
+            assert_eq!(px(&baseline, 2, 0), want);
+            assert_eq!(px(&baseline, 0, 2), want);
+            assert_eq!(px(&baseline, 3, 0), white);
+            assert_eq!(px(&baseline, 1, 1), white); // the notch
+            assert_eq!(px(&baseline, 3, 2), white); // not path 4
+            for x in [0x0100u16, 0x4000, 0x7F00, 0x2A00] {
+                let img = scene(&[plus(0x4014, s | x | 2, &dwords(&[brush_id]))]).unwrap();
+                assert_eq!(img.rgb24, baseline.rgb24, "FillPath s {s:#x} x {x:#x}");
+            }
+        }
+        // DrawPath: the whole high byte is X, including
+        // the bit that is S in the fill records.
+        let baseline = scene(&[plus(0x4015, 2, &dwords(&[1]))]).unwrap();
+        assert_eq!(px(&baseline, 0, 0), red);
+        assert_eq!(px(&baseline, 2, 2), white);
+        assert_eq!(px(&baseline, 3, 2), white);
+        for x in [0x0100u16, 0x8000, 0xFF00, 0xA500] {
+            let img = scene(&[plus(0x4015, x | 2, &dwords(&[1]))]).unwrap();
+            assert_eq!(img.rgb24, baseline.rgb24, "DrawPath x {x:#x}");
+        }
+        // FillRegion, inline and object brush: the two
+        // opposite corners, nothing else.
+        for (s, brush_id, want) in [(0x8000u16, 0xFF00_00C8u32, blue), (0, 0, green)] {
+            let baseline = scene(&[plus(0x4013, s | 3, &dwords(&[brush_id]))]).unwrap();
+            assert_eq!(px(&baseline, 3, 0), want);
+            assert_eq!(px(&baseline, 0, 2), want);
+            assert_eq!(px(&baseline, 0, 0), white);
+            assert_eq!(px(&baseline, 3, 2), white);
+            assert_eq!(px(&baseline, 1, 1), white);
+            for x in [0x0100u16, 0x4000, 0x7F00, 0x2A00] {
+                let img = scene(&[plus(0x4013, s | x | 3, &dwords(&[brush_id]))]).unwrap();
+                assert_eq!(img.rgb24, baseline.rgb24, "FillRegion s {s:#x} x {x:#x}");
+            }
+        }
+        // All three together with every X bit set paint
+        // as the plain sequence does.
+        let plain = scene(&[
+            plus(0x4014, 0x8002, &dwords(&[0xFF11_2233])),
+            plus(0x4015, 2, &dwords(&[1])),
+            plus(0x4013, 0x8003, &dwords(&[0xFF00_00C8])),
+        ])
+        .unwrap();
+        let reserved = scene(&[
+            plus(0x4014, 0xFF02, &dwords(&[0xFF11_2233])),
+            plus(0x4015, 0xFF02, &dwords(&[1])),
+            plus(0x4013, 0xFF03, &dwords(&[0xFF00_00C8])),
+        ])
+        .unwrap();
+        assert_eq!(reserved.rgb24, plain.rgb24);
+        assert_eq!(px(&plain, 3, 0), blue);
+        assert_eq!(px(&plain, 0, 2), blue);
+        // Semantic fields still bite with X set: ObjectId
+        // 64, a wrong-type object (pen 1 / brush 0 / path
+        // 2 named where a path/region belongs), BrushId
+        // or PenId 64, and a FillRegion body past the one
+        // BrushId dword all fail cleanly.
+        for bad in [
+            plus(0x4014, 0xFF40, &dwords(&[0xFF11_2233])),
+            plus(0x4014, 0xFF01, &dwords(&[0xFF11_2233])),
+            plus(0x4014, 0x7F02, &dwords(&[64])),
+            plus(0x4015, 0xFF40, &dwords(&[1])),
+            plus(0x4015, 0xFF00, &dwords(&[1])),
+            plus(0x4015, 0xFF02, &dwords(&[64])),
+            plus(0x4013, 0xFF40, &dwords(&[0xFF00_00C8])),
+            plus(0x4013, 0xFF02, &dwords(&[0xFF00_00C8])),
+            plus(0x4013, 0x7F03, &dwords(&[64])),
+            plus(0x4013, 0xFF03, &dwords(&[0xFF00_00C8, 0])),
+        ] {
+            assert!(scene(&[bad]).is_none());
+        }
+        // And after supported reserved-bit drawing: no
+        // partial image.
+        assert!(scene(&[
+            plus(0x4014, 0xFF02, &dwords(&[0xFF11_2233])),
+            plus(0x4015, 0xFF40, &dwords(&[1])),
+        ])
+        .is_none());
     }
 
     /// WMF RecordType inventory (ENG-4): MS-WMF 2.1.1.1
