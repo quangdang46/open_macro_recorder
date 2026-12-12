@@ -13893,7 +13893,9 @@ impl EmfPlusState {
                         self.objects[id] = Some(object);
                     }
                 }
-                // EmfPlusClear: fill the whole canvas,
+                // EmfPlusClear (MS-EMFPLUS 2.3.4.1): fill
+                // the whole canvas; Flags are not used and
+                // MUST be ignored.
                 // ignoring clip/transform/compositing mode.
                 // Clear sets every pixel to the ARGB colour;
                 // the raster here is opaque, so the RGB is
@@ -13913,7 +13915,10 @@ impl EmfPlusState {
                     }
                     draws.push(draw);
                 }
-                // EmfPlusFillRects: BrushId, Count, RectData.
+                // EmfPlusFillRects (2.3.4.20): BrushId,
+                // Count, RectData. Flags are S/C over
+                // fourteen X bits, reserved and MUST be
+                // ignored.
                 0x400A => {
                     let count = rd_u32(body, 4)? as usize;
                     let m = self.xform()?;
@@ -13926,7 +13931,10 @@ impl EmfPlusState {
                         ));
                     }
                 }
-                // EmfPlusDrawRects: Count, RectData; pen in flags.
+                // EmfPlusDrawRects (2.3.4.13): Count,
+                // RectData; pen ObjectId in the low flag
+                // byte, C compressed rect, the other
+                // high-byte bits X and MUST be ignored.
                 0x400B => {
                     let count = rd_u32(body, 0)? as usize;
                     let m = self.xform()?;
@@ -13976,8 +13984,12 @@ impl EmfPlusState {
                         .collect::<Option<Vec<_>>>()?;
                     draws.push(self.shape(MetafileGeom::Lines(vec![line]), None, Some(pen)));
                 }
-                // EmfPlusFillEllipse / EmfPlusDrawEllipse: one
-                // rect (BrushId first for the fill).
+                // EmfPlusFillEllipse (2.3.4.16) /
+                // EmfPlusDrawEllipse (2.3.4.7): one rect
+                // (BrushId first for the fill). Fill flags
+                // are S/C over fourteen X bits; draw flags
+                // are X/C, six X bits, pen ObjectId byte;
+                // X MUST be ignored in both.
                 0x400E | 0x400F => {
                     let m = self.xform()?;
                     if kind == 0x400E {
@@ -14237,7 +14249,9 @@ impl EmfPlusState {
                 0x401A | 0x401B => {
                     draws.push(self.draw_image(kind, flags, body)?);
                 }
-                // EmfPlusDrawString (2.3.4.14): BrushId,
+                // EmfPlusDrawString (2.3.4.14): S flag,
+                // seven X bits (MUST be ignored) and the
+                // font ObjectId byte over BrushId,
                 // FormatID, Length, LayoutRect, StringData.
                 // Glyphs are not reproduced, so a record with
                 // characters fails; a zero Length paints
@@ -14558,7 +14572,9 @@ impl EmfPlusState {
                         offset(clip, ox, oy);
                     }
                 }
-                // EmfPlusDrawDriverString (2.3.4.6): BrushId,
+                // EmfPlusDrawDriverString (2.3.4.6): S
+                // flag, seven X bits (MUST be ignored) and
+                // the font ObjectId byte over BrushId,
                 // DriverStringOptionsFlags, MatrixPresent,
                 // GlyphCount, Glyphs, GlyphPos, optional
                 // TransformMatrix. As with DrawString, only
@@ -31964,6 +31980,354 @@ mod tests {
                 data
             }),
             plus(0x4018, 0xBF01, &curve_relative),
+        ] {
+            assert!(scene(&bad).is_none());
+        }
+    }
+
+    /// EMF+ reserved X flag bits, remaining drawing
+    /// records (ENG-4): MS-EMFPLUS lays Flags out as
+    /// EmfPlusClear (2.3.4.1) not used at all (SHOULD be
+    /// zero, MUST be ignored on receipt);
+    /// EmfPlusFillRects (2.3.4.20) and EmfPlusFillEllipse
+    /// (2.3.4.16) S/C over fourteen X bits;
+    /// EmfPlusDrawRects (2.3.4.13) and EmfPlusDrawEllipse
+    /// (2.3.4.7) X/C, six X bits, pen ObjectId byte;
+    /// EmfPlusDrawString (2.3.4.14) and
+    /// EmfPlusDrawDriverString (2.3.4.6) S, seven X
+    /// bits, font ObjectId byte. X is "Reserved and MUST
+    /// be ignored" in every one, so any X subset paints
+    /// exactly as the same record with X clear; with the
+    /// pie/point-array and path/region fixtures this
+    /// covers all 21 drawing records of 2.3.4. The
+    /// semantic fields keep their meaning with X set:
+    /// S/C still select the brush/rect form, and a
+    /// brush, pen, font or format id past 63, a
+    /// wrong-type object, or a nonzero character/glyph
+    /// count (glyphs are not reproduced) still fails.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_reserved_x_bits_rects_text() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, blue, white) = ([200, 0, 0], [0, 200, 0], [0, 0, 200], [255, 255, 255]);
+        // Brush object 0 (solid green), pen object 1 (red,
+        // width 1), font object 2, string-format object 3.
+        // A red sentinel pixel at the north-west corner is
+        // painted before the record under test, so the
+        // zero-character text records have something to
+        // leave untouched and Clear has something to erase.
+        let base = || {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+            pen_data.extend_from_slice(&floats(&[1.0]));
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut font_data = dwords(&[0xDBC0_1002]);
+            font_data.extend_from_slice(&floats(&[12.0]));
+            font_data.extend_from_slice(&dwords(&[3, 1, 0, 5]));
+            for c in "Arial".encode_utf16() {
+                font_data.extend_from_slice(&c.to_le_bytes());
+            }
+            font_data.extend_from_slice(&[0, 0]);
+            let mut format_data = dwords(&[0xDBC0_1002, 0, 0, 0, 0, 0, 0]);
+            format_data.extend_from_slice(&floats(&[0.0]));
+            format_data.extend_from_slice(&dwords(&[0]));
+            format_data.extend_from_slice(&floats(&[0.0, 0.0, 1.03]));
+            format_data.extend_from_slice(&dwords(&[0, 0, 0]));
+            let mut sentinel_data = dwords(&[0xFFC8_0000, 1]);
+            for n in [0i16, 0, 1, 1] {
+                sentinel_data.extend_from_slice(&n.to_le_bytes());
+            }
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0100,
+                &dwords(&[0xDBC0_1002, 0, 0xFF00_C800]),
+            ));
+            stream.extend_from_slice(&plus(0x4008, 0x0201, &pen_data));
+            stream.extend_from_slice(&plus(0x4008, 0x0602, &font_data));
+            stream.extend_from_slice(&plus(0x4008, 0x0703, &format_data));
+            stream.extend_from_slice(&plus(0x400A, 0xC000, &sentinel_data));
+            stream
+        };
+        let scene = |record: &[u8]| {
+            let mut stream = base();
+            stream.extend_from_slice(record);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // One asymmetric record per type/form, built from
+        // its X-subset flags, with a pixel the plain form
+        // paints (or, for Clear, erases the sentinel to)
+        // and the south-east corner it leaves alone.
+        let rects_data = |brush_id: u32| {
+            let mut data = dwords(&[brush_id, 2]);
+            data.extend_from_slice(&floats(&[2.0, 0.0, 1.0, 2.0, 0.0, 2.0, 2.0, 1.0]));
+            data
+        };
+        let ellipse_data = |brush_id: u32| {
+            let mut data = dwords(&[brush_id]);
+            data.extend_from_slice(&floats(&[0.0, 1.0, 3.0, 2.0]));
+            data
+        };
+        let string_data = |brush_id: u32| {
+            let mut data = dwords(&[brush_id, 3, 0]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+            data
+        };
+        let cases: Vec<(
+            &str,
+            u16,
+            Box<dyn Fn(u16) -> Vec<u8>>,
+            (usize, usize),
+            [u8; 3],
+            [u8; 3],
+        )> = vec![
+            (
+                "Clear",
+                0xFFFF,
+                Box::new(move |flags| plus(0x4009, flags, &dwords(&[0xFF00_00C8]))),
+                (0, 0),
+                blue,
+                blue,
+            ),
+            (
+                "FillRects inline",
+                0x3FFF,
+                Box::new(move |flags| plus(0x400A, 0x8000 | flags, &rects_data(0xFF00_00C8))),
+                (2, 1),
+                blue,
+                white,
+            ),
+            (
+                "FillRects object brush",
+                0x3FFF,
+                Box::new(move |flags| plus(0x400A, flags, &rects_data(0))),
+                (0, 2),
+                green,
+                white,
+            ),
+            (
+                "DrawRects",
+                0xBF00,
+                Box::new(move |flags| {
+                    let mut data = dwords(&[1]);
+                    data.extend_from_slice(&floats(&[1.0, 1.0, 2.0, 1.0]));
+                    plus(0x400B, flags | 1, &data)
+                }),
+                (1, 1),
+                red,
+                white,
+            ),
+            (
+                "FillEllipse inline",
+                0x3FFF,
+                Box::new(move |flags| plus(0x400E, 0x8000 | flags, &ellipse_data(0xFF00_00C8))),
+                (1, 1),
+                blue,
+                white,
+            ),
+            (
+                "FillEllipse object brush",
+                0x3FFF,
+                Box::new(move |flags| plus(0x400E, flags, &ellipse_data(0))),
+                (1, 1),
+                green,
+                white,
+            ),
+            (
+                "DrawEllipse",
+                0xBF00,
+                Box::new(move |flags| plus(0x400F, flags | 1, &floats(&[0.0, 1.0, 3.0, 2.0]))),
+                (1, 1),
+                red,
+                white,
+            ),
+            (
+                "DrawString object brush",
+                0x7F00,
+                Box::new(move |flags| plus(0x401C, flags | 2, &string_data(0))),
+                (0, 0),
+                red,
+                white,
+            ),
+            (
+                "DrawString inline",
+                0x7F00,
+                Box::new(move |flags| plus(0x401C, 0x8000 | flags | 2, &string_data(0xFF00_C800))),
+                (0, 0),
+                red,
+                white,
+            ),
+            (
+                "DrawDriverString object brush",
+                0x7F00,
+                Box::new(move |flags| plus(0x4036, flags | 2, &dwords(&[0, 1, 0, 0]))),
+                (0, 0),
+                red,
+                white,
+            ),
+            (
+                "DrawDriverString inline matrix",
+                0x7F00,
+                Box::new(move |flags| {
+                    let mut data = dwords(&[0xFF00_C800, 0, 1, 0]);
+                    data.extend_from_slice(&floats(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+                    plus(0x4036, 0x8000 | flags | 2, &data)
+                }),
+                (0, 0),
+                red,
+                white,
+            ),
+        ];
+        for (name, x_mask, build, (x, y), want, corner) in &cases {
+            let baseline = scene(&build(0)).unwrap();
+            assert_eq!(px(&baseline, *x, *y), *want, "{name} baseline");
+            assert_eq!(px(&baseline, 3, 2), *corner, "{name} baseline corner");
+            if *name != "Clear" {
+                assert_eq!(px(&baseline, 0, 0), red, "{name} sentinel");
+            }
+            // Every single X bit, the all-X word, and an
+            // alternating subset all paint the baseline.
+            let mut subsets = vec![*x_mask, x_mask & 0xAAAA];
+            for bit in 0..16 {
+                if x_mask & (1 << bit) != 0 {
+                    subsets.push(1 << bit);
+                }
+            }
+            for subset in subsets {
+                let img = scene(&build(subset)).unwrap();
+                assert_eq!(img.rgb24, baseline.rgb24, "{name} x {subset:#06x}");
+            }
+        }
+        // The compressed (C) rect forms keep C's meaning
+        // with every X bit set.
+        let fill_rects_c = |flags: u16| {
+            let mut data = dwords(&[0xFF00_00C8, 1]);
+            for n in [2i16, 0, 1, 2] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, flags, &data)
+        };
+        let baseline = scene(&fill_rects_c(0xC000)).unwrap();
+        assert_eq!(px(&baseline, 2, 1), blue);
+        assert_eq!(scene(&fill_rects_c(0xFFFF)).unwrap().rgb24, baseline.rgb24);
+        let draw_rects_c = |flags: u16| {
+            let mut data = dwords(&[1]);
+            for n in [1i16, 1, 2, 1] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400B, flags, &data)
+        };
+        let baseline = scene(&draw_rects_c(0x4001)).unwrap();
+        assert_eq!(px(&baseline, 1, 1), red);
+        assert_eq!(scene(&draw_rects_c(0xFF01)).unwrap().rgb24, baseline.rgb24);
+        let fill_ellipse_c = |flags: u16| {
+            let mut data = dwords(&[0]);
+            for n in [0i16, 1, 3, 2] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400E, flags, &data)
+        };
+        let baseline = scene(&fill_ellipse_c(0x4000)).unwrap();
+        assert_eq!(px(&baseline, 1, 1), green);
+        assert_eq!(
+            scene(&fill_ellipse_c(0x7FFF)).unwrap().rgb24,
+            baseline.rgb24
+        );
+        let draw_ellipse_c = |flags: u16| {
+            let mut data = Vec::new();
+            for n in [0i16, 1, 3, 2] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400F, flags, &data)
+        };
+        let baseline = scene(&draw_ellipse_c(0x4001)).unwrap();
+        assert_eq!(px(&baseline, 1, 1), red);
+        assert_eq!(
+            scene(&draw_ellipse_c(0xFF01)).unwrap().rgb24,
+            baseline.rgb24
+        );
+        // Semantic fields still bite with X set: brush,
+        // pen, font and format ids past 63, wrong-type
+        // objects (pen 1 as brush, brush 0 as pen/font),
+        // a DrawString Length or DrawDriverString
+        // GlyphCount past zero, an undefined driver-string
+        // option bit, and a Clear with no Color dword all
+        // fail cleanly.
+        let mut chars_data = dwords(&[0, 3, 1]);
+        chars_data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+        chars_data.extend_from_slice(&0x0041u16.to_le_bytes());
+        chars_data.extend_from_slice(&[0, 0]);
+        let mut glyphs_data = dwords(&[0, 1, 0, 1]);
+        glyphs_data.extend_from_slice(&0x0041u16.to_le_bytes());
+        glyphs_data.extend_from_slice(&[0, 0]);
+        glyphs_data.extend_from_slice(&floats(&[0.0, 0.0]));
+        for bad in [
+            plus(0x4009, 0xFFFF, &[]),
+            plus(0x400A, 0x3FFF, &rects_data(64)),
+            plus(0x400A, 0x3FFF, &rects_data(1)),
+            plus(0x400B, 0xBF40, &{
+                let mut data = dwords(&[1]);
+                data.extend_from_slice(&floats(&[1.0, 1.0, 2.0, 1.0]));
+                data
+            }),
+            plus(0x400B, 0xBF00, &{
+                let mut data = dwords(&[1]);
+                data.extend_from_slice(&floats(&[1.0, 1.0, 2.0, 1.0]));
+                data
+            }),
+            plus(0x400E, 0x3FFF, &ellipse_data(64)),
+            plus(0x400F, 0xBF40, &floats(&[0.0, 1.0, 3.0, 2.0])),
+            plus(0x400F, 0xBF00, &floats(&[0.0, 1.0, 3.0, 2.0])),
+            plus(0x401C, 0x7F40, &string_data(0)),
+            plus(0x401C, 0x7F00, &string_data(0)),
+            plus(0x401C, 0x7F02, &string_data(64)),
+            plus(0x401C, 0x7F02, &{
+                let mut data = dwords(&[0, 64, 0]);
+                data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+                data
+            }),
+            plus(0x401C, 0x7F02, &chars_data),
+            plus(0x4036, 0x7F40, &dwords(&[0, 1, 0, 0])),
+            plus(0x4036, 0x7F02, &dwords(&[64, 1, 0, 0])),
+            plus(0x4036, 0x7F02, &glyphs_data),
+            plus(0x4036, 0x7F02, &dwords(&[0, 0x10, 0, 0])),
         ] {
             assert!(scene(&bad).is_none());
         }
