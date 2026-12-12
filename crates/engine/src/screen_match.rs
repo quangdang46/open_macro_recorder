@@ -11071,9 +11071,10 @@ impl EmfPlusState {
     /// the EmfPlusImage (version, ImageDataType, data).
     /// The image is an EmfPlusImage as `emf_plus_image`
     /// reproduces it (uncompressed 32bppARGB / 32bppRGB /
-    /// 24bppRGB, compressed, or a metafile image), stored
+    /// 24bppRGB / 1/4/8bppIndexed with its palette,
+    /// compressed, or a metafile image), stored
     /// row-major RGBA. Another pixel
-    /// format (indexed/palette, premultiplied, 16/48/64bpp),
+    /// format (premultiplied, 16bpp, 48/64bpp),
     /// a negative stride, an unknown flag or WrapMode, a
     /// singular transform, hostile dimensions, or pixel
     /// data short of / longer than the stride rows (bar
@@ -11122,7 +11123,17 @@ impl EmfPlusState {
     /// (BitmapDataTypePixel)
     /// is reproduced in PixelFormat32bppARGB / 32bppRGB /
     /// 24bppRGB with a positive multiple-of-four stride
-    /// (32bppRGB/24bppRGB opaque). A compressed bitmap
+    /// (32bppRGB/24bppRGB opaque), and in the indexed
+    /// PixelFormat1bppIndexed / 4bppIndexed / 8bppIndexed:
+    /// MS-EMFPLUS 2.2.2.3 EmfPlusBitmapData puts an
+    /// EmfPlusPalette (2.2.2.28: PaletteStyleFlags,
+    /// PaletteCount, that many EmfPlusARGB entries) before
+    /// the PixelData when the format's I flag is set, and
+    /// each pixel is an index into it (8bpp one byte, 4bpp
+    /// high nibble first — Microsoft Learn
+    /// BITMAPINFOHEADER's 0x1F example — 1bpp most
+    /// significant bit first, as in a GDI DIB), palette
+    /// alpha included. A compressed bitmap
     /// (BitmapDataTypeCompressed) ignores Width/Height/
     /// Stride/PixelFormat (undefined per MS-EMFPLUS) and
     /// decodes the raw EmfPlusCompressedImage bytes —
@@ -11131,8 +11142,11 @@ impl EmfPlusState {
     /// frame/page); a truncated PNG/BMP falls back to the
     /// lenient decoders (opaque, missing rows black). An
     /// unknown image Type or BitmapDataType, another
-    /// pixel format (indexed/palette, premultiplied,
-    /// 16/48/64bpp), a negative stride, hostile
+    /// pixel format (premultiplied, 16bpp grayscale/RGB,
+    /// 48/64bpp), a malformed palette (unknown
+    /// PaletteStyle flag, a count past the format's
+    /// colour table, an index past the palette), a
+    /// negative stride, hostile
     /// dimensions, undecodable compressed bytes, or pixel
     /// data short of / longer than the stride rows (bar
     /// alignment padding) returns `None`.
@@ -11152,21 +11166,46 @@ impl EmfPlusState {
         let height = rd_i32(data, off + 12)? as i64;
         let stride = rd_i32(data, off + 16)? as i64;
         let format = rd_u32(data, off + 20)?;
-        let bytes_per_pixel: i64 = match format {
-            0x0026_200A | 0x0002_2009 => 4, // 32bppARGB / 32bppRGB
-            0x0002_1808 => 3,               // 24bppRGB
+        let bits_per_pixel: i64 = match format {
+            0x0026_200A | 0x0002_2009 => 32, // 32bppARGB / 32bppRGB
+            0x0002_1808 => 24,               // 24bppRGB
+            0x0003_0101 => 1,                // 1bppIndexed
+            0x0003_0402 => 4,                // 4bppIndexed
+            0x0003_0803 => 8,                // 8bppIndexed
             _ => return None,
         };
+        let indexed = bits_per_pixel <= 8;
+        let row_bytes = ((width.checked_mul(bits_per_pixel)? + 7) / 8) as usize;
         if width <= 0
             || height <= 0
             || width.checked_mul(height)? > LENIENT_BMP_MAX_PIXELS
             || stride % 4 != 0
-            || stride < width.checked_mul(bytes_per_pixel)?
+            || stride < row_bytes as i64
         {
             return None;
         }
-        let pixels_at = off + 28;
-        let row_bytes = (width * bytes_per_pixel) as usize;
+        let mut pixels_at = off + 28;
+        // Indexed formats carry the EmfPlusPalette first:
+        // PaletteStyleFlags (HasAlpha/GrayScale/Halftone,
+        // 0x01/0x02/0x04), PaletteCount, then that many
+        // EmfPlusARGB entries. The count cannot pass the
+        // format's colour table (2/16/256 entries).
+        let palette: Vec<[u8; 4]> = if indexed {
+            let flags = rd_u32(data, pixels_at)?;
+            let count = rd_u32(data, pixels_at + 4)? as usize;
+            if flags & !0x07 != 0 || count == 0 || count > 1usize << bits_per_pixel {
+                return None;
+            }
+            let mut entries = Vec::with_capacity(count);
+            for i in 0..count {
+                let (rgb, alpha) = emf_plus_argb(rd_u32(data, pixels_at + 8 + i * 4)?);
+                entries.push([rgb[0], rgb[1], rgb[2], alpha]);
+            }
+            pixels_at += 8 + count * 4;
+            entries
+        } else {
+            Vec::new()
+        };
         let needed = (stride as usize)
             .checked_mul(height as usize - 1)?
             .checked_add(row_bytes)?;
@@ -11178,8 +11217,25 @@ impl EmfPlusState {
         for row in 0..height as usize {
             let src = pixels_at + row * stride as usize;
             for col in 0..width as usize {
-                let at = src + col * bytes_per_pixel as usize;
                 let out = (row * width as usize + col) * 4;
+                if indexed {
+                    // The palette index: a whole byte at
+                    // 8bpp, the high nibble first at 4bpp,
+                    // the most significant bit first at
+                    // 1bpp. An index past the palette
+                    // fails the decode cleanly.
+                    let index = match bits_per_pixel {
+                        8 => *data.get(src + col)? as usize,
+                        4 => {
+                            let byte = *data.get(src + col / 2)?;
+                            (if col % 2 == 0 { byte >> 4 } else { byte }) as usize & 0x0F
+                        }
+                        _ => ((*data.get(src + col / 8)? >> (7 - col % 8)) & 1) as usize,
+                    };
+                    pixels[out..out + 4].copy_from_slice(palette.get(index)?);
+                    continue;
+                }
+                let at = src + col * (bits_per_pixel / 8) as usize;
                 // Stored BGR(A); 32bppRGB's fourth byte is
                 // unused, so only 32bppARGB carries alpha.
                 pixels[out] = *data.get(at + 2)?;
@@ -22420,13 +22476,55 @@ mod tests {
         let rgb = dwords(&[0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0x00FF_FFFF]);
         let img = scene(&texture(0, 0, None, 1, 0x0002_2009, 0, 8, &rgb)).unwrap();
         assert_eq!(row(&img, 1), [blue, [255, 255, 255], blue, [255, 255, 255]]);
+        // Indexed formats: an EmfPlusPalette (style flags,
+        // count, ARGB entries) precedes the index rows
+        // (stride 4). The same red/green/blue/half-white
+        // palette at 8bpp (one byte per index) and 4bpp
+        // (high nibble first) reproduces the 32bppARGB
+        // tile above, palette alpha included; 1bpp (most
+        // significant bit first) alternates red/green.
+        let indexed = |format: u32, flags: u32, entries: &[u32], rows: &[u8]| {
+            let mut pixels = dwords(&[flags, entries.len() as u32]);
+            pixels.extend_from_slice(&dwords(entries));
+            pixels.extend_from_slice(rows);
+            texture(0, 0, None, 1, format, 0, 4, &pixels)
+        };
+        let palette = [0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0x80FF_FFFF];
+        for (format, rows) in [
+            (0x0003_0803, [0, 1, 0, 0, 2, 3, 0, 0]),       // 8bpp
+            (0x0003_0402, [0x01, 0, 0, 0, 0x23, 0, 0, 0]), // 4bpp
+        ] {
+            let img = scene(&indexed(format, 0x01, &palette, &rows)).unwrap();
+            assert_eq!(row(&img, 0), [red, green, red, green]);
+            assert_eq!(row(&img, 1), [blue, half, blue, half]);
+        }
+        let img = scene(&indexed(
+            0x0003_0101,
+            0,
+            &palette[..2],
+            &[0x40, 0, 0, 0, 0x80, 0, 0, 0],
+        ))
+        .unwrap();
+        assert_eq!(row(&img, 0), [red, green, red, green]);
+        assert_eq!(row(&img, 1), [green, red, green, red]);
+        // Malformed palettes fail cleanly when used: an
+        // index past the palette, an unknown style flag, a
+        // count past the format's colour table, no entries.
+        for bad in [
+            indexed(0x0003_0803, 0, &palette, &[4, 0, 0, 0, 0, 0, 0, 0]),
+            indexed(0x0003_0803, 0x08, &palette, &[0; 8]),
+            indexed(0x0003_0101, 0, &palette[..3], &[0; 8]),
+            indexed(0x0003_0803, 0, &[], &[0; 8]),
+        ] {
+            assert!(scene(&bad).is_none());
+        }
         // Unsupported forms fail cleanly when used.
         for bad in [
             texture(5, 0, None, 1, 0x0026_200A, 0, 8, &argb), // WrapMode
             texture(0, 0x04, None, 1, 0x0026_200A, 0, 8, &argb), // flag
             texture(0, 0, None, 2, 0x0026_200A, 0, 8, &argb), // metafile image, malformed size
             texture(0, 0, None, 1, 0x0026_200A, 1, 8, &argb), // compressed, undecodable
-            texture(0, 0, None, 1, 0x0003_0101, 0, 8, &argb), // 1bpp indexed
+            texture(0, 0, None, 1, 0x0003_0101, 0, 8, &argb), // 1bpp, malformed palette
             texture(0, 0, None, 1, 0x000E_200B, 0, 8, &argb), // premultiplied
             texture(0, 0, None, 1, 0x0026_200A, 0, -8, &argb), // negative stride
             texture(0, 0, None, 1, 0x0026_200A, 0, 8, &argb[..8]), // truncated
@@ -22787,7 +22885,8 @@ mod tests {
     /// EMF+ DrawImage / DrawImagePoints (ENG-4): an
     /// EmfPlusImage object (ObjectTypeImage) holding a
     /// bitmap (the texture-brush subset: uncompressed
-    /// 32bppARGB / 32bppRGB / 24bppRGB, positive stride,
+    /// 32bppARGB / 32bppRGB / 24bppRGB / 1/4/8bppIndexed,
+    /// positive stride,
     /// or compressed — its own fixture below)
     /// drawn scaled from SrcRect (UnitPixel) into the
     /// destination rect (float or compressed) or the
@@ -22937,7 +23036,7 @@ mod tests {
         for bad_image in [
             image(2, 0x0026_200A, 0, 8, &argb), // metafile image, malformed size
             image(1, 0x0026_200A, 1, 8, &argb), // compressed, undecodable
-            image(1, 0x0003_0101, 0, 8, &argb), // 1bpp indexed
+            image(1, 0x0003_0101, 0, 8, &argb), // 1bpp, malformed palette
             image(1, 0x0026_200A, 0, -8, &argb), // negative stride
             image(1, 0x0026_200A, 0, 8, &argb[..8]), // truncated
         ] {
