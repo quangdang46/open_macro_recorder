@@ -9971,7 +9971,7 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, flood fill (EMR_EXTFLOODFILL and WMF META_FLOODFILL/META_EXTFLOODFILL: border/surface fill with the current brush over the canvas as drawn so far, clip-bounded), gradient fill (EMR_GRADIENTFILL RECT_H/RECT_V/TRIANGLE: linear vertex-colour interpolation at pixel centres, TriVertex Alpha ignored, clip-bounded), WMF PatBlt and META_BITBLT/META_STRETCHBLT over an embedded Bitmap16 (mono 0/1 bits converting to the text/bk colours, signed Width/Height and the row stride computed from Width*BitsPixel per the MS-WMF 2.2.2.1 Bits length formula with WidthBytes ignored, palette-index depths still failing cleanly for want of a spec-pinned palette; the without-bitmap form self-blitting the playback DC, with a Reserved word after xSrc shifting the destination fields; the META_DIBBITBLT/META_DIBSTRETCHBLT without-DIB forms share that Reserved placement but fail processing for source-requiring ROPs), rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union), and WMF RecordFunction playback rules (low-order byte identifies the record with the high-order byte ignored except for the seven records whose high byte carries meaning, undocumented record types ignored while playback continues, per MS-WMF 2.1.1.1/2.3). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, flood fill (EMR_EXTFLOODFILL and WMF META_FLOODFILL/META_EXTFLOODFILL: border/surface fill with the current brush over the canvas as drawn so far, clip-bounded), gradient fill (EMR_GRADIENTFILL RECT_H/RECT_V/TRIANGLE: linear vertex-colour interpolation at pixel centres, TriVertex Alpha ignored, clip-bounded), WMF PatBlt and META_BITBLT/META_STRETCHBLT over an embedded Bitmap16 (mono 0/1 bits converting to the text/bk colours, signed Width/Height and the row stride computed from Width*BitsPixel per the MS-WMF 2.2.2.1 Bits length formula with WidthBytes ignored, palette-index depths still failing cleanly for want of a spec-pinned palette; the without-bitmap form self-blitting the playback DC, with a Reserved word after xSrc shifting the destination fields; the META_DIBBITBLT/META_DIBSTRETCHBLT without-DIB forms share that Reserved placement but fail processing for source-requiring ROPs), rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush (a negative frame stroke drawing no border, a zero stroke framing only the positive axis)), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union), and WMF RecordFunction playback rules (low-order byte identifies the record with the high-order byte ignored except for the seven records whose high byte carries meaning, undocumented record types ignored while playback continues, per MS-WMF 2.1.1.1/2.3). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines and dash origin on a
@@ -14911,8 +14911,9 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // (handle-table or stock), paint the DC brush,
             // invert XORs. An ihBrush naming no brush is a
             // failed FillRgn/FrameRgn call drawing nothing
-            // (the region data is still validated first);
-            // invert/paint carry no index.
+            // (the region data is still validated first), as
+            // is a negative frame stroke; invert/paint carry
+            // no index.
             71 | 72 | 73 | 74 => {
                 let cb = rd_u32(rec, 24)? as usize;
                 let (ih_brush, data_off, op): (_, usize, _) = match kind {
@@ -14920,9 +14921,6 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     72 => {
                         let ih_brush = rd_u32(rec, 28)?;
                         let (fw, fh) = (rd_i32(rec, 32)? as i64, rd_i32(rec, 36)? as i64);
-                        if fw < 0 || fh < 0 {
-                            return None;
-                        }
                         (
                             Some(ih_brush),
                             40,
@@ -14933,12 +14931,6 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     _ => (None, 28, MetafileRegionOp::Fill),
                 };
                 let xform = state.dc.mapping.xform()?;
-                let op = match op {
-                    MetafileRegionOp::Frame(vx, vy) => {
-                        MetafileRegionOp::Frame(xform.vector(vx)?, xform.vector(vy)?)
-                    }
-                    other => other,
-                };
                 let rects = if cb == 0 {
                     MetafileClip::Rects(Vec::new())
                 } else {
@@ -14950,6 +14942,23 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         None => continue,
                     },
                     None => None,
+                };
+                // A negative frame stroke (signed Width/Height
+                // with no spec constraint) is a failed
+                // FrameRgn call drawing no border, validated
+                // above like an invalid brush; a zero stroke
+                // reaches the raster and likewise draws
+                // nothing on that axis.
+                if let MetafileRegionOp::Frame(vx, vy) = op {
+                    if vx.0 < 0 || vy.1 < 0 {
+                        continue;
+                    }
+                }
+                let op = match op {
+                    MetafileRegionOp::Frame(vx, vy) => {
+                        MetafileRegionOp::Frame(xform.vector(vx)?, xform.vector(vy)?)
+                    }
+                    other => other,
                 };
                 draws.push(state.region_draw(rects, op, brush, Some(xform))?);
             }
@@ -16497,8 +16506,9 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // / META_PAINTREGION (region; DC brush). Naming a
             // nonexistent, deleted or wrong-type region or
             // brush object is a failed FillRgn/FrameRgn/
-            // InvertRgn/PaintRgn call drawing nothing; the
-            // parameter words must still be present.
+            // InvertRgn/PaintRgn call drawing nothing, as is
+            // a negative frame stroke; the parameter words
+            // must still be present.
             0x0228 | 0x0429 | 0x012A | 0x012B => {
                 let region_index = rd_u16(rec, 6)? as usize;
                 let (brush_index, op) = match function {
@@ -16506,9 +16516,6 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     0x0429 => {
                         let brush_index = rd_u16(rec, 8)? as usize;
                         let (fh, fw) = (p(2)?, p(3)?);
-                        if fw < 0 || fh < 0 {
-                            return None;
-                        }
                         (Some(brush_index), MetafileRegionOp::Frame((fw, 0), (0, fh)))
                     }
                     0x012A => (None, MetafileRegionOp::Invert),
@@ -16526,6 +16533,13 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 ) else {
                     continue;
                 };
+                // As EMR_FRAMERGN: a negative frame stroke
+                // draws no border and playback continues.
+                if let MetafileRegionOp::Frame(vx, vy) = op {
+                    if vx.0 < 0 || vy.1 < 0 {
+                        continue;
+                    }
+                }
                 let xform = state.dc.mapping.xform()?;
                 let op = match op {
                     MetafileRegionOp::Frame(vx, vy) => {
@@ -33126,6 +33140,276 @@ mod tests {
         assert_eq!(px(&img, 1, 1), red);
         assert_eq!(px(&img, 2, 1), blue);
         assert_eq!(px(&img, 3, 1), black); // untouched
+    }
+
+    /// Negative / zero geometry fields (MS-EMF 2.3.5.5
+    /// EMR_ELLIPSE, 2.3.5.11 EMR_FRAMERGN, 2.3.5.34
+    /// EMR_RECTANGLE, 2.3.5.35 EMR_ROUNDRECT, 2.3.11.28/30
+    /// EMR_SETVIEWPORTEXTEX/SETWINDOWEXTEX; MS-WMF 2.3.3.8
+    /// META_FRAMEREGION, 2.3.3.18 META_ROUNDRECT; Win32
+    /// FrameRgn / Rectangle / RoundRect / SetViewportExtEx):
+    /// the frame stroke Width/Height are signed fields with
+    /// no non-negative constraint in either spec, so a
+    /// negative stroke is a well-formed record whose GDI
+    /// call draws no border -- it must not fail the whole
+    /// decode, and playback continues (the region data and
+    /// parameter words are still validated first, so a
+    /// truncated body stays malformed). A zero stroke
+    /// likewise draws nothing, and a mixed zero stroke
+    /// frames only the axis with a positive size. Inverted
+    /// shape rectangles (right < left and/or bottom < top)
+    /// draw normalized, as the mirroring-mapping rect
+    /// conversion already does; a negative or zero
+    /// RoundRect corner ellipse draws square corners. A
+    /// zero window/viewport extent component fails the
+    /// setter and keeps the previous extent, while a
+    /// negative extent mirrors the axis. Negative
+    /// MoveTo/LineTo coordinates are ordinary logical
+    /// points, clipped by the canvas. Whether real GDI
+    /// draws a negative frame stroke by absolute value or
+    /// not at all, and whether it squares or fails a
+    /// negative RoundRect corner, is not pinned by the
+    /// specs and stays a DOC-20 residual; the no-draw /
+    /// square-corner choices here match the zero cases.
+    #[test]
+    fn decode_to_rgb24_metafile_negative_geometry() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let i32s = |ns: &[i32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let u32s = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let i16s = |ns: &[i16]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * img.width as usize + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, blue, green, black) = ([255, 0, 0], [0, 0, 255], [0, 255, 0], [0, 0, 0]);
+        // Create + select a solid brush; select the stock
+        // NULL_PEN once per stream via `null_pen`.
+        let brush = |ih: u32, colorref: u32| {
+            let mut v = emf_rec(39, &u32s(&[ih, 0, colorref, 0]));
+            v.extend_from_slice(&emf_rec(37, &u32s(&[ih])));
+            v
+        };
+        let null_pen = emf_rec(37, &u32s(&[0x8000_0008]));
+
+        // EMF inverted shapes on the 4x3 canvas: inverted
+        // RECTANGLE fills all red, inverted ELLIPSE paints
+        // the centre blue, inverted ROUNDRECT with a
+        // negative corner ellipse fills square green corners.
+        let mut recs = brush(1, 0x0000_00FF);
+        recs.extend_from_slice(&null_pen);
+        recs.extend_from_slice(&emf_rec(43, &i32s(&[4, 3, 0, 0]))); // RECTANGLE inverted
+        recs.extend_from_slice(&brush(2, 0x00FF_0000));
+        recs.extend_from_slice(&emf_rec(42, &i32s(&[4, 3, 0, 0]))); // ELLIPSE inverted
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&img, 1, 1), blue);
+        assert_eq!(px(&img, 0, 0), red); // ellipse corner excluded
+        recs.extend_from_slice(&brush(3, 0x0000_FF00));
+        recs.extend_from_slice(&emf_rec(44, &i32s(&[4, 3, 0, 0, -8, -6]))); // ROUNDRECT
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&img, 0, 0), green); // square corner
+        assert_eq!(px(&img, 3, 2), green);
+        assert_eq!(px(&img, 1, 1), green);
+
+        // EMF frame strokes over a green ground: blue frames
+        // with a negative and/or zero stroke draw nothing;
+        // playback continues to a mixed-zero red frame,
+        // which borders only the left/right columns.
+        let frame = |ih: u32, fw: i32, fh: i32| {
+            let mut data = u32s(&[32, 1, 1, 16, 0, 0, 4, 3]);
+            data.extend_from_slice(&i32s(&[0, 0, 4, 3]));
+            let mut p = u32s(&[0, 0, 4, 3, data.len() as u32, ih]);
+            p.extend_from_slice(&i32s(&[fw, fh]));
+            p.extend_from_slice(&data);
+            emf_rec(72, &p) // EMR_FRAMERGN
+        };
+        let mut recs = brush(1, 0x0000_FF00);
+        recs.extend_from_slice(&null_pen);
+        recs.extend_from_slice(&emf_rec(43, &i32s(&[0, 0, 4, 3])));
+        recs.extend_from_slice(&emf_rec(39, &u32s(&[2, 0, 0x00FF_0000, 0]))); // blue
+        recs.extend_from_slice(&emf_rec(39, &u32s(&[3, 0, 0x0000_00FF, 0]))); // red
+        for (fw, fh) in [(-1, -1), (0, 0), (-2, 1), (1, -2)] {
+            recs.extend_from_slice(&frame(2, fw, fh));
+        }
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert!(img.rgb24.chunks_exact(3).all(|p| p == green));
+        recs.extend_from_slice(&frame(3, 1, 0)); // mixed zero
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&img, 0, 1), red);
+        assert_eq!(px(&img, 3, 1), red);
+        assert_eq!(px(&img, 1, 0), green);
+        assert_eq!(px(&img, 2, 2), green);
+        // Truncated frame bodies stay malformed, negative
+        // stroke or not: missing Height, and region data
+        // shorter than cbRgnData claims.
+        let mut bad = recs.clone();
+        bad.extend_from_slice(&emf_rec(72, &u32s(&[0, 0, 4, 3, 48, 2, u32::MAX])));
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        let mut p = u32s(&[0, 0, 4, 3, 48, 2]);
+        p.extend_from_slice(&i32s(&[-1, -1]));
+        let mut bad = recs.clone();
+        bad.extend_from_slice(&emf_rec(72, &p));
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+
+        // EMF extents: zero components keep the previous
+        // extent; a negative window extent mirrors x.
+        let mapping = |window: [i32; 2], viewport: [i32; 2], vorg: [i32; 2]| {
+            let mut v = emf_rec(17, &u32s(&[8])); // MM_ANISOTROPIC
+            v.extend_from_slice(&emf_rec(9, &i32s(&window))); // SETWINDOWEXTEX
+            v.extend_from_slice(&emf_rec(11, &i32s(&viewport))); // SETVIEWPORTEXTEX
+            v.extend_from_slice(&emf_rec(10, &i32s(&[0, 0]))); // SETWINDOWORGEX
+            v.extend_from_slice(&emf_rec(12, &i32s(&vorg))); // SETVIEWPORTORGEX
+            v
+        };
+        let mut recs = brush(1, 0x0000_00FF);
+        recs.extend_from_slice(&null_pen);
+        recs.extend_from_slice(&mapping([4, 3], [4, 3], [0, 0]));
+        recs.extend_from_slice(&emf_rec(9, &i32s(&[0, 3]))); // zero width: ignored
+        recs.extend_from_slice(&emf_rec(11, &i32s(&[4, 0]))); // zero height: ignored
+        recs.extend_from_slice(&emf_rec(9, &i32s(&[0, 0])));
+        recs.extend_from_slice(&emf_rec(43, &i32s(&[0, 0, 2, 1])));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&img, 1, 0), red);
+        assert_eq!(px(&img, 2, 0), black);
+        assert_eq!(px(&img, 0, 1), black);
+        let mut recs = brush(1, 0x0000_00FF);
+        recs.extend_from_slice(&null_pen);
+        recs.extend_from_slice(&mapping([-4, 3], [4, 3], [4, 0]));
+        recs.extend_from_slice(&emf_rec(43, &i32s(&[0, 0, 2, 1])));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&img, 3, 0), red); // mirrored to x=2..4
+        assert_eq!(px(&img, 1, 0), black);
+
+        // EMF negative MoveTo/LineTo: the segment from
+        // (-2, 1) to (2, 1) paints x=0..2, endpoint excluded.
+        let mut recs = emf_rec(38, &u32s(&[1, 0, 1, 0, 0x0000_00FF])); // CREATEPEN red
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[1])));
+        recs.extend_from_slice(&emf_rec(27, &i32s(&[-2, 1]))); // MOVETOEX
+        recs.extend_from_slice(&emf_rec(54, &i32s(&[2, 1]))); // LINETO
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(px(&img, 0, 1), red);
+        assert_eq!(px(&img, 1, 1), red);
+        assert_eq!(px(&img, 2, 1), black);
+        assert_eq!(px(&img, 0, 0), black);
+
+        // WMF frame strokes: green ground (slot 0 brush,
+        // slot 1 null pen, slot 2 region, slot 3 blue brush,
+        // slot 4 red brush); negative/zero blue frames draw
+        // nothing, a mixed-zero red frame borders the
+        // left/right columns only.
+        let wmf_null_pen = |slot: u16| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&5u16.to_le_bytes()); // PS_NULL
+            p.extend_from_slice(&1i16.to_le_bytes());
+            p.extend_from_slice(&0i16.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            let mut v = wmf_record(0x02FA, &p);
+            v.extend_from_slice(&wmf_record(0x012D, &slot.to_le_bytes()));
+            v
+        };
+        let wmf_brush_obj = |colorref: u32| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0u16.to_le_bytes()); // BS_SOLID
+            p.extend_from_slice(&colorref.to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes()); // hatch
+            wmf_record(0x02FC, &p)
+        };
+        let mut recs = wmf_solid_brush(0, 0x0000_FF00);
+        recs.extend_from_slice(&wmf_null_pen(1));
+        recs.extend_from_slice(&wmf_record(0x041B, &i16s(&[3, 4, 0, 0]))); // RECTANGLE
+        let mut p = Vec::new();
+        p.extend_from_slice(&0i16.to_le_bytes()); // nextInChain
+        p.extend_from_slice(&6u16.to_le_bytes()); // ObjectType
+        p.extend_from_slice(&0u32.to_le_bytes()); // ObjectCount
+        p.extend_from_slice(&i16s(&[0, 1, 0])); // RegionSize, ScanCount, maxScan
+        p.extend_from_slice(&i16s(&[0, 0, 4, 3])); // bounding rect
+        p.extend_from_slice(&i16s(&[2, 0, 3, 0, 4, 2])); // scan band
+        recs.extend_from_slice(&wmf_record(0x06FF, &p)); // CREATEREGION, slot 2
+        recs.extend_from_slice(&wmf_brush_obj(0x00FF_0000)); // blue, slot 3
+        recs.extend_from_slice(&wmf_brush_obj(0x0000_00FF)); // red, slot 4
+                                                             // FRAMEREGION params: Region, Brush, Height, Width.
+        for (fh, fw) in [(-1, -1), (0, 0), (1, -2), (-2, 1)] {
+            recs.extend_from_slice(&wmf_record(0x0429, &i16s(&[2, 3, fh, fw])));
+        }
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert!(img.rgb24.chunks_exact(3).all(|p| p == green));
+        recs.extend_from_slice(&wmf_record(0x0429, &i16s(&[2, 4, 0, 1]))); // mixed zero
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 0, 1), red);
+        assert_eq!(px(&img, 3, 1), red);
+        assert_eq!(px(&img, 1, 0), green);
+        assert_eq!(px(&img, 2, 2), green);
+        // A frame body missing its Width word stays malformed.
+        let mut bad = recs.clone();
+        bad.extend_from_slice(&wmf_record(0x0429, &i16s(&[2, 3, -1])));
+        assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &bad)).is_none());
+
+        // WMF inverted RECTANGLE + inverted ROUNDRECT with a
+        // negative corner (Height, Width, Bottom, Right, Top,
+        // Left): both fill the whole 4x3 canvas.
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF);
+        recs.extend_from_slice(&wmf_null_pen(1));
+        recs.extend_from_slice(&wmf_record(0x041B, &i16s(&[0, 0, 3, 4]))); // inverted
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert!(img.rgb24.chunks_exact(3).all(|p| p == red));
+        recs.extend_from_slice(&wmf_solid_brush(2, 0x0000_FF00));
+        recs.extend_from_slice(&wmf_record(0x061C, &i16s(&[-6, -8, 0, 0, 3, 4])));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert!(img.rgb24.chunks_exact(3).all(|p| p == green));
+
+        // WMF zero extents keep the previous extent (params
+        // are Y, X): the 2x1 rect still lands at the origin.
+        let mut recs = wmf_record(0x0103, &8u16.to_le_bytes()); // MM_ANISOTROPIC
+        recs.extend_from_slice(&wmf_record(0x020C, &i16s(&[3, 4]))); // SETWINDOWEXT
+        recs.extend_from_slice(&wmf_record(0x020E, &i16s(&[3, 4]))); // SETVIEWPORTEXT
+        recs.extend_from_slice(&wmf_record(0x020B, &i16s(&[0, 0]))); // SETWINDOWORG
+        recs.extend_from_slice(&wmf_record(0x020D, &i16s(&[0, 0]))); // SETVIEWPORTORG
+        recs.extend_from_slice(&wmf_record(0x020C, &i16s(&[0, 4]))); // zero: ignored
+        recs.extend_from_slice(&wmf_record(0x020E, &i16s(&[3, 0]))); // zero: ignored
+        recs.extend_from_slice(&wmf_solid_brush(0, 0x0000_00FF));
+        recs.extend_from_slice(&wmf_null_pen(1));
+        recs.extend_from_slice(&wmf_record(0x041B, &i16s(&[1, 2, 0, 0])));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 1, 0), red);
+        assert_eq!(px(&img, 2, 0), black);
+        assert_eq!(px(&img, 0, 1), black);
+
+        // WMF negative MOVETO/LINETO (params Y, X): the
+        // canvas union grows to the negative start, so the
+        // 6x3 image's x=0 is logical -2 and the excluded
+        // endpoint (2, 1) lands at x=4.
+        let mut recs = wmf_solid_pen(0, 1, 0x0000_00FF);
+        recs.extend_from_slice(&wmf_record(0x0214, &i16s(&[1, -2]))); // MOVETO
+        recs.extend_from_slice(&wmf_record(0x0213, &i16s(&[1, 2]))); // LINETO
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!((img.width, img.height), (6, 3));
+        assert_eq!(px(&img, 0, 1), red);
+        assert_eq!(px(&img, 3, 1), red);
+        assert_eq!(px(&img, 4, 1), black);
+        assert_eq!(px(&img, 0, 0), black);
     }
 
     /// Delete-object semantics (MS-EMF 2.3.8.3 + 3.1.1.1,
