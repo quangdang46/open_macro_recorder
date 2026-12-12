@@ -10809,8 +10809,11 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// DrawPath / FillClosedCurve /
 /// DrawClosedCurve / DrawCurve / DrawBeziers (cardinal
 /// splines flattened through their Bezier form) /
-/// DrawImage / DrawImagePoints (nearest sampling, no
-/// effect; an ImageAttributes object contributes its
+/// DrawImage / DrawImagePoints (nearest sampling; the
+/// E flag applies the ColorLookupTableEffect subset of
+/// the most recent EmfPlusSerializableObject effect,
+/// other effects fail cleanly; an ImageAttributes
+/// object contributes its
 /// WrapMode/ClampColor for a SrcRect larger than the
 /// image — the GDI+ colour adjustments are not
 /// serialised in EMF+), brush/pen colours at any
@@ -10830,8 +10833,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// property records (including text-rendering hint and
 /// text contrast) and a well-formed
 /// EmfPlusSerializableObject image-effects parameter
-/// block (it paints nothing; applying the effect in
-/// DrawImagePoints still fails cleanly). Anything
+/// block (it paints nothing by itself; see the
+/// DrawImagePoints effect subset above). Anything
 /// else — text with characters, a malformed
 /// image-attributes object,
 /// path-gradient brushes outside that subset (an
@@ -11053,6 +11056,19 @@ enum EmfPlusSaved {
     Container(u32, Vec<EmfPlusGraphics>),
 }
 
+/// The image effect from the most recent
+/// EmfPlusSerializableObject record (2.3.5.2), applied
+/// by an EmfPlusDrawImagePoints with the E flag
+/// (2.3.4.9). Only the ColorLookupTableEffect subset
+/// (2.2.3.5) is reproduced — its Blue/Green/Red/Alpha
+/// 256-byte tables replace each channel value exactly;
+/// every other effect's pixel math is not pinned by
+/// MS-EMFPLUS, so applying one fails cleanly.
+enum EmfPlusEffect {
+    Lookup(Box<[u8; 1024]>),
+    Other,
+}
+
 struct EmfPlusState {
     seen: bool,
     /// An EMF+ record has been played: EmfPlusHeader
@@ -11083,6 +11099,11 @@ struct EmfPlusState {
     /// each holds the levels snapshot to restore, and
     /// restoring a block discards every block above it.
     saved: Vec<EmfPlusSaved>,
+    /// Effect defined by the most recent
+    /// EmfPlusSerializableObject record, if any; not
+    /// graphics state, so Save/Restore and containers
+    /// do not touch it.
+    effect: Option<EmfPlusEffect>,
     canvas: (i64, i64, i64, i64),
 }
 
@@ -11139,6 +11160,7 @@ impl EmfPlusState {
             pending: None,
             levels: vec![EmfPlusGraphics::default()],
             saved: Vec::new(),
+            effect: None,
             canvas,
         }
     }
@@ -11597,9 +11619,13 @@ impl EmfPlusState {
     /// bitmap image subset, a SrcRect in UnitPixel (either
     /// orientation; inside the image, or larger than it
     /// when an ImageAttributes object is named, sampled
-    /// by its WrapMode/ClampColor), no effect (E flag),
-    /// and nearest (or unset) interpolation are
-    /// reproduced, sampled nearest at pixel centres under
+    /// by its WrapMode/ClampColor), the
+    /// ColorLookupTableEffect subset of the E flag
+    /// (DrawImagePoints only; the effect MUST have been
+    /// specified in an earlier EmfPlusSerializableObject
+    /// record, 2.3.4.9), and nearest (or unset)
+    /// interpolation are reproduced, sampled nearest at
+    /// pixel centres under
     /// the world transform and clip; anything else
     /// returns `None` and fails the decode cleanly.
     fn draw_image(&self, kind: u16, flags: u16, body: &[u8]) -> Option<MetafileDraw> {
@@ -11631,7 +11657,7 @@ impl EmfPlusState {
         if id > 63 {
             return None;
         }
-        let (pixels, width, height) = match self.objects.get(id)? {
+        let (mut pixels, width, height) = match self.objects.get(id)? {
             Some(EmfPlusObject::Image {
                 pixels,
                 width,
@@ -11639,6 +11665,30 @@ impl EmfPlusState {
             }) => (pixels.clone(), *width, *height),
             _ => return None,
         };
+        // The E flag (DrawImagePoints only) applies the
+        // effect from the most recent
+        // EmfPlusSerializableObject record, which MUST
+        // have been specified earlier (2.3.4.9). Only the
+        // ColorLookupTableEffect subset (2.2.3.5) is
+        // exact per channel: Blue/Green/Red/Alpha tables
+        // in that buffer order replace each RGBA channel
+        // value. No earlier effect, or any other effect,
+        // fails cleanly; a draw without E ignores it.
+        if kind == 0x401B && flags & 0x2000 != 0 {
+            match &self.effect {
+                Some(EmfPlusEffect::Lookup(tables)) => {
+                    let mut effected = (*pixels).clone();
+                    for px in effected.chunks_exact_mut(4) {
+                        px[0] = tables[512 + px[0] as usize];
+                        px[1] = tables[256 + px[1] as usize];
+                        px[2] = tables[px[2] as usize];
+                        px[3] = tables[768 + px[3] as usize];
+                    }
+                    pixels = Arc::new(effected);
+                }
+                _ => return None,
+            }
+        }
         let inside = |start: f64, size: f64, limit: i64| {
             size != 0.0 && start.min(start + size) >= 0.0 && start.max(start + size) <= limit as f64
         };
@@ -11685,8 +11735,8 @@ impl EmfPlusState {
                 (0.0, bu, src.1 - bu * dest.1),
             )
         } else {
-            if flags & 0x2000 != 0 || rd_u32(body, 24)? != 3 {
-                return None; // effect, or not three points
+            if rd_u32(body, 24)? != 3 {
+                return None; // not three points
             }
             let points = Self::points(flags, body.get(28..)?, 3)?;
             let (p0, p1, p2) = (points[0], points[1], points[2]);
@@ -14846,9 +14896,10 @@ impl EmfPlusState {
                 // BufferSize + 0x14. The record only
                 // defines a serialized image effects
                 // parameter block; it paints nothing, and
-                // its one consumer (DrawImagePoints with
-                // the E flag) fails cleanly in draw_image,
-                // so a well-formed record is inert. Flags
+                // its one consumer is DrawImagePoints
+                // with the E flag (see draw_image), so a
+                // well-formed record just replaces the
+                // current effect. Flags
                 // MUST be ignored. The GUID must be one of
                 // the ImageEffects identifiers (2.1.3.1), in
                 // [MS-DTYP] packet form (Data1/Data2/Data3
@@ -15015,6 +15066,13 @@ impl EmfPlusState {
                     if !valid {
                         return None;
                     }
+                    self.effect = Some(if effect == 4 {
+                        let mut tables = Box::new([0u8; 1024]);
+                        tables.copy_from_slice(buf);
+                        EmfPlusEffect::Lookup(tables)
+                    } else {
+                        EmfPlusEffect::Other
+                    });
                 }
                 // Everything else draws or states in ways this
                 // subset does not reproduce: the reserved
@@ -24103,9 +24161,10 @@ mod tests {
     /// effects parameter block (ObjectGUID from the
     /// ImageEffects identifiers, 2.1.3.1, in [MS-DTYP]
     /// packet form, then BufferSize + Buffer); it paints
-    /// nothing by itself, and the one consumer, an
-    /// EmfPlusDrawImagePoints with the E flag, still fails
-    /// cleanly in draw_image. A well-formed record is
+    /// nothing by itself; its one consumer is an
+    /// EmfPlusDrawImagePoints with the E flag (the
+    /// ColorLookupTableEffect subset has its own
+    /// fixture). A well-formed record alone is
     /// therefore inert (Flags MUST be ignored), while an
     /// unknown GUID, a BufferSize disagreeing with the
     /// record, an unaligned BufferSize or a truncated body
@@ -30917,7 +30976,8 @@ mod tests {
     /// source-over (SourceCopy overwrites). A malformed
     /// metafile image, another pixel format, a negative
     /// stride, truncated pixels, a malformed
-    /// ImageAttributes object, a non-pixel SrcUnit, an effect, a
+    /// ImageAttributes object, a non-pixel SrcUnit, an
+    /// E flag with no earlier effect record, a
     /// non-nearest interpolation mode, or a SrcRect
     /// outside the image fails cleanly (AC27).
     #[test]
@@ -31086,6 +31146,157 @@ mod tests {
         assert!(scene(&points(0x2000, &floats(&[0.0, 0.0, 2.0, 0.0, 1.0, 2.0]))).is_none());
         let mut extra = plus(0x4021, 3, &[]);
         extra.extend_from_slice(&full);
+        assert!(scene(&extra).is_none());
+    }
+
+    /// EMF+ DrawImagePoints image effect (ENG-4,
+    /// MS-EMFPLUS 2.3.4.9 + 2.3.5.2 + 2.2.3.5): the E
+    /// flag applies the effect from the most recent
+    /// EmfPlusSerializableObject record, which MUST have
+    /// been specified earlier. The ColorLookupTableEffect
+    /// subset is exact per channel (Blue/Green/Red/Alpha
+    /// 256-byte tables in that buffer order, each channel
+    /// value replaced by its table entry); any other
+    /// effect, or E with no earlier effect record, fails
+    /// cleanly. A draw without E ignores the effect.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_draw_image_points_lookup_effect() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| dwords(&ns.iter().map(|n| n.to_bits()).collect::<Vec<_>>());
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // 2x2 32bppARGB (stored BGRA), asymmetric values:
+        // (10,20,30,255) (200,100,50,255) /
+        // (0,255,128,255) (90,80,70,128).
+        let argb = dwords(&[0xFF0A_141E, 0xFFC8_6432, 0xFF00_FF80, 0x805A_5046]);
+        let mut image_data = dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]);
+        image_data.extend_from_slice(&argb);
+        let image = plus(0x4008, 0x0500, &image_data);
+        let serializable = |guid: &[u8; 16], buffer: &[u8]| {
+            let mut data = guid.to_vec();
+            data.extend_from_slice(&(buffer.len() as u32).to_le_bytes());
+            data.extend_from_slice(buffer);
+            plus(0x4038, 0, &data)
+        };
+        // ColorLookupTableEffectGuid
+        // {A7CE72A9-0F7F-40D7-B3CC-D0C02D5C3212} packet form.
+        let lookup_guid: [u8; 16] = [
+            0xA9, 0x72, 0xCE, 0xA7, 0x7F, 0x0F, 0xD7, 0x40, 0xB3, 0xCC, 0xD0, 0xC0, 0x2D, 0x5C,
+            0x32, 0x12,
+        ];
+        // Distinct transform per table so the B/G/R/A
+        // buffer order is pinned: blue inverted, green
+        // xor 0x55, red xor 0xAA, alpha forced opaque.
+        let mut tables = vec![0u8; 1024];
+        for v in 0..256usize {
+            tables[v] = 255 - v as u8;
+            tables[256 + v] = v as u8 ^ 0x55;
+            tables[512 + v] = v as u8 ^ 0xAA;
+            tables[768 + v] = 255;
+        }
+        let lookup = serializable(&lookup_guid, &tables);
+        // Identity tables except alpha 128 -> 64.
+        let mut alpha_tables: Vec<u8> = (0..4).flat_map(|_| 0..=255u8).collect();
+        alpha_tables[768 + 128] = 64;
+        let alpha_lookup = serializable(&lookup_guid, &alpha_tables);
+        // BlurEffectGuid {633C80A4-1843-482B-9EF2-BE2834C5FDD4}.
+        let blur_guid: [u8; 16] = [
+            0xA4, 0x80, 0x3C, 0x63, 0x43, 0x18, 0x2B, 0x48, 0x9E, 0xF2, 0xBE, 0x28, 0x34, 0xC5,
+            0xFD, 0xD4,
+        ];
+        let mut blur_params = 2.5f32.to_le_bytes().to_vec();
+        blur_params.extend_from_slice(&1u32.to_le_bytes());
+        let blur = serializable(&blur_guid, &blur_params);
+        // DrawImagePoints parallelogram (0,0) (2,0) (1,2),
+        // sheared; E flag optional.
+        let points = |effect: bool| {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&dwords(&[3]));
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 0.0, 1.0, 2.0]));
+            plus(0x401B, if effect { 0x2000 } else { 0 }, &data)
+        };
+        let scene = |extra: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFF00_0000])));
+            stream.extend_from_slice(&image);
+            stream.extend_from_slice(extra);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let row = |img: &Rgb24Image, y: usize| {
+            [px(img, 0, y), px(img, 1, y), px(img, 2, y), px(img, 3, y)]
+        };
+        let black = [0, 0, 0];
+        // Lookup applied: (160,65,225) (98,49,205) /
+        // shifted (170,170,127) (240,5,185); the
+        // half-alpha pixel is opaque through the alpha
+        // table. A second E draw reuses the same effect.
+        let mut extra = lookup.clone();
+        extra.extend_from_slice(&points(true));
+        let img = scene(&extra).unwrap();
+        assert_eq!(row(&img, 0), [[160, 65, 225], [98, 49, 205], black, black]);
+        assert_eq!(row(&img, 1), [black, [170, 170, 127], [240, 5, 185], black]);
+        assert_eq!(row(&img, 2), [black; 4]);
+        // Without E the recorded effect is ignored.
+        let mut extra = lookup.clone();
+        extra.extend_from_slice(&points(false));
+        let img = scene(&extra).unwrap();
+        assert_eq!(px(&img, 0, 0), [10, 20, 30]);
+        assert_eq!(px(&img, 2, 1), [45, 40, 35]);
+        // Alpha table only: colours raw, alpha 128 -> 64
+        // blends (90,80,70) over black to (23,20,18).
+        let mut extra = alpha_lookup.clone();
+        extra.extend_from_slice(&points(true));
+        let img = scene(&extra).unwrap();
+        assert_eq!(row(&img, 0), [[10, 20, 30], [200, 100, 50], black, black]);
+        assert_eq!(px(&img, 2, 1), [23, 20, 18]);
+        // The most recent effect record wins: identity
+        // lookup after the transforming one, and a blur
+        // after a lookup makes E fail cleanly even after
+        // a valid effected draw.
+        let mut extra = lookup.clone();
+        extra.extend_from_slice(&alpha_lookup);
+        extra.extend_from_slice(&points(true));
+        let img = scene(&extra).unwrap();
+        assert_eq!(px(&img, 0, 0), [10, 20, 30]);
+        let mut extra = lookup.clone();
+        extra.extend_from_slice(&points(true));
+        extra.extend_from_slice(&blur);
+        extra.extend_from_slice(&points(true));
+        assert!(scene(&extra).is_none());
+        // E with no earlier effect record, and E naming
+        // only a non-lookup effect, fail cleanly.
+        assert!(scene(&points(true)).is_none());
+        let mut extra = blur;
+        extra.extend_from_slice(&points(true));
         assert!(scene(&extra).is_none());
     }
 
