@@ -9750,7 +9750,7 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, flood fill (EMR_EXTFLOODFILL and WMF META_FLOODFILL/META_EXTFLOODFILL: border/surface fill with the current brush over the canvas as drawn so far, clip-bounded), gradient fill (EMR_GRADIENTFILL RECT_H/RECT_V/TRIANGLE: linear vertex-colour interpolation at pixel centres, TriVertex Alpha ignored, clip-bounded), WMF PatBlt and META_BITBLT/META_STRETCHBLT over an embedded Bitmap16 (mono 0/1 bits converting to the text/bk colours, signed Width/Height and the row stride computed from Width*BitsPixel per the MS-WMF 2.2.2.1 Bits length formula with WidthBytes ignored, palette-index depths still failing cleanly for want of a spec-pinned palette; the without-bitmap form self-blitting the playback DC, with a Reserved word after xSrc shifting the destination fields; the META_DIBBITBLT/META_DIBSTRETCHBLT without-DIB forms share that Reserved placement but fail processing for source-requiring ROPs), rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, flood fill (EMR_EXTFLOODFILL and WMF META_FLOODFILL/META_EXTFLOODFILL: border/surface fill with the current brush over the canvas as drawn so far, clip-bounded), gradient fill (EMR_GRADIENTFILL RECT_H/RECT_V/TRIANGLE: linear vertex-colour interpolation at pixel centres, TriVertex Alpha ignored, clip-bounded), WMF PatBlt and META_BITBLT/META_STRETCHBLT over an embedded Bitmap16 (mono 0/1 bits converting to the text/bk colours, signed Width/Height and the row stride computed from Width*BitsPixel per the MS-WMF 2.2.2.1 Bits length formula with WidthBytes ignored, palette-index depths still failing cleanly for want of a spec-pinned palette; the without-bitmap form self-blitting the playback DC, with a Reserved word after xSrc shifting the destination fields; the META_DIBBITBLT/META_DIBSTRETCHBLT without-DIB forms share that Reserved placement but fail processing for source-requiring ROPs), rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union), and WMF RecordFunction playback rules (low-order byte identifies the record with the high-order byte ignored except for the seven records whose high byte carries meaning, undocumented record types ignored while playback continues, per MS-WMF 2.1.1.1/2.3). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines and dash origin on a
@@ -15513,6 +15513,95 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         }
         let rec = &encoded[off..off + size];
         off += size;
+        // RecordFunction dispatch (MS-WMF 2.1.1.1 / 2.3):
+        // the low-order byte identifies the record and the
+        // high-order byte SHOULD be ignored, except for
+        // META_BITBLT / META_DIBBITBLT /
+        // META_DIBSTRETCHBLT / META_POLYGON / META_POLYLINE /
+        // META_SETPALENTRIES / META_STRETCHBLT, whose high
+        // byte carries meaning (for the blits it separates
+        // the with-source and without-source forms), so
+        // only their canonical values dispatch and a variant
+        // fails cleanly. The legacy META_SETBRUSHORG
+        // (0x0207, sharing SETSTRETCHBLTMODE's low byte) and
+        // bitmap-create records (0x02FD / 0x06FE) the
+        // enumeration omits also dispatch only exactly.
+        // A low byte no documented record uses is an
+        // undocumented record type, which implementations
+        // MUST ignore while playback continues.
+        let function = match function {
+            0x0037 | 0x0207 | 0x02FD | 0x0324 | 0x0325 | 0x06FE | 0x0922 | 0x0940 | 0x0B23
+            | 0x0B41 => function,
+            _ => match function & 0x00FF {
+                0x00 => 0x0000,
+                0x01 => 0x0201,
+                0x02 => 0x0102,
+                0x03 => 0x0103,
+                0x04 => 0x0104,
+                0x05 => 0x0105,
+                0x06 => 0x0106,
+                0x07 => 0x0107,
+                0x08 => 0x0108,
+                0x09 => 0x0209,
+                0x0A => 0x020A,
+                0x0B => 0x020B,
+                0x0C => 0x020C,
+                0x0D => 0x020D,
+                0x0E => 0x020E,
+                0x0F => 0x020F,
+                0x10 => 0x0410,
+                0x11 => 0x0211,
+                0x12 => 0x0412,
+                0x13 => 0x0213,
+                0x14 => 0x0214,
+                0x15 => 0x0415,
+                0x16 => 0x0416,
+                0x17 => 0x0817,
+                0x18 => 0x0418,
+                0x19 => 0x0419,
+                0x1A => 0x081A,
+                0x1B => 0x041B,
+                0x1C => 0x061C,
+                0x1D => 0x061D,
+                0x1E => 0x001E,
+                0x1F => 0x041F,
+                0x20 => 0x0220,
+                0x21 => 0x0521,
+                0x26 => 0x0626,
+                0x27 => 0x0127,
+                0x28 => 0x0228,
+                0x29 => 0x0429,
+                0x2A => 0x012A,
+                0x2B => 0x012B,
+                0x2C => 0x012C,
+                0x2D => 0x012D,
+                0x2E => 0x012E,
+                0x30 => 0x0830,
+                0x31 => 0x0231,
+                0x32 => 0x0A32,
+                0x33 => 0x0D33,
+                0x34 => 0x0234,
+                0x35 => 0x0035,
+                0x36 => 0x0436,
+                0x38 => 0x0538,
+                0x39 => 0x0139,
+                0x42 => 0x0142,
+                0x43 => 0x0F43,
+                0x48 => 0x0548,
+                0x49 => 0x0149,
+                0xF0 => 0x01F0,
+                0xF7 => 0x00F7,
+                0xF9 => 0x01F9,
+                0xFA => 0x02FA,
+                0xFB => 0x02FB,
+                0xFC => 0x02FC,
+                0xFF => 0x06FF,
+                // High byte carries meaning (see above): a
+                // non-canonical form is not reproduced.
+                0x22 | 0x23 | 0x24 | 0x25 | 0x37 | 0x40 | 0x41 => return None,
+                _ => continue,
+            },
+        };
         // i16 params after the 6-byte record header.
         let p = |i: usize| rd_i16(rec, 6 + i * 2).map(|v| v as i64);
         match function {
@@ -16212,8 +16301,9 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     draws.push(state.opaque_text_rect(rect, xform)?);
                 }
             }
-            // Any other record draws, clips, or escapes in ways
-            // this subset does not reproduce.
+            // Unreachable after the RecordFunction
+            // normalisation above (every documented type has
+            // an arm); kept as a fail-clean guard.
             _ => return None,
         }
     }
@@ -26998,6 +27088,156 @@ mod tests {
         }
     }
 
+    /// WMF RecordType inventory (ENG-4): MS-WMF 2.1.1.1
+    /// defines 70 record types and every one has a dispatch
+    /// arm (plus the legacy META_SETBRUSHORG 0x0207 and
+    /// bitmap-create 0x02FD/0x06FE records the enumeration
+    /// omits). This pins the types no other fixture names —
+    /// the inert state records, META_SETROP2, the palette
+    /// entry records and META_SETLAYOUT — asymmetrically, so
+    /// a swapped dispatch number cannot stay green. It also
+    /// pins the two generic playback rules of MS-WMF 2.3 /
+    /// 2.1.1.1: undocumented record types MUST be ignored
+    /// and playback continues, and the high-order byte of
+    /// RecordFunction SHOULD be ignored except for
+    /// META_BITBLT/META_DIBBITBLT/META_DIBSTRETCHBLT/
+    /// META_POLYGON/META_POLYLINE/META_SETPALENTRIES/
+    /// META_STRETCHBLT, whose high byte carries meaning
+    /// (non-canonical forms of those fail cleanly here).
+    #[test]
+    fn decode_to_rgb24_wmf_record_type_inventory() {
+        let words = |ns: &[i16]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        // META_SETPIXEL params: ColorRef, y, x.
+        let pixel = |function: u16, color: u32, x: i16, y: i16| {
+            let mut p = color.to_le_bytes().to_vec();
+            p.extend_from_slice(&words(&[y, x]));
+            wmf_record(function, &p)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let decode = |records: &[u8]| decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, records));
+        let (red, green, black) = ([200, 0, 0], [0, 200, 0], [0, 0, 0]);
+
+        // Inert state records with garbage parameters do not
+        // disturb the drawing around them: REALIZEPALETTE
+        // (0x0035), SETRELABS (0x0105, undefined and MUST be
+        // ignored), SETTEXTCHAREXTRA (0x0108), SETTEXTALIGN
+        // (0x012E), SETTEXTJUSTIFICATION (0x020A) and
+        // SETLAYOUT (0x0149) with the LTR value 0.
+        let mut recs = wmf_record(0x0035, &[]);
+        recs.extend_from_slice(&wmf_record(0x0105, &words(&[0x7FFF])));
+        recs.extend_from_slice(&wmf_record(0x0108, &words(&[-123])));
+        recs.extend_from_slice(&wmf_record(0x012E, &words(&[-1])));
+        recs.extend_from_slice(&wmf_record(0x020A, &words(&[111, -222])));
+        recs.extend_from_slice(&wmf_record(0x0149, &words(&[0])));
+        recs.extend_from_slice(&pixel(0x041F, 0x0000_00C8, 0, 0)); // red
+        recs.extend_from_slice(&pixel(0x041F, 0x0000_C800, 3, 1)); // green
+        let img = decode(&recs).unwrap();
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 3, 1), green);
+        assert_eq!(px(&img, 3, 0), black);
+        // SETLAYOUT with a nonzero (RTL) value is not
+        // reproduced and fails cleanly.
+        let mut recs = wmf_record(0x0149, &words(&[1]));
+        recs.extend_from_slice(&pixel(0x041F, 0x0000_00C8, 0, 0));
+        assert!(decode(&recs).is_none());
+
+        // SETROP2 (0x0104): R2_NOT (6) inverts the
+        // destination instead of copying the pen colour;
+        // R2_COPYPEN (13) restores copying. Read as its
+        // neighbour SETMAPMODE (0x0103), 6 would rescale the
+        // coordinates instead.
+        let mut recs = pixel(0x041F, 0x0000_00C8, 1, 0); // red
+        recs.extend_from_slice(&wmf_record(0x0104, &words(&[6])));
+        recs.extend_from_slice(&pixel(0x041F, 0x00C8_0000, 1, 0)); // blue
+        recs.extend_from_slice(&wmf_record(0x0104, &words(&[13])));
+        recs.extend_from_slice(&pixel(0x041F, 0x0000_C800, 2, 1)); // green
+        let img = decode(&recs).unwrap();
+        assert_eq!(px(&img, 1, 0), [55, 255, 255]); // !red
+        assert_eq!(px(&img, 2, 1), green);
+
+        // Palette entry records: SETPALENTRIES (0x0037)
+        // replaces any entry, ANIMATEPALETTE (0x0436) only
+        // PC_RESERVED ones, RESIZEPALETTE (0x0139) grows the
+        // palette so a later SETPALENTRIES can address the
+        // new entry. Palette-index colours resolve through
+        // the selected palette at draw time.
+        let mut p = words(&[0x0300, 2]);
+        p.extend_from_slice(&[10, 20, 30, 0]); // entry 0
+        p.extend_from_slice(&[40, 50, 60, 1]); // entry 1, PC_RESERVED
+        let mut recs = wmf_record(0x00F7, &p); // CREATEPALETTE, slot 0
+        recs.extend_from_slice(&wmf_record(0x0234, &words(&[0]))); // SELECTPALETTE
+        let mut p = words(&[0, 1]);
+        p.extend_from_slice(&[200, 100, 50, 0]);
+        recs.extend_from_slice(&wmf_record(0x0037, &p)); // SETPALENTRIES entry 0
+        let mut p = words(&[0, 2]);
+        p.extend_from_slice(&[1, 2, 3, 0]);
+        p.extend_from_slice(&[210, 110, 60, 1]);
+        recs.extend_from_slice(&wmf_record(0x0436, &p)); // ANIMATEPALETTE
+        recs.extend_from_slice(&wmf_record(0x0139, &words(&[3]))); // RESIZEPALETTE
+        let mut p = words(&[2, 1]);
+        p.extend_from_slice(&[70, 80, 90, 0]);
+        recs.extend_from_slice(&wmf_record(0x0037, &p)); // SETPALENTRIES entry 2
+        for (index, x) in [(0u32, 0i16), (1, 1), (2, 2)] {
+            recs.extend_from_slice(&pixel(0x041F, 0x0100_0000 | index, x, 1));
+        }
+        let img = decode(&recs).unwrap();
+        assert_eq!(px(&img, 0, 1), [200, 100, 50]); // set, not animated
+        assert_eq!(px(&img, 1, 1), [210, 110, 60]); // animated (reserved)
+        assert_eq!(px(&img, 2, 1), [70, 80, 90]); // resized-in entry
+
+        // Undocumented record types are ignored and playback
+        // continues (MS-WMF 2.3 MUST), garbage parameters
+        // and all; an undocumented variant of the legacy
+        // bitmap-create low byte 0xFD allocates no object
+        // slot, so the brush still lands in slot 0.
+        let mut recs = wmf_record(0xFF2F, &words(&[0x7FFF, -12345]));
+        recs.extend_from_slice(&wmf_record(0x0044, &words(&[-1, -2, -3])));
+        recs.extend_from_slice(&wmf_record(0x07FD, &words(&[9, 9, 9, 9])));
+        let mut p = words(&[0]); // BS_SOLID
+        p.extend_from_slice(&0x0000_00C8u32.to_le_bytes()); // red
+        p.extend_from_slice(&words(&[0])); // hatch
+        recs.extend_from_slice(&wmf_record(0x02FC, &p)); // CREATEBRUSHINDIRECT
+        recs.extend_from_slice(&wmf_record(0x012D, &words(&[0]))); // SELECTOBJECT
+        recs.extend_from_slice(&wmf_record(0x041B, &words(&[3, 3, 0, 0]))); // RECTANGLE
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 1, 1), red);
+        assert_eq!(px(&img, 3, 1), black);
+
+        // The high-order byte of RecordFunction is ignored
+        // for ordinary records: a SETROP2 (0x5504) and
+        // SETPIXEL (0xFF1F) with garbage high bytes still
+        // apply, REALIZEPALETTE as 0x0235 is inert, and an
+        // EOF variant (0xAB00) still ends playback, so the
+        // green pixel after it never draws.
+        let mut recs = pixel(0x041F, 0x0000_00C8, 1, 0); // red
+        recs.extend_from_slice(&wmf_record(0x0235, &words(&[0])));
+        recs.extend_from_slice(&wmf_record(0x5504, &words(&[6]))); // SETROP2 R2_NOT
+        recs.extend_from_slice(&pixel(0xFF1F, 0x00C8_0000, 1, 0)); // blue
+        recs.extend_from_slice(&wmf_record(0xAB00, &[])); // META_EOF variant
+        recs.extend_from_slice(&pixel(0x041F, 0x0000_C800, 0, 0)); // green, after EOF
+        let img = decode(&recs).unwrap();
+        assert_eq!(px(&img, 1, 0), [55, 255, 255]);
+        assert_eq!(px(&img, 0, 0), black);
+
+        // The seven records whose high byte carries meaning
+        // keep their canonical function values; a garbage
+        // high byte there fails cleanly instead of drawing.
+        for low in [0x22u16, 0x23, 0x24, 0x25, 0x37, 0x40, 0x41] {
+            let mut recs = pixel(0x041F, 0x0000_00C8, 0, 0);
+            recs.extend_from_slice(&wmf_record(0xFF00 | low, &words(&[0, 0, 0, 0])));
+            assert!(decode(&recs).is_none(), "low byte {low:#x}");
+        }
+    }
+
     /// EMF+ graphics containers (ENG-4): BeginContainer
     /// (DestRect/SrcRect/PageUnit), BeginContainerNoParams and
     /// EndContainer nest a fresh world transform and clip
@@ -27628,8 +27868,9 @@ mod tests {
         assert_eq!(px(&decoded, 0, 0), [255, 0, 0]);
         assert_eq!(px(&decoded, 1, 0), [0, 0, 0]);
 
-        // WMF text with characters, and the non-record 0x0235,
-        // fail cleanly.
+        // WMF text with characters fails cleanly; 0x0235 is
+        // META_REALIZEPALETTE with a garbage high byte, which
+        // playback ignores (MS-WMF 2.1.1.1), so it is inert.
         let mut p = Vec::new();
         p.extend_from_slice(&1i16.to_le_bytes());
         p.extend_from_slice(b"A\0");
@@ -27643,7 +27884,7 @@ mod tests {
         assert!(decode_to_rgb24(&wrap_wmf(&wmf_record(0x0A32, &p))).is_none());
         let mut mixed = wmf_stretch_dib(&dib_2x1(), 2, 1);
         mixed.extend_from_slice(&wmf_record(0x0235, &0u16.to_le_bytes()));
-        assert!(decode_to_rgb24(&wrap_wmf(&mixed)).is_none());
+        assert_eq!(decode_to_rgb24(&wrap_wmf(&mixed)).unwrap().width, 2);
     }
 
     /// The other two blit forms: WMF META_DIBBITBLT in a
