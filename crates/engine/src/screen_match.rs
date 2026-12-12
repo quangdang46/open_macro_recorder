@@ -1918,7 +1918,14 @@ enum MetafileBrush {
     /// ray from `center_point` through the pixel to the
     /// boundary (position 0 at the boundary, 1 at the
     /// centre; outside the boundary Clamp holds the
-    /// boundary colour). `stops` (preset colours) or
+    /// boundary colour). When `boundary_colors` is
+    /// present it holds one surrounding colour per
+    /// boundary vertex (a straight-edged boundary), and
+    /// the boundary colour where the ray meets an edge
+    /// interpolates linearly between that edge's vertex
+    /// colours (in gamma space when `gamma`); otherwise
+    /// `surround` is the one boundary colour. `stops`
+    /// (preset colours) or
     /// `blend` (blend factors, the fraction of the
     /// centre colour) remap that position when present,
     /// `focus` scales an inner boundary inside which the
@@ -1928,6 +1935,7 @@ enum MetafileBrush {
     /// `copy`.
     PathGradient {
         boundary: Arc<Vec<(f64, f64)>>,
+        boundary_colors: Option<Arc<Vec<([u8; 3], u8)>>>,
         center_point: (f64, f64),
         center: ([u8; 3], u8),
         surround: ([u8; 3], u8),
@@ -2283,6 +2291,7 @@ fn brush_pixel(
         }
         MetafileBrush::PathGradient {
             boundary,
+            boundary_colors,
             center_point,
             center,
             surround,
@@ -2303,9 +2312,13 @@ fn brush_pixel(
             }
             // Smallest positive s where center + s*dir
             // meets the boundary polygon (the pixel itself
-            // is s = 1 for dir = point - center).
-            let ray = |dir: (f64, f64)| -> Option<f64> {
-                let mut best: Option<f64> = None;
+            // is s = 1 for dir = point - center), with the
+            // edge met and the fraction along it. A ray
+            // through a vertex meets both adjoining edges
+            // at that vertex, whose colour is the same
+            // either way.
+            let ray = |dir: (f64, f64)| -> Option<(f64, usize, f64)> {
+                let mut best: Option<(f64, usize, f64)> = None;
                 for i in 0..boundary.len() {
                     let a = boundary[i];
                     let b = boundary[(i + 1) % boundary.len()];
@@ -2317,27 +2330,33 @@ fn brush_pixel(
                     let rel = (a.0 - center_point.0, a.1 - center_point.1);
                     let s = (rel.0 * edge.1 - rel.1 * edge.0) / det;
                     let t = (rel.0 * dir.1 - rel.1 * dir.0) / det;
-                    if s > 0.0 && (0.0..=1.0).contains(&t) {
-                        best = Some(best.map_or(s, |prev: f64| prev.min(s)));
+                    if s > 0.0
+                        && (0.0..=1.0).contains(&t)
+                        && best.is_none_or(|(prev, _, _)| s < prev)
+                    {
+                        best = Some((s, i, t));
                     }
                 }
                 best
             };
             let dir = (point.0 - center_point.0, point.1 - center_point.1);
+            let hit = if dir == (0.0, 0.0) { None } else { ray(dir) };
             // Position 0 at the boundary, 1 at the centre;
             // Clamp holds 0 outside the boundary.
             let u = if dir == (0.0, 0.0) {
                 1.0
             } else {
-                match ray(dir) {
-                    Some(outer) => {
+                match hit {
+                    Some((outer, _, _)) => {
                         // The focus inner boundary is the
                         // boundary scaled about the centre,
                         // so along this ray it is met where
                         // the anisotropically stretched ray
                         // meets the outer boundary.
                         let inner = match focus {
-                            Some((fx, fy)) => ray((dir.0 / fx, dir.1 / fy)).unwrap_or(0.0),
+                            Some((fx, fy)) => {
+                                ray((dir.0 / fx, dir.1 / fy)).map_or(0.0, |(s, _, _)| s)
+                            }
                             None => 0.0,
                         };
                         if outer > inner {
@@ -2352,21 +2371,53 @@ fn brush_pixel(
             // Snap float noise so exact fractions land on
             // their rounding boundary.
             let u = (u * 1.0e9).round() / 1.0e9;
-            let lerp = |a: ([u8; 3], u8), b: ([u8; 3], u8), t: f64| -> ([u8; 3], u8) {
+            // Colours interpolate unrounded (the boundary
+            // colour of a per-vertex brush is itself an
+            // interpolation along the edge met), rounding
+            // once at the end; gamma interpolates the
+            // colour channels in gamma space, alpha
+            // linearly.
+            let lerp = |a: ([f64; 3], f64), b: ([f64; 3], f64), t: f64| -> ([u8; 3], u8) {
                 let rgb = std::array::from_fn(|i| {
                     let v = if *gamma {
-                        let ga = (a.0[i] as f64 / 255.0).powf(2.2);
-                        let gb = (b.0[i] as f64 / 255.0).powf(2.2);
+                        let ga = (a.0[i] / 255.0).powf(2.2);
+                        let gb = (b.0[i] / 255.0).powf(2.2);
                         (ga + (gb - ga) * t).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0
                     } else {
-                        a.0[i] as f64 + (b.0[i] as f64 - a.0[i] as f64) * t
+                        a.0[i] + (b.0[i] - a.0[i]) * t
                     };
                     v.round().clamp(0.0, 255.0) as u8
                 });
-                let alpha = (a.1 as f64 + (b.1 as f64 - a.1 as f64) * t)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
+                let alpha = (a.1 + (b.1 - a.1) * t).round().clamp(0.0, 255.0) as u8;
                 (rgb, if *copy { 255 } else { alpha })
+            };
+            let f64_color = |color: ([u8; 3], u8)| {
+                (
+                    [color.0[0] as f64, color.0[1] as f64, color.0[2] as f64],
+                    color.1 as f64,
+                )
+            };
+            // The boundary colour on this ray: the edge's
+            // vertex colours interpolated by the fraction
+            // along the edge (gamma space when `gamma`, so
+            // the whole fan interpolates in one space), or
+            // the single surrounding colour.
+            let boundary_color = match (boundary_colors, hit) {
+                (Some(colors), Some((_, edge, t))) => {
+                    let a = colors[edge];
+                    let b = colors[(edge + 1) % colors.len()];
+                    let rgb = std::array::from_fn(|i| {
+                        if *gamma {
+                            let ga = (a.0[i] as f64 / 255.0).powf(2.2);
+                            let gb = (b.0[i] as f64 / 255.0).powf(2.2);
+                            (ga + (gb - ga) * t).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0
+                        } else {
+                            a.0[i] as f64 + (b.0[i] as f64 - a.0[i] as f64) * t
+                        }
+                    });
+                    (rgb, a.1 as f64 + (b.1 as f64 - a.1 as f64) * t)
+                }
+                _ => f64_color(*surround),
             };
             // Piecewise-linear segment of a (position,
             // value) table at u, as in the linear gradient.
@@ -2387,7 +2438,7 @@ fn brush_pixel(
             if let Some(blend) = blend {
                 // The factor is the fraction of the centre
                 // colour (SetBlend semantics).
-                return Some(lerp(*surround, *center, segment(blend)));
+                return Some(lerp(boundary_color, f64_color(*center), segment(blend)));
             }
             if let Some(stops) = stops {
                 let mut prev = stops[0];
@@ -2398,14 +2449,14 @@ fn brush_pixel(
                             return Some((rgb, if *copy { 255 } else { alpha }));
                         }
                         let t = ((u - prev.0) / (next.0 - prev.0)).clamp(0.0, 1.0);
-                        return Some(lerp(prev.1, next.1, t));
+                        return Some(lerp(f64_color(prev.1), f64_color(next.1), t));
                     }
                     prev = next;
                 }
                 let (rgb, alpha) = prev.1;
                 return Some((rgb, if *copy { 255 } else { alpha }));
             }
-            Some(lerp(*surround, *center, u))
+            Some(lerp(boundary_color, f64_color(*center), u))
         }
         MetafileBrush::Image {
             pixels,
@@ -9298,7 +9349,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// EMF+ subset (MS-EMFPLUS) rasterized inside an EMF: the
 /// header, solid, hatch, linear-gradient, texture and
 /// path-gradient (WrapMode Clamp, one surrounding
-/// colour, centre inside the boundary) brush, solid
+/// colour or one per vertex of a straight-edged
+/// boundary, centre inside the boundary) brush, solid
 /// and dashed pen (LineStyle / custom dash pattern, dash
 /// offset, join/miter limit, pen alignment, flat/square/
 /// round/triangle line caps and flat/round/triangle
@@ -9348,7 +9400,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// else — text with characters, a malformed
 /// image-attributes object,
 /// path-gradient brushes outside that subset (tiling
-/// WrapMode, differing surrounding colours, centre
+/// WrapMode, differing surrounding colours other than
+/// one per straight-boundary vertex, centre
 /// outside the boundary), anchor caps, custom caps outside the filled
 /// adjustable-arrow subset, an
 /// anisotropic/sheared pen transform combined with
@@ -9466,6 +9519,11 @@ enum EmfPlusBrush {
     PathGradient {
         center: ([u8; 3], u8),
         surround: ([u8; 3], u8),
+        /// One surrounding colour per boundary vertex
+        /// when they differ (straight-edged boundary
+        /// only); `None` when `surround` is the one
+        /// boundary colour.
+        boundary_colors: Option<Arc<Vec<([u8; 3], u8)>>>,
         center_point: (f64, f64),
         /// Boundary polygon in brush space (a path figure
         /// flattened, or closed-cardinal-spline boundary
@@ -9856,6 +9914,7 @@ impl EmfPlusState {
             Some(EmfPlusObject::Brush(EmfPlusBrush::PathGradient {
                 center,
                 surround,
+                boundary_colors,
                 center_point,
                 boundary,
                 transform,
@@ -9889,6 +9948,7 @@ impl EmfPlusState {
                 }
                 Some(MetafileBrush::PathGradient {
                     boundary: boundary.clone(),
+                    boundary_colors: boundary_colors.clone(),
                     center_point: *center_point,
                     center: *center,
                     surround: *surround,
@@ -11242,16 +11302,25 @@ impl EmfPlusState {
     /// in (0, 1)), with gamma correction (0x80) carrying
     /// no data. Preset/blend positions run 0 at the
     /// boundary to 1 at the centre, and a blend factor is
-    /// the fraction of the centre colour. Only WrapMode
-    /// Clamp (4), a single surrounding colour (several
-    /// equal ones collapse), a single-figure boundary,
-    /// and a centre inside the boundary are reproduced;
-    /// a tiling WrapMode, differing surrounding colours,
-    /// preset colours with blend factors, an unknown flag,
-    /// a malformed table or focus scale, a singular
-    /// transform, or trailing optional bytes returns
-    /// `None`, stored unsupported and failing cleanly if
-    /// the brush is used. Colours may carry alpha.
+    /// the fraction of the centre colour. The
+    /// surrounding colours are the colours of discrete
+    /// boundary points (MS-EMFPLUS 2.2.2.29): several
+    /// equal ones collapse to one boundary colour, and
+    /// differing ones are reproduced when they number
+    /// exactly the vertices of a straight-edged
+    /// single-figure boundary path, each naming its
+    /// vertex in order, the boundary colour along an
+    /// edge interpolating linearly between its vertex
+    /// colours. Only WrapMode Clamp (4) and a centre
+    /// inside the boundary are reproduced; a tiling
+    /// WrapMode, differing surrounding colours on a
+    /// spline or Bezier boundary or numbering other
+    /// than the boundary vertices, preset colours with
+    /// blend factors, an unknown flag, a malformed table
+    /// or focus scale, a singular transform, or trailing
+    /// optional bytes returns `None`, stored unsupported
+    /// and failing cleanly if the brush is used. Colours
+    /// may carry alpha.
     fn path_gradient_brush(data: &[u8]) -> Option<EmfPlusBrush> {
         let flags = rd_u32(data, 8)?;
         if flags & !0xCF != 0 || flags & 0x0C == 0x0C {
@@ -11266,12 +11335,12 @@ impl EmfPlusState {
         if !(1..=1024).contains(&count) {
             return None;
         }
-        let surround = emf_plus_argb(rd_u32(data, 32)?);
-        for i in 1..count {
-            if emf_plus_argb(rd_u32(data, 32 + i * 4)?) != surround {
-                return None;
-            }
+        let mut surround_colors = Vec::with_capacity(count);
+        for i in 0..count {
+            surround_colors.push(emf_plus_argb(rd_u32(data, 32 + i * 4)?));
         }
+        let surround = surround_colors[0];
+        let differing = surround_colors.iter().any(|color| *color != surround);
         let mut off = 32 + count * 4;
         // Flatten one cubic Bezier (brush space, unrounded)
         // onto `line`, at the density `bezier_line` uses.
@@ -11307,7 +11376,14 @@ impl EmfPlusState {
             }
             Some(())
         }
-        let boundary: Vec<(f64, f64)> = if flags & 0x01 != 0 {
+        // `straight` records whether the boundary is a
+        // straight-edged polygon whose vertices are
+        // exactly the path points, so differing
+        // surrounding colours can name them in order; a
+        // Bezier segment (whose path points include
+        // control points), a dropped duplicate point, or
+        // the cardinal spline clears it.
+        let (boundary, straight): (Vec<(f64, f64)>, bool) = if flags & 0x01 != 0 {
             let size = rd_i32(data, off)? as usize;
             off += 4;
             let path = data.get(off..off.checked_add(size)?)?;
@@ -11318,6 +11394,7 @@ impl EmfPlusState {
             // One figure only: a second start (or a marker
             // bit) is outside the subset.
             let mut line: Vec<(f64, f64)> = Vec::new();
+            let mut straight = true;
             let mut i = 0;
             while i < types.len() {
                 let kind = types[i];
@@ -11332,6 +11409,8 @@ impl EmfPlusState {
                     1 if !line.is_empty() => {
                         if line.last() != Some(&points[i]) {
                             line.push(points[i]);
+                        } else {
+                            straight = false;
                         }
                         i += 1;
                     }
@@ -11342,6 +11421,7 @@ impl EmfPlusState {
                         {
                             return None;
                         }
+                        straight = false;
                         let from = *line.last()?;
                         bezier(&mut line, from, points[i], points[i + 1], points[i + 2])?;
                         i += 3;
@@ -11349,7 +11429,7 @@ impl EmfPlusState {
                     _ => return None,
                 }
             }
-            line
+            (line, straight)
         } else {
             let count = rd_u32(data, off)? as usize;
             off += 4;
@@ -11385,7 +11465,7 @@ impl EmfPlusState {
                     b,
                 )?;
             }
-            line
+            (line, false)
         };
         if boundary.len() < 3
             || !boundary.iter().all(|p| {
@@ -11419,6 +11499,29 @@ impl EmfPlusState {
         if !inside {
             return None;
         }
+        // Differing surrounding colours name the boundary
+        // vertices in order, so they are reproduced only
+        // for a straight-edged boundary numbering exactly
+        // the colours, with no vertex repeated (a repeat
+        // would give one point two colours).
+        let boundary_colors = if differing {
+            if !straight || surround_colors.len() != boundary.len() {
+                return None;
+            }
+            let mut seen = HashSet::with_capacity(boundary.len());
+            for point in &boundary {
+                let key = (
+                    if point.0 == 0.0 { 0 } else { point.0.to_bits() },
+                    if point.1 == 0.0 { 0 } else { point.1.to_bits() },
+                );
+                if !seen.insert(key) {
+                    return None;
+                }
+            }
+            Some(Arc::new(surround_colors))
+        } else {
+            None
+        };
         let transform = if flags & 0x02 != 0 {
             let mut matrix = [0.0f64; 6];
             for (i, value) in matrix.iter_mut().enumerate() {
@@ -11493,6 +11596,7 @@ impl EmfPlusState {
         Some(EmfPlusBrush::PathGradient {
             center,
             surround,
+            boundary_colors,
             center_point,
             boundary: Arc::new(boundary),
             transform,
@@ -22337,20 +22441,26 @@ mod tests {
     /// WrapMode, CenterColor, CenterPointF, surrounding
     /// colours, BoundaryData, optional data). The subset
     /// reproduced: WrapMode Clamp, one surrounding colour
-    /// (or several equal ones), a single-figure boundary
-    /// path or closed-cardinal-spline boundary points,
-    /// centre inside the boundary, and the optional
-    /// transform / preset colours / blend factors /
-    /// focus scales / gamma correction, with alpha
-    /// interpolated and composited source-over. Colour is
-    /// linear in the distance from the centre along the
-    /// ray to the boundary (position 0 at the boundary,
-    /// 1 at the centre, as preset/blend positions are
-    /// defined). A tiling WrapMode, differing surrounding
-    /// colours, a centre outside the boundary, preset
-    /// colours with blend factors, an unknown flag, a
-    /// malformed focus scale, or trailing optional bytes
-    /// fails cleanly (AC27).
+    /// (or several equal ones, or differing ones numbering
+    /// exactly the vertices of a straight-edged boundary
+    /// path, each naming its vertex), a single-figure
+    /// boundary path or closed-cardinal-spline boundary
+    /// points, centre inside the boundary, and the
+    /// optional transform / preset colours / blend
+    /// factors / focus scales / gamma correction, with
+    /// alpha interpolated and composited source-over.
+    /// Colour is linear in the distance from the centre
+    /// along the ray to the boundary (position 0 at the
+    /// boundary, 1 at the centre, as preset/blend
+    /// positions are defined), and the boundary colour
+    /// where the ray meets a straight edge is linear
+    /// between that edge's vertex colours. A tiling
+    /// WrapMode, differing surrounding colours on a
+    /// spline/Bezier boundary or numbering other than
+    /// the boundary vertices, a centre outside the
+    /// boundary, preset colours with blend factors, an
+    /// unknown flag, a malformed focus scale, or trailing
+    /// optional bytes fails cleanly (AC27).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_path_gradient() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -22477,6 +22587,59 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(row(&img, 1), [gray(64), gray(191), gray(191), gray(64)]);
+        // Differing surrounding colours, one per boundary
+        // vertex (red, green, blue, yellow clockwise from
+        // the top-left): the boundary colour where the
+        // centre ray meets a straight edge interpolates
+        // linearly between that edge's vertex colours.
+        // Pixel (0,1) meets the left edge at its midpoint
+        // (yellow/red), a quarter of the way to the white
+        // centre; pixel (1,0) meets the top edge 5/16
+        // across (red/green), a third of the way in.
+        let corners = [0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FF00];
+        let img = scene(&brush(
+            0x01,
+            4,
+            0xFFFF_FFFF,
+            [2.0, 1.5],
+            &corners,
+            &boundary_path,
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(px(&img, 0, 1), [255, 159, 64]);
+        assert_eq!(px(&img, 3, 1), [64, 159, 159]);
+        assert_eq!(px(&img, 1, 0), [202, 138, 85]);
+        assert_eq!(px(&img, 1, 1), [255, 223, 191]);
+        // Blend factors take the same per-edge boundary
+        // colour as the fraction's remainder, and gamma
+        // correction interpolates the edge in gamma space
+        // too (the left-edge midpoint's green is the
+        // gamma midpoint of yellow and red).
+        let mut optional = dwords(&[3]);
+        optional.extend_from_slice(&floats(&[0.0, 0.5, 1.0, 0.0, 1.0, 1.0]));
+        let img = scene(&brush(
+            0x01 | 0x08,
+            4,
+            0xFFFF_FFFF,
+            [2.0, 1.5],
+            &corners,
+            &boundary_path,
+            &optional,
+        ))
+        .unwrap();
+        assert_eq!(px(&img, 0, 1), [255, 191, 128]);
+        let img = scene(&brush(
+            0x01 | 0x80,
+            4,
+            0xFFFF_FFFF,
+            [2.0, 1.5],
+            &corners,
+            &boundary_path,
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(px(&img, 0, 1), [255, 206, 136]);
         // Boundary points (diamond spline): the middle row
         // meets the spline at the (0, 1.5) point itself.
         let img = scene(&brush(
@@ -22538,6 +22701,17 @@ mod tests {
         preset_and_blend.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF]));
         let mut bad_focus = dwords(&[2]);
         bad_focus.extend_from_slice(&floats(&[0.0, 0.5]));
+        // Bezier boundary: one cubic segment plus the
+        // closing line, so the surrounding colours would
+        // name control points, not boundary vertices.
+        let bezier_boundary = {
+            let mut path = dwords(&[0xDBC0_1002, 4, 0]);
+            path.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 4.0, 3.0, 0.0, 3.0]));
+            path.extend_from_slice(&[0, 3, 3, 0x83]);
+            let mut v = dwords(&[path.len() as u32]);
+            v.extend_from_slice(&path);
+            v
+        };
         for bad in [
             // Tiling WrapMode.
             brush(
@@ -22549,7 +22723,8 @@ mod tests {
                 &boundary_path,
                 &[],
             ),
-            // Differing surrounding colours.
+            // Differing surrounding colours whose count
+            // is not the boundary vertex count.
             brush(
                 0x01,
                 4,
@@ -22557,6 +22732,29 @@ mod tests {
                 [2.0, 1.5],
                 &[0xFF00_0000, 0xFFFF_0000],
                 &boundary_path,
+                &[],
+            ),
+            // Differing surrounding colours on a
+            // cardinal-spline boundary, where the colour
+            // along the curved edge is not pinned.
+            brush(
+                0,
+                4,
+                0xFFFF_FFFF,
+                [2.0, 1.5],
+                &corners,
+                &boundary_points,
+                &[],
+            ),
+            // Differing surrounding colours on a Bezier
+            // boundary (control points are not vertices).
+            brush(
+                0x01,
+                4,
+                0xFFFF_FFFF,
+                [2.0, 1.5],
+                &corners,
+                &bezier_boundary,
                 &[],
             ),
             // Centre outside the boundary.
