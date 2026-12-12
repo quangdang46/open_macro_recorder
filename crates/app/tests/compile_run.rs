@@ -50,7 +50,7 @@ fn run_with_timeout(cmd: &mut Command, secs: u64) -> std::process::Output {
 /// Removes the test's temp dir on drop — the compiled exe is a ~375MB
 /// copy of the debug runner on a 512MB /tmp tmpfs, so a failed run
 /// that leaves it behind makes the NEXT run's compile fail with
-/// ENOSPC instead of reproducing the original failure.
+/// ENOSPC instead of reproducing the specified behaviour failure.
 struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {

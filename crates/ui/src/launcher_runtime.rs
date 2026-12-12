@@ -1,9 +1,9 @@
-//! Runtime for the Hotkey Macro Launcher — port of the launcher's
+//! Runtime for the Hotkey Macro Launcher — implementation of the launcher's
 //! `MainForm` hotkey plumbing (`MacroHotkeyCollection.RegisterAllHotkeys` /
 //! `UnregisterAllHotkeys`, `MacroHotkey.Replay`, `Program.Main` mutex +
 //! `WM_SHOWME2`).
 //!
-//! Threading model (mirrors the C# `Hotkey`/`IMessageFilter` design):
+//! Threading model (mirrors the specified `Hotkey`/`IMessageFilter` design):
 //! - OS hotkey callbacks arrive on the backend's input thread
 //!   (`PlatformHost::try_register_hotkey`'s `FnMut`). They only touch
 //!   `Arc`/`Mutex` state and spawn the playback worker via
@@ -15,7 +15,7 @@
 //! - `PlaybackFinished` -> `register_all()` re-arms every enabled
 //!   hotkey, exactly like `frmPlay_PlaybackFinished`.
 //!
-//! Playback host: the C# `PlaybackForm` supplies `IPlaybackHost` UI
+//! Playback host: the specified `PlaybackForm` supplies `IPlaybackHost` UI
 //! callbacks (message boxes, prompts, the playback window itself). That
 //! form is a separate bead (`open-recorder-rs-launcher-dialogs-*` /
 //! playback-form work), so this runtime uses
@@ -70,13 +70,13 @@ use crate::LauncherRow;
 /// Live list rows use the store entry index; GHOST rows — the sorted-
 /// delete orphans whose `ListViewItem.Tag` `MacroHotkey` was removed from
 /// `HotkeyCollection` but whose item stays visible/replayable until
-/// restart (C# `Items.Remove(val)` only drops the clicked item) — use
+/// restart (`Items.Remove(val)` only drops the clicked item) — use
 /// ids at or above this base into the bin's ghost snapshot table.
 /// `playing_index`/`last_replay_index` store these ids as `i64` so a
 /// ghost row can carry the play-again tint like a live row.
 pub const GHOST_ROW_ID_BASE: usize = usize::MAX / 4;
 
-/// `on_fatal` sink — C# `Program.Main`'s `ExceptionForm` path.
+/// `on_fatal` sink — `Program.Main`'s `ExceptionForm` path.
 type FatalCallback = dyn Fn(String) + Send + Sync;
 
 /// Shared runtime state — everything behind `Arc` so hotkey callbacks,
@@ -102,7 +102,7 @@ struct Inner {
     /// single-engine port can offer (see `hotkey_pressed`).
     playing: AtomicBool,
     /// Ghost-chord presses that arrived while `playing` — C# would run
-    /// each as its own concurrent `PlaybackForm`; the port's single
+    /// each as its own concurrent `PlaybackForm`; this implementation's single
     /// `PlaybackEngine` can't, so they replay sequentially after the
     /// current run finishes (drained in `playback_finished`).
     pending_ghost_replays: Mutex<std::collections::VecDeque<crate::launcher::HotkeyEntry>>,
@@ -124,10 +124,10 @@ struct Inner {
     playback_run: AtomicU64,
     /// Weak self-ref for hotkey/Finished callbacks (installed post-`Arc`).
     me: Mutex<Weak<Inner>>,
-    /// Fatal-error sink — C# `Program.Main`'s catch shows `ExceptionForm`
+    /// Fatal-error sink — `Program.Main`'s catch shows `ExceptionForm`
     /// (`ex.ToString()`) then the process exits. Fired for `.mcr` parse
     /// failures inside `Replay`, which propagate out of the hotkey/UI
-    /// callback in the original.
+    /// callback in the specified behaviour.
     on_fatal: Mutex<Option<Arc<FatalCallback>>>,
     on_show: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     on_exit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -182,8 +182,8 @@ struct GhostHotkey {
     /// `EditHotkeyForm.btnOK_Click` creates by assigning `KeyCode`
     /// FIRST — firing `Hotkey.Reregister` while `Modifiers` still holds
     /// the pre-edit value — and `Modifiers` SECOND, an auto-property
-    /// that never re-registers (EditHotkeyForm.cs field order;
-    /// Hotkey.cs `KeyCode` setter vs `Modifiers` auto-property).
+    /// that never re-registers (the specification field order;
+    /// the specification `KeyCode` setter vs `Modifiers` auto-property).
     armed: Option<(i32, i32)>,
 }
 
@@ -213,7 +213,7 @@ impl Inner {
 
     /// Queue a `MessageBox.Show(text, "Warning")` for the launcher
     /// binary's dialog drain — the duplicate-LABEL warning is modal in
-    /// both references (original `MacroCommandsCollection` + xplat
+    /// both references (specified `MacroCommandsCollection` + cross-platform design
     /// `PlaybackForm.ShowMessage`), not a stderr line.
     fn queue_warning_message(&self, text: &str) {
         self.ui_requests
@@ -235,7 +235,7 @@ struct PlaybackLink {
     inner: Mutex<Option<Weak<Inner>>>,
 }
 
-/// `IPlaybackHost` for launcher playback — the port of the launcher's
+/// `IPlaybackHost` for launcher playback — the implementation of the launcher's
 /// `PlaybackForm`. Mirrors the recorder's `AppPlaybackHost`
 /// (`record_play.rs`): engine control methods delegate to `inner.engine`,
 /// and UI-bound prompts/messages are queued as [`UiRequest`]s for the
@@ -309,7 +309,7 @@ impl PlaybackHost for LauncherPlaybackHost {
     fn pause_play_wait_for_user(&mut self) {
         if let Some(inner) = self.inner() {
             inner.engine.stop_mouse_pause_polling();
-            // C# `PlaybackForm.WaitForUser(true)` updates the strip the
+            // `PlaybackForm.WaitForUser(true)` updates the strip the
             // launcher displays — queue it for the bin's strip state.
             self.push(UiRequest::PlaybackWaitUser { waiting: true });
         }
@@ -497,7 +497,7 @@ impl LauncherRuntime {
 
     /// `btnNew_Click` + `MacroHotkeyCollection.Add` — appends a blank
     /// entry (`Hotkey.Empty`, enabled, empty path). Uncapped, like C# —
-    /// always succeeds, so the index is returned directly (the C#
+    /// always succeeds, so the index is returned directly (the specified
     /// `Add` has no failure path; the old `Option`'s `None` arm was
     /// unreachable).
     pub fn add_entry(&self, entry: crate::launcher::HotkeyEntry) -> usize {
@@ -511,7 +511,7 @@ impl LauncherRuntime {
     }
 
     /// `btnDelete_Click` — removes the entry with NO surviving
-    /// `ListViewItem` (hidden orphan). C# `HotkeyCollection.RemoveAt`
+    /// `ListViewItem` (hidden orphan). `HotkeyCollection.RemoveAt`
     /// does NOT unregister the OS hotkey: the removed `MacroHotkey`
     /// stays live until `~Hotkey`'s finalizer frees it at GC time —
     /// Rust has no finalizer, so [`Self::remove_entry_remap`] with
@@ -544,7 +544,7 @@ impl LauncherRuntime {
             }
             store.entries.remove(index)
         };
-        // C# `HotkeyCollection.RemoveAt` leaves the orphaned
+        // `HotkeyCollection.RemoveAt` leaves the orphaned
         // `MacroHotkey` alive regardless of `Registered`: ANY entry
         // whose `ListViewItem` survived as a ghost row (`ghost_row`
         // Some) gets a runtime ghost — its checkbox drives `IsEnabled`
@@ -558,7 +558,7 @@ impl LauncherRuntime {
             // Hidden orphan (no surviving `ListViewItem`): in C# the
             // orphaned `MacroHotkey`/`Hotkey` becomes GC-eligible and
             // `~Hotkey` calls `Unregister` at NONDETERMINISTIC GC time
-            // (Hotkey.cs:85-91) — the chord keeps replaying until then.
+            // — the chord keeps replaying until then.
             // Rust has no finalizer, so the deterministic approximation
             // of that end state is to free the chord NOW: it stops
             // replaying immediately instead of at some later GC point.
@@ -613,7 +613,7 @@ impl LauncherRuntime {
         }
     }
 
-    /// `EditHotkeyForm` OK path. C# `OpenForEditing` wraps the whole
+    /// `EditHotkeyForm` OK path. `OpenForEditing` wraps the whole
     /// dialog in `UnregisterAllHotkeys`/`RegisterAllHotkeys` (the caller
     /// does that), so this only writes the entry — `registered` resets
     /// and the surrounding `register_all` re-arms it.
@@ -622,7 +622,7 @@ impl LauncherRuntime {
     }
 
     /// Store-only write — no hotkey (un)registration of the NEW chord.
-    /// Used by the `EditHotkeyForm` failed-OK path: C# `btnOK_Click`
+    /// Used by the `EditHotkeyForm` failed-OK path: `btnOK_Click`
     /// assigns `Macropath`/`KeyCode`/`Modifiers` even when the path is
     /// invalid (the close is cancelled but the mutation sticks), and
     /// hotkeys only re-register when the dialog finally closes.
@@ -702,7 +702,7 @@ impl LauncherRuntime {
 
     /// `commit_settings` persistence — the JSON store plus the
     /// `StartLauncherMinimized` export, WITHOUT the HKCU `Hotkey{n}*`
-    /// export. C# `SettingsForm.btnOk_Click` writes
+    /// export. `SettingsForm.btnOk_Click` writes
     /// `StartLauncherMinimized` immediately but `SaveHotkeysToRegistry`
     /// (the only `Hotkey{n}*` writer) runs on `MainForm_FormClosing`, so
     /// the hotkey export is deferred to [`Self::save`] on the close
@@ -727,7 +727,7 @@ impl LauncherRuntime {
 
     /// `MacroHotkeyCollection.RegisterAllHotkeys` — registers every
     /// non-empty enabled entry; registration failures (chord already
-    /// taken) are ignored like C# `Hotkey.Register` returning false.
+    /// taken) are ignored like `Hotkey.Register` returning false.
     pub fn register_all(&self) {
         self.inner.register_all();
     }
@@ -800,7 +800,7 @@ impl LauncherRuntime {
 
     /// `tbtnPlayPause_Click` -> `PauseResumePlayback`.
     pub fn play_pause_toggle(&self) {
-        // C# `PauseResumePlayback` on a stopped engine calls
+        // `PauseResumePlayback` on a stopped engine calls
         // `StartPlayback` — the strip's Play-again restarts the SAME
         // loaded macro. `playback_finished` already cleared `playing`/
         // `playing_index` at the end of the last run, so re-arm them or
@@ -846,7 +846,7 @@ impl LauncherRuntime {
         self.inner.engine.stop();
     }
 
-    /// `tbtnExit_Click` -> `Close()` — the C# form closing runs
+    /// `tbtnExit_Click` -> `Close()` — the specified form closing runs
     /// `FormClosing` (hotkey unregister + PlaybackFinished ->
     /// RegisterAllHotkeys). Stop first so a running playback ends the
     /// same way; `playback_finished` re-arms the launcher hotkeys.
@@ -864,7 +864,7 @@ impl LauncherRuntime {
         }
     }
 
-    /// Whether the strip should be visible right now — the C#
+    /// Whether the strip should be visible right now — the specified
     /// `PlaybackForm.Visible` rules folded into one predicate:
     /// hidden while running under `HidePlayWnd`, always visible when
     /// paused/stopped (StopPlayback forces `Visible = true`).
@@ -901,7 +901,7 @@ impl LauncherRuntime {
     /// Full screen width — `playback_strip_origin`'s width basis
     /// (`PlatformHost` exposes no working-area rect; same approximation
     /// as the recorder's strip in `main.rs`). Primary display only —
-    /// C# `Screen.PrimaryScreen` semantics, not the monitor union.
+    /// `Screen.PrimaryScreen` semantics, not the monitor union.
     pub fn screen_width(&self) -> i32 {
         self.inner.host.primary_screen_width()
     }
@@ -916,7 +916,7 @@ impl LauncherRuntime {
     /// Monotonic id of the latest `Replay()` run — see the
     /// `playback_run` field docs. The launcher strip fires
     /// `PlaybackForm.NotifyStarted` only when this changes, so the
-    /// Play-again restart (`StartPlayback` on the same C# form) keeps
+    /// Play-again restart (`StartPlayback` on the same specified form) keeps
     /// the stale `lblPlayCount`/`tbtnPlayPause` text.
     pub fn playback_run_id(&self) -> u64 {
         self.inner.playback_run.load(Ordering::SeqCst)
@@ -944,7 +944,7 @@ impl LauncherRuntime {
         *self.inner.on_show.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
     }
 
-    /// Tray "Exit" — quit the app (C# `exitToolStripMenuItem_Click` ->
+    /// Tray "Exit" — quit the app (`exitToolStripMenuItem_Click` ->
     /// `Application.Exit`).
     pub fn set_exit_handler(&self, f: impl Fn() + Send + Sync + 'static) {
         *self.inner.on_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
@@ -1018,7 +1018,7 @@ impl Default for LauncherRuntime {
 
 /// The C# launcher is a separate exe with its own `Settings` class that
 /// hardcodes the playback-behaviour values as consts
-/// (`Settings.cs:28-32,135-141`) — it never reads the recorder's store,
+/// — it never reads the recorder's store,
 /// so recorder-side changes to these must not leak into launcher
 /// playback. Everything else (hotkeys, `HidePlayWnd`, …) still comes
 /// from the shared store the launcher Settings dialog edits.
@@ -1030,7 +1030,7 @@ fn launcher_engine_settings(base: &Settings) -> Settings {
     s.auto_close_shell_open = false; // AutoCloseShellOpen => false
     s.playback_speed = 5; // PlaybackSpeed => 5
     s.number_of_playbacks = 1; // NumberOfPlaybacks => 1
-                               // PlaybackIgnoreTimeouts => false (reference Settings.cs:60) — the
+                               // PlaybackIgnoreTimeouts => false — the
                                // launcher never honours the recorder's "ignore timeouts" flag, so
                                // speed_coefficient() must stay at the 1.0-equivalent path.
     s.playback_ignore_timeouts = false;
@@ -1081,14 +1081,14 @@ impl Inner {
         if entry.is_empty() || !entry.enabled || entry.registered {
             return;
         }
-        // C# `Hotkey.Register` passes `Modifiers` VERBATIM as
+        // `Hotkey.Register` passes `Modifiers` VERBATIM as
         // `RegisterHotKey`'s fsModifiers — no masking. A stored value
         // outside the Alt/Control/Shift/Win bits (e.g. the HKCU
         // `Hotkey{n}modifier` import default of -1, which casts to
         // fsModifiers=0xFFFFFFFF) makes RegisterHotKey fail, so
         // `GetCanRegister` returns false and the entry never registers.
         // Masking `& 0x0F` here would turn -1 into 15 and arm an
-        // Alt+Ctrl+Shift+Win chord the original refuses (audit F-04 /
+        // Alt+Ctrl+Shift+Win chord the specified behaviour refuses (audit F-04 /
         // W2-L7). The backend forwards the raw bits (`mods.0 as u32`),
         // reproducing the OS-level failure on Windows; off-Windows a
         // garbage modifier simply never matches a real chord.
@@ -1333,8 +1333,8 @@ impl Inner {
     /// snapshot (path/vk/modifier/enabled — the same object the bin's
     /// ghost row displays).
     ///
-    /// BUG-FOR-BUG (EditHotkeyForm.cs `btnOK_Click` field order +
-    /// Hotkey.cs): `KeyCode` is assigned BEFORE `Modifiers`, and only
+    /// BUG-FOR-BUG (the specification `btnOK_Click` field order +
+    /// the specification): `KeyCode` is assigned BEFORE `Modifiers`, and only
     /// the `KeyCode` setter calls `Reregister` — `Modifiers` is an
     /// auto-property that never re-registers. So the OS hotkey ends up
     /// bound to (NEW vk, OLD modifiers) while the row displays
@@ -1396,10 +1396,10 @@ impl Inner {
         // `Register` runs while `Modifiers` still holds the PRE-edit
         // value: the OS chord becomes (new vk, OLD mods) even though
         // the stored/displayed snapshot keeps (new vk, new mods).
-        // DIVERGENCE: committing "None" (vk=0) makes C# `Hotkey.Register`
+        // DIVERGENCE: committing "None" (vk=0) makes `Hotkey.Register`
         // throw NotSupportedException("You cannot register an empty
         // hotkey") out of the `KeyCode` setter -> unhandled -> the
-        // exception dialog; the port silently leaves the ghost unarmed
+        // exception dialog; this implementation silently leaves the ghost unarmed
         // (the old chord was already unregistered above — same end
         // state minus the dialog).
         if entry.is_empty() || self.chord_held(entry.vk, old_mods) {
@@ -1465,7 +1465,7 @@ impl Inner {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|g| {
-                // C# `MacroHotkey.IsEnabled = false` on the orphan
+                // `MacroHotkey.IsEnabled = false` on the orphan
                 // unregisters its hotkey, so `_hotkey_Pressed` ->
                 // `Replay` never fires — a disabled ghost must not
                 // replay even if its chord callback is still live. The
@@ -1475,11 +1475,11 @@ impl Inner {
             })
             .map(|g| g.entry.clone());
         if let Some(entry) = ghost {
-            // C# `MacroHotkey.Replay` has NO re-entrancy guard: ghost
+            // `MacroHotkey.Replay` has NO re-entrancy guard: ghost
             // chords stay registered during playback
             // (`UnregisterAllHotkeys` only covers collection entries)
             // and a press spawns a SECOND concurrent `PlaybackForm`.
-            // The port's single `PlaybackEngine` cannot run two
+            // This implementation's single `PlaybackEngine` cannot run two
             // playbacks, so instead of dropping the press (the I14
             // `playing` guard covers only the btnPlay/live-entry path)
             // we queue it — `playback_finished` drains the queue FIFO,
@@ -1505,7 +1505,7 @@ impl Inner {
     /// `MacroHotkey.Replay`: File.Exists gate -> UnregisterAllHotkeys ->
     /// load .mcr -> play -> (Finished) dispose + RegisterAllHotkeys.
     fn replay(&self, index: usize, entry: &crate::launcher::HotkeyEntry) -> bool {
-        // C# `Replay` gates ONLY on `File.Exists(Macropath)` — an empty
+        // `Replay` gates ONLY on `File.Exists(Macropath)` — an empty
         // hotkey chord doesn't block the Play button / double-click path.
         if !entry.macro_file_exists() {
             return false;
@@ -1531,9 +1531,9 @@ impl Inner {
                 return false;
             }
             Ok(Err(message)) => {
-                // C# `ReadCommandsFromFile` throws out of `Replay` into
+                // `ReadCommandsFromFile` throws out of `Replay` into
                 // `Program.Main`'s catch -> modal `ExceptionForm` ->
-                // process exit. Hotkeys stay unregistered (the C#
+                // process exit. Hotkeys stay unregistered (the specified
                 // `RegisterAllHotkeys` only runs from
                 // `PlaybackFinished`, which never fires).
                 self.playing.store(false, Ordering::SeqCst);
@@ -1550,7 +1550,7 @@ impl Inner {
         let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.engine.load_collection(&collection);
             // An empty `.mcr` still goes through `engine.start()`:
-            // C# `StartPlayback` has no empty guard — the worker
+            // `StartPlayback` has no empty guard — the worker
             // finishes instantly, `Finished` fires and
             // `playback_finished` re-arms the hotkeys, exactly
             // like `PlaybackForm_FormClosing` ->
@@ -1581,7 +1581,7 @@ impl Inner {
     /// `MacroHotkey.LoadFromFile` -> `ReadCommandsFromFile` +
     /// `MacroCommandsCollection(playForm, cmds)`: parse the top-level
     /// file strictly ([`mcr::parse_commands`], first bad line aborts like
-    /// the C# throw), then `add` each command so PLAY MACRO inlining and
+    /// the specified throw), then `add` each command so PLAY MACRO inlining and
     /// the LABEL map behave exactly like the collection ctor.
     fn load_collection(&self, path: &str) -> Result<MacroCommandsCollection, String> {
         let text =
@@ -1589,7 +1589,7 @@ impl Inner {
         let commands =
             mcr::parse_commands(&text).map_err(|e| format!("cannot parse macro '{path}': {e}"))?;
         let mut collection = MacroCommandsCollection::new();
-        // PLAY MACRO children parse strict-all-or-nothing like the C#
+        // PLAY MACRO children parse strict-all-or-nothing like the specified
         // `ReadCommandsFromFile` throw — a bad child line drops the whole
         // child file rather than keeping the commands before the error.
         collection.set_parser(FileMacroParser::new(|text: &str| {
@@ -1802,7 +1802,7 @@ mod tests {
 
     #[test]
     fn replay_ignores_empty_chord_but_requires_file() {
-        // C# `Replay` gates only on File.Exists — vk=0 entries can still be
+        // `Replay` gates only on File.Exists — vk=0 entries can still be
         // played via the Play button (they just never register a hotkey).
         let dir = std::env::temp_dir().join(format!("launcher-rt-empty-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1823,9 +1823,9 @@ mod tests {
         // First malformed line aborts the parse (C# throw port).
         std::fs::write(&bad, "DELAY : abc\n").unwrap();
 
-        // C# `ReadCommandsFromFile` throws out of `Replay` into
+        // `ReadCommandsFromFile` throws out of `Replay` into
         // `Program.Main`'s catch -> `ExceptionForm` -> process exit.
-        // The port surfaces the same fatal sink and does NOT re-arm
+        // This implementation surfaces the same fatal sink and does NOT re-arm
         // (RegisterAllHotkeys only runs from PlaybackFinished).
         let fatals = Arc::new(Mutex::new(Vec::new()));
         let (rt, host) = runtime_with(vec![entry(0x58, 0, &bad.to_string_lossy(), true)]);
@@ -1876,7 +1876,7 @@ mod tests {
 
     #[test]
     fn duplicate_chord_only_first_registers() {
-        // C# `Hotkey.Register` fails with ERROR_HOTKEY_ALREADY_REGISTERED
+        // `Hotkey.Register` fails with ERROR_HOTKEY_ALREADY_REGISTERED
         // for the second entry sharing a chord; the press dispatches to
         // the one that actually registered.
         let (rt, host) = runtime_with(vec![
@@ -1935,7 +1935,7 @@ mod tests {
     }
 
     /// `forward_show_me` must contact ONLY the launcher instance — the
-    /// C# `WM_SHOWME2` broadcast is handled solely by the launcher's
+    /// `WM_SHOWME2` broadcast is handled solely by the launcher's
     /// `WndProc`; the recorder's `MainForm` handles `WM_SHOWME` (a
     /// different message id) and ignores `WM_SHOWME2`, so forwarding to
     /// the recorder instance would wrongly un-minimize/foreground it.
@@ -2216,7 +2216,7 @@ mod tests {
     /// Regression: an `.mcr` parsing to ZERO commands must not wedge
     /// the launcher — `Shared::start` early-returns with no `Finished`
     /// event, so `replay` itself restores `playing` and re-arms the
-    /// hotkeys (the C# `PlaybackForm.FormClosing` recoverable subset).
+    /// hotkeys (the specified `PlaybackForm.FormClosing` recoverable subset).
     #[test]
     fn replay_empty_mcr_is_noop_and_rearms_hotkeys() {
         let dir = std::env::temp_dir().join(format!("launcher-empty-{}", std::process::id()));
@@ -2238,7 +2238,7 @@ mod tests {
         wait_until_stopped(&rt);
         assert!(!rt.is_playing());
 
-        // Empty .mcr: C# `StartPlayback` has no empty guard — the
+        // Empty .mcr: `StartPlayback` has no empty guard — the
         // worker finishes instantly, `Finished` -> `playback_finished`
         // restores `playing` and re-arms the hotkeys
         // (`RegisterAllHotkeys`). `replay` reports true like any other
@@ -2266,7 +2266,7 @@ mod tests {
 
     /// Ghost-row checkbox: disabling the orphan unregisters its still-
     /// live OS chord and blocks replay; re-enabling registers it again
-    /// — C# `MacroHotkey.IsEnabled` on the deleted object.
+    /// — `MacroHotkey.IsEnabled` on the deleted object.
     #[test]
     fn ghost_disable_unregisters_and_blocks_replay() {
         let dir = std::env::temp_dir().join(format!("launcher-gdis-{}", std::process::id()));
@@ -2288,7 +2288,7 @@ mod tests {
         assert!(!host.press_registered_hotkey(0x58));
         assert!(!rt.is_playing());
 
-        // The freed chord can be taken by a live entry (C# compatibility: the
+        // The freed chord can be taken by a live entry (behaviour compatibility: the
         // disabled orphan's hotkey no longer squats it).
         rt.add_entry(entry(0x58, 0, &path, true));
         assert!(host.press_registered_hotkey(0x58));
@@ -2340,7 +2340,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// M1 regression — C# `EditHotkeyForm.btnOK_Click` assigns `KeyCode`
+    /// M1 regression — `EditHotkeyForm.btnOK_Click` assigns `KeyCode`
     /// BEFORE `Modifiers`, and only the `KeyCode` setter fires
     /// `Hotkey.Reregister` (`Modifiers` is an auto-property that never
     /// re-registers). The OS hotkey therefore ends up bound to
@@ -2400,7 +2400,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// M2 regression — C# `HotkeyCollection.RemoveAt` orphans the
+    /// M2 regression — `HotkeyCollection.RemoveAt` orphans the
     /// `MacroHotkey` regardless of `Registered`: a deleted DISABLED
     /// entry's ghost row checkbox drives `IsEnabled` ->
     /// `RegisterHotkey`, so the chord can be armed after deletion.

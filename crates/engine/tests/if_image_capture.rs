@@ -1,4 +1,4 @@
-//! Regression test for the IF IMAGE capture ordering fix: the C#
+//! Regression test for the IF IMAGE capture ordering fix: the specified
 //! `IfImageCommand.EvaluateCondition` computes `DecodeToRgb24` first but
 //! still calls `CaptureWithCursorPark` unconditionally — an undecodable
 //! stored image still parks the cursor, waits 200 ms and captures the

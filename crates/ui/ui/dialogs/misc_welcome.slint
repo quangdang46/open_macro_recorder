@@ -1,4 +1,4 @@
-// WelcomeForm — port of src-reference/MacroRecorder/MacroRecorder/WelcomeForm.cs (386x137 client).
+// WelcomeForm — implementation of the specification (386x137 client).
 // Startup screen: big RECORD button, recent-files list (max 5),
 // "Don't show this at startup" checkbox, Close button.
 
@@ -11,11 +11,11 @@ export component WelcomeForm inherits DialogWindow {
     resize-border-width: 8px;
     in property <bool> chrome-dark: false;
     dark-chrome: chrome-dark;
-    // Custom WinForms caption (no-frame): 32px bar + 137px client =
-    // 169px outer for the C# ClientSize 386x137. C# FormBorderStyle
+    // Custom the desktop UI caption (no-frame): 32px bar + 137px client =
+    // 169px outer for the specified ClientSize 386x137. C# FormBorderStyle
     // stays Sizable (default 4), MaximizeBox=MinimizeBox=false ->
     // close-only caption, resizable via the AppKit monitor.
-    // C# MinimumSize=402x175 is an OUTER floor incl. the WinForms
+    // C# MinimumSize=402x175 is an OUTER floor incl. the the desktop UI
     // frame (~16x38) — it equals the open outer size, so the window
     // can grow but not shrink; our borderless outer floor is the
     // open size itself (386x169).
@@ -42,7 +42,7 @@ export component WelcomeForm inherits DialogWindow {
         root.recent-files.length > 0 ? root.recent-files : ["none found"];
 
     // Keyboard-highlighted list row — the ListBox SelectedIndex while it
-    // has focus; -1 until the first arrow key (WinForms starts with no
+    // has focus; -1 until the first arrow key (the desktop UI starts with no
     // selection until the user picks one).
     private property <int> sel-index: -1;
 
@@ -67,7 +67,7 @@ export component WelcomeForm inherits DialogWindow {
         // file); rec-kb owns it while the Record button is focused
         // (enter-activates). Everywhere else Enter stays the dialog's
         // ok() no-op — WelcomeForm has no AcceptButton
-        // (WelcomeForm.cs:140 sets only CancelButton = btnClose).
+        //.
         enter-commits: !list-kb.has-focus && !rec-kb.has-focus;
         cancel => { root.closed(); }
     rec-btn := Rectangle {
@@ -75,7 +75,7 @@ export component WelcomeForm inherits DialogWindow {
         y: 12px;
         width: 175px;
         height: 72px;
-        // Themed WinForms button face — same face as DlgButton (the
+        // Themed the desktop UI button face — same face as DlgButton (the
         // designer leaves UseVisualStyleBackColor at its default).
         border-radius: 3px;
         border-width: 1px;
@@ -86,8 +86,8 @@ export component WelcomeForm inherits DialogWindow {
                 ? @linear-gradient(180deg, #f4f9ff 0%, #dce9f7 100%)
                 : #ffffff);
 
-        // C# btnRecord is a Button, TabIndex 0 (WelcomeForm.cs:106):
-        // Tab stops here, Space/Enter activate like a click (WinForms
+        // C# btnRecord is a Button, TabIndex 0:
+        // Tab stops here, Space/Enter activate like a click (the desktop UI
         // activates the FOCUSED Button on Enter even with no
         // AcceptButton), dotted focus rectangle while focused.
         rec-kb := WinKeyScope {
@@ -115,7 +115,7 @@ export component WelcomeForm inherits DialogWindow {
             overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
         }
         rec-touch := TouchArea {
-            // WinForms gives a control focus on mouse-down, not on click.
+            // the desktop UI gives a control focus on mouse-down, not on click.
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
                     rec-kb.focus();
@@ -138,7 +138,7 @@ export component WelcomeForm inherits DialogWindow {
         y: 12px;
         text: "Or open a recent macro:";
         // C# lblRecent.Enabled=false when the recent list is empty —
-        // WinForms disabled Label renders GrayText.
+        // the desktop UI disabled Label renders GrayText.
         color: root.has-recent ? #000000 : #6d6d6d;
     }
 
@@ -154,10 +154,10 @@ export component WelcomeForm inherits DialogWindow {
         border-color: #a0a0a0;
         clip: true;
 
-        // C# listRecent is a ListBox, TabIndex 1 (WelcomeForm.cs:114):
+        // C# listRecent is a ListBox, TabIndex 1:
         // Tab stops here, Up/Down move the selection (no wraparound,
-        // WinForms default). C# closes on SelectedIndexChanged
-        // (WelcomeForm.cs:60-67) — the first arrow key opens the file,
+        // the desktop UI default). C# closes on SelectedIndexChanged
+        // — the first arrow key opens the file,
         // so arrows emit recent-picked immediately like the real
         // control. Space does nothing (ListBox has no Space action).
         // Disabled — and skipped by Tab — when the list shows
@@ -195,7 +195,7 @@ export component WelcomeForm inherits DialogWindow {
             }
 
             // Clicking the empty part of the list still focuses it —
-            // WinForms controls take focus on mouse-down.
+            // the desktop UI controls take focus on mouse-down.
             list-bg-touch := TouchArea {
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down) {
@@ -204,15 +204,15 @@ export component WelcomeForm inherits DialogWindow {
                 }
             }
 
-        // WinForms ListBox item height at 8.25pt ≈ 14px (56px box shows
+        // the desktop UI ListBox item height at 8.25pt ≈ 14px (56px box shows
         // ~4 recent entries, not 3).
         for item[i] in root.shown-files : Rectangle {
             x: 0px;
             y: i * 14px;
             width: 100%;
             height: 14px;
-            // Selected row gets the WinForms highlight colour; keyboard
-            // navigation needs a visible selection. WinForms ListBox has
+            // Selected row gets the the desktop UI highlight colour; keyboard
+            // navigation needs a visible selection. the desktop UI ListBox has
             // no HotTracking — no hover paint (w8-keyboard-mouse F5).
             // WelcomeForm does NOT set HideSelection, so the ListBox
             // default (true) applies: the selection is only painted
@@ -271,8 +271,8 @@ export component WelcomeForm inherits DialogWindow {
     }
     } // dlg-keys
 
-    /// WinForms focuses the lowest-TabIndex control on open —
-    /// btnRecord (TabIndex 0, WelcomeForm.cs:106). Space or Enter
+    /// the desktop UI focuses the lowest-TabIndex control on open —
+    /// btnRecord. Space or Enter
     /// activates it (focused-Button Enter rule); the dotted focus rect
     /// shows. Enter elsewhere stays a no-op (the form has no
     /// AcceptButton — only CancelButton = btnClose).

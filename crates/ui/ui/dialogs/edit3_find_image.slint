@@ -1,10 +1,10 @@
-// EditFindImageForm — port of EditFindImageForm.cs.
+// EditFindImageForm — implementation of the specification.
 // Find Image: 150x88 preview + "Capture..." (ImageOverlayForm region capture),
 // similarity coefficient, three region radios (whole screen / foreground
 // window / specific region) — specific region fields + capture button
 // enabled only for rbSpecific (rbSpecific_CheckedChanged).
 //
-// preview-image / has-preview are set by the Rust side (the C# picImage
+// preview-image / has-preview are set by the Rust side (the specified picImage
 // PictureBox shows a captured Bitmap or a blank placeholder).
 import { DialogKeyScope, EditDialogBase, DlgButton, DlgRadioButton } from "../edit_dialog_base.slint";
 import { WinSpinInt } from "misc_widgets.slint";
@@ -107,7 +107,7 @@ export component EditFindImageForm inherits EditDialogBase {
     }
 
     // C# TabIndex order (BaseEditForm OK=0, Cancel=1 first): btnCapture(0),
-    // numSimilarity(27), radio group(46 — WinForms treats the three region
+    // numSimilarity(27), radio group(46 — the desktop UI treats the three region
     // radios as ONE tab stop; approximated per-control in TabIndex order
     // rbAllScreen=46, rbSpecific=47, rbForegroundWindow=56), tbLeft(48),
     // tbTop(49), tbWidth(50), tbHeight(51), btnCaptureRect(57).
@@ -144,7 +144,7 @@ export component EditFindImageForm inherits EditDialogBase {
     }
 
     // Specific-region fields — single row, verbatim designer coords
-    // (the original swaps the first label/textbox pair: lblTop "Top:"
+    // (the specified behaviour swaps the first label/textbox pair: lblTop "Top:"
     // sits at x=12 but its neighbour box at x=44 is tbLeft, and
     // lblLeft "Left:" at x=89 precedes tbTop at x=120):
     // lblTop @12,277; tbLeft @44,275; lblLeft @89,277; tbTop @120,275;
@@ -236,14 +236,14 @@ export component EditFindImageForm inherits EditDialogBase {
     }
     } // dlg-keys
 
-    /// `EditFindImageForm_Load` sets no `ActiveControl` — WinForms
+    /// `EditFindImageForm_Load` sets no `ActiveControl` — the desktop UI
     /// focuses the first tab stop, `btnOk` (AcceptButton, TabIndex 0).
     public function focus-primary() {
         dlg-keys.field-focus-claimed = true;
         root.focus-ok-button();
     }
 
-    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// `SaveCommand` validation rejections call `Control.Focus()`
     /// on the offending field (plain focus, no SelectAll) — `focus-field`
     /// maps the reject key to that control.
     public function focus-field(key: string) {

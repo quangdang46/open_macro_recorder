@@ -1,6 +1,6 @@
-//! `.mcr` file association — port of `FileAssociate.CreateAssociation`
-//! (`MacroRecorder/FileAssociate.cs`) invoked from `Program.Main` on every
-//! first-instance start (Program.cs:51).
+//! `.mcr` file association — implementation of `FileAssociate.CreateAssociation`
+//! invoked from `Program.Main` on every
+//! first-instance start.
 //!
 //! C# writes, under `HKCU\Software\Classes`:
 //!
@@ -8,9 +8,9 @@
 //! - `OpenMacroRecorder\DefaultIcon` default = `<exe path>,0`
 //! - `OpenMacroRecorder\shell\open\command` default = `<exe path> "%1"`
 //!
-//! internal notes.md E2: Windows gets the identical HKCU writes (interop with
-//! an installed original is one-way but harmless — last writer wins, same
-//! as running the original). macOS association requires a bundled `.app`
+//! internal design notes E2: Windows gets the identical HKCU writes (interop with
+//! an installed specified is one-way but harmless — last writer wins, same
+//! as running the specified behaviour). macOS association requires a bundled `.app`
 //! (`Info.plist` `CFBundleDocumentTypes` / LaunchServices
 //! `LSSetDefaultRoleHandlerForContentType`) and is deferred to the
 //! bundling bead — [`register_mcr_association`] is a documented no-op
@@ -23,14 +23,14 @@
 use std::io;
 use std::path::Path;
 
-/// Prog id / display name written as the `.mcr` default value — the C#
+/// Prog id / display name written as the `.mcr` default value — the specified
 /// `"OpenMacroRecorder"` literal.
 pub const MCR_PROG_ID: &str = "OpenMacroRecorder";
 /// Extension registered by [`register_mcr_association`].
 pub const MCR_EXTENSION: &str = ".mcr";
 
 /// `std::env::current_exe()` on Windows can return a verbatim `\\?\`
-/// path (long-path installs); C# `Assembly.GetExecutingAssembly().
+/// path (long-path installs); `Assembly.GetExecutingAssembly().
 /// Location` never does, so the prefix is stripped before the path is
 /// formatted into registry values.
 fn registry_exe_path(exe: &Path) -> String {
@@ -57,8 +57,8 @@ pub fn open_command_value(exe: &Path) -> String {
 /// default); on macOS it is a no-op (see module docs).
 ///
 /// Errors are returned rather than swallowed so the caller can log them.
-/// NOTE: unlike the C# path — where `RegistryKey.SetValue` failures throw
-/// into `Program.Main`'s catch-all ExceptionForm — the port currently only
+/// NOTE: unlike the specified path — where `RegistryKey.SetValue` failures throw
+/// into `Program.Main`'s catch-all ExceptionForm — this implementation currently only
 /// `eprintln!`s and continues (documented divergence, internal notes BE4).
 pub fn register_mcr_association(exe: &Path) -> io::Result<()> {
     register_impl(exe)
@@ -95,14 +95,14 @@ fn register_impl(_exe: &Path) -> io::Result<()> {
 /// for OpenMacroRecorder macros; `application/x-*` is the freedesktop convention for
 /// unregistered vendor types.
 #[cfg(target_os = "linux")]
-pub const MCR_MIME_TYPE: &str = "application/x-OpenMacroRecorder-macro-recorder";
+pub const MCR_MIME_TYPE: &str = "application/x-open-macro-recorder";
 /// Desktop-entry file name — same stem as the Windows prog id so the
 /// association is recognisable across platforms.
 #[cfg(target_os = "linux")]
 pub const MCR_DESKTOP_FILE: &str = "OpenMacroRecorder.desktop";
 /// Shared-mime-info package file name (under `$XDG_DATA_HOME/mime/packages/`).
 #[cfg(target_os = "linux")]
-pub const MCR_MIME_PACKAGE_FILE: &str = "OpenMacroRecorder-macro-recorder.xml";
+pub const MCR_MIME_PACKAGE_FILE: &str = "open-macro-recorder.xml";
 
 /// `Exec` value for the desktop entry: the exe path followed by `%f`
 /// (single file argument, freedesktop spec). The path is double-quoted
@@ -236,7 +236,7 @@ fn xdg_home(env_var: &str, default_suffix: &str) -> io::Result<std::path::PathBu
 /// Linux registration with explicit base dirs (the testable core;
 /// [`register_mcr_association`] resolves the real XDG dirs).
 /// Writes, creating parent dirs as needed:
-/// - `<data_home>/mime/packages/OpenMacroRecorder-macro-recorder.xml`
+/// - `<data_home>/mime/packages/open-macro-recorder.xml`
 /// - `<data_home>/applications/OpenMacroRecorder.desktop`
 /// - `<config_home>/mimeapps.list` (merged, other entries preserved)
 ///
@@ -310,7 +310,7 @@ mod tests {
             icon_value(exe),
             "C:\\Program Files\\OpenRecorder\\openrecorder.exe,0"
         );
-        // C# `location + " \"%1\""` — exe path is NOT quoted (quirk kept).
+        // `location + " \"%1\""` — exe path is NOT quoted (quirk kept).
         assert_eq!(
             open_command_value(exe),
             "C:\\Program Files\\OpenRecorder\\openrecorder.exe \"%1\""
@@ -318,8 +318,8 @@ mod tests {
     }
 
     /// `std::env::current_exe()` on Windows can return a verbatim `\\?\`
-    /// path; C# `Assembly.GetExecutingAssembly().Location` never does, so
-    /// the port strips the prefix before writing registry values
+    /// path; `Assembly.GetExecutingAssembly().Location` never does, so
+    /// this implementation strips the prefix before writing registry values
     /// (internal notes AC17). NOTE: `\\?\UNC\server\share` also starts with
     /// the prefix and strips to `UNC\server\share` (not the canonical
     /// `\\server\share`) — acceptable because `current_exe` does not

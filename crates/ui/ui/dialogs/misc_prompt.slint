@@ -1,4 +1,4 @@
-// PromptForm — port of src-reference/MacroRecorder/MacroRecorder/PromptForm.cs (292x120 client, TopMost,
+// PromptForm — implementation of the specification (292x120 client, TopMost,
 // CenterScreen). Generic input prompt: integer / string / multiline modes,
 // single OK button with customizable text.
 
@@ -71,7 +71,7 @@ export component PromptForm inherits DialogWindow {
     }
 
     // textBox1 at (13,31,267x48) — visible for String/StringMultiLine.
-    // The designer height is 48, but a single-line WinForms TextBox
+    // The designer height is 48, but a single-line the desktop UI TextBox
     // ignores it and renders at font height; only StringMultiLine is
     // actually 48px tall (PromptForm_Shown sets Multiline per mode).
     text-edit := DlgEdit {
@@ -91,7 +91,7 @@ export component PromptForm inherits DialogWindow {
         width: 75px;
         height: 23px;
         text: root.ok-button-text;
-        // C# `AcceptButton` — themed default-button border.
+        // `AcceptButton` — themed default-button border.
         default-button: true;
         clicked => { root.ok(); }
     }

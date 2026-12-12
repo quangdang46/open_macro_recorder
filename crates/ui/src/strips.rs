@@ -1,16 +1,16 @@
 //! Glue between the engine (`PlaybackEngine` / `Recorder`) and the
 //! `PlaybackStrip` / `RecordStrip` Slint windows — ports the UI-side state
-//! updates `PlaybackForm.cs` and `RecordForm.cs` perform.
+//! updates the specification and the specification perform.
 //!
 //! The `.slint` files own pixels and callbacks; this module owns the
 //! verbatim strings, the progress/count math and the button-state machine,
 //! all unit-testable without a running engine or a display.
 //!
-//! C# references (xplat ports, which mirror the original reference code):
-//! - `PlaybackForm.cs`: `NotifyStarted`, `PauseResume`, `OnEngineStopped`,
+//! C# references (cross-platform design ports, which mirror the specified behaviour reference code):
+//! - the specification: `NotifyStarted`, `PauseResume`, `OnEngineStopped`,
 //!   `UpdatePlayCount`, the `ProgressChanged`/`PlaybackIterationChanged`/
 //!   `StatusChanged`/`PlaybackFinished` handlers and `IPlaybackHost`.
-//! - `RecordForm.cs`: `TogglePause`-equivalent pause/resume caption
+//! - the specification: `TogglePause`-equivalent pause/resume caption
 //!   swaps, `StopRecording` (MouseUp -> trim clicks -> owner stop) and
 //!   the tooltip strings.
 
@@ -72,7 +72,7 @@ pub const PLAYBACK_STRIP_HEIGHT: i32 = 31;
 /// right edge lands `547 - toolStrip.Width` px LEFT of the working-area
 /// edge for short statuses (quirk kept). The 547 is logical px — on
 /// Windows it is DPI-scaled by [`designer_width_px`] before the
-/// subtraction (C# `AutoScaleMode.Font`).
+/// subtraction (`AutoScaleMode.Font`).
 pub const PLAYBACK_STRIP_DESIGNER_WIDTH: i32 = 547;
 /// RecordForm: `ClientSize 268x30`, then `Width = toolStrip1.Width` (~249 —
 /// reference_recordform.png measures the autosized strip at 249px) and
@@ -85,13 +85,13 @@ pub const RECORD_STRIP_HEIGHT: i32 = 31;
 /// sees the designer `Width` (268), then Load resizes the form to the
 /// ~249px toolStrip width — the strip's right edge lands ~19px LEFT of
 /// `Bounds.Width` (quirk kept). Unlike PlaybackForm, RecordForm sets
-/// `AutoScaleMode.None` (RecordForm.cs:479) so WinForms NEVER
+/// `AutoScaleMode.None` so the desktop UI NEVER
 /// DPI-scales `Width` — the 268 is already device px and is subtracted
 /// RAW (see [`record_strip_origin`]).
 pub const RECORD_STRIP_DESIGNER_WIDTH: i32 = 268;
 
 /// The designer `ClientSize.Width` constants are LOGICAL px (96-DPI
-/// units) for forms with `AutoScaleMode.Font` — WinForms expands them
+/// units) for forms with `AutoScaleMode.Font` — the desktop UI expands them
 /// by the system DPI before `Left = wa.Width - Width`. On Windows the
 /// working-area metrics `strip_origin` receives are PHYSICAL px
 /// (PER_MONITOR_AWARE `SPI_GETWORKAREA` / `GetSystemMetrics`), so
@@ -99,7 +99,7 @@ pub const RECORD_STRIP_DESIGNER_WIDTH: i32 = 268;
 /// raw designer width would park the strip's right edge
 /// `width * (dpi/96 - 1)` px too far right at >100% scaling. Only the
 /// PLAYBACK strip uses this: RecordForm's `AutoScaleMode.None`
-/// (RecordForm.cs:479) leaves `Width` unscaled, so its 268 is
+/// leaves `Width` unscaled, so its 268 is
 /// subtracted raw in [`record_strip_origin`]. No-op off Windows:
 /// macOS working-area values are already points (== the designer's
 /// logical px).
@@ -133,7 +133,7 @@ pub fn playback_progress_value(current: usize, total: usize) -> Option<i32> {
     let num = if total > 0 {
         current as u128 * PLAYBACK_PROGRESS_MAX as u128 / total as u128 + 1
     } else {
-        // C# `curr * 50 / total` throws DivideByZeroException inside the
+        // `curr * 50 / total` throws DivideByZeroException inside the
         // BeginInvoke progress delegate — only reachable with an empty
         // cmdCollection. Returning 0 (bar sits empty) is an accepted
         // divergence; no engine path produces total == 0.
@@ -145,8 +145,8 @@ pub fn playback_progress_value(current: usize, total: usize) -> Option<i32> {
 /// Port of `PlaybackForm.UpdatePlayCount` / `lblPlayCount`:
 /// `(PlaybackCount + 1)` plus `" of N"` when `NumberOfPlaybacks > 1`.
 /// `playback_count` is the engine's 0-based `PlaybackCount`.
-/// Test-only: mirrors xplat's `UpdatePlayCount`, which does NOT exist
-/// in the reference original — the faithful path is
+/// Test-only: mirrors cross-platform design's `UpdatePlayCount`, which does NOT exist
+/// in the reference behaviour — the faithful path is
 /// [`iteration_count_text`] (the label update is inline in C#
 /// `ProcessCommandChain`).
 #[cfg(test)]
@@ -168,7 +168,7 @@ pub fn iteration_count_text(iteration: usize, total_playbacks: i32) -> String {
     text
 }
 
-/// C# `PlaybackForm.StatusText` setter resizes the form to
+/// `PlaybackForm.StatusText` setter resizes the form to
 /// `toolStrip1.Width` on every update, and `toolStrip1` is an AutoSize
 /// ToolStrip: `lblStatus` is an autosized `ToolStripLabel`
 /// (`MiddleLeft`) so the strip GROWS with the status text — the tail
@@ -177,7 +177,7 @@ pub fn iteration_count_text(iteration: usize, total_playbacks: i32) -> String {
 ///
 /// Width estimate: the strip labels render in the component's
 /// `default-font-family: "Microsoft Sans Serif"` at 11px — measure
-/// with that face's real advance widths (the C# AutoSize ToolStrip
+/// with that face's real advance widths (the specified AutoSize ToolStrip
 /// uses its own font metrics; MSSansSerif is NOT metric-identical to
 /// Tahoma, so measuring Tahoma skews strip/popup widths). Falls back
 /// to Arial metrics, then a per-class heuristic.
@@ -200,7 +200,7 @@ fn est_text_width(text: &str) -> f32 {
 fn ui_font() -> Option<&'static ab_glyph::FontVec> {
     static FONT: std::sync::OnceLock<Option<ab_glyph::FontVec>> = std::sync::OnceLock::new();
     FONT.get_or_init(|| {
-        // WinForms `Control.DefaultFont` = Microsoft Sans Serif
+        // the desktop UI `Control.DefaultFont` = Microsoft Sans Serif
         // 8.25pt — measure with the REAL face (macOS ships
         // `Microsoft Sans Serif.ttf`; it is not metric-identical to
         // Tahoma). Tahoma then Arial are fallbacks for hosts lacking it.
@@ -244,7 +244,7 @@ fn font_text_width(text: &str) -> Option<f32> {
     Some(w)
 }
 
-/// File > Recent popup width — C# `RecentFiles.LoadMenu` items are plain
+/// File > Recent popup width — `RecentFiles.LoadMenu` items are plain
 /// auto-sized `ToolStripMenuItem`s, so the `ToolStripDropDownMenu`
 /// auto-sizes to the longest path (or "Clear recent items"). Row chrome
 /// is 34px text offset + ~14px right pad + 2px border; 240px is the
@@ -312,7 +312,7 @@ pub fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
     use objc2_app_kit::NSScreen;
     // `screens[0]` is the primary display (the menu-bar screen) —
     // `NSScreen::mainScreen` would return the ACTIVE screen instead,
-    // which diverges from C# `Screen.PrimaryScreen` on multi-monitor
+    // which diverges from `Screen.PrimaryScreen` on multi-monitor
     // setups. `screens` is main-thread-only; callers run on the UI
     // thread.
     let mtm = MainThreadMarker::new()?;
@@ -320,7 +320,7 @@ pub fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
     let visible = screen.visibleFrame();
     let frame = screen.frame();
     // Cocoa screen coordinates are bottom-left origin; flip Y using the
-    // primary screen's full height (like C# `Screen.PrimaryScreen`).
+    // primary screen's full height (like `Screen.PrimaryScreen`).
     let top = frame.size.height - visible.origin.y - visible.size.height;
     Some((
         visible.origin.x as i32,
@@ -388,7 +388,7 @@ pub fn strip_position_pixels(x: i32, y: i32, scale_factor: f32) -> (i32, i32) {
 
 /// RecordForm ctor — same shape but the right-edge basis is the quirk:
 /// `Screen.PrimaryScreen.Bounds.Width` (FULL screen width, not the
-/// working area). Preserved verbatim from the original.
+/// working area). Preserved verbatim from the specified behaviour.
 pub fn record_strip_origin(
     wa_left: i32,
     wa_top: i32,
@@ -400,8 +400,8 @@ pub fn record_strip_origin(
         wa_left,
         screen_bounds_width,
         // The ctor reads `Width` before Load resizes the form to ~249.
-        // RAW 268 — RecordForm's `AutoScaleMode.None` (RecordForm.cs:479)
-        // means WinForms never DPI-scales `Width`, so C# subtracts 268
+        // RAW 268 — RecordForm's `AutoScaleMode.None`
+        // means the desktop UI never DPI-scales `Width`, so C# subtracts 268
         // device px even at >100% system DPI. `screen_bounds_width` is
         // already physical px on Windows (PER_MONITOR_AWARE
         // `SM_CXSCREEN`), matching the unscaled device-px `Width`.
@@ -415,10 +415,10 @@ pub fn record_strip_origin(
     )
 }
 
-// ---------- Tooltips ("Stop (Ctrl+Q)" style, xplat RecordForm/PlaybackForm) --
+// ---------- Tooltips ("Stop (Ctrl+Q)" style, cross-platform design RecordForm/PlaybackForm) --
 
 /// `tbtnPlayPause.Text` verb — C# mutates the button text with
-/// `Replace` calls (`PlaybackForm.cs:301,348,364`), so the reachable
+/// `Replace` calls, so the reachable
 /// strings are `"Pause(<hk>)"`, `"Resume(<hk>)"` and `"Play(<hk>)"`.
 /// `"Play"` is absorbing (no `Replace` pattern matches it), but
 /// `"Resume"` is not: a stop-while-paused leaves `"Resume"`, and a
@@ -459,7 +459,7 @@ impl PauseButtonText {
     }
 }
 
-/// PlaybackForm tooltips: the C# `AutoToolTip` shows the button `Text`,
+/// PlaybackForm tooltips: the specified `AutoToolTip` shows the button `Text`,
 /// which `PlaybackForm_Load` mutates to `"<verb>(<hotkey>)"` — NO space
 /// before the paren. The verb IS the [`PauseButtonText`] state — C#
 /// never recomputes it from paused/finished flags.
@@ -583,7 +583,7 @@ impl Default for PlaybackStripState {
 
 impl PlaybackStripState {
     /// `PlaybackForm.NotifyStarted` — called by the glue when playback
-    /// begins (C# `MainForm.Play`). `play_status` is `engine.play_status()`.
+    /// begins (`MainForm.Play`). `play_status` is `engine.play_status()`.
     pub fn notify_started(&mut self, play_status: &str, hide_play_wnd: bool) {
         self.status_text = play_status.to_string();
         self.pause_enabled = true;
@@ -615,11 +615,11 @@ impl PlaybackStripState {
 
     /// Apply one `PlaybackEvent` — ports the four `engine.* +=` handlers in
     /// the PlaybackForm ctor plus `OnEngineStopped` for `Finished`.
-    /// `env` supplies the engine/settings reads the C# does inline.
+    /// `env` supplies the engine/settings reads the specified does inline.
     pub fn apply_event(&mut self, event: &PlaybackEvent, env: &StripEnv) {
         match event {
             PlaybackEvent::ProgressChanged { current, total } => {
-                // C# `SetProgeressBar` early-returns on `IsStopped` — the
+                // `SetProgeressBar` early-returns on `IsStopped` — the
                 // command aborted mid-flight never ticks the bar.
                 if !env.is_stopped {
                     if let Some(value) = playback_progress_value(*current, *total) {
@@ -694,7 +694,7 @@ impl PlaybackStripState {
 
 // ---------- Native window chrome (PlaybackForm/RecordForm compatibility) ----------
 //
-// Both C# forms share the same chrome: `FormBorderStyle.None`,
+// Both specified forms share the same chrome: `FormBorderStyle.None`,
 // `TopMost = true`, `ShowInTaskbar = false`. Slint windows have no
 // borderless/topmost/taskbar flags, so this goes through the platform
 // window handle exposed by `slint::Window::window_handle()`
@@ -713,7 +713,7 @@ const CHROME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis
 /// Max deferred attempts — the handle should exist well before this.
 const CHROME_MAX_ATTEMPTS: u8 = 10;
 
-/// Apply the C# strip chrome (`FormBorderStyle.None` + `TopMost` +
+/// Apply the specified strip chrome (`FormBorderStyle.None` + `TopMost` +
 /// `ShowInTaskbar=false`) to `window`'s native window. Returns `true`
 /// when the platform chrome was applied, `false` when the raw handle is
 /// unavailable (window not yet realised, unsupported platform/backend).
@@ -825,7 +825,7 @@ fn apply_raised_dialog_chrome_window(window: &slint::Window) -> bool {
 
 /// Registers the RECORD strip's native HWND with the engine so the
 /// `Host.IsForegroundWindowSpecial` check can exempt exactly this window —
-/// the C# `foregroundWindow == this.Handle` comparison in `RecordForm`.
+/// the specified `foregroundWindow == this.Handle` comparison in `RecordForm`.
 /// Only the record strip qualifies; the playback strip and dialogs do
 /// not (`this.Handle` there is a different Form). Retries like
 /// [`install_strip_chrome`] because the OS window only exists after
@@ -884,7 +884,7 @@ fn chrome_win32(hwnd: *mut core::ffi::c_void) -> bool {
     let hwnd = hwnd as HWND;
     unsafe {
         // Borderless: FormBorderStyle.None drops caption + sizing frame
-        // + the min/max/sysmenu buttons (a borderless WinForms form has
+        // + the min/max/sysmenu buttons (a borderless the desktop UI form has
         // no non-client area at all).
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let new_style =
@@ -1015,7 +1015,7 @@ fn apply_strip_chrome_handle(_handle: &slint::WindowHandle) -> bool {
 /// native window so the desktop shows through the region picker.
 /// Retries like [`install_strip_chrome`] until the raw handle exists.
 /// Platforms without a uniform-alpha API keep the window opaque —
-/// the overlay slint paints the C# `BackColor` #ffffc0 fullscreen, so
+/// the overlay slint paints the specified `BackColor` #ffffc0 fullscreen, so
 /// the fallback is an opaque pale-yellow sheet (documented
 /// divergence; only Linux hits it).
 pub fn install_window_alpha<T: slint::ComponentHandle + 'static>(form: &T, alpha: f32) {
@@ -1123,7 +1123,7 @@ fn alpha_appkit(ns_view: *mut core::ffi::c_void, alpha: f32) -> bool {
 /// [`install_strip_chrome`]. Call once per dialog `show()`.
 ///
 /// This is the plain resizable variant (taskbar entry + min/max/close)
-/// — the port's `HotkeyBindDialog`. `EditCSharpForm` uses
+/// — this implementation's `HotkeyBindDialog`. `EditCSharpForm` uses
 /// [`install_csharp_editor_dialog_chrome`] instead.
 ///
 /// Takes the component handle (not a `slint::Window`) because the raw
@@ -1143,7 +1143,7 @@ pub fn install_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
 /// [`install_dialog_chrome`] for `EditCSharpForm` — C# inherits
 /// `ShowInTaskbar=false`/`MinimizeBox=false` from `BaseEditForm`
 /// (`MaximizeBox=true` re-enabled): resizable, max/close caption only,
-/// `WS_EX_TOOLWINDOW`. The port's HotkeyBindDialog uses the plain
+/// `WS_EX_TOOLWINDOW`. This implementation's HotkeyBindDialog uses the plain
 /// [`install_dialog_chrome`] variant instead (taskbar entry + min
 /// button kept).
 pub fn install_csharp_editor_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
@@ -1165,7 +1165,7 @@ pub fn install_fixed_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T
     );
 }
 
-/// [`install_fixed_dialog_chrome`] for `ShowInTaskbar=true` C# forms —
+/// [`install_fixed_dialog_chrome`] for `ShowInTaskbar=true` specified forms —
 /// same fixed sizing chrome but the window keeps its taskbar entry
 /// (no `WS_EX_TOOLWINDOW`).
 pub fn install_fixed_taskbar_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
@@ -1186,7 +1186,7 @@ pub fn install_fixed_taskbar_plain_dialog_chrome<T: slint::ComponentHandle + 'st
     );
 }
 
-/// Fixed-size variant of the dialog chrome — the C#
+/// Fixed-size variant of the dialog chrome — the specified
 /// `FormBorderStyle.FixedDialog` equivalent (`FixedSingle` and
 /// `FixedToolWindow` behave the same for our purposes): the window
 /// loses its resize edge and min/max buttons, and `ShowInTaskbar=false`
@@ -1202,7 +1202,7 @@ pub fn apply_fixed_dialog_chrome(window: &slint::Window) -> bool {
     apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::Fixed)
 }
 
-/// `WelcomeForm` chrome: C# `FormBorderStyle.Sizable` (resizable) with
+/// `WelcomeForm` chrome: `FormBorderStyle.Sizable` (resizable) with
 /// `MaximizeBox = MinimizeBox = false` and `ShowInTaskbar = false` —
 /// keeps `WS_THICKFRAME` but loses the min/max boxes, plus toolwindow.
 /// Deferred like [`install_fixed_dialog_chrome`].
@@ -1221,7 +1221,7 @@ fn apply_welcome_dialog_chrome_window(window: &slint::Window) -> bool {
 /// `ColorPickerForm` chrome — `FormBorderStyle.FixedToolWindow` (5):
 /// fixed size, toolwindow, modal raise, close-only caption: the style
 /// never shows min/max buttons (`MinimizeBox`/`MaximizeBox` are ignored
-/// by FixedToolWindow in WinForms), matching the Slint caption, which
+/// by FixedToolWindow in the desktop UI), matching the Slint caption, which
 /// draws the close button only.
 pub fn install_fixed_toolwindow_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
     schedule_chrome_attempt(
@@ -1236,7 +1236,7 @@ fn apply_fixed_toolwindow_dialog_chrome_window(window: &slint::Window) -> bool {
 }
 
 /// `FormBorderStyle.SizableToolWindow` (6) chrome — resizable,
-/// toolwindow, modal raise, min/max/close buttons. No C# form in 0.1.0
+/// toolwindow, modal raise, min/max/close buttons. No specified form in 0.1.0
 /// uses this border style; kept for completeness.
 pub fn install_sizable_toolwindow_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
     schedule_chrome_attempt(
@@ -1277,7 +1277,7 @@ enum DialogChrome {
     /// and NO topmost/foreground raise.
     FixedTaskbarPlain,
     /// `FormBorderStyle.Sizable` — resizable with min/max buttons.
-    /// Used by resizable dialogs that keep a taskbar entry (the port's
+    /// Used by resizable dialogs that keep a taskbar entry (this implementation's
     /// HotkeyBindDialog).
     Resizable,
     /// `EditCSharpForm` — `FormBorderStyle.Sizable` with `MaximizeBox=true`
@@ -1346,7 +1346,7 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
             }
             DialogChrome::Welcome => WS_MAXIMIZEBOX | WS_MINIMIZEBOX,
             // EditCSharpForm `MinimizeBox=false`: keep the thick frame
-            // and max box, drop only the minimize box (C# `BaseEditForm`
+            // and max box, drop only the minimize box (`BaseEditForm`
             // never re-enables it).
             DialogChrome::CSharpEditor => WS_MINIMIZEBOX,
             DialogChrome::SizableToolWindow | DialogChrome::Resizable | DialogChrome::Raised => 0,
@@ -1410,7 +1410,7 @@ pub struct DialogWindowChrome {
     pub has_min: bool,
     /// Caption shows the maximize/restore button (C# MaximizeBox).
     pub has_max: bool,
-    /// Sizable C# form — edges/corners resize via the monitor.
+    /// Sizable specified form — edges/corners resize via the monitor.
     pub sizable: bool,
     /// Caption strip height in points — 32 for normal forms, ~23 for
     /// the smaller Windows tool-window caption (Fixed/SizableToolWindow).
@@ -1463,7 +1463,7 @@ fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> 
         // Custom-chrome (no-frame) dialogs get caption drag/close from
         // the bin's NSEvent monitor; titled windows keep native chrome.
         // `Raised` is the fullscreen borderless overlay — no caption.
-        // The button flags mirror the C# MinimizeBox/MaximizeBox/
+        // The button flags mirror the specified MinimizeBox/MaximizeBox/
         // ControlBox settings so the monitor can tell caption drags
         // apart from button presses (min/max fall through to Slint).
         if mode != DialogChrome::Raised && !window.styleMask().contains(NSWindowStyleMask::Titled) {
@@ -1705,8 +1705,8 @@ fn apply_custom_caption_window(window: &slint::Window) -> bool {
                 has_max: true,
                 sizable: true,
                 caption_h: 32.0,
-                // C# `MinimumSize = 423x290` is an OUTER floor that only
-                // applies to manual resize (WinForms does not enforce
+                // `MinimumSize = 423x290` is an OUTER floor that only
+                // applies to manual resize (the desktop UI does not enforce
                 // it on the initial show). Slint `min-width: 417px` keeps
                 // the open size faithful; the monitor-driven resize
                 // floor below carries the extra 6px.
@@ -1723,7 +1723,7 @@ fn apply_dialog_chrome_handle(_handle: &slint::WindowHandle, _mode: DialogChrome
     false
 }
 
-/// C# `ShowMe`'s `TopMost` pulse (`MainForm.cs:520-522`): raise the
+/// `ShowMe`'s `TopMost` pulse: raise the
 /// window and activate the app so a second-instance launch visibly
 /// brings the recorder forward. Best-effort — returns `false` where no
 /// native handle is available.
@@ -1754,7 +1754,7 @@ fn foreground_win32(hwnd: *mut core::ffi::c_void) -> bool {
     };
     let hwnd = hwnd as HWND;
     unsafe {
-        // ASFW_ANY = (uint)-1: permit the foreground grab — the C#
+        // ASFW_ANY = (uint)-1: permit the foreground grab — the specified
         // TopMost pulse achieves the same via the z-order flicker.
         AllowSetForegroundWindow(u32::MAX);
         let _ = SetForegroundWindow(hwnd);
@@ -1783,7 +1783,7 @@ fn foreground_appkit(ns_view: *mut core::ffi::c_void) -> bool {
             window.makeKeyAndOrderFront(None);
         }
         // `activate` (the modern `activateIgnoringOtherApps: YES`
-        // equivalent) — the C# TopMost toggle activates the app.
+        // equivalent) — the specified TopMost toggle activates the app.
         NSApplication::sharedApplication(mtm).activate();
     }
     true
@@ -1794,12 +1794,12 @@ fn foreground_window_handle(_handle: &slint::WindowHandle) -> bool {
     false
 }
 
-/// C# launcher `ShowMe`'s `TopMost` pulse (`MacroLauncher.WinForms/
-/// MainForm.cs:53-63`): `TopMost = true` then restore the previous value
+/// C# launcher `ShowMe`'s `TopMost` pulse (`MacroLauncher.the desktop UI/
+/// the specification`): `TopMost = true` then restore the previous value
 /// — a z-order flicker that does NOT activate the app or steal key
 /// status. This is deliberately weaker than [`foreground_window`], which
 /// serves the recorder's `_mainForm.Show() + Focus()` /
-/// `RecordForm_FormClosing` paths where activation IS the C# behavior.
+/// `RecordForm_FormClosing` paths where activation IS the specified behavior.
 /// Best-effort — returns `false` where no native handle is available.
 pub fn pulse_topmost(window: &slint::Window) -> bool {
     pulse_topmost_handle(&window.window_handle())
@@ -1831,9 +1831,9 @@ fn pulse_topmost_win32(hwnd: *mut core::ffi::c_void) -> bool {
     };
     let hwnd = hwnd as HWND;
     unsafe {
-        // WinForms `TopMost` setter = `SetWindowPos` into/out of the
+        // the desktop UI `TopMost` setter = `SetWindowPos` into/out of the
         // topmost band; `SWP_NOACTIVATE` keeps the pulse from stealing
-        // foreground, matching the C# toggle which never calls Activate.
+        // foreground, matching the specified toggle which never calls Activate.
         // Read `WS_EX_TOPMOST` first so an already-topmost window is
         // restored to topmost, like `TopMost = topMost`.
         let was_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST != 0;
@@ -1876,10 +1876,10 @@ fn pulse_topmost_appkit(ns_view: *mut core::ffi::c_void) -> bool {
             if window.isMiniaturized() {
                 window.deminiaturize(None);
             }
-            // `TopMost = true; TopMost = old`: WinForms' TopMost on
+            // `TopMost = true; TopMost = old`: the desktop UI' TopMost on
             // macOS raises `NSWindow.level` into the floating band — a
             // z-order flicker only. No `makeKeyAndOrderFront` and no
-            // `NSApplication.activate`: the C# pulse never steals key
+            // `NSApplication.activate`: the specified pulse never steals key
             // status.
             let old_level = window.level();
             window.setLevel(NSFloatingWindowLevel);
@@ -2015,7 +2015,7 @@ fn native_frame_extra_handle(
 
 // ---------- RecordStripState ----------
 
-/// Dynamic `RecordStrip` state — the original has no status text, only the
+/// Dynamic `RecordStrip` state — the specified behaviour has no status text, only the
 /// pause button's label follows `recorder.IsPaused`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RecordStripState {
@@ -2171,10 +2171,10 @@ fn hide_anchor_appkit(ns_view: *mut core::ffi::c_void) -> bool {
     true
 }
 
-/// Force the Aqua (light) appearance app-wide on macOS. The port is a
-/// light-themed WinForms clone; without this, macOS dark mode renders
+/// Force the Aqua (light) appearance app-wide on macOS. This implementation is a
+/// light-themed the desktop UI clone; without this, macOS dark mode renders
 /// every window's titlebar and traffic-light buttons dark — chrome the
-/// original (a light-theme app) never has. Call once after the event
+/// specified (a light-theme app) never has. Call once after the event
 /// loop starts (NSApplication must exist). No-op elsewhere.
 pub fn force_light_appearance() {
     force_light_appearance_inner();
@@ -2285,7 +2285,7 @@ mod tests {
     fn playback_tips_include_hotkeys() {
         let s = settings(); // defaults: pause=Ctrl+P, abort=Ctrl+Q
         let (pause, stop) = playback_button_tips(&s);
-        // C# `Text + "(" + hk + ")"` — no space before the paren.
+        // `Text + "(" + hk + ")"` — no space before the paren.
         assert_eq!(pause, "Pause(Ctrl+P)");
         assert_eq!(stop, "Stop(Ctrl+Q)");
     }
@@ -2313,7 +2313,7 @@ mod tests {
             },
         );
         assert_eq!(st.pause_text, PauseButtonText::Play);
-        // A genuinely NEW session (C# `new PlaybackForm()` per Replay)
+        // A genuinely NEW session (`new PlaybackForm()` per Replay)
         // goes through notify_started and resets the text — the paused
         // tooltip now reads "Resume" like a fresh form would.
         st.notify_started("Playing...", false);

@@ -1,5 +1,5 @@
 // Shared dropdown-menu model + renderer for the top toolbar split buttons
-// (RECORD caret, PLAY caret). The WinForms `ToolStripDropDownButton` popups
+// (RECORD caret, PLAY caret). The the desktop UI `ToolStripDropDownButton` popups
 // are flat lists of `ToolStripMenuItem`s; `MenuRow` mirrors that.
 //
 // NOTE: the application menu strip itself cannot live in this file — it
@@ -7,9 +7,9 @@
 // `menu_strip.slint` (the Slint `MenuBar` it replaced rendered ~44px).
 
 // One dropdown row. `shortcut` is displayed right-aligned in grey, matching
-// the WinForms shortcut column (e.g. "Ctrl+Shift+F5"). `tip` is the explicit
+// the the desktop UI shortcut column (e.g. "Ctrl+Shift+F5"). `tip` is the explicit
 // `ToolTipText`; "" falls back to `label` (AutoToolTip — none of the caret
-// dropdown items set one in MainForm.cs).
+// dropdown items set one in the specification).
 export struct MenuRow {
     label: string,
     tip: string,
@@ -24,23 +24,23 @@ export struct MenuRow {
 // The parent toggles `visible` and positions it under the caret button.
 export component DropDownMenu inherits Rectangle {
     in property <[MenuRow]> items;
-    // WinForms ToolStripMenuItem rows are 30px tall (designer
+    // the desktop UI ToolStripMenuItem rows are 30px tall (designer
     // `Size.Height = 30`); +2px for the 1px border top and bottom.
     height: items.length * 30px + 2px;
-    // Auto-sized to content in WinForms — caller passes the designer
+    // Auto-sized to content in the desktop UI — caller passes the designer
     // dropdown width (recordSpecial 627px, playPartial 614px).
     in property <length> popup-width: 400px;
-    // Keyboard highlight (WinForms ToolStripDropDown selection): row
+    // Keyboard highlight (the desktop UI ToolStripDropDown selection): row
     // index, -1 = none. Mouse-opened dropdowns start unhighlighted;
     // main_window.slint's `popup-nav-*` callbacks move it. `in-out`
-    // because WinForms `ToolStripItem` SELECTS on mouse-enter — row
+    // because the desktop UI `ToolStripItem` SELECTS on mouse-enter — row
     // hover writes the index back so Enter activates the hovered row.
     in-out property <int> highlight: -1;
     width: popup-width;
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
-    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right
+    // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right
     // (same values as menu_strip.slint/context_menu.slint panels).
     drop-shadow-color: #40000000;
     drop-shadow-offset-x: 2px;
@@ -55,11 +55,11 @@ export component DropDownMenu inherits Rectangle {
         y: i * 30px;
         width: 100%;
         height: 30px;
-        // WinForms selected-item look (#316ac5 + white text); disabled
+        // the desktop UI selected-item look (#316ac5 + white text); disabled
         // rows never light up. Hover writes `highlight` on enter, so
         // `has-hover` is not an OR term — it would keep the hovered row
         // lit after the selection moved elsewhere (two lit rows;
-        // WinForms ToolStripDropDown has one Selected).
+        // the desktop UI ToolStripDropDown has one Selected).
         property <bool> lit: row.enabled && i == root.highlight;
         background: lit ? #316ac5 : transparent;
 
@@ -68,7 +68,7 @@ export component DropDownMenu inherits Rectangle {
             x: 43px;
             y: (parent.height - 12px) / 2;
             text: row.label;
-            // WinForms ToolStripDropDown highlight: white text on #316ac5;
+            // the desktop UI ToolStripDropDown highlight: white text on #316ac5;
             // disabled items render grey text, not translucency.
             color: lit ? #ffffff
                 : (row.enabled ? #000000 : #6d6d6d);
@@ -95,7 +95,7 @@ export component DropDownMenu inherits Rectangle {
             width: 100%;
             height: 100%;
             // No `enabled: row.enabled` — a DISABLED row must still
-            // consume the click as a no-op (WinForms keeps the dropdown
+            // consume the click as a no-op (the desktop UI keeps the dropdown
             // open; an unconsumed press would hit the outside-catcher
             // and dismiss the whole menu — same swallow as separators).
             clicked => {
@@ -104,7 +104,7 @@ export component DropDownMenu inherits Rectangle {
                     root.dismissed();
                 }
             }
-            // WinForms selects the item under the mouse — feed the
+            // the desktop UI selects the item under the mouse — feed the
             // hovered row into the shared highlight so Enter can't act
             // on a stale keyboard row (and hover+Enter activates it).
             // Disabled rows are never selected.

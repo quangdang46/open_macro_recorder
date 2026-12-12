@@ -1,4 +1,4 @@
-// EditDelayForm — port of EditDelayForm.cs.
+// EditDelayForm — implementation of the specification.
 // Delay command suspends macro execution for N milliseconds.
 //
 // tbMilliseconds <-> tbHH/tbMM/tbSS/tbMSS are two-way synced in C#
@@ -146,7 +146,7 @@ export component EditDelayForm inherits EditDialogBase {
         y: 279px;
         text: "Add random milliseconds between 0 and:";
         // C# cbRandomize_CheckedChanged sets lblRandomizeMilliseconds
-        // .Enabled = cbRandomize.Checked — a disabled WinForms Label
+        // .Enabled = cbRandomize.Checked — a disabled the desktop UI Label
         // renders GrayText.
         color: root.rand-enabled ? #000000 : #6d6d6d;
     }

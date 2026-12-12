@@ -1,16 +1,16 @@
-// WinDateTimePicker — WinForms `DateTimePicker` approximation for
+// WinDateTimePicker — the desktop UI `DateTimePicker` approximation for
 // `Format = DateTimePickerFormat.Custom` (8) + `CustomFormat =
-// "yyyy-MM-dd  HH:mm"` (ScheduleForm.cs:297-298; the C# format string
+// "yyyy-MM-dd  HH:mm"` (the specification; the specified format string
 // literally contains TWO spaces between the date and time parts).
 //
 // The value is kept as y/m/d/h/m ints, mirroring `dateTimePicker1.Value`
-// (`trigger.StartBoundary`, `DayOfWeek`, `Day` in ScheduleForm.cs:74-92).
+//.
 // The text part is editable like the real control: it commits the
 // CustomFormat text on Enter/focus-loss and reverts invalid input; the
 // dropdown button (shown for Custom format without UpDown) opens a
 // MonthCalendar popup — ours does the same. `MinDate`/`MaxDate` stay at
 // the .NET defaults
-// 1753-01-01 .. 9998-12-31 (ScheduleForm.cs never sets them), enforced
+// 1753-01-01 .. 9998-12-31, enforced
 // by `clamp-all` and the calendar's prev/next guards.
 //
 // Calendar popup: "< Month Year >" header with << prev-year,
@@ -18,7 +18,7 @@
 // (en-US `DayName` abbreviations); 6x7 grid; today and the selected day
 // highlighted; adjacent-month days greyed. Clicking a day commits it
 // and closes; clicking an adjacent-month day navigates first, like
-// WinForms. Known gap: no keyboard navigation inside the popup.
+// the desktop UI. Known gap: no keyboard navigation inside the popup.
 
 export component WinDateTimePicker inherits Rectangle {
     // `dateTimePicker1.Value` parts. `month` is 1..=12.
@@ -34,7 +34,7 @@ export component WinDateTimePicker inherits Rectangle {
     in property <int> today-year: 0;
     in property <int> today-month: 0;
     in property <int> today-day: 0;
-    // `in-out` so the host dialog can bind a click-away layer — WinForms
+    // `in-out` so the host dialog can bind a click-away layer — the desktop UI
     // closes the dropdown when focus leaves the control.
     in-out property <bool> popup-open: false;
     height: 20px;
@@ -98,7 +98,7 @@ export component WinDateTimePicker inherits Rectangle {
         "January", "February", "March", "April", "May", "June",
         "July", "August", "September", "October", "November", "December",
     ];
-    // WinForms shows the OS short day names; en-US -> "Su".."Sa".
+    // the desktop UI shows the OS short day names; en-US -> "Su".."Sa".
     private property <[string]> dow-names: [
         "Su", "Mo", "Tu", "We", "Th", "Fr", "Sa",
     ];
@@ -131,7 +131,7 @@ export component WinDateTimePicker inherits Rectangle {
     private property <bool> can-next-year: root.view-year < 9998;
 
     // Compact grid: the ScheduleForm client area is only 248px tall and
-    // the popup opens at client y=94, so cells stay ~19px (WinForms' own
+    // the popup opens at client y=94, so cells stay ~19px (the desktop UI' own
     // cells are about that size anyway). 7*21 + 2px border = the 149px
     // field width; total popup height is 151px -> bottom at 245 < 248.
     private property <length> cell-w: 21px;
@@ -164,7 +164,7 @@ export component WinDateTimePicker inherits Rectangle {
     }
 
     // ---- editable text -----------------------------------------------------
-    // WinForms `DateTimePicker` Custom format is a real editable field:
+    // the desktop UI `DateTimePicker` Custom format is a real editable field:
     // the text part accepts typed input and commits on leave/Enter,
     // reverting to the last valid value when the text doesn't parse
     // (ScheduleForm's dateTimePicker1 is a normal tab stop, TabIndex 4).
@@ -202,7 +202,7 @@ export component WinDateTimePicker inherits Rectangle {
         horizontal-alignment: left;
         vertical-alignment: center;
         enabled: root.enabled;
-        // Enter commits like WinForms' validation-on-leave; focus loss
+        // Enter commits like the desktop UI' validation-on-leave; focus loss
         // commits too (clicking the dropdown button or tabbing away).
         accepted => { root.commit-edit(root.edit-text); }
         changed has-focus => {
@@ -214,7 +214,7 @@ export component WinDateTimePicker inherits Rectangle {
         }
     }
 
-    // Right-hand dropdown button with the WinForms calendar glyph
+    // Right-hand dropdown button with the the desktop UI calendar glyph
     // (white page, dark header band, tiny day dots).
     drop := Rectangle {
         x: parent.width - 20px;
@@ -442,7 +442,7 @@ export component WinDateTimePicker inherits Rectangle {
                     : n > root.dim ? n - root.dim : n;
                 property <bool> in-month: n >= 1 && n <= root.dim;
                 // Selected day stays highlighted even as a greyed spill
-                // cell, like WinForms MonthCalendar.
+                // cell, like the desktop UI MonthCalendar.
                 property <bool> sel:
                     cy == root.year && cm == root.month && cd == root.day;
                 property <bool> today-mark:
@@ -473,7 +473,7 @@ export component WinDateTimePicker inherits Rectangle {
                     clicked => {
                         // Commit the clicked cell's real y/m/d — spill
                         // cells navigate to their month first, like
-                        // WinForms. All reads happen before any write so
+                        // the desktop UI. All reads happen before any write so
                         // `dim`/`prev-dim` still describe the viewed
                         // month.
                         let tn = day-cell.n;

@@ -1,4 +1,4 @@
-// EditFileOpenForm — port of EditFileOpenForm.cs.
+// EditFileOpenForm — implementation of the specification.
 // Executes a program / opens a file: path + browse, optional parameters,
 // run-as-admin checkbox, "Test launch" button (not the IF chrome).
 import { DialogKeyScope, EditDialogBase, DlgEdit, DlgCheckBox, DlgButton } from "../edit_dialog_base.slint";
@@ -60,7 +60,7 @@ export component EditFileOpenForm inherits EditDialogBase {
     // label2 @12,143 — AutoSize in C# (designer Size 309x13 is stale;
     // the rendered width is the text width, ~350px), so no fixed width.
     // Verbatim text incl missing space ("or\"/find\""); the "&" before
-    // "command-line" is a WinForms mnemonic and is not rendered.
+    // "command-line" is a the desktop UI mnemonic and is not rendered.
     Text {
         x: 12px;
         y: 143px;
@@ -102,7 +102,7 @@ export component EditFileOpenForm inherits EditDialogBase {
         path-edit.select-all-input();
     }
 
-    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// `SaveCommand` validation rejections call `Control.Focus()`
     /// on the offending field (plain focus, no SelectAll) — `focus-field`
     /// maps the reject key to that control.
     public function focus-field(key: string) {

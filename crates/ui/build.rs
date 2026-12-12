@@ -30,7 +30,7 @@ fn main() {
     slint_build::compile("ui/playback_strip.slint").unwrap();
     slint_build::compile("ui/record_strip.slint").unwrap();
 
-    // Edit*Form dialogs (beads edit1/edit2/edit3). Each file is its own
+    // Edit*Form dialogs . Each file is its own
     // slint-build entry so the generated .rs files land in OUT_DIR; lib.rs
     // wiring is owned by the ui-shell agent.
     println!("cargo:rerun-if-changed=ui/edit_dialog_base.slint");
@@ -108,7 +108,7 @@ fn main() {
     slint_build::compile("ui/dialogs/launcher_edit_hotkey.slint").unwrap();
     slint_build::compile("ui/dialogs/launcher_settings.slint").unwrap();
 
-    // Windows exe icon (internal notes.md E2 residual / I22(d)): the original
+    // Windows exe icon (internal design notes E2 residual / I22(d)): the specified behaviour
     // MacroRecorder.exe embeds MainForm.ico as application icon resource
     // id 1 so .mcr files show the macro icon in Explorer. The `openrecorder`
     // bin is the one registered by `file_assoc` (HKCU `<exe>,0`); the
@@ -121,7 +121,7 @@ fn main() {
             env!("CARGO_MANIFEST_DIR"),
             "/../../assets/recorder/app.ico"
         ));
-        // VS_VERSIONINFO mirroring the WinForms AssemblyInfo.cs —
+        // VS_VERSIONINFO mirroring the the desktop UI the specification —
         // both MacroRecorder.exe and MacroLauncher.exe ship
         // FileVersion/ProductVersion 0.1.0.0 with identical strings
         // (byte-extracted from the reference RT_VERSION blobs — see
@@ -135,10 +135,10 @@ fn main() {
             .set("CompanyName", "OpenMacroRecorder")
             .set("FileDescription", "MacroRecorder")
             .set("InternalName", "MacroRecorder.exe")
-            .set("LegalCopyright", "Copyright © OpenMacroRecorder 2010-2021")
+            .set("LegalCopyright", "Copyright © OpenMacroRecorder contributors")
             // Reference StringFileInfo has "LegalTrademarks" with an EMPTY
             // value — winresource skips empty strings, so it cannot be
-            // emitted (documented residual, docs/internal notes.md BJ5).
+            // emitted (documented residual, docs/internal design notes BJ5).
             .set("OriginalFilename", "MacroRecorder.exe")
             .set("ProductName", "MacroRecorder")
             .set_version_info(winresource::VersionInfo::FILEVERSION, version_5_9_0_0)
@@ -187,10 +187,10 @@ fn main() {
             .set("CompanyName", "OpenMacroRecorder")
             .set("FileDescription", "MacroRecorder")
             .set("InternalName", "MacroLauncher.exe")
-            .set("LegalCopyright", "Copyright © OpenMacroRecorder 2010-2021")
+            .set("LegalCopyright", "Copyright © OpenMacroRecorder contributors")
             // Reference StringFileInfo has "LegalTrademarks" with an EMPTY
             // value — winresource skips empty strings, so it cannot be
-            // emitted (documented residual, docs/internal notes.md BJ5).
+            // emitted (documented residual, docs/internal design notes BJ5).
             .set("OriginalFilename", "MacroLauncher.exe")
             .set("ProductName", "MacroRecorder")
             .set_version_info(winresource::VersionInfo::FILEVERSION, version_5_9_0_0)

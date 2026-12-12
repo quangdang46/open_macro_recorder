@@ -3,7 +3,7 @@
 //! key order, trailer-line extraction, and `apply_compiled_exe_trailer`
 //! isolation from unrelated settings. Complements the unit tests in
 //! `mcr_write.rs` by driving the public API the way `MacroRunner/
-//! Program.cs` does: `split('\n')` lines with NO trim, so a `\r` left by
+//! the specification` does: `split('\n')` lines with NO trim, so a `\r` left by
 //! a `\r\n` payload survives into the `Substring == "1"` bool compares.
 
 use openrecorder_engine::{

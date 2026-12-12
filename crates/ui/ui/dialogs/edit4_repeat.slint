@@ -1,4 +1,4 @@
-// EditRepeatForm — port of src-reference/MacroRecorder/MacroRecorder/EditRepeatForm.cs.
+// EditRepeatForm — implementation of the specification.
 // REPEAT X TIMES editor: 4 modes (number / prompt / clipboard / random 0..N).
 
 import {
@@ -31,7 +31,7 @@ export component EditRepeatForm inherits EditDialogBase {
 
     // txtRepeatCount NumericUpDown (167,98,120x20), Maximum=100000.
     // C# TabIndex order (BaseEditForm OK=0, Cancel=1 first): txtRepeatCount(4),
-    // then the four mode radios which WinForms treats as ONE tab stop
+    // then the four mode radios which the desktop UI treats as ONE tab stop
     // (approximated per-control in TabIndex order rbClipboard=6, rbNumber=7,
     // rbPrompt=8, rbRandom=10), then tbPromptText(9) and
     // txtRandomRepeatNumberUpperLimit(11).
@@ -123,7 +123,7 @@ export component EditRepeatForm inherits EditDialogBase {
         count-edit.select-all-input();
     }
 
-    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// `SaveCommand` validation rejections call `Control.Focus()`
     /// on the offending field (plain focus, no SelectAll) — `focus-field`
     /// maps the reject key to that control.
     public function focus-field(key: string) {

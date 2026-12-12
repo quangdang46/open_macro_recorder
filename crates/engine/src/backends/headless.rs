@@ -1,10 +1,10 @@
 //! `PlatformHost` + `PlaybackHost` implementation for `--play` / scheduled
-//! runs. Port of `HeadlessHost.cs`: no UI, every OS service call falls
+//! runs. Port of the specification: no UI, every OS service call falls
 //! through to the trait's no-op defaults. Interactive prompts resolve to
 //! their "empty" answers when stdin is not a terminal — but when the
 //! runner IS attached to a terminal (DOC-13 / internal notes BF2 residual),
 //! the four prompt methods ask on stdin instead of auto-answering, so
-//! `MESSAGE BOX` blocks like the C# modal OK dialog and `IF MESSAGE`
+//! `MESSAGE BOX` blocks like the specified modal OK dialog and `IF MESSAGE`
 //! can actually take the Yes branch.
 
 use std::fmt;
@@ -12,9 +12,9 @@ use std::io::{BufRead, IsTerminal, Write};
 
 use crate::host::{PlatformHost, PlaybackHost};
 
-/// IPlaybackHost for headless playback (HeadlessHost.cs). `PlatformHost` is
+/// IPlaybackHost for headless playback. `PlatformHost` is
 /// intentionally left at its trait defaults: every OS operation is a safe
-/// no-op / `false` / `None`, exactly like the C# `Host.*` delegates being
+/// no-op / `false` / `None`, exactly like the specified `Host.*` delegates being
 /// `null` in a console run.
 pub struct HeadlessHost {
     /// Port of `HeadlessHost.IsStoppedFunc`. `None` means "always stopped",
@@ -57,7 +57,7 @@ impl HeadlessHost {
     }
 }
 
-/// W10-linux decision (docs/internal notes.md BJ1): the original never
+/// W10-linux decision (docs/internal design notes BJ1): the specified behaviour never
 /// shipped off Windows. Since ENG-10, Linux `create_host()` returns
 /// the real X11 `LinuxHost` (which warns itself when no DISPLAY is
 /// usable and constructs its inner `HeadlessHost` without this
@@ -65,7 +65,7 @@ impl HeadlessHost {
 /// use and the remaining no-backend OSes, where OS-effecting
 /// `PlatformHost` methods are trait-default no-ops and playback
 /// would otherwise "succeed" having injected nothing. ONE stderr
-/// notice per process. Port-extension warning — the C# has no
+/// notice per process. Port-extension warning — the specified has no
 /// equivalent because the binary cannot run there at all.
 #[cfg(all(not(target_os = "macos"), not(windows)))]
 fn warn_no_os_backend_once() {
@@ -97,7 +97,7 @@ impl fmt::Debug for HeadlessHost {
 
 /// DOC-13 (internal notes BF2 residual): the headless prompt answers are
 /// only "empty" when there is nobody to ask. A compiled exe / `--play`
-/// run attached to a terminal is the Linux analogue of the C# modal
+/// run attached to a terminal is the Linux analogue of the specified modal
 /// dialog — the user IS there, so ask them. Gated on
 /// `stdin().is_terminal()`: piped stdin, `/dev/null`, cron, tests and
 /// `OPENRECORDER_RUN_NO_UI` automation all keep the old auto-answers
@@ -131,7 +131,7 @@ fn read_prompt_line(prompt: &str, stdin: &mut dyn BufRead) -> Option<String> {
 
 /// Yes iff the answer is `y` / `yes` (case-insensitive, whitespace
 /// trimmed) — the terminal analogue of clicking Yes; anything else,
-/// including an empty line, is No like the C# dialog's X button.
+/// including an empty line, is No like the specified dialog's X button.
 fn parse_yes_no(line: &str) -> bool {
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
@@ -153,7 +153,7 @@ fn parse_prompt_int(line: &str, default_value: i32) -> i32 {
 }
 
 impl PlatformHost for HeadlessHost {
-    /// xplat's `Host.ProcessExists` null-delegate fallback runs a real
+    /// cross-platform design's `Host.ProcessExists` null-delegate fallback runs a real
     /// process scan even headless — `--play` macros with `IF PROCESS
     /// EXISTS`/`WAIT FOR PROCESS` must see live processes, not always
     /// false. Delegate to the platform enumeration where one exists.
@@ -175,7 +175,7 @@ impl PlatformHost for HeadlessHost {
     // same "no real backend" situation as before these helpers existed).
     // Linux has no real backend either, but `/proc` still exposes live
     // process names — `IF PROCESS EXISTS`/`WAIT FOR PROCESS` get the
-    // same real scan the xplat null-delegate fallback provided.
+    // same real scan the cross-platform design null-delegate fallback provided.
     #[cfg(target_os = "linux")]
     fn process_names(&self) -> Vec<String> {
         linux_process_names()
@@ -224,7 +224,7 @@ impl PlatformHost for HeadlessHost {
 
 /// Spawn `cmd` and wait up to `timeout` for it to exit — the Linux
 /// analogue of the macOS backend's `output_with_timeout` /
-/// xplat `WaitForExit(5000)`. `Err` only when the spawn itself (or the
+/// cross-platform design `WaitForExit(5000)`. `Err` only when the spawn itself (or the
 /// wait) fails; a child killed at the deadline still counts as `Ok`
 /// since the launch succeeded. No `wait-timeout` dep: poll `try_wait`
 /// like the macOS helper.
@@ -279,7 +279,7 @@ impl PlaybackHost for HeadlessHost {
     }
 
     /// `StopPlayback() => IsStoppedFunc?.Invoke()` — invokes the predicate
-    /// and discards the result (faithful to the C# oddity).
+    /// and discards the result (faithful to the specified oddity).
     fn stop_playback(&mut self) {
         if let Some(f) = &self.is_stopped_func {
             f();
@@ -288,11 +288,11 @@ impl PlaybackHost for HeadlessHost {
 
     /// `ShowMessage(text) => Console.WriteLine(text)`.
     fn show_message(&self, text: &str) {
-        // C# `Console.WriteLine` -> stdout, not stderr.
+        // `Console.WriteLine` -> stdout, not stderr.
         println!("{text}");
     }
 
-    /// `MessageBox.Show(text, caption)` — modal like the C# call, so on
+    /// `MessageBox.Show(text, caption)` — modal like the specified call, so on
     /// a terminal it blocks on Enter via `show_message_blocking` (the
     /// caption is dropped in the print, like the trait default — the
     /// text is what the user must see).
@@ -300,7 +300,7 @@ impl PlaybackHost for HeadlessHost {
         self.show_message_blocking(text);
     }
 
-    /// `TopMostMessageBox(..., "Message", OK, icon 64)` — the C# modal
+    /// `TopMostMessageBox(..., "Message", OK, icon 64)` — the specified modal
     /// OK dialog BLOCKS the playback thread until dismissed. On a
     /// terminal the Enter key is the dismissal; piped/non-TTY stdin
     /// keeps the old non-blocking print so automation never wedges.
@@ -329,7 +329,7 @@ impl PlaybackHost for HeadlessHost {
     }
 
     /// `PromptForm` String/StringMultiLine — on a terminal read one
-    /// line verbatim (only the line ending is stripped; the C# text
+    /// line verbatim (only the line ending is stripped; the specified text
     /// box returns its contents untrimmed). Non-TTY keeps `""`.
     fn prompt_string(&self, text: &str, _multiline: bool) -> String {
         if !terminal_stdin() {
@@ -341,7 +341,7 @@ impl PlaybackHost for HeadlessHost {
     }
 
     /// `PromptForm` Integer mode — on a terminal read one line and
-    /// parse + clamp it (0..=100000, like the C# `NumericUpDown`);
+    /// parse + clamp it (0..=100000, like the specified `NumericUpDown`);
     /// empty / unparsable / non-TTY keeps `default_value`.
     fn prompt_int(&self, text: &str, default_value: i32) -> i32 {
         if !terminal_stdin() {
@@ -447,7 +447,7 @@ mod tests {
     #[test]
     fn read_prompt_line_strips_only_line_ending() {
         // Verbatim otherwise: leading/trailing spaces are user input
-        // (the C# text box returns its contents untrimmed).
+        // (the specified text box returns its contents untrimmed).
         let mut input: &[u8] = b"  hello world  \r\n";
         assert_eq!(
             read_prompt_line("q? ", &mut input).as_deref(),

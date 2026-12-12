@@ -1,4 +1,4 @@
-// EditWaitForUserForm — port of EditWaitForUserForm.cs.
+// EditWaitForUserForm — implementation of the specification.
 // WAIT FOR USER: "wait for ANY activity" vs "wait for particular keyboard
 // shortcut" radios + HotkeyControl capture field + timeout.
 //
@@ -27,7 +27,7 @@ export component EditWaitForUserForm inherits EditDialogBase {
     cancel => { root.cancel-pressed(); }
 
     // C# TabIndex order verified: rbWaitForAny(4)/rbWaitForHotkey(7) are
-    // ONE WinForms tab stop (approximated by keeping both focusable in
+    // ONE the desktop UI tab stop (approximated by keeping both focusable in
     // order), then hkWait(8), ntxPause(9) — declaration order below
     // already matches.
 

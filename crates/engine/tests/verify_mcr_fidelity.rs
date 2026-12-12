@@ -1,6 +1,6 @@
 //! Fidelity regression tests for the `.mcr` parser divergences found in
-//! the audit — each test pins behaviour verified against the C# reference
-//! (`OpenMacroRecorder-re/src-reference/MacroRecorder/MacroRecorder/MacroCommand.cs`
+//! the audit — each test pins behaviour verified against the specified reference
+//! (the specification
 //! `CreateFromCommandString`, plus the per-command `ToString`s).
 
 use openrecorder_engine::command::EditDialogFields;
@@ -25,9 +25,9 @@ fn to_line(cmd: &openrecorder_engine::command::SharedCommand) -> String {
 
 // ---------- §4a SET CLIPBOARD full unescape ----------
 
-/// C# `SetClipboardCommand` parse runs the SAME `Unescape` chain as
+/// `SetClipboardCommand` parse runs the SAME `Unescape` chain as
 /// TYPE TEXT (`{#crlf#}` -> CRLF, then ` :: ` -> ` : `;
-/// MacroCommand.cs:355-360) even though `ToString` writes `" : "` raw.
+/// the specification) even though `ToString` writes `" : "` raw.
 #[test]
 fn set_clipboard_unescapes_colon_colon() {
     let cmd = parse_one("SET CLIPBOARD : multiline{#crlf#}clip :: text : 0 : note");
@@ -43,7 +43,7 @@ fn set_clipboard_unescapes_colon_colon() {
 // ---------- §4b WAIT FOR / WAIT FOR PROCESS optional tail ----------
 
 /// C# wraps `array[3]`+`array[4]` in ONE try/catch — ANY tail failure
-/// still yields the command with defaults (MacroCommand.cs:267-275,
+/// still yields the command with defaults (the specification,
 /// 491-499). `Math.Abs` is stored at parse time.
 #[test]
 fn wait_for_missing_tail_uses_defaults() {
@@ -79,7 +79,7 @@ fn wait_for_partial_tail_and_abs_ms() {
 // ---------- §4c IF CLIPBOARD EQUALS optional tail ----------
 
 /// C# reads `array[2]`/`array[3]` inside one try — missing/bad tail
-/// still yields a command with defaults (MacroCommand.cs:338-353).
+/// still yields a command with defaults.
 #[test]
 fn if_clipboard_equals_optional_tail() {
     // No tail at all -> defaults (Equals, not-equals=false).
@@ -96,7 +96,7 @@ fn if_clipboard_equals_optional_tail() {
 // ---------- §4d REPEAT random flag guard ----------
 
 /// C# guards `array.Length > 6` before reading `array[5]`/`array[6]`
-/// (MacroCommand.cs:399-403) — a 6-field line leaves random=false.
+/// — a 6-field line leaves random=false.
 #[test]
 fn repeat_six_field_line_ignores_trailing_one() {
     // `REPEAT : 5 : 0 : 0 : p : 1` has Length==6 -> array[5] never read.
@@ -109,7 +109,7 @@ fn repeat_six_field_line_ignores_trailing_one() {
 
 // ---------- §4e/§4f/§4h Mouse ----------
 
-/// `WheelDelta` is read ONLY for `Wheel` (MacroCommand.cs:210-213);
+/// `WheelDelta` is read ONLY for `Wheel`;
 /// `HorizontalWheel` and every other event ignore `array[4]` entirely and
 /// keep 0 — which is what `ToString` emits.
 #[test]
@@ -128,7 +128,7 @@ fn mouse_wheel_delta_only_for_wheel() {
 }
 
 /// C# reads the coordinate prefix from X only and blindly strips Y's
-/// first char (MacroCommand.cs:165-177).
+/// first char.
 #[test]
 fn mouse_coord_prefix_asymmetry() {
     // Y prefixed while X is not -> int.Parse("R20") error in C#.
@@ -170,7 +170,7 @@ fn mouse_event_numeric_overflow_is_error() {
 }
 
 /// `IF PIXEL COLOR EQUALS` shares the X-prefix quirk but has NO `C`
-/// prefix and no per-coordinate independence (MacroCommand.cs:449-462).
+/// prefix and no per-coordinate independence.
 #[test]
 fn pixel_color_coord_prefix_asymmetry() {
     // R on X strips Y's first char blindly: "20" -> "0".
@@ -185,7 +185,7 @@ fn pixel_color_coord_prefix_asymmetry() {
 // ---------- §4g WAIT FOR USER modifiers width ----------
 
 /// C# stores the raw `int.Parse` modifiers — `300` is NOT truncated to a
-/// u8 (MacroCommand.cs:324). `PauseInMilliseconds` is `Math.Abs`'d at
+/// u8. `PauseInMilliseconds` is `Math.Abs`'d at
 /// parse and serialized positive.
 #[test]
 fn wait_for_user_modifiers_keep_full_int() {

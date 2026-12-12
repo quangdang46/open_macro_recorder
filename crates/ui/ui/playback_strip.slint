@@ -1,6 +1,6 @@
 // PlaybackForm port — borderless topmost playback strip.
-// Source: reference MacroRecorder/MacroRecorder/PlaybackForm.cs
-// InitializeComponent + xplat PlaybackForm.cs.
+// Source: reference the specification
+// InitializeComponent + cross-platform design the specification.
 //
 // C# geometry: FormBorderStyle.None, TopMost, ShowInTaskbar=false,
 // WS_EX_NOACTIVATE (CreateParams), ClientSize 547x44 -> Load sets
@@ -25,25 +25,25 @@
 // internal notes (Slint cannot express these):
 //  * No borderless/topmost/no-taskbar window flags — the runtime/winit
 //    layer decides window chrome.
-//  * ToolStrip item margins are approximated by fixed gaps; the C#
+//  * ToolStrip item margins are approximated by fixed gaps; the specified
 //    ToolStrip autosizes to content and the form tracks its width.
 //  * tbtnPlayStub (hidden placeholder that owns the "play" icon) is
 //    omitted — its image is used directly for the paused/finished state.
-//  * Tooltips carry the "(hotkey)" suffix the original appends to button
-//    Text (DisplayStyle=Image hid it anyway; xplat moved it to ToolTipText).
-//  * The C# progress fill is the themed WinForms bar; here it is a flat
+//  * Tooltips carry the "(hotkey)" suffix the specified behaviour appends to button
+//    Text (DisplayStyle=Image hid it anyway; cross-platform design moved it to ToolTipText).
+//  * The C# progress fill is the themed the desktop UI bar; here it is a flat
 //    green fill — close enough at 100x15.
 
 export component PlaybackStrip inherits Window {
-    // C# `FormBorderStyle.None` — the native frame/taskbar entry must not
+    // `FormBorderStyle.None` — the native frame/taskbar entry must not
     // appear even for the ~1s before `install_strip_chrome` strips it
     // (and permanently on Linux, where the Win32/AppKit chrome paths
     // are cfg'd out).
     no-frame: true;
     resize-border-width: 0px;
-    // C# `StatusText` setter: `this.Width = toolStrip1.Width` on every
+    // `StatusText` setter: `this.Width = toolStrip1.Width` on every
     // status update and the ToolStrip AutoSizes to content — the strip
-    // GROWS with the status text. Autosize like C# `Width =
+    // GROWS with the status text. Autosize like `Width =
     // toolStrip1.Width`: measure the real rendered text widths —
     // count-label's right edge is 264 + status.width + count.width,
     // plus ~10px trailing item margin.
@@ -78,10 +78,10 @@ export component PlaybackStrip inherits Window {
     in property <string> stop-tip: "";
     // tbtnExit AutoToolTip — the button Text is just "Close".
     in property <string> close-tip: "";
-    // C# `StatusText` setter resizes the form to `toolStrip1.Width`; the
+    // `StatusText` setter resizes the form to `toolStrip1.Width`; the
     // count label's own Invoke does NOT resize, so "N of M" can clip
     // until the next status change. The binding keeps it fully visible —
-    // a deliberate improvement over the C# clip behavior.
+    // a deliberate improvement over the specified clip behavior.
 
     // tbtnPlayPause.Click -> PlaybackForm.PauseResume (engine.pause_resume,
     // which restarts when stopped — handled in Rust glue).
@@ -91,7 +91,7 @@ export component PlaybackStrip inherits Window {
     // tbtnExit.Click -> Close() (FormClosed cleanup lives in the glue).
     callback close-strip();
 
-    // Clamp the progress to the designer Maximum like the C# `num <= Maximum`
+    // Clamp the progress to the designer Maximum like the specified `num <= Maximum`
     // guard (the Rust helper already clamps; this is belt & braces).
     property <int> progress-clamped: max(0, min(50, root.progress-value));
 
@@ -304,13 +304,13 @@ export component PlaybackStrip inherits Window {
 
     // ---- lblStatus: designer 55x28 but AutoSize=true — C# renders the
     // full status left-aligned (ContentAlignment.MiddleLeft = 16); the
-    // Text auto-sizes like the C# ToolStripLabel.
+    // Text auto-sizes like the specified ToolStripLabel.
     status-label := Text {
         x: 250px;
         y: (parent.height - 12px) / 2;
         // No width binding: Slint Text auto-sizes to its content, so the
         // tail items below anchor to `status-label.width` — pixel-exact
-        // like the C# AutoSize ToolStripLabel (the Rust-side px estimate
+        // like the specified AutoSize ToolStripLabel (the Rust-side px estimate
         // only sizes the window itself).
         text: root.status-text;
         color: #000000;

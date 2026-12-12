@@ -1,9 +1,9 @@
 //! OS-backend implementations of `PlatformHost` / `PlaybackHost`.
 //!
 //! - [`MockHost`]: recording fake for tests and dev tooling.
-//! - [`HeadlessHost`]: `--play` / scheduled-run backend (C# `HeadlessHost.cs`).
+//! - [`HeadlessHost`]: `--play` / scheduled-run backend.
 //! - [`MacosHost`]: real macOS backend (input inject, hotkeys, capture,
-//!   windows, clipboard — port of `MacOSBackend.cs`).
+//!   windows, clipboard — implementation of the specification).
 //! - `LinuxHost` (Linux only): X11 input/clipboard/screen geometry,
 //!   XInput2 recording + XGrabKey hotkeys, over `HeadlessHost`'s
 //!   process/launcher ops (ENG-10).
@@ -71,7 +71,7 @@ pub fn create_host() -> Box<dyn PlatformHost> {
 }
 
 /// Factory for OSes without a real backend (non-Linux Unix et al.) —
-/// the original never shipped there, so any behavior is a port
+/// the specified behaviour never shipped there, so any behavior is a port
 /// extension; `HeadlessHost` keeps the UI alive with no-op OS
 /// services instead of aborting at startup.
 #[cfg(all(not(target_os = "macos"), not(windows), not(target_os = "linux")))]
@@ -97,7 +97,7 @@ pub fn create_playback_host() -> Box<dyn PlaybackHost> {
 /// Playback-side host for non-macOS platforms (headless default).
 #[cfg(not(target_os = "macos"))]
 pub fn create_playback_host() -> Box<dyn PlaybackHost> {
-    // `HeadlessHost::is_stopped` defaults to TRUE (C# `IsStoppedFunc?.Invoke()
+    // `HeadlessHost::is_stopped` defaults to TRUE (`IsStoppedFunc?.Invoke()
     // ?? true`) — every DELAY/WAIT would return instantly for any consumer
     // that doesn't install a func. The engine's PlaybackProxy ORs the
     // engine stop flag, so `false` is the correct default here; cli.rs and

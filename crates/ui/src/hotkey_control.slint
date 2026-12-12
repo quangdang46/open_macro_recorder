@@ -1,8 +1,8 @@
-// HotkeyControl — port of MacroRecorder's HotkeyControl (EditForms/HotkeyControl.cs).
+// HotkeyControl — implementation of MacroRecorder's HotkeyControl.
 //
 // A read-only, single-line capture field: while focused it records the next
 // key chord (modifiers + key) and displays it with `Keys.ToString()` semantics
-// ("Control, Alt + X", "Shift + LShiftKey", "None"), exactly like the C#
+// ("Control, Alt + X", "Shift + LShiftKey", "None"), exactly like the specified
 // `Redraw()` which formats `_modifiers.ToString() + " + " + _hotkey.ToString()`.
 // Backspace/Delete resets the chord; Shift+Insert is swallowed untouched
 // (ProcessCmdKey keyData 65581). All keystrokes are swallowed so no text can
@@ -10,7 +10,7 @@
 //
 // Value API (compatible with the engine's HotkeyModifiers flags):
 //   vk-code        - Windows virtual-key code, 0 = none (91/92 = LWin/RWin,
-//                    displayed as "None" but kept, like C# `_hotkey`)
+//                    displayed as "None" but kept, like `_hotkey`)
 //   modifier-flags - Alt=1, Ctrl=2, Shift=4, Win=8
 //   display-text   - what the box shows ("None", "Control, Alt + X", ...)
 //   hotkey-string  - same chord text without the transient override label
@@ -37,7 +37,7 @@ export component HotkeyControl inherits Rectangle {
     /// keyboard focus (DialogKeyScope's `hotkey-focused` binding).
     out property <bool> has-focus: ti.has-focus;
 
-    // WinForms TextBox chrome — the same sunken-field approximation
+    // the desktop UI TextBox chrome — the same sunken-field approximation
     // DlgEdit uses for every other EDIT control (edit_dialog_base.slint):
     // white face, 1px #7a7a7a border, 3px text inset on each side, text
     // vertically centred. The C# HotkeyControl is a plain `TextBox`
@@ -76,7 +76,7 @@ export component HotkeyControl inherits Rectangle {
     // Bumped by `ti.edited` whenever the inner TextInput's text changes
     // through ANY internal path. The `ti.text` binding below references
     // it so the one-way binding re-evaluates and re-asserts display-text
-    // after every edit — the port of C# HotkeyControl_KeyPress's
+    // after every edit — the implementation of C# HotkeyControl_KeyPress's
     // unconditional `e.Handled = true` (the TextBox text can never
     // change). See the comment on `ti.text` for details.
     private property <int> edit-guard: 0;
@@ -104,7 +104,7 @@ export component HotkeyControl inherits Rectangle {
     /// Programmatically set the chord without validation (like C#'s setter).
     public function set-hotkey(vk: int, mods: int) {
         root.vk-code = vk;
-        // Programmatic writes take the C# `HotkeyModifiersNative` SETTER
+        // Programmatic writes take the specified `HotkeyModifiersNative` SETTER
         // path (low Keys bits) — `mods-keys-valid` stays false so the
         // display derives the low-bit encoding from modifier-flags.
         root.mods-keys-valid = false;
@@ -120,8 +120,8 @@ export component HotkeyControl inherits Rectangle {
 
     // ------------------------------------------------------------------
     // Inner edit field — all chord state/callbacks live on `root`; this
-    // TextInput is the WinForms EDIT face (3px inset each side, like
-    // DlgEdit). `read-only: true` matches the C# observable behaviour —
+    // TextInput is the the desktop UI EDIT face (3px inset each side, like
+    // DlgEdit). `read-only: true` matches the specified observable behaviour —
     // HotkeyControl_KeyPress sets `e.Handled = true` unconditionally so
     // the TextBox text can NEVER change — while the blinking caret is
     // preserved: Slint draws the caret whenever `cursor_visible &&
@@ -163,8 +163,8 @@ export component HotkeyControl inherits Rectangle {
         key-pressed(event) => {
             let vk = root.vk-for-text(event.text);
             if (vk == 9 && !event.modifiers.control && !event.modifiers.alt) {
-                // Bare Tab / Shift+Tab: let focus traversal happen (WinForms
-                // moves focus too). Ctrl/Alt+Tab fail the original's
+                // Bare Tab / Shift+Tab: let focus traversal happen (the desktop UI
+                // moves focus too). Ctrl/Alt+Tab fail the specified
                 // `ProcessDialogKey` modifier check and reach KeyDown, so
                 // they are captured as chords like "Control + Tab".
                 return reject;
@@ -197,7 +197,7 @@ export component HotkeyControl inherits Rectangle {
 
             // `_modifiers = e.Modifiers` — the Keys HIGH flag bits. Win is
             // never part of `KeyData & Keys.Modifiers`, so meta is dropped
-            // even on platforms exposing Meta (the C# control has no
+            // even on platforms exposing Meta (the specified control has no
             // Win path at all).
             root.mods-keys = (event.modifiers.shift ? 65536 : 0)
                 + (event.modifiers.control ? 131072 : 0)
@@ -220,7 +220,7 @@ export component HotkeyControl inherits Rectangle {
                             root.mods-keys-name(emods) + " + Invalid key");
                     } else {
                         // Bare special key: assign default modifiers like the
-                        // original. C# Redraw: keys NOT in needNonAltGrModifier
+                        // specified. C# Redraw: keys NOT in needNonAltGrModifier
                         // (i.e. non-digits) get Keys 393216 = Ctrl+Alt; digits
                         // get 327680 = Shift+Alt. (Both the recorder and the
                         // launcher HotkeyControl share this identical code.)
@@ -240,7 +240,7 @@ export component HotkeyControl inherits Rectangle {
                 }
                 if (root.vk-code == 16 || root.vk-code == 17 || root.vk-code == 18) {
                     // Pressing a modifier key alone: drop it from the chord but
-                    // keep showing the held modifiers like the original
+                    // keep showing the held modifiers like the specified behaviour
                     // (`_hotkey = 0`, then Text = mods + " + " + "None").
                     root.vk-code = 0;
                     root.set-override(
@@ -260,14 +260,14 @@ export component HotkeyControl inherits Rectangle {
                 // Bare Enter: the chord is stored (C# HotkeyControl_KeyDown
                 // runs before ProcessDialogKey), but the key is left
                 // unhandled so the dialog's AcceptButton logic still fires —
-                // the port's DialogKeyScope rejects Enter in its capture
+                // this implementation's DialogKeyScope rejects Enter in its capture
                 // phase while `hotkey-focused` is set, and this reject lets
                 // the event bubble back up to its `key-pressed`, which calls
                 // ok() with the chord already committed. `meta` is NOT
                 // excluded: Win is not a `Keys` modifier, so Win+Enter still
                 // hits keyData == Enter -> AcceptButton (same reasoning as
                 // the Escape branch). Modified Enter (Ctrl/Alt/Shift) is not
-                // a WinForms dialog key, so it stays swallowed here.
+                // a the desktop UI dialog key, so it stays swallowed here.
                 return reject;
             }
             return accept;
@@ -297,7 +297,7 @@ export component HotkeyControl inherits Rectangle {
         }
     }
 
-    /// Moves keyboard focus to the inner edit field (WinForms
+    /// Moves keyboard focus to the inner edit field (the desktop UI
     /// `Control.Focus()`), like `DlgEdit.focus-input`.
     public function focus-input() {
         ti.focus();
@@ -316,7 +316,7 @@ export component HotkeyControl inherits Rectangle {
 
     /// The `_modifiers` value the display/commit paths should use:
     /// the captured Keys-space value when the user pressed a key, else
-    /// the high-flag encoding of the bound `modifier-flags` (the C#
+    /// the high-flag encoding of the bound `modifier-flags` (the specified
     /// `HotkeyModifiersNative` setter path).
     function effective-mods-keys() -> int {
         return root.mods-keys-valid
@@ -379,7 +379,7 @@ export component HotkeyControl inherits Rectangle {
         return root.mods-keys-name(mk) + " + " + root.keys-name(vk);
     }
 
-    /// Keys that cannot be used with Shift only (ported from
+    /// Keys that cannot be used with Shift only (implemented from
     /// HotkeyControl.PopulateModifierLists / needNonShiftModifier).
     function need-non-shift(vk: int) -> bool {
         return (vk >= 96 && vk <= 105)   // VK_NUMPAD0..9
@@ -413,11 +413,11 @@ export component HotkeyControl inherits Rectangle {
     /// and right physical keys (VK_LSHIFT and VK_RSHIFT both give 16,
     /// etc.), so there is no left/right distinction to preserve. This
     /// is exactly what the capture-time drop check (`vk-code == 16 ||
-    /// 17 || 18`, C# `Redraw`'s `_hotkey == 18 || 16 || 17`) tests —
+    /// 17 || 18`, `Redraw`'s `_hotkey == 18 || 16 || 17`) tests —
     /// mapping them to the left-side VKs 160/162/164 previously let a
     /// bare modifier press commit a real chord ("Shift + LShiftKey")
-    /// instead of the C# "Shift + None" cleared state. AltGr keeps
-    /// VK_RMENU 165 (the C# `needNonAltGrModifier` lists key off it).
+    /// instead of the specified "Shift + None" cleared state. AltGr keeps
+    /// VK_RMENU 165 (the specified `needNonAltGrModifier` lists key off it).
     function vk-for-text(t: string) -> int {
         // Control characters / private-use codes for non-printable keys.
         if (t == Key.Backspace) { return 8; }
@@ -528,7 +528,7 @@ export component HotkeyControl inherits Rectangle {
     }
 
     /// `Keys.ToString()` for the hotkey VK — verbatim .NET Framework 4.x
-    /// output probed via csc.exe under Wine (see docs/UI-PARITY.md §16).
+    /// output probed via csc.exe under Wine (see docs/internal design notes §16).
     /// Undefined values fall back to the decimal rendering like
     /// `Enum.ToString()` ("64", "300", ...).
     function keys-name(vk: int) -> string {

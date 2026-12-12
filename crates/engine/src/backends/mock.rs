@@ -1021,7 +1021,7 @@ mod tests {
         ));
         assert!(host.press_registered_hotkey(0x41));
         assert!(!reregistered.load(Ordering::SeqCst));
-        // After the press the original registration is intact and still
+        // After the press the specified behaviour registration is intact and still
         // level-triggered.
         assert!(host.press_registered_hotkey(0x41));
     }

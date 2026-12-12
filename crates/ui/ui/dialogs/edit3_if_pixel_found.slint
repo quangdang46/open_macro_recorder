@@ -1,4 +1,4 @@
-// EditIfPixelFoundForm — port of EditIfPixelFoundForm.cs (BaseEditIfForm).
+// EditIfPixelFoundForm — implementation of the specification (BaseEditIfForm).
 // IF Pixel Found: same layout as EditFindPixelForm plus IF chrome.
 // Title verbatim incl "if found" (sic grammar).
 import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgEdit, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
@@ -212,7 +212,7 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
         rgb-edit.select-all-input();
     }
 
-    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// `SaveCommand` validation rejections call `Control.Focus()`
     /// on the offending field (plain focus, no SelectAll) — `focus-field`
     /// maps the reject key to that control.
     public function focus-field(key: string) {

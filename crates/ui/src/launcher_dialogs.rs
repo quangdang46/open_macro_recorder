@@ -1,10 +1,10 @@
 //! Glue for the launcher's `EditHotkeyForm` and `SettingsForm`
 //! (`ui/dialogs/launcher_edit_hotkey.slint`,
 //! `ui/dialogs/launcher_settings.slint`) — ports of
-//! `EditHotkeyForm.cs` / `SettingsForm.cs` + `Settings.cs` from
-//! reference-design `MacroLauncher.WinForms`.
+//! the specification / the specification + the specification from
+//! the reference design `MacroLauncher.the desktop UI`.
 //!
-//! C# compatibility notes:
+//! behaviour compatibility notes:
 //! - `EditHotkeyForm.btnOK_Click`: `tbPath.Text.Trim() == "" ||
 //!   !File.Exists(tbPath.Text)` -> `MessageBox.Show("Please enter a
 //!   valid path.")`, `_preventClosing = true`, `_tbPath.Focus()` and the
@@ -30,7 +30,7 @@
 //!
 //! internal notes:
 //! - `Settings.AutoStart` writes `HKCU\...\CurrentVersion\Run`
-//!   ("OpenMacroRecorder Hotkey Macro Launcher") in C#. The flag persists in
+//!   ("OpenMacroRecorder Hotkey Launcher") in C#. The flag persists in
 //!   `<config>/OpenMacroRecorder/launcher_settings.json`
 //!   ([`LauncherSettingsStore`]); actual registration at login is
 //!   implemented platform-side — `apply_auto_start_platform`
@@ -88,7 +88,7 @@ const LAUNCHER_MOD_MASK: i32 = 0x07;
 
 impl HotkeyDraft {
     /// `EditHotkeyForm_Load`: seed the form from a `MacroHotkey`. The Win
-    /// bit is masked off like the C# `HotkeyModifiersNative` setter.
+    /// bit is masked off like the specified `HotkeyModifiersNative` setter.
     pub fn from_entry(entry: &HotkeyEntry) -> Self {
         Self {
             path: entry.path.clone(),
@@ -224,7 +224,7 @@ impl Default for LauncherSettingsDraft {
 
 /// `SettingsForm_Load`: gather the five values from their canonical stores
 /// — launcher `StartMinimized` from [`LauncherStore`], the shared engine
-/// trio from [`Settings`] (already Win-masked like the C#
+/// trio from [`Settings`] (already Win-masked like the specified
 /// `HotkeyModifiersNative` setter) and `AutoStart` from
 /// [`LauncherSettingsStore`].
 pub fn settings_draft(
@@ -249,7 +249,7 @@ pub fn settings_draft_for_runtime(runtime: &LauncherRuntime) -> LauncherSettings
     settings_draft(
         &runtime.store(),
         &settings_store::load_settings(),
-        // C# `Settings` static ctor probes the Run key once at startup
+        // `Settings` static ctor probes the Run key once at startup
         // (`GetValue(...) != ""`); the JSON store is only a fallback for
         // platforms with no login-item mechanism.
         auto_start_probe().unwrap_or_else(|| load_launcher_settings().auto_start),
@@ -277,7 +277,7 @@ pub fn apply_settings_draft_to_form(draft: &LauncherSettingsDraft, form: &Launch
 }
 
 /// `btnOk_Click` write side, in-memory: mutate the three stores exactly
-/// like the C# setters (`Settings.AutoStart`, `Settings.StartMinimized`,
+/// like the specified setters (`Settings.AutoStart`, `Settings.StartMinimized`,
 /// `Settings.AbortPlayKey(+Mod)`, `Settings.HidePlayWnd`). The Win bit is
 /// masked off `abort_play_key_mod` because the launcher
 /// `HotkeyModifiersNative` getter can't represent it.
@@ -298,11 +298,11 @@ pub fn apply_settings_draft(
 /// `launcher_settings.json` (AutoStart), `launcher.json` via the runtime
 /// (StartMinimized) and `settings.json` (the shared engine trio) — the
 /// same stores [`settings_draft_for_runtime`] reads. Returns the first
-/// I/O error (the C# registry setters swallow errors; we surface them
+/// I/O error (the specified registry setters swallow errors; we surface them
 /// like `settings_store::save_settings`).
 ///
 /// The engine trio is also pushed into the running
-/// [`LauncherRuntime`]'s playback engine — the C# `Settings` setters are
+/// [`LauncherRuntime`]'s playback engine — the specified `Settings` setters are
 /// read live by `PlaybackForm`, so no restart is needed.
 ///
 /// `runtime.save_store()` (not `save()`): C# writes `Hotkey{n}*`
@@ -310,7 +310,7 @@ pub fn apply_settings_draft(
 /// so the HKCU hotkey export is deferred to the close path — the JSON
 /// store and `StartLauncherMinimized` still persist immediately.
 pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft) -> io::Result<()> {
-    // `Settings.AutoStart` setter — the C# writes/deletes the Run key
+    // `Settings.AutoStart` setter — the specified writes/deletes the Run key
     // value immediately, independent of the JSON store.
     apply_auto_start(draft.auto_start);
     save_launcher_settings(&LauncherSettingsStore {
@@ -329,15 +329,15 @@ pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft)
 
 // ---------------- AutoStart (login item) -------------------------------------
 //
-// C# `Settings.AutoStart` setter:
+// `Settings.AutoStart` setter:
 // `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value
-// "OpenMacroRecorder Hotkey Macro Launcher" = `Assembly.Location` (set),
+// "OpenMacroRecorder Hotkey Launcher" = `Assembly.Location` (set),
 // `DeleteValue` inside try/catch (clear). Platform equivalents: the
 // same Run key on Windows, a `~/Library/LaunchAgents` plist on macOS
 // (documented substitution — no login-items API is wired). Both take
 // effect at next logon, like the Run key.
 
-/// Best-effort `AutoStart` apply — mirrors the C# setter, which lets
+/// Best-effort `AutoStart` apply — mirrors the specified setter, which lets
 /// the `SetValue` error propagate but swallows `DeleteValue` failures.
 /// We log-and-continue either way (the JSON store stays authoritative
 /// for the checkbox state).
@@ -358,7 +358,7 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
     };
 
     const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    const VALUE_NAME: &str = "OpenMacroRecorder Hotkey Macro Launcher";
+    const VALUE_NAME: &str = "OpenMacroRecorder Hotkey Launcher";
 
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
     let sub_key = wide(RUN_KEY);
@@ -420,7 +420,7 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
     let dir = directories::BaseDirs::new()
         .map(|b| b.home_dir().join("Library/LaunchAgents"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home dir"))?;
-    let plist = dir.join("com.OpenMacroRecorder.hotkeymacrolauncher.plist");
+    let plist = dir.join("com.openmacrorecorder.hotkeylauncher.plist");
     if !enabled {
         return match std::fs::remove_file(&plist) {
             Ok(()) => Ok(()),
@@ -445,7 +445,7 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
          <plist version=\"1.0\"><dict>\n\
-         \x20 <key>Label</key><string>OpenMacroRecorder Hotkey Macro Launcher</string>\n\
+         \x20 <key>Label</key><string>OpenMacroRecorder Hotkey Launcher</string>\n\
          \x20 <key>ProgramArguments</key><array>\n\
          \x20   <string>{escaped}</string>\n\
          \x20 </array>\n\
@@ -461,8 +461,8 @@ fn apply_auto_start_platform(_enabled: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// C# `Settings` static ctor: `_autoStart = RunKey.GetValue(
-/// "OpenMacroRecorder Hotkey Macro Launcher", "") != ""` — the checkbox reflects
+/// `Settings` static ctor: `_autoStart = RunKey.GetValue(
+/// "OpenMacroRecorder Hotkey Launcher", "") != ""` — the checkbox reflects
 /// the actual OS registration, probed once. `None` on platforms with
 /// no equivalent so callers can fall back to the JSON store.
 #[cfg(windows)]
@@ -471,7 +471,7 @@ fn auto_start_probe() -> Option<bool> {
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
     };
     const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    const VALUE_NAME: &str = "OpenMacroRecorder Hotkey Macro Launcher";
+    const VALUE_NAME: &str = "OpenMacroRecorder Hotkey Launcher";
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
     let sub_key = wide(RUN_KEY);
     let value_name = wide(VALUE_NAME);
@@ -513,7 +513,7 @@ fn auto_start_probe() -> Option<bool> {
 fn auto_start_probe() -> Option<bool> {
     let plist = directories::BaseDirs::new().map(|b| {
         b.home_dir()
-            .join("Library/LaunchAgents/com.OpenMacroRecorder.hotkeymacrolauncher.plist")
+            .join("Library/LaunchAgents/com.openmacrorecorder.hotkeylauncher.plist")
     })?;
     Some(plist.exists())
 }
@@ -536,8 +536,8 @@ const LAUNCHER_SETTINGS_FILE: &str = "launcher_settings.json";
 #[serde(default, rename_all = "PascalCase")]
 #[derive(Default)]
 pub struct LauncherSettingsStore {
-    /// C# `Settings.AutoStart` — true when the `...\CurrentVersion\Run`
-    /// value "OpenMacroRecorder Hotkey Macro Launcher" exists. Default false.
+    /// `Settings.AutoStart` — true when the `...\CurrentVersion\Run`
+    /// value "OpenMacroRecorder Hotkey Launcher" exists. Default false.
     pub auto_start: bool,
 }
 

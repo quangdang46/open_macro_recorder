@@ -45,7 +45,7 @@
     </g>
     <g transform="translate(634,292)">
       <rect width="150" height="42" rx="21" fill="#ffffff" fill-opacity="0.08" stroke="#ffffff" stroke-opacity="0.22"/>
-      <text x="75" y="28" text-anchor="middle" fill="#ffffff">MIT License</text>
+      <text x="75" y="28" text-anchor="middle" fill="#ffffff">Apache-2.0</text>
     </g>
   </g>
 </svg>

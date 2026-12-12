@@ -93,7 +93,7 @@ fn gaps_of_one_ms_or_less_emit_no_delay() {
     );
 }
 
-/// Delay magnitude saturates at `i32::MAX` like the C# `(int)Math.Min`.
+/// Delay magnitude saturates at `i32::MAX` like the specified `(int)Math.Min`.
 #[test]
 fn huge_delay_saturates_at_i32_max() {
     let (mut rec, mut host, settings) = started(0);
@@ -288,7 +288,7 @@ fn trim_last_mouse_clicks_removes_trigger_click() {
     rec.trim_last_mouse_clicks(&host, &settings);
     let ls = lines(&rec);
     // The tail scan removes BOTH the Up and the Down (up to 2 clicks,
-    // whole-tail scan — the C# does not stop at the first non-click).
+    // whole-tail scan — the specified does not stop at the first non-click).
     assert!(!ls.iter().any(|l| l.contains("Button")), "{ls:?}");
     assert!(ls.iter().any(|l| l.contains("Move")), "{ls:?}");
 }

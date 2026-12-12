@@ -10,7 +10,7 @@
 //! expectations that depend on .NET runtime semantics (linguistic string
 //! comparison, `Enum.Parse`, GDI+ decode leniency, `StreamReader`
 //! encoding detection, native-digit `int.Parse`) are marked `VERIFY:` —
-//! they assert what the port does TODAY, not confirmed reference behavior.
+//! they assert what this implementation does TODAY, not confirmed reference behavior.
 //!
 //! Entry points (per the proposal README):
 //! * **file** — `read_text_csharp` + `parse_commands` (untrimmed lines,
@@ -149,7 +149,7 @@ fn fuzz_abort_fixtures_fail_at_pinned_first_line() {
 /// CurrentCulture linguistic comparison — collation-ignorable chars
 /// (U+00AD soft hyphen, U+2060 word joiner, verified empirically against
 /// .NET 8/ICU en-US) are SKIPPED on both sides, while NBSP U+00A0 has a
-/// real weight and does NOT match. The port now replicates this via
+/// real weight and does NOT match. This implementation now replicates this via
 /// `primitives::culture_*` (`LA\u{AD}BEL` parses as `LABEL`,
 /// `Key\u{AD}Code5` hits the `KeyCode` escape then fails
 /// `int.Parse("e5")` -> line 8 aborts the file, matching C#).
@@ -263,7 +263,7 @@ fn fuzz71_enumparse_events_per_line() {
 /// payloads abort; `"FIND IMAGE :  : 0"` (empty payload) parses to an
 /// empty-payload command while the whitespace-only `"   "` payload
 /// fails decode. VERIFY all decode leniency against the real binary.
-/// ICO payloads parse since the ENG-4 remainder fix (AC27): the port
+/// ICO payloads parse since the ENG-4 remainder fix (AC27): this implementation
 /// parses the ICO container itself because the `image` crate rejects
 /// non-RGBA PNG entries inside ICOs.
 #[test]
@@ -293,7 +293,7 @@ fn fuzz72_image_payloads_per_line() {
     // including the synthetic EMF/WMF headers (line 7 and the IF IMAGE
     // EMF at 16).
     // NOTE: line 14 `FIND IMAGE :  : 0` has an EMPTY base64 field and
-    // still produces a command — VERIFY against C# `Convert.FromBase64String("")`
+    // still produces a command — VERIFY against `Convert.FromBase64String("")`
     // + `Image.FromStream` on an empty stream.
     assert_eq!((ok, err), (7, 10), "72 parse/abort counts drifted");
     // Spot-check: line 15 IF IMAGE (PNG payload) keeps its flag/region
@@ -315,7 +315,7 @@ fn fuzz72_image_payloads_per_line() {
 /// RESOLVED (W4-M11): the REFERENCE `ReadCommandsFromMultilineString`
 /// does NOT trim — it passes each raw `Split('\n')` segment (trailing
 /// `\r` included) to `CreateFromCommandString`. An earlier `TrimEnd('\r')`
-/// approximation has been reverted to match the reference original. Consequences, all pinned here:
+/// approximation has been reverted to match the reference behaviour. Consequences, all pinned here:
 /// the nine bare keywords keep their `\r`, miss the ordinal switch and
 /// are SKIPPED (14 of 23 lines produce commands); field commands keep
 /// `\r` inside payloads (`GOTO : lbl\r` -> label `lbl\r`,
@@ -357,7 +357,7 @@ fn fuzz73_multiline_crlf_file_and_multiline_diverge() {
         "{multi_lines:?}"
     );
     // `appear\r` != `appear` -> Exists=false -> disappear; the missing
-    // `array[3]` tail leaves the C# try{} defaults (ms=0, regex=0).
+    // `array[3]` tail leaves the specified try{} defaults (ms=0, regex=0).
     assert!(
         multi_lines.contains(&"WAIT FOR : t : disappear : 0 : 0".to_string()),
         "{multi_lines:?}"
@@ -466,7 +466,7 @@ fn fuzz74_encoding_boms_decode_matrix() {
 /// The four no-BOM / misdetected encodings decode to NUL-riddled text
 /// where every line is unknown -> `Ok([])` (EMPTY_OK_FIXTURES members).
 /// VERIFY: `FF FE 00 00` — whether .NET `StreamReader` detects UTF-32 at
-/// all is itself unverified; the port sniffs UTF-32LE first.
+/// all is itself unverified; this implementation sniffs UTF-32LE first.
 #[test]
 fn fuzz74_no_bom_encodings_parse_to_zero_commands() {
     openrecorder_engine::register_command_parsers();
@@ -489,7 +489,7 @@ fn fuzz74_no_bom_encodings_parse_to_zero_commands() {
 /// (overlong, surrogate-in-UTF-8, truncated, 5-byte, `F8`, `FF`,
 /// >U+10FFFF). Not a `.mcr` so the corpus scanners skip it; wired here.
 /// VERIFY: the U+FFFD count (15) and per-line placement depend on the
-/// exact .NET `StreamReader` fallback decoder — pin the port's output.
+/// exact .NET `StreamReader` fallback decoder — pin this implementation's output.
 #[test]
 fn fuzz74_invalid_utf8_bin_decodes_lossy_and_aborts() {
     openrecorder_engine::register_command_parsers();
@@ -542,7 +542,7 @@ fn fuzz75_int_forms_per_line_spot_checks() {
         assert_eq!(outcome(i), "ERR", "75:{i}");
     }
     // VERIFY [VERIFY-pending]: native digits — .NET int.Parse accepts
-    // fullwidth ５ and Arabic-Indic ٥; the port rejects both.
+    // fullwidth ５ and Arabic-Indic ٥; this implementation rejects both.
     assert_eq!(outcome(29), "ERR"); // DELAY : ５
     assert_eq!(outcome(31), "ERR"); // DELAY : ٥
     assert_eq!(outcome(30), "ERR");
@@ -567,9 +567,9 @@ fn fuzz75_int_forms_per_line_spot_checks() {
     assert_eq!(outcome(50), "ERR"); // 2147483648
     assert_eq!(outcome(51), r#"OK ["SHUTDOWN : -2147483648"]"#);
     // Delay-prefix TryParse: leading space ok, `-0`/overflow/`++5`
-    // consume-or-reject leaving ZERO commands (VERIFY: the C# prefix
+    // consume-or-reject leaving ZERO commands (VERIFY: the specified prefix
     // path emits the delay then re-parses the bare `DELAY` remainder —
-    // the port yields `DELAY : 5` for ` 5 : DELAY` but nothing for
+    // this implementation yields `DELAY : 5` for ` 5 : DELAY` but nothing for
     // `-0 : DELAY`; pin and verify).
     assert_eq!(outcome(54), r#"OK ["DELAY : 5"]"#); // " 5 : DELAY"
     assert_eq!(outcome(55), r#"OK ["DELAY : 5"]"#); // "+5 : DELAY"
@@ -730,7 +730,7 @@ fn fuzz77_coord_prefixes_per_line_aggregates() {
         assert_eq!(outcome(find(needle)), vec!["<ERR>"], "{needle}");
     }
     // IF PIXEL COLOR EQUALS: `FF0000` is not a decimal uint -> every
-    // line aborts (VERIFY: C# `uint.Parse("FF0000")` also throws —
+    // line aborts (VERIFY: `uint.Parse("FF0000")` also throws —
     // consistent, but the coord-prefix matrix for this command is
     // therefore unobservable in this fixture).
     assert!(ls
@@ -893,9 +893,9 @@ fn fuzz79_escapes_command_lines() {
 /// Bare-keyword exact-match matrix and the `Substring(8)`/`Substring(10)`
 /// offset quirks: `LABEL`/`LABELX`/`LABELXX` (<8 chars) abort;
 /// `LABELXXX` (len 9 -> Substring(8) = "X"... wait len 9 gives "XX"?) —
-/// pin the port's actual labels: `LABELXXX` -> empty, `LABELXXXX` ->
+/// pin this implementation's actual labels: `LABELXXX` -> empty, `LABELXXXX` ->
 /// "X", `LABEL: x`/`LABELLED`/`LABEL😀 : e` produce boundary-eaten
-/// payloads. VERIFY the C# `Substring` char-vs-UTF16-unit boundary on
+/// payloads. VERIFY the specified `Substring` char-vs-UTF16-unit boundary on
 /// the non-BMP `LABEL😀` line.
 #[test]
 fn fuzz80_keywords_bare_and_offsets() {
@@ -942,7 +942,7 @@ fn fuzz80_keywords_bare_and_offsets() {
     assert!(mcr::parse_commands(&ls[25]).is_err()); // "LABEL"
     assert!(mcr::parse_commands(&ls[26]).is_err()); // "LABELX"
     assert!(mcr::parse_commands(&ls[27]).is_err()); // "LABELXX"
-                                                    // Boundary-eaten payloads — VERIFY against C# `Substring(8)` on the
+                                                    // Boundary-eaten payloads — VERIFY against `Substring(8)` on the
                                                     // non-BMP `LABEL😀` line (UTF-16 units vs chars).
     assert_eq!(
         to_lines(&mcr::parse_commands(&ls[28]).unwrap()),
@@ -1062,7 +1062,7 @@ fn fuzz80_keywords_bare_and_offsets() {
 // 81 — unknown-line handling (proposal 81).
 // ---------------------------------------------------------------------------
 
-/// Rust SKIPS unknown lines where the C# `ReadCommandsFromFile` adds the
+/// Rust SKIPS unknown lines where the specified `ReadCommandsFromFile` adds the
 /// factory's null to the list and later NREs — a documented divergence
 /// (mcr.rs:303-307 area). This fixture pins which lines the PORT treats
 /// as unknown-skip vs field-keyword abort: bare field keywords abort
@@ -1202,7 +1202,7 @@ fn fuzz83_roundtrip_per_line_quirks() {
     assert_eq!(outcome(22), vec!["<ERR>"]);
     assert_eq!(outcome(23), vec!["<ERR>"]);
     // MOVE WINDOW StateCode swap: -1/3/99 all serialize as 0
-    // (verified against MoveWindowCommand.cs:17-46 field order).
+    //.
     assert_eq!(
         outcome(16),
         vec!["MOVE WINDOW : cap : 0 : 0 : -10 : -20 : -5 : -5"]
@@ -1220,7 +1220,7 @@ fn fuzz83_roundtrip_per_line_quirks() {
         vec!["MOVE WINDOW : cap : 0 : 0 : 1 : 2 : 3 : 4"]
     ); // state -1 -> 0
        // REPEAT: bare/minimal forms fill defaults; prompt flag (field 3 = 1)
-       // ZEROES the count via the C# setter ordering quirk.
+       // ZEROES the count via the specified setter ordering quirk.
     assert_eq!(
         outcome(24),
         vec!["REPEAT : 5 : 0 : 0 : Enter the number of iterations: : 0 : 0"]

@@ -1,9 +1,9 @@
-//! Hotkey-macro-launcher model — port of `MacroHotkey`,
+//! Hotkey-macro-launcher model — implementation of `MacroHotkey`,
 //! `MacroHotkeyCollection` and the launcher's `Settings`/`Program` bits
-//! (reference-design `MacroLauncher/MacroRecorder/{MacroHotkey,
+//! (the reference design `MacroLauncher/MacroRecorder/{MacroHotkey,
 //! MacroHotkeyCollection,Settings,Program}.cs`).
 //!
-//! C# compatibility notes:
+//! behaviour compatibility notes:
 //! - Assignments are UNCAPPED (`Add` has no limit; only the registry
 //!   delete loop is bounded at 256 and the write loop emits every
 //!   entry).
@@ -18,8 +18,8 @@
 //!   `MacroHotkey.Replay`: `File.Exists(path)` gate, unregister all,
 //!   play, dispose, re-register.
 //!
-//! internal notes (see docs/internal notes.md):
-//! - Registry `HKCU\Software\OpenMacroRecorder\Macro Recorder` `Hotkey{n}*` values
+//! internal notes (see docs/internal design notes):
+//! - Registry `HKCU\Software\OpenMacroRecorder` `Hotkey{n}*` values
 //!   -> JSON at `<config dir>/OpenMacroRecorder/launcher.json`
 //!   ([`launcher_path`]), same convention as `settings_store.rs`
 //!   (`settings.json`/`recent.json`). The C# key names are preserved as
@@ -44,7 +44,7 @@ use openrecorder_engine::settings_store::config_dir;
 use crate::LauncherRow;
 use openrecorder_engine::{keys_representation, HotkeyModifiers};
 
-/// C# `SaveHotkeysToRegistry` deletes stale `Hotkey1`..`Hotkey255`
+/// `SaveHotkeysToRegistry` deletes stale `Hotkey1`..`Hotkey255`
 /// values before writing (the delete loop runs `num < 256`), but
 /// `Add`/load/save have NO entry cap — kept for documentation/tests.
 pub const MAX_HOTKEYS: usize = 255;
@@ -56,15 +56,15 @@ pub fn launcher_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join(LAUNCHER_FILE))
 }
 
-/// One `Hotkey{n}` registry value set — port of `MacroHotkey` minus the
-/// WinForms `Control`/`Hotkey` plumbing (that lives in
+/// One `Hotkey{n}` registry value set — implementation of `MacroHotkey` minus the
+/// the desktop UI `Control`/`Hotkey` plumbing (that lives in
 /// `launcher_runtime.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct HotkeyEntry {
     /// Windows VK code (`Hotkey{n}key`; `Keys` enum value). 0 = empty,
     /// matching `Hotkey.Empty` — such rows can't be registered or played
-    /// (C# `RegisterAllHotkeys` skips `KeyCode == 0`).
+    /// (`RegisterAllHotkeys` skips `KeyCode == 0`).
     #[serde(rename = "Key")]
     pub vk: i32,
     /// `Hotkey.HotkeyModifiers` flags (Alt=1, Control=2, Shift=4, Win=8) —
@@ -87,7 +87,7 @@ pub struct HotkeyEntry {
 }
 
 impl Default for HotkeyEntry {
-    /// C# `new MacroHotkey(windowControl)` — `(Keys)0`, no modifiers,
+    /// `new MacroHotkey(windowControl)` — `(Keys)0`, no modifiers,
     /// empty path, `isEnabled: true`.
     fn default() -> Self {
         Self {
@@ -158,8 +158,8 @@ impl LauncherStore {
                 // E1-style one-time import: a missing or corrupt
                 // `launcher.json` on Windows means first run of the
                 // port — pull `Hotkey{n}*` from
-                // `HKCU\Software\OpenMacroRecorder\Macro Recorder` (the
-                // original's ONLY store) once and persist to JSON so
+                // `HKCU\Software\OpenMacroRecorder` (the
+                // specified's ONLY store) once and persist to JSON so
                 // later loads stay file-backed. Off Windows the
                 // import returns `None` and this is a plain load.
                 // "Corrupt" for the registry-import shadow check means
@@ -167,7 +167,7 @@ impl LauncherStore {
                 // object. Entry-level damage no longer counts —
                 // `load_from`'s per-element lenient parse (53i) keeps
                 // the valid `Hotkeys[]` rows and
-                // `StartLauncherMinimized`, matching the C#
+                // `StartLauncherMinimized`, matching the specified
                 // per-registry-value reads where one bad value never
                 // wipes its siblings.
                 let shadowed = match fs::read_to_string(&path) {
@@ -179,7 +179,7 @@ impl LauncherStore {
                 if shadowed {
                     // `StartLauncherMinimized` lives in the same HKCU
                     // key — seed it too so a first run picks up the
-                    // original's minimized setting even when no
+                    // specified's minimized setting even when no
                     // `Hotkey{n}*` values exist to import.
                     let minimized =
                         openrecorder_engine::settings_store::import_windows_launcher_minimized();
@@ -224,18 +224,18 @@ impl LauncherStore {
     }
 
     /// Write to the platform path, creating the config dir. Returns the
-    /// I/O error (the C# `SaveHotkeysToRegistry` swallows registry errors;
+    /// I/O error (the specified `SaveHotkeysToRegistry` swallows registry errors;
     /// surfacing them matches `settings_store::save_settings`).
     ///
     /// This is the `MainForm_FormClosing` write: JSON +
     /// `StartLauncherMinimized` export (via [`Self::save_store`]) PLUS
-    /// the HKCU `Hotkey{n}*` sync — C# `SaveHotkeysToRegistry` is the
+    /// the HKCU `Hotkey{n}*` sync — `SaveHotkeysToRegistry` is the
     /// only writer of those values and runs only on close, so
     /// `commit_settings` uses [`Self::save_store`] instead.
     pub fn save(&self) -> io::Result<()> {
         self.save_store()?;
-        // C# `SaveHotkeysToRegistry` runs on every exit — keep the HKCU
-        // `Hotkey{n}*` values in sync so the original launcher sees the
+        // `SaveHotkeysToRegistry` runs on every exit — keep the HKCU
+        // `Hotkey{n}*` values in sync so the specified behaviour launcher sees the
         // same bindings (no-op off Windows).
         openrecorder_engine::settings_store::export_windows_launcher_hotkeys(
             &self
@@ -248,7 +248,7 @@ impl LauncherStore {
     }
 
     /// JSON store + `StartLauncherMinimized` export only — the
-    /// SettingsForm OK path. The C# `Settings` setter writes
+    /// SettingsForm OK path. The `Settings` setter writes
     /// `StartLauncherMinimized` (same HKCU key) immediately, but
     /// `Hotkey{n}*` values are only written by `SaveHotkeysToRegistry`
     /// on `FormClosing`, so the hotkey export is deferred to
@@ -258,7 +258,7 @@ impl LauncherStore {
             Some(path) => {
                 self.save_to(&path)?;
                 // Same HKCU key also carries `StartLauncherMinimized` —
-                // the original writes it on settings confirm; we persist
+                // the specified behaviour writes it on settings confirm; we persist
                 // on every save like the hotkeys (no-op off Windows).
                 openrecorder_engine::settings_store::export_windows_launcher_minimized(
                     self.start_minimized,
@@ -286,7 +286,7 @@ impl LauncherStore {
 /// The previous whole-document `serde_json::from_str::<LauncherStore>`
 /// let ONE malformed `Hotkeys[]` entry — or a wrong-typed
 /// `StartLauncherMinimized` — reset the ENTIRE store via
-/// `unwrap_or_default()`, wiping every binding. The C# original reads
+/// `unwrap_or_default()`, wiping every binding. The C# specified reads
 /// each `Hotkey{n}*` registry value independently, so one bad value
 /// never affects its siblings; mirror that blast radius here:
 ///   * top level must be a JSON object, else pure defaults (same as the
@@ -332,14 +332,14 @@ pub fn starts_minimized(store: &LauncherStore, args: &[String]) -> bool {
     store.start_minimized && !nominimize_arg(args)
 }
 
-/// `args[1] == "nominimize"` (ordinal, case-sensitive — C# `==`).
+/// `args[1] == "nominimize"` (ordinal, case-sensitive — `==`).
 pub fn nominimize_arg(args: &[String]) -> bool {
     args.first().map(String::as_str) == Some("nominimize")
 }
 
 // ---------------- list model helpers (MainForm glue) ---------------------
 
-/// Build the [`LauncherRow`] display model from entries — port of
+/// Build the [`LauncherRow`] display model from entries — implementation of
 /// `AddHotkeyToListView` (`item.Text = TextRepresentation`,
 /// `SubItems.Add(Macropath)`, `Checked = IsEnabled`). `selected` starts
 /// false and `playing` marks the row whose macro is currently replaying
@@ -370,7 +370,7 @@ fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Apply one `lstHotKeys_ColumnClick` toggle: same column flips
-/// asc<->desc, new column starts ascending (C# `Order` starts
+/// asc<->desc, new column starts ascending (`Order` starts
 /// `SortOrder.None`(0) -> first click sets Ascending(1)).
 /// Returns `(column, ascending)`.
 pub fn next_sort(column: i32, ascending: bool, clicked: i32) -> (i32, bool) {

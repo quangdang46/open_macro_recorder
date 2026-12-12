@@ -1,8 +1,8 @@
 //! Regression tests for the wave-15 REPEAT fixes in
 //! `commands_wait.rs` / `command.rs`:
 //!
-//! 1. C# `RepeatCommand.ProcessCommand` runs `RepeatersStack.Push(this)`
-//!    BEFORE resolving the count (`ScreenCommands.cs:43`), so a resolution
+//! 1. `RepeatCommand.ProcessCommand` runs `RepeatersStack.Push(this)`
+//!    BEFORE resolving the count, so a resolution
 //!    failure leaves a phantom `RepeatState` (count still 0, the value the
 //!    mode setters wrote) on the stack. Rust now mirrors that: the random-
 //!    mode error path pushes the state, shows the message and continues.
@@ -388,9 +388,9 @@ Keyboard : B : KeyDown
     );
 }
 
-/// `upper < -1` hits the same C# `Next(0, upper + 1)` throw (negative
+/// `upper < -1` hits the same `Next(0, upper + 1)` throw (negative
 /// maxValue). `upper == -1` is the boundary: `upper + 1 == 0` is NOT < 0
-/// in the Rust port's guard... see below — actually the guard is
+/// in this implementation's guard... see below — actually the guard is
 /// `upper < -1 || wrapping_add(1) < 0`, so -1 passes and resolves to
 /// `rand(0..=0)` = 0 like `Next(0, 0)`-equivalent behaviour.
 #[test]
@@ -453,7 +453,7 @@ Keyboard : B : KeyDown
 
 // ---------- unresolvable / non-numeric counts keep the stack consistent ----------
 
-/// Clipboard mode with non-numeric clipboard text: C# `IsInteger()` fails
+/// Clipboard mode with non-numeric clipboard text: `IsInteger()` fails
 /// so `RepeatCount` keeps the setter-written 0 — no throw, but the
 /// already-pushed command stays on `RepeatersStack`. Rust mirrors this:
 /// `parse_integer` fails, `repeat_count` stays 0, the state is pushed
@@ -491,7 +491,7 @@ Keyboard : B : KeyDown
             "(vk=66, KeyDown)".to_string()  // B — after ENDOREPEAT popped the state
         ])
     );
-    // No error is shown: the C# clipboard branch swallows non-integers
+    // No error is shown: the specified clipboard branch swallows non-integers
     // silently (unlike the random-mode throw).
     assert!(f.rig.messages().is_empty());
 }
@@ -568,7 +568,7 @@ ENDREPEAT
 }
 
 /// Programmatic construction path (same objects the parser builds):
-/// `set_random_number_repeats(true)` zeroes `repeat_count` like the C#
+/// `set_random_number_repeats(true)` zeroes `repeat_count` like the specified
 /// setter, and the engine-level loop honours a small random upper bound
 /// (upper=1 -> count in {0,1} -> body runs 1x either way thanks to the
 /// count-0 quirk, so the assertion is "at most once, then continues").

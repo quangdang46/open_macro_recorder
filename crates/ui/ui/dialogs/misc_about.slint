@@ -1,4 +1,4 @@
-// AboutForm — port of src-reference/MacroRecorder/MacroRecorder/AboutForm.cs (379x198 client).
+// AboutForm — implementation of the specification (379x198 client).
 // "About Macro Recorder" — picture, version, copyright, registration line.
 
 import { DialogKeyScope, DlgButton } from "../edit_dialog_base.slint";
@@ -21,9 +21,9 @@ export component AboutForm inherits DialogWindow {
 
     caption-close => { root.ok(); }
 
-    // lblVersion — designer placeholder "2.2.2.2"; the C# ctor shows the
-    // assembly version "0.1.0.0" (AssemblyInfo.cs), which is what the
-    // original runtime displays.
+    // lblVersion — designer placeholder "2.2.2.2"; the specified ctor shows the
+    // assembly version "0.1.0.0", which is what the
+    // specified runtime displays.
     in property <string> version-text: "0.1.0.0";
     // lblDescription — "Registered to: \n<user>" or "UNREGISTERED".
     in property <string> description-text: "UNREGISTERED";
@@ -72,7 +72,7 @@ export component AboutForm inherits DialogWindow {
         x: 160px;
         y: 80px;
         width: 200px;
-        text: "Copyright OpenMacroRecorder Software 2004-2011";
+        text: "Copyright OpenMacroRecorder contributors";
         color: #000000;
     }
     // lblDescription (160,115) — may be 2 lines when registered.
@@ -92,7 +92,7 @@ export component AboutForm inherits DialogWindow {
         width: 75px;
         height: 23px;
         text: "OK";
-        // C# `AcceptButton` — themed default-button border.
+        // `AcceptButton` — themed default-button border.
         default-button: true;
         clicked => { root.ok(); }
     }

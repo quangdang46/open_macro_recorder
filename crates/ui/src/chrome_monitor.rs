@@ -7,7 +7,7 @@
 //! the work directly on `NSWindow`:
 //!
 //! - **Main window** (`main_window` argument): 8pt edges / 16pt corners
-//!   resize with the C# `MinimumSize` floor; the caption bar itself is
+//!   resize with the specified `MinimumSize` floor; the caption bar itself is
 //!   handled Slint-side via `caption-drag-begin`.
 //! - **Registered dialog windows** (`DIALOG_CHROME_WINDOWS`): the top
 //!   32pt is the custom caption — rightmost 46pt closes (when
@@ -40,7 +40,7 @@ const CAPTION_H: f64 = 32.0;
 const CLOSE_W: f64 = 46.0;
 /// Main-window caption button cluster width (min+max+close).
 const MAIN_CAPTION_W: f64 = 140.0;
-/// C# `MainForm.MinimumSize` 1114x816 outer px autoscaled ~0.667 -> 743x544.
+/// `MainForm.MinimumSize` 1114x816 outer px autoscaled ~0.667 -> 743x544.
 const MAIN_MIN_W_PX: f64 = 743.0;
 const MAIN_MIN_H_PX: f64 = 544.0;
 

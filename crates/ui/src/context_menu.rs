@@ -1,14 +1,14 @@
 //! Port of the `lstContextMenu` `ContextMenuStrip` (`ImageScalingSize =
-//! 24x24`) — verified against the ORIGINAL reference `MainForm_Load`
-//! (`MacroRecorder/MacroRecorder/MainForm.cs:929`), which clones the
+//! 24x24`) — verified against the specified reference `MainForm_Load`
+//!, which clones the
 //! Edit menu into `lstContextMenu.Items` via
 //! `ClonableToolStripMenuItem.CloneDropDownItems`. The clone keeps ONLY
 //! `ClonableToolStripMenuItem`/`ClonableToolStripSeparator` — plain
 //! `ToolStripMenuItem`/`ToolStripSeparator` items are skipped
-//! (ClonableToolStripMenuItem.cs:89-101). In the Edit menu that drops
+//!. In the Edit menu that drops
 //! Undo, Redo, Find, "Select commands by type", "Edit macro in
 //! notepad" and three plain separators, leaving the 21-entry tree
-//! below. (The earlier reference-design port happened to produce the same
+//! below. (The earlier the reference design port happened to produce the same
 //! set, but for the wrong reason — it hand-built a subset.)
 //!
 //! ```text
@@ -25,7 +25,7 @@
 //! (class names like `"MouseCommand"`, command strings like `"ENDIF"`)
 //! never contain a `'.'`.
 //!
-//! Icons: only Cut/Copy/Paste/Move up/Move down carry one in the C#
+//! Icons: only Cut/Copy/Paste/Move up/Move down carry one in the specified
 //! (`Icons.Load("main_*ToolStripMenuItem1")`). The Insert subtree is
 //! icon-less here because `Clone()` copies the designer's (never-set)
 //! `Image` onto every cloned item — the spec's icons never reach the
@@ -47,24 +47,24 @@ pub const ITEM_HEIGHT_PX: i32 = 30;
 /// Separator row height in px — `sep-h` in `ui/context_menu.slint`.
 pub const SEPARATOR_HEIGHT_PX: i32 = 6;
 
-/// Menu model item — the fields the C# `ToolStripMenuItem`/`ToolStripSeparator`
-/// carry that the port needs. `children` is empty for leaves and separators.
+/// Menu model item — the fields the specified `ToolStripMenuItem`/`ToolStripSeparator`
+/// carry that this implementation needs. `children` is empty for leaves and separators.
 #[derive(Clone, Debug)]
 pub struct ContextMenuItem {
     pub label: &'static str,
     /// Dispatch id (`"edit.*"` or an insert_spec action id); `""` for
     /// submenu parents and separators.
     pub action_id: &'static str,
-    /// Right-aligned shortcut text as WinForms renders it (`""` = none).
+    /// Right-aligned shortcut text as the desktop UI renders it (`""` = none).
     pub shortcut: &'static str,
     /// `main_*` icon asset base name under `assets/recorder/Icons/`;
-    /// `None` = no icon (the C# passes `icon: null`).
+    /// `None` = no icon (the specified passes `icon: null`).
     pub icon_name: Option<&'static str>,
     pub children: Vec<ContextMenuItem>,
     pub enabled: bool,
     pub separator: bool,
     /// Designer-measured width of this node's children popup
-    /// (`ToolStripItem.Size.Width` — every item in a WinForms dropdown
+    /// (`ToolStripItem.Size.Width` — every item in a the desktop UI dropdown
     /// shares the auto-sized popup width). 0 for leaves/separators.
     pub popup_w: i32,
 }
@@ -139,12 +139,12 @@ fn palette_entry_to_item(e: &PaletteEntry) -> ContextMenuItem {
 }
 
 /// `BuildContextMenu()` — the Edit-menu clone minus non-clonables.
-/// `CloneDropDownItems` (ClonableToolStripMenuItem.cs:89-101) only
+/// `CloneDropDownItems` only
 /// copies `ClonableToolStripMenuItem`/`ClonableToolStripSeparator`;
 /// plain `ToolStripMenuItem`/`ToolStripSeparator` are SKIPPED. In the
 /// Edit menu that drops Undo, Redo, Find, "Select commands by type",
 /// "Edit macro in notepad" and the plain separators — leaving this
-/// 21-entry tree. All kept items are enabled in the C# (nothing calls
+/// 21-entry tree. All kept items are enabled in the specified (nothing calls
 /// `Enabled = false`).
 pub fn build_context_menu() -> Vec<ContextMenuItem> {
     vec![
@@ -231,7 +231,7 @@ pub fn build_context_menu() -> Vec<ContextMenuItem> {
 }
 
 /// Root popup width — `editToolStripMenuItem1`'s children all carry the
-/// designer `Size.Width` 418 (MainForm.cs ~L3063), the same value the
+/// designer `Size.Width` 418, the same value the
 /// menubar Edit dropdown uses. The clone drops only shorter-labeled
 /// items, so the widest survivor ("Calculate total duration of the
 /// selection...") still drives 418.
@@ -239,7 +239,7 @@ pub const CONTEXT_MENU_WIDTH_PX: i32 = 418;
 
 /// Pixel height of a popup showing `items` — the same 30px/6px row math
 /// `context_menu.slint` uses, +2 for the panel's 1px border top+bottom
-/// (Slint `height` is border-box; the C# dropdown's height includes its
+/// (Slint `height` is border-box; the specified dropdown's height includes its
 /// own frame — same convention as `palette.rs::menu_height`). Used for
 /// the root panel's `menu-height`; nested panels carry their own
 /// `submenu-height` on each item.

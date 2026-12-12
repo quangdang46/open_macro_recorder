@@ -1,9 +1,9 @@
-//! Command-line entry semantics — port of `MacroRecorder/Program.cs`
-//! (`CmdArgsList` checks) plus the `MainForm.cs` ctor/`Shown` argument
-//! handling, and the headless `--play` mode added by the C# port for the
-//! scheduler (internal notes.md E4/F2).
+//! Command-line entry semantics — implementation of the specification
+//! (`CmdArgsList` checks) plus the the specification ctor/`Shown` argument
+//! handling, and the headless `--play` mode added by the specified port for the
+//! scheduler (internal design notes E4/F2).
 //!
-//! ## C# fidelity notes (verified against the reference sources)
+//! ## behaviour fidelity notes (verified against the specification)
 //!
 //! - C# sees `Environment.GetCommandLineArgs()` where index 0 is the exe;
 //!   [`parse_cli_args`] takes the arguments *after* argv[0], so C#'
@@ -12,9 +12,9 @@
 //!   (CurrentCulture) and case-sensitive** — collation-ignorable chars
 //!   are skipped, so `"x.m\u{AD}cr"` matches while `"X.MCR"` does not —
 //!   and inspects ONLY the first argument. `/A`, `/SCHED` do
-//!   NOT match in the original. (The xplat C# port relaxed `.mcr` to
-//!   `OrdinalIgnoreCase`; the Rust port keeps the original's stricter
-//!   semantics — documented divergence from reference-design, compatibility with
+//!   NOT match in the specified behaviour. (The cross-platform design C# port relaxed `.mcr` to
+//!   `OrdinalIgnoreCase`; this implementation keeps the specified stricter
+//!   semantics — documented divergence from the reference design, compatibility with
 //!   MacroRecorder 0.1.0.)
 //! - `/a`, `/c`, `/sched` are `List<string>.Contains` — exact,
 //!   case-sensitive whole-argument matches.
@@ -26,8 +26,8 @@
 //! - `/sched` fires the scheduler menu action on `Shown`
 //!   (`MainForm_Shown` checks `CmdArgsList.Contains("/sched")` directly);
 //!   with no file loaded the action itself bails on Untitled.
-//! - `--play file.mcr` is NOT in the original; it is the accepted
-//!   divergence the C# port added so scheduled tasks can run headless.
+//! - `--play file.mcr` is NOT in the specified behaviour; it is the accepted
+//!   divergence the specified port added so scheduled tasks can run headless.
 //!   `args[0] == "--play"` (ordinal) and `args[1]` is the file; anything
 //!   else falls through to the interactive path.
 //! - Second-instance forwarding: C# writes `LastOpenFile` (the `.mcr`
@@ -41,7 +41,7 @@ use std::sync::mpsc;
 
 use openrecorder_engine as eng;
 
-/// Parsed view of the process command line with the C# semantics above.
+/// Parsed view of the process command line with the specified semantics above.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliArgs {
     /// `CmdArgsList[1]` when it ends with `".mcr"` (culture-aware
@@ -65,11 +65,11 @@ pub struct CliArgs {
 impl CliArgs {
     /// The `.mcr` argument exactly as the command line delivered it —
     /// the value C# writes to `LastOpenFile` for a second instance
-    /// (`Program.cs`: `SetValue("LastOpenFile", CmdArgsList[1])`).
+    /// (the specification: `SetValue("LastOpenFile", CmdArgsList[1])`).
     ///
     /// Unlike [`CliArgs::file`] this is NOT `Replace("\"", "")`-stripped:
     /// C# applies that strip only at the FIRST-instance `LoadFile` call
-    /// site (`MainForm.cs` ctor), while `ShowMe` loads the forwarded
+    /// site, while `ShowMe` loads the forwarded
     /// value verbatim. `Some` under exactly the same condition as
     /// [`CliArgs::file`] (first arg ends with `.mcr`, culture-aware).
     pub fn forwarded_file_arg(&self) -> Option<&str> {
@@ -103,7 +103,7 @@ where
 {
     let raw: Vec<String> = args.into_iter().map(|a| a.as_ref().to_string()).collect();
 
-    // C# `CmdArgsList[1].EndsWith(".mcr")` — first arg only,
+    // `CmdArgsList[1].EndsWith(".mcr")` — first arg only,
     // case-sensitive, culture-aware (CurrentCulture: collation-ignorable
     // chars are skipped, so `"x.m\u{AD}cr"` matches).
     // `Replace("\"", "")` happens at the LoadFile call site, so the raw arg
@@ -114,7 +114,7 @@ where
         .map(|a| a.replace('"', ""));
 
     // Headless: `args[0] == "--play"` and a second argument exists
-    // (reference-design `Program.Main`: `args.Length >= 2 && args[0] == "--play"`).
+    // (the reference design `Program.Main`: `args.Length >= 2 && args[0] == "--play"`).
     let headless_play = if raw.first().map(String::as_str) == Some("--play") {
         raw.get(1).cloned()
     } else {
@@ -136,7 +136,7 @@ pub fn is_autoplay_file_on_start(args: &CliArgs, auto_play_shell_open: bool) -> 
     args.file.is_some() && (auto_play_shell_open || args.autoplay_flag) && !args.scheduler_flag
 }
 
-/// `MainForm._bAutoClose` — the C# assignment lives inside the `.mcr`
+/// `MainForm._bAutoClose` — the specified assignment lives inside the `.mcr`
 /// branch, so without a file argument autoclose can never engage.
 pub fn is_autoclose_after_playback(args: &CliArgs, auto_close_shell_open: bool) -> bool {
     args.file.is_some() && (auto_close_shell_open || args.autoclose_flag)
@@ -188,7 +188,7 @@ pub struct HeadlessOutcome {
 /// inject [`eng::MockHost`] instead of the real headless backend.
 ///
 /// Blocks the calling thread until `PlaybackEvent::Finished`, exactly like
-/// the C# `ManualResetEventSlim` wait in reference-design `RunHeadless`.
+/// the specified `ManualResetEventSlim` wait in the reference design `RunHeadless`.
 pub fn run_headless_playback(
     commands: Vec<eng::SharedCommand>,
     settings: eng::Settings,
@@ -228,12 +228,12 @@ pub fn run_headless_playback(
 /// first malformed line aborts), persisted settings.
 ///
 /// The PLATFORM host is the real OS backend ([`backends::create_host`]) —
-/// matching C# `PlatformHost.Register()` before `RunHeadless`, so input
+/// matching `PlatformHost.Register()` before `RunHeadless`, so input
 /// injection / screen capture / clipboard / hotkeys / `WAIT FOR USER` all
 /// work under `--play`. Only the playback-PROMPT role stays headless
-/// (`HeadlessHost`), exactly like reference-design.
+/// (`HeadlessHost`), exactly like the reference design.
 ///
-/// Exit-code contract (matches reference-design `RunHeadless`): `1` when the
+/// Exit-code contract (matches the reference design `RunHeadless`): `1` when the
 /// macro parses to zero commands (missing/unreadable/empty), `0` after
 /// `Finished`. The runner path agrees for the same input: a plain
 /// `.mcr` via `openrecorder-run` also exits 1 on empty and uses the
@@ -269,7 +269,7 @@ fn play_text_headless_platform(
     acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
 ) -> i32 {
     // `ReadCommandsFromFile`: delay-prefix aware, first malformed line
-    // aborts the whole parse (the C# throw surfaces as a nonzero exit).
+    // aborts the whole parse (the specified throw surfaces as a nonzero exit).
     let commands = match eng::mcr::parse_commands(text) {
         Ok(cmds) => cmds,
         Err(e) => {
@@ -317,7 +317,7 @@ fn play_text_headless_platform(
          input, screen, window and clipboard commands will be no-ops"
     );
 
-    // C# `host.IsStoppedFunc = () => engine.IsStopped`: the playback proxy
+    // `host.IsStoppedFunc = () => engine.IsStopped`: the playback proxy
     // already ORs the engine stop flag, so a constant-false predicate gives
     // identical `is_stopped` semantics (same wiring as `play_payload`).
     let mut playback_host = eng::HeadlessHost::new();
@@ -333,7 +333,7 @@ fn play_text_headless_platform(
 }
 
 /// `--play file.mcr` — read the file then [`play_text_headless`].
-/// Unreadable files exit `1` like an empty macro (C# `ReadCommandsFromFile`
+/// Unreadable files exit `1` like an empty macro (`ReadCommandsFromFile`
 /// returns an empty list for a missing file -> `cmds.Count == 0` -> 1).
 pub fn play_file_headless(path: &Path) -> i32 {
     play_file_headless_platform(path, eng::backends::create_host, || {
@@ -452,14 +452,14 @@ mod tests {
         let a = parse_cli_args(["\"x.mcr\""]);
         assert_eq!(a.file, None);
         // An arg that ends in .mcr but contains embedded quotes gets them
-        // stripped by the C# Replace at the LoadFile call site.
+        // stripped by the specified Replace at the LoadFile call site.
         let a = parse_cli_args(["my\"macro.mcr"]);
         assert_eq!(a.file.as_deref(), Some("mymacro.mcr"));
     }
 
     #[test]
     fn forwarded_file_arg_is_raw_not_quote_stripped() {
-        // C# `LastOpenFile` gets `CmdArgsList[1]` verbatim — the
+        // `LastOpenFile` gets `CmdArgsList[1]` verbatim — the
         // `Replace("\"", "")` strip only happens at the first-instance
         // `LoadFile` call site, so forwarding must NOT use `file`.
         let a = parse_cli_args(["my\"macro.mcr"]);

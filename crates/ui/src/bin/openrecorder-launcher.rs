@@ -1,14 +1,14 @@
 // The launcher is a GUI app: build it as a Windows-subsystem binary so
-// launching it on Windows does not flash a console window (the C#
-// `MacroLauncher` original is `WinExe`). Ignored on non-Windows
+// launching it on Windows does not flash a console window (the specified
+// `MacroLauncher` specified is `WinExe`). Ignored on non-Windows
 // targets. `not(test)` keeps the test harness on a console so
 // `cargo test` output still works on Windows. APP-6.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
-//! `openrecorder-launcher` — the Hotkey Macro Launcher executable, port of
-//! reference-design `MacroLauncher.WinForms/Program.cs` + `MainForm.cs`.
+//! `openrecorder-launcher` — the Hotkey Macro Launcher executable, implementation of
+//! the reference design the specification + the specification.
 //!
-//! Startup flow (mirrors the C# order):
+//! Startup flow (mirrors the specified order):
 //!
 //! 1. `LauncherRuntime::new()` — `LauncherStore::load()`
 //!    (`launcher.json`) + platform backend + playback host, exactly like
@@ -80,7 +80,7 @@ struct LauncherState {
     /// `view_order[row]` = row id shown at that row: a store entry index
     /// for live rows, or `GHOST_ROW_ID_BASE + slot` into `ghosts` for
     /// ghost rows (see `hidden`/`apply_delete_remap`). Identity until
-    /// the first `sort-requested` (C# `ListViewSorter.Order` starts
+    /// the first `sort-requested` (`ListViewSorter.Order` starts
     /// `None`).
     view_order: Vec<usize>,
     /// Snapshots of `MacroHotkey`s whose ListViewItem survived
@@ -95,11 +95,11 @@ struct LauncherState {
     sort_asc: bool,
     /// Selected ENTRY indices (not row indices — survives re-sort).
     selection: BTreeSet<usize>,
-    /// Shift-range anchor (entry index), C# `ListView` anchor item.
+    /// Shift-range anchor (entry index), `ListView` anchor item.
     anchor: Option<usize>,
     /// Store indices whose `MacroHotkey` survived `btnDelete_Click` but
     /// whose `ListViewItem` was removed — the sorted-delete orphan.
-    /// C# `HotkeyCollection.RemoveAt(val.Index)` removes the store entry
+    /// `HotkeyCollection.RemoveAt(val.Index)` removes the store entry
     /// at the VIEW position while `Items.Remove(val)` removes the row;
     /// under an active sort those differ, so the entry at the row's
     /// index stays in the collection (still holding OS registration)
@@ -109,7 +109,7 @@ struct LauncherState {
     hidden: BTreeSet<usize>,
     /// Last seen `(entries.len(), playing_index)` for tick diffing.
     last_signature: (usize, Option<usize>),
-    /// `PlaybackStripState` last pushed to the strip (C# `PlaybackForm`
+    /// `PlaybackStripState` last pushed to the strip (`PlaybackForm`
     /// fields — updated from engine events each tick).
     playback_state: PlaybackStripState,
     /// Whether the strip window is currently shown.
@@ -120,7 +120,7 @@ struct LauncherState {
     /// `StartPlayback` runs on the SAME form and keeps the stale text,
     /// so the reset must key on the run id, not the `playing` edge.
     playback_notified_run: u64,
-    /// C# `ShowDialog` modality: while an edit/settings dialog is up the
+    /// `ShowDialog` modality: while an edit/settings dialog is up the
     /// owner window cannot be clicked — no New/Delete/Play/Edit/sort/
     /// checkbox/selection until it closes.
     dialog_open: bool,
@@ -159,7 +159,7 @@ impl LauncherState {
     /// the `rows` model (`AddHotkeyToListView` + `ListView.Sort`).
     fn refresh_rows(&mut self, window: &LauncherWindow) {
         let entries = self.runtime.entries();
-        // C# `ListView.Sort()` runs ONLY inside `ColumnClick` — the view
+        // `ListView.Sort()` runs ONLY inside `ColumnClick` — the view
         // order is sticky afterwards: `Items.Add` appends at the end
         // even under an active sort and edits update rows in place.
         // `view_order` therefore persists; shrink remaps happen at the
@@ -299,7 +299,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     let minimized = runtime.starts_minimized(&args);
 
     // Bare binaries get the generic executable icon in the Dock /
-    // Cmd-Tab — the C# launcher shows its own `MainForm.ico`.
+    // Cmd-Tab — the specified launcher shows its own `MainForm.ico`.
     #[cfg(target_os = "macos")]
     set_dock_icon();
 
@@ -343,7 +343,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     };
     window.set_chrome_dark(openrecorder_ui::strips::chrome_dark());
 
-    // `.mcr` parse failure inside `Replay` -> C# `Program.Main` catch ->
+    // `.mcr` parse failure inside `Replay` -> `Program.Main` catch ->
     // modal `ExceptionForm` -> process exit. Replay can fire on the
     // hotkey input thread, so marshal the dialog onto the UI loop; its
     // close handler quits the event loop like the recorder path.
@@ -370,13 +370,13 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     openrecorder_ui::dialog_shell::set_launcher_dialog_parent(&window);
 
     // Shared UI state — created BEFORE the window-level handlers below
-    // so they can gate on `dialog_open` (C# `ShowDialog` modality: the
+    // so they can gate on `dialog_open` (`ShowDialog` modality: the
     // owner can't be closed/minimised/exited while a dialog is up).
     // `LauncherRuntime` is cheaply cloneable (shared inner) — the local
     // `runtime` below still wires the show/exit command channel.
     let state = Rc::new(RefCell::new(LauncherState::new(runtime.clone())));
 
-    // Custom WinForms caption on the launcher window itself: register
+    // Custom the desktop UI caption on the launcher window itself: register
     // its NSWindow for the AppKit monitor (drag/close/edge-resize) and
     // install the monitor — this bin has no recorder main window, so
     // every chrome event takes the registered-dialog path.
@@ -394,7 +394,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let state_cap = Rc::clone(&state);
         window.on_minimize(move || {
             guard_ui_action(|| {
-                // C# `ShowDialog` disables the owner — its caption
+                // `ShowDialog` disables the owner — its caption
                 // min/max can't fire while a launcher dialog is modal.
                 if state_cap.borrow().dialog_open {
                     return;
@@ -499,11 +499,11 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // Show() + WindowState.Normal + NotifyIcon.Visible=false.
         let _ = tray; // unused where no tray backend exists
         window.set_hidden(false);
-        // C# `ShowMe` sets `WindowState = FormWindowState.Normal`
+        // `ShowMe` sets `WindowState = FormWindowState.Normal`
         // unconditionally — clear any minimized state a ShowMe/tray
         // event could land in during the OS-minimize tick gap.
         window.window().set_minimized(false);
-        // C# `Show()` on the ShowDialog-disabled owner is a no-op
+        // `Show()` on the ShowDialog-disabled owner is a no-op
         // while a modal launcher dialog is up — but the property sets
         // (`WindowState.Normal`, the `TopMost` pulse, tray-icon
         // visibility) still execute. Only the activating parts —
@@ -546,7 +546,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let _ = slint::quit_event_loop();
     }
 
-    // `MainForm_FormClosing`: the C# close does NOT cancel — the app
+    // `MainForm_FormClosing`: the specified close does NOT cancel — the app
     // exits (only "Minimize to tray" hides). Application.Exit closes
     // PlaybackForm too, so `_engine.Stop()` runs here as well before
     // SaveHotkeysToRegistry + quit.
@@ -555,7 +555,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let state_close = Rc::clone(&state);
         window.window().on_close_requested(move || {
             guard_ui_callback(|| {
-                // C# `ShowDialog` disables the owner — its close can't
+                // `ShowDialog` disables the owner — its close can't
                 // fire while a launcher dialog is modal. Veto (keep the
                 // window shown) rather than ignore: `quit_event_loop`
                 // below is the only path that ends the process, so
@@ -589,7 +589,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             guard_ui_action(|| {
                 let Some(win) = weak.upgrade() else { return };
                 if state_mt.borrow().dialog_open {
-                    // C# `ShowDialog` disables the owner — it can't be
+                    // `ShowDialog` disables the owner — it can't be
                     // minimised to tray while a dialog is modal. Undo
                     // the .slint-side `hidden = true` so the property
                     // stays consistent with the still-visible window.
@@ -623,7 +623,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let tray = Rc::clone(&tray);
         window.on_show_requested(move || {
             guard_ui_action(|| {
-                // C# `Show()` on the disabled owner is a no-op while a
+                // `Show()` on the disabled owner is a no-op while a
                 // dialog is modal — and `invoke_focus_list` would steal
                 // keyboard focus from it.
                 if state_show.borrow().dialog_open {
@@ -642,7 +642,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let state = Rc::clone(&state);
         window.on_exit_requested(move || {
             guard_ui_action(|| {
-                // C# `ShowDialog` disables the owner — its caption X /
+                // `ShowDialog` disables the owner — its caption X /
                 // exit path can't fire while a dialog is modal (the
                 // dialog's own X is the Cancel path).
                 if state.borrow().dialog_open {
@@ -696,7 +696,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             guard_ui_action(|| {
                 // btnPlay_Click -> SelectedItems[0].Replay — first selected
                 // row in VIEW order. A ghost row replays its snapshot —
-                // C# `Tag as MacroHotkey` is the orphaned object whose
+                // `Tag as MacroHotkey` is the orphaned object whose
                 // `Replay()` gates on `File.Exists(Macropath)` the same
                 // way. The ghost row id doubles as the playing-index id
                 // so the tint lands on the orphan row.
@@ -924,7 +924,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     if let Some(t) = tray.borrow().as_ref() {
                         for event in t.poll_events() {
                             match event {
-                                // C# `ShowMe`-style restore runs its
+                                // `ShowMe`-style restore runs its
                                 // property sets even while a modal
                                 // dialog disables the owner — only the
                                 // activating parts are gated inside
@@ -933,7 +933,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                                     let dialog_open = state.borrow().dialog_open;
                                     show_window(&win, &tray, false, dialog_open);
                                 }
-                                // C# `Application.Exit` is NOT blocked by
+                                // `Application.Exit` is NOT blocked by
                                 // a modal dialog — the tray Exit path
                                 // still quits (same as `LauncherCmd::Exit`).
                                 TrayEvent::Exit => exit_app(&state),
@@ -946,7 +946,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // taskbar — `Hide()`s the form and shows the tray icon. Slint
                 // exposes no minimise event, so poll `is_minimized` on the
                 // tick; unminimize first so `hide()` leaves a clean state
-                // (same end state as the C# `Hide()` — not iconic).
+                // (same end state as the specified `Hide()` — not iconic).
                 // Windows/macOS only: without a tray backend (Linux) hiding
                 // the window would leave no restore path. Same strand guard
                 // as the minimize-to-tray toolbar button: if `LauncherTray::new`
@@ -971,7 +971,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // Runtime handlers (instance-server ShowMe, request_exit).
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
-                        // C# `ShowMe` -> Show() on the disabled owner is
+                        // `ShowMe` -> Show() on the disabled owner is
                         // inert while a dialog is modal, but the
                         // property sets (WindowState.Normal, TopMost
                         // pulse) still execute — `show_window` gates
@@ -1042,7 +1042,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     let run_id = st.runtime.playback_run_id();
                     if run_id != 0 && run_id != st.playback_notified_run {
                         st.playback_notified_run = run_id;
-                        // C# `PlaybackForm.NotifyStarted` on `Replay`.
+                        // `PlaybackForm.NotifyStarted` on `Replay`.
                         let env = st.runtime.playback_env();
                         let play_status = st.runtime.play_status();
                         st.playback_state
@@ -1052,7 +1052,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         let env = st.runtime.playback_env();
                         st.playback_state.apply_event(&event, &env);
                     }
-                    // `AutoCloseAfterPlayback = true` (MacroHotkey.cs:119) —
+                    // `AutoCloseAfterPlayback = true` —
                     // `playback_strip_visible` already returns false once
                     // `playing` flips, so the strip hides on Finished.
                     let want = st.runtime.playback_strip_visible();
@@ -1116,7 +1116,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         {
                             let s = &st.playback_state;
                             strip.set_status_text(s.status_text.as_str().into());
-                            // C# `StatusText` setter resizes the form to the
+                            // `StatusText` setter resizes the form to the
                             // AutoSize ToolStrip's content width — same width
                             // push as `main.rs`'s shell tick. Tail positions
                             // anchor to the Text element's real width.
@@ -1145,7 +1145,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // calls `show()` first. `tick` must outlive the loop.
         let _tick = tick;
         // macOS dark mode would otherwise give every window a dark
-        // titlebar/traffic lights — the original is a light-theme app.
+        // titlebar/traffic lights — the specified behaviour is a light-theme app.
         slint::Timer::single_shot(std::time::Duration::ZERO, move || {
             guard_ui_action(strips::force_light_appearance)
         });
@@ -1193,10 +1193,10 @@ fn row_entry<'a>(
 /// index without a `hidden` orphan slot PLUS the ghost rows already in
 /// `view_order` (C# sorts every ListViewItem, orphans included) by the
 /// same case-insensitive column text `entry_order_for_sort` uses.
-/// Stable like the C# `ListView.Sort` approximation: ties keep their
+/// Stable like the specified `ListView.Sort` approximation: ties keep their
 /// prior DISPLAY order — `view_order` seeds the sort so a second sort
 /// on a different column preserves the first sort's tie order exactly
-/// like WinForms sorting the current item list.
+/// like the desktop UI sorting the current item list.
 fn sorted_row_order(
     entries: &[HotkeyEntry],
     ghosts: &[HotkeyEntry],
@@ -1206,7 +1206,7 @@ fn sorted_row_order(
     ascending: bool,
 ) -> Vec<usize> {
     let col = if column == 1 { 1 } else { 0 };
-    // WinForms `ListView.Sort()` sorts the items in their CURRENT
+    // the desktop UI `ListView.Sort()` sorts the items in their CURRENT
     // display order — seed from `view_order` (live indices + ghost ids
     // interleaved as displayed) so equal-key ties keep the order the
     // previous sort/refresh left, not raw store order. Hidden orphan
@@ -1247,7 +1247,7 @@ fn sorted_row_order(
 }
 
 /// `lstHotKeys_ItemChecked`-adjacent selection logic — plain click
-/// selects only, Ctrl toggles, Shift extends from the anchor (WinForms
+/// selects only, Ctrl toggles, Shift extends from the anchor (the desktop UI
 /// `ListView` semantics, approximated: shift replaces with the range).
 fn selection_changed(
     state: &Rc<RefCell<LauncherState>>,
@@ -1266,7 +1266,7 @@ fn selection_changed(
     };
     if shift {
         if let Some(anchor) = st.anchor {
-            // WinForms selects the contiguous VIEW range between the
+            // the desktop UI selects the contiguous VIEW range between the
             // anchor item and the clicked item — under a sort that is a
             // position range in `view_order`, not an entry-index range.
             let anchor_pos = st.view_order.iter().position(|&e| e == anchor);
@@ -1287,7 +1287,7 @@ fn selection_changed(
             st.selection = BTreeSet::from([idx]);
         }
     } else if ctrl {
-        // WinForms Ctrl+click toggles selection WITHOUT moving the
+        // the desktop UI Ctrl+click toggles selection WITHOUT moving the
         // anchor — a following Shift+click still ranges from the last
         // plain-clicked item.
         if !st.selection.remove(&idx) {
@@ -1300,7 +1300,7 @@ fn selection_changed(
     st.refresh_rows(window);
 }
 
-/// C# `ListView` keyboard navigation (`lstHotKeys` has no KeyDown handler —
+/// `ListView` keyboard navigation (`lstHotKeys` has no KeyDown handler —
 /// the grid's native arrow/space processing applies): plain arrows collapse
 /// the selection onto the moved item, Shift extends the range from the
 /// anchor, Ctrl moves only the focus item. We have no separate focus rect,
@@ -1313,7 +1313,7 @@ fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key
             return;
         }
         // Focus position = anchor, else first selected. With neither,
-        // WinForms has no focused item yet: the first arrow press lands
+        // the desktop UI has no focused item yet: the first arrow press lands
         // ON row 0 (not row 1) — model that with `has_focus` below.
         let focus_pos = st
             .anchor
@@ -1325,7 +1325,7 @@ fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key
             });
         let has_focus = focus_pos.is_some();
         let cur = focus_pos.unwrap_or(0) as i32;
-        // Page step = visible rows (17px pitch — WinForms ListView
+        // Page step = visible rows (17px pitch — the desktop UI ListView
         // font-driven item height, same as command_list.slint).
         let page = (window.get_list_viewport_h() / 17.0).floor().max(1.0) as i32;
         let len = st.view_order.len() as i32;
@@ -1367,7 +1367,7 @@ fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key
     selection_changed(state, window, new_row, false, shift);
 }
 
-/// C# `ListView` with `CheckBoxes=true`: Space toggles the focused item's
+/// `ListView` with `CheckBoxes=true`: Space toggles the focused item's
 /// state image (`ItemChecked` -> `IsEnabled` setter).
 fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
     let idx = {
@@ -1400,17 +1400,17 @@ fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
     state.borrow_mut().refresh_rows(window);
 }
 
-/// C# `ListView` incremental search (type-ahead): printable chars build a
+/// `ListView` incremental search (type-ahead): printable chars build a
 /// prefix buffer that resets after a pause, and each keystroke selects the
 /// next row (wrapping, starting after the current item) whose Hotkey
-/// column text (column 0 — the item text WinForms matches on) starts
+/// column text (column 0 — the item text the desktop UI matches on) starts
 /// with the buffer, case-insensitively. The Macro column is NOT
-/// searched — matching the WinForms incremental-search behaviour.
+/// searched — matching the the desktop UI incremental-search behaviour.
 /// Returns true when the key text was printable and consumed — Slint
 /// only accepts the key event on true, so arrows/Space/Enter (which
 /// arrive as PUA/control text) still reach the KeyBindings.
 fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text: &str) -> bool {
-    // WinForms incremental search matches the item text (column 0 =
+    // the desktop UI incremental search matches the item text (column 0 =
     // Hotkey) and accepts any typed char. Reject control chars and the
     // private-use strings Slint emits for named keys.
     let chars: Vec<char> = text
@@ -1430,7 +1430,7 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
     }
     st.type_at = std::time::Instant::now();
     // A repeated final char restarts the search so "sss" cycles
-    // S-items (WinForms incremental-search behaviour).
+    // S-items (the desktop UI incremental-search behaviour).
     let ch = text
         .chars()
         .next()
@@ -1553,7 +1553,7 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         anchor,
         ..
     } = &mut *st;
-    // C# `HotkeyCollection.RemoveAt(val.Index)` throws
+    // `HotkeyCollection.RemoveAt(val.Index)` throws
     // ArgumentOutOfRangeException on the FIRST out-of-range view
     // position (ghost rows can push `view_order` past the store
     // length) — unhandled, it surfaces through the exception path and
@@ -1570,8 +1570,8 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         // `Tag` of whichever ListViewItem survives as a ghost row.
         let deleted = runtime.entries().get(pos).cloned();
         let Some(deleted) = deleted else {
-            // Abort the whole delete like the C# throw — entries
-            // already removed above stay removed (the C# partial
+            // Abort the whole delete like the specified throw — entries
+            // already removed above stay removed (the specified partial
             // progress too); the rest of `positions` is skipped.
             remove_out_of_range = true;
             break;
@@ -1595,9 +1595,9 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
     }
     st.refresh_rows(window);
     if remove_out_of_range {
-        // Surface the C# `ArgumentOutOfRangeException` through the same
+        // Surface the specified `ArgumentOutOfRangeException` through the same
         // ExceptionForm path as the other fatal errors — its close
-        // quits the event loop, matching the C# process exit after an
+        // quits the event loop, matching the specified process exit after an
         // unhandled `btnDelete_Click` exception.
         openrecorder_ui::dialog_shell::show_exception_dialog_in_loop(
             "System.ArgumentOutOfRangeException: Index was out of range. \
@@ -1613,9 +1613,9 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
 /// [`LauncherRuntime::remove_entry_remap`]; `deleted` is the store
 /// entry `RemoveAt(pos)` is about to drop (`None` only in tests — the
 /// caller aborts the whole delete on an out-of-range `pos` like the
-/// C# `RemoveAt` throw, so `apply_delete_remap` never sees it).
+/// `RemoveAt` throw, so `apply_delete_remap` never sees it).
 ///
-/// `pos` is BOTH the store index removed from the collection (the C#
+/// `pos` is BOTH the store index removed from the collection (the specified
 /// `val.Index` bug — a view position used as a collection index) AND
 /// the view position whose `ListViewItem` is removed. `view_order[pos]`
 /// is the entry id of that removed row: when it differs from `pos`,
@@ -1636,7 +1636,7 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
 /// playing-index remap, or `None`.
 ///
 /// `selection`/`anchor` hold row ids and get the same store-index
-/// shift (ghost ids exempt). C# `Items.Remove(val)` deselects the
+/// shift (ghost ids exempt). `Items.Remove(val)` deselects the
 /// removed item, so the removed row's id `victim` leaves the
 /// selection/anchor; an anchor on a removed row becomes `None` (focus
 /// then falls back to the selection via `key_navigate`/`type_ahead`).
@@ -1782,7 +1782,7 @@ fn open_edit_dialog(
         }
     };
     form.set_chrome_dark(openrecorder_ui::strips::chrome_dark());
-    // Ghost rows edit their snapshot — C# `EditedMacroHotkey` is the
+    // Ghost rows edit their snapshot — `EditedMacroHotkey` is the
     // orphaned `MacroHotkey` (absent from `HotkeyCollection`, so the
     // edit never reaches the store or a re-registration).
     let ghost_slot = is_ghost_row(index).then(|| index - GHOST_ROW_ID_BASE);
@@ -1955,7 +1955,7 @@ fn edit_dialog_modal(
         });
     }
     {
-        // The window's X button is a `ShowDialog` Cancel in WinForms.
+        // The window's X button is a `ShowDialog` Cancel in the desktop UI.
         let state = Rc::clone(state);
         let window_weak = window_weak.clone();
         form.window().on_close_requested(move || {
@@ -2007,7 +2007,7 @@ fn edit_dialog_modal(
             openrecorder_ui::dialog_shell::center_dialog(form);
             strips::install_fixed_dialog_chrome(form);
             openrecorder_ui::dialog_shell::apply_linux_x11_modality(form);
-            // WinForms focuses the first tabbable control on open —
+            // the desktop UI focuses the first tabbable control on open —
             // `tbPath` (TabIndex 1; label1 is non-focusable).
             form.invoke_focus_path();
         }
@@ -2132,7 +2132,7 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
             // EditHotkeyForm) — keep it on the taskbar.
             strips::install_fixed_taskbar_dialog_chrome(&form);
             openrecorder_ui::dialog_shell::apply_linux_x11_modality(&form);
-            // WinForms focuses the first tabbable control — `cbAutoStart`.
+            // the desktop UI focuses the first tabbable control — `cbAutoStart`.
             form.invoke_focus_primary();
         }
         Err(e) => {
@@ -2385,7 +2385,7 @@ mod tests {
     }
 
     /// `sorted_row_order` sorts ghost rows by their snapshot text
-    /// alongside live entries — C# `ListView.Sort` orders every item.
+    /// alongside live entries — `ListView.Sort` orders every item.
     #[test]
     fn sorted_row_order_includes_ghost_rows() {
         let entries = vec![

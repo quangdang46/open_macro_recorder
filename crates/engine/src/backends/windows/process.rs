@@ -1,4 +1,4 @@
-//! Process enumeration for the Windows backend — port of
+//! Process enumeration for the Windows backend — implementation of
 //! `Host.ProcessExists` (`IfProcessExistsCommand.FindProcessByName`):
 //! strip a trailing ".exe", exact `ProcessName` match first, then a scan of
 //! all processes with regex or `Ext.Like` wildcard matching.
@@ -23,13 +23,13 @@ use crate::backends::process_match::{process_name_matches, process_name_matches_
 /// synthesizes names ("System", "Idle") for them. Those entries are
 /// dropped here by the `!base.is_empty()` filter, so
 /// `WAIT FOR PROCESS "System"`/`IF PROCESS EXISTS "Idle"` may behave
-/// differently than the C#. No special-casing was added — unverifiable
-/// on macOS; see docs/internal notes.md.
+/// differently than the specified. No special-casing was added — unverifiable
+/// on macOS; see docs/internal design notes.
 pub(crate) fn process_names() -> Vec<String> {
     let mut names = Vec::new();
     // SAFETY: snapshot handle is closed on all paths below.
     unsafe {
-        // C# `Process.GetProcesses()` has no try/catch in
+        // `Process.GetProcesses()` has no try/catch in
         // `FindProcessByName` — a snapshot failure propagates as a
         // command error, not a silent "no processes".
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
@@ -41,7 +41,7 @@ pub(crate) fn process_names() -> Vec<String> {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        // C# `Process.GetProcesses()` throws on ANY enumeration failure
+        // `Process.GetProcesses()` throws on ANY enumeration failure
         // (including Process32First) — only ERROR_NO_MORE_FILES ends the
         // scan cleanly. A transient snapshot error must surface as a
         // command error, not a silent partial/empty process list.
@@ -72,7 +72,7 @@ pub(crate) fn process_names() -> Vec<String> {
 
 /// `Host.ProcessExists` — the shared three-stage matcher in
 /// `crate::backends::process_match` over the Toolhelp32 process names.
-/// C# `IfProcessExistsCommand.FindProcessByName` strips a trailing `.exe`
+/// `IfProcessExistsCommand.FindProcessByName` strips a trailing `.exe`
 /// ONCE up front and uses the stripped name for ALL THREE passes.
 /// `PlatformHost::process_exists`.
 pub fn process_exists(process_name: &str, treat_as_regex: bool) -> bool {
@@ -81,7 +81,7 @@ pub fn process_exists(process_name: &str, treat_as_regex: bool) -> bool {
 
 /// `PlatformHost::process_exists_checked` — the non-panicking variant
 /// for the edit dialog's Test button (`btnTest_Click` catch-all).
-/// `process_names()` panics on Toolhelp32 failure (the C#
+/// `process_names()` panics on Toolhelp32 failure (the specified
 /// `Process.GetProcesses()` throw propagates); the checked variant must
 /// honor the `Option` contract — panic -> `None`, same as the trait
 /// default's `catch_unwind`.

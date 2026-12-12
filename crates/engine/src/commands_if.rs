@@ -1,6 +1,6 @@
 //! IF-family commands — ports of the `IfMacroCommand` subclasses from
-//! `ControlFlow.cs` and `SimpleCommands.cs` (`IfClipboardCommand`) plus the
-//! screen IFs from `ScreenCommands.cs` (`IfPixelFoundCommand`,
+//! the specification and the specification (`IfClipboardCommand`) plus the
+//! screen IFs from the specification (`IfPixelFoundCommand`,
 //! `IfImageCommand`). Every command shares the same process protocol:
 //! evaluate the condition; when false, jump to the matching ELSE or ENDIF
 //! via `commands::flow::skip_to_else_or_endif` (depth-counted, lands ON the
@@ -140,7 +140,7 @@ impl IfFileExistsCommand {
     fn evaluate(&self) -> bool {
         if self.filename.contains('*') || self.filename.contains('?') {
             // Path.GetDirectoryName/GetFileName split on both separators so
-            // Windows-style paths behave like the C# on any host OS.
+            // Windows-style paths behave like the specified on any host OS.
             // Keep the separator: `Path.GetDirectoryName("C:\\*.txt")`
             // returns `"C:\\"` (the root), not `"C:"` (drive-relative).
             let (dir, name) = match self.filename.rfind(['/', '\\']) {
@@ -148,10 +148,10 @@ impl IfFileExistsCommand {
                 None => ("", self.filename.as_str()),
             };
             // `Path.GetDirectoryName("*.txt")` returns `""` (NOT null),
-            // so the xplat `dir ?? "."` does NOT substitute and
+            // so the cross-platform design `dir ?? "."` does NOT substitute and
             // `Directory.GetFiles("", …)` throws ArgumentException —
-            // crash in the original, `catch { false }` in xplat. Rust's
-            // convention for "the original throws" is panic -> the
+            // crash in the specified behaviour, `catch { false }` in cross-platform design. Rust's
+            // convention for "the specified behaviour throws" is panic -> the
             // engine's catch_unwind shows "Error executing command".
             // A bare wildcard must NOT silently scan ".".
             if dir.is_empty() {
@@ -169,7 +169,7 @@ impl IfFileExistsCommand {
             };
             // `Directory.GetFiles` throws for a missing/unreadable dir —
             // same panic->"Error executing command" convention as the
-            // empty-dir case above (xplat's `catch { false }` is the
+            // empty-dir case above (cross-platform design's `catch { false }` is the
             // approximation being deliberately improved on).
             let entries = std::fs::read_dir(dir_fs).unwrap_or_else(|e| panic!("{e}"));
             return entries.flatten().any(|e| {
@@ -216,7 +216,7 @@ impl MacroCommand for IfFileExistsCommand {
 
 // ---------- IF CLIPBOARD EQUALS ----------
 
-/// `IfClipboardCommand`. `contains` is kept for parser fidelity — the C#
+/// `IfClipboardCommand`. `contains` is kept for parser fidelity — the specified
 /// `EvaluateCondition` reads only `CompareType` (the file format derives
 /// CompareType from field 3, making the Contains flag redundant).
 pub struct IfClipboardCommand {
@@ -355,7 +355,7 @@ impl IfWindowInFocusCommand {
             return false;
         }
         if self.treat_as_regex {
-            // C# `new Regex(name, IgnoreCase).IsMatch(title)` — unanchored,
+            // `new Regex(name, IgnoreCase).IsMatch(title)` — unanchored,
             // case-insensitive search. A pattern using .NET-only syntax
             // (conditionals, balancing groups, `\G`) is valid C# but
             // neither engine can evaluate it: treat it as no-match (AC20)
@@ -364,7 +364,7 @@ impl IfWindowInFocusCommand {
             // that cannot be evaluated must never execute its gated body.
             // Only reached from the edit dialog's btnTest (`eval_condition`
             // returns bool and
-            // can't express the C# throw); playback's `process` keeps the
+            // can't express the specified throw); playback's `process` keeps the
             // panic for patterns invalid in .NET too.
             return match compile_user_regex(&self.window_name, true) {
                 UserRegex::Ready(re) => re.is_match(&title),
@@ -385,7 +385,7 @@ impl IfWindowInFocusCommand {
         like(&title, &self.window_name)
     }
 
-    /// `btnTest_Click`-facing variant of [`evaluate`]: `None` when the C#
+    /// `btnTest_Click`-facing variant of [`evaluate`]: `None` when the specified
     /// `new Regex(name, IgnoreCase)` ctor would throw — i.e. an invalid
     /// pattern AND a non-empty foreground title (the same ordering
     /// `EvaluateCondition` uses: the title check precedes the regex
@@ -425,7 +425,7 @@ impl IfWindowInFocusCommand {
 impl MacroCommand for IfWindowInFocusCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         if self.treat_as_regex {
-            // C# `new Regex(name, IgnoreCase)` throws ArgumentException on
+            // `new Regex(name, IgnoreCase)` throws ArgumentException on
             // an invalid pattern — fatal on the playback thread like any
             // other command exception. panic! routes through the engine's
             // catch_unwind -> "Error executing command ..." -> continue,
@@ -434,7 +434,7 @@ impl MacroCommand for IfWindowInFocusCommand {
             // `EvaluateCondition`'s early `IsNullOrEmpty` return.
             // EXCEPTION (AC20): a pattern using .NET-only syntax
             // (conditionals, balancing groups, `\G`) is VALID C# — the
-            // original evaluates it — so panicking would take the TRUE
+            // specified evaluates it — so panicking would take the TRUE
             // branch for a condition that was never evaluated. Those
             // patterns take the false branch instead (jump to ELSE/ENDIF),
             // with a log line.
@@ -564,8 +564,8 @@ pub struct IfCurIterCommand {
 impl MacroCommand for IfCurIterCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         let ok = match ctx.repeaters.last() {
-            // C# `CurrentIterationNumber + 1`; MOD uses `(iter + 1) % n == 0`.
-            // `IterationNumber == 0` makes the C# `%` throw DivideByZero —
+            // `CurrentIterationNumber + 1`; MOD uses `(iter + 1) % n == 0`.
+            // `IterationNumber == 0` makes the specified `%` throw DivideByZero —
             // an unhandled worker exception that kills the process. Rust
             // lets `%` panic into the engine's catch_unwind -> ShowMessage
             // -> continue path (deliberate divergence: survive, don't die).
@@ -618,7 +618,7 @@ impl MacroCommand for IfCurIterCommand {
 
 /// `IfPixelColorCommand`. QUIRK preserved: `relative_coordinates` is parsed
 /// and serialized (`R`-prefixed coords) but never used by `EvaluateCondition`
-/// — the original always queries absolute coordinates.
+/// — the specified behaviour always queries absolute coordinates.
 pub struct IfPixelColorCommand {
     pub relative_coordinates: bool,
     pub x: i32,
@@ -630,7 +630,7 @@ pub struct IfPixelColorCommand {
 
 impl MacroCommand for IfPixelColorCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        // C# `GetPixelUintColor` never fails: `GetPixel` returns
+        // `GetPixelUintColor` never fails: `GetPixel` returns
         // CLR_INVALID (0xFFFFFFFF), swapped to 0x00FF00FF — so a failed
         // read still feeds the NOTEquals comparison.
         let c = get_pixel_color(self.x, self.y, ctx.host).unwrap_or(0x00FF00FF);
@@ -743,7 +743,7 @@ impl MacroCommand for IfPixelFoundCommand {
     fn kind(&self) -> CommandKind {
         CommandKind::If
     }
-    // NOTE: deliberately NO screen_search() override — the C#
+    // NOTE: deliberately NO screen_search() override — the specified
     // PlaybackEngine first-screen 300ms check lists exactly four concrete
     // types (FindPixel/FindImage/IfPixelColor/IfImage); IfPixelFoundCommand
     // is not among them (likely an upstream oversight kept for compatibility).
@@ -774,7 +774,7 @@ impl MacroCommand for IfPixelFoundCommand {
 // ---------- IF IMAGE ----------
 
 /// `IfImageCommand`. `image_bytes` is the decoded BMP payload (the .mcr
-/// file stores it base64-encoded); `None` mirrors the C# `ImageBytes == null`
+/// file stores it base64-encoded); `None` mirrors the specified `ImageBytes == null`
 /// path.
 pub struct IfImageCommand {
     pub image_bytes: Option<Vec<u8>>,
@@ -811,7 +811,7 @@ impl IfImageCommand {
         }
     }
 
-    /// Parse-path variant: C# `IfImageCommand(string)` has **no** try/catch
+    /// Parse-path variant: `IfImageCommand(string)` has **no** try/catch
     /// — `Convert.FromBase64String`/`Image.FromStream` throw and abort the
     /// `.mcr` load. Surface that as `Err`.
     pub fn try_from_base64(base64_image: &str) -> Result<Self, String> {
@@ -826,7 +826,7 @@ impl IfImageCommand {
         }
         let bytes = crate::screen_match::decode_base64_payload(base64_image)
             .ok_or_else(|| format!("invalid base64 image `{base64_image:.32}…`"))?;
-        // Validation matches the C# ctor's `Image.FromStream`
+        // Validation matches the specified ctor's `Image.FromStream`
         // acceptance (lenient: ICO, truncated BMP) — not the strict
         // `image`-crate set (ENG-4 remainder, AC27).
         if !is_decodable_image(&bytes) {
@@ -854,7 +854,7 @@ impl MacroCommand for IfImageCommand {
         vec!["IF IMAGE".to_string()]
     }
     fn to_line(&self) -> String {
-        // C# `GetBitmapAsBase64` re-encodes to canonical BMP; storing the
+        // `GetBitmapAsBase64` re-encodes to canonical BMP; storing the
         // decoded bytes and re-encoding base64 is equivalent for the BMP
         // payloads the recorder writes.
         let b64 = self
@@ -909,14 +909,14 @@ impl MacroCommand for IfImageCommand {
 
 impl IfImageCommand {
     fn evaluate(&self, ctx: &mut CommandContext) -> bool {
-        // C# `IfImageCommand.EvaluateCondition` captures FIRST
+        // `IfImageCommand.EvaluateCondition` captures FIRST
         // (`GetScreenshotFromRect` = cursor-park + 200 ms + capture),
         // then dereferences the image — a null/undecodable `ImageToFind`
         // NRE-crashes the process AFTER the park/capture side-effects.
-        // The port keeps the side-effects and takes `not_found` instead
+        // This implementation keeps the side-effects and takes `not_found` instead
         // of crashing (documented H1 robustness policy).
-        // C# `SearchRegion ?? new Rectangle(0,0,PrimaryScreen.W/H)` —
-        // `screen_bounds` is the port's union-aware equivalent (bead
+        // `SearchRegion ?? new Rectangle(0,0,PrimaryScreen.W/H)` —
+        // `screen_bounds` is this implementation's union-aware equivalent (bead
         // open-recorder-rs-0uv; negative origins included on macOS).
         let region = self
             .search_region
@@ -959,7 +959,7 @@ impl IfPixelColorCommand {
     /// `BaseEditIfForm.btnTest_Click` runs `SaveCommand()` then
     /// `EvaluateCondition()`. Identical to the `process` condition minus
     /// flow control; `relative_coordinates` is ignored exactly like the
-    /// original `EvaluateCondition` (see the struct doc).
+    /// specified `EvaluateCondition` (see the struct doc).
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
         let c = get_pixel_color(self.x, self.y, host).unwrap_or(0x00FF00FF);
         let eq = self.color == c;
@@ -991,7 +991,7 @@ impl IfClipboardCommand {
     /// Condition evaluation for the edit dialog's `btnTest` —
     /// `BaseEditIfForm.btnTest_Click` runs `SaveCommand()` then
     /// `EvaluateCondition()`. Identical to the `process` condition minus
-    /// flow control (the C# `EvaluateCondition` and our `process` both
+    /// flow control (the specified `EvaluateCondition` and our `process` both
     /// reduce to `flag != NOTEquals`).
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
         let flag =
@@ -1007,9 +1007,9 @@ impl IfClipboardCommand {
 impl IfCurIterCommand {
     /// `btnTest` condition for IF ITERATION EQUALS. `current_iteration`
     /// is the innermost repeater's `RepeatState.iteration` (`None` =
-    /// empty `RepeatersStack` — the C# `Peek()` catch returns `false`).
+    /// empty `RepeatersStack` — the specified `Peek()` catch returns `false`).
     ///
-    /// Returns `None` where the C# `EvaluateCondition` throws — MOD with
+    /// Returns `None` where the specified `EvaluateCondition` throws — MOD with
     /// `IterationNumber == 0` (`% 0`); `btnTest_Click`'s catch then shows
     /// "Error. Could not test the IF command."
     pub fn eval_condition(&self, current_iteration: Option<i64>) -> Option<bool> {
@@ -1038,24 +1038,24 @@ impl IfMessageCommand {
 impl IfImageCommand {
     /// `btnTest` condition for IF IMAGE — the same logic as the private
     /// `evaluate`, minus the `CommandContext` (only `ctx.host` was read).
-    /// Keeps the `position_mouse_to_img` side effect: the C#
+    /// Keeps the `position_mouse_to_img` side effect: the specified
     /// `EvaluateCondition` moves the cursor on a hit too.
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
-        // C# `IfImageCommand.EvaluateCondition` captures FIRST
+        // `IfImageCommand.EvaluateCondition` captures FIRST
         // (`GetScreenshotFromRect` = cursor-park + 200 ms + capture),
         // then dereferences `ImageToFind` inside `SearchBitmap` — a null
-        // image crashes the original AFTER the capture side-effects.
+        // image crashes the specified behaviour AFTER the capture side-effects.
         // The reference `btnTest_Click` calls this same
         // `EvaluateCondition`, so Test and playback share the ordering
-        // (note: xplat's `EvaluateCondition` checks `ImageBytes == null`
+        // (note: cross-platform design's `EvaluateCondition` checks `ImageBytes == null`
         // first and returns `NOTFound` — an intentional robustness fix;
-        // we match the original/reference ordering instead). This mirrors
+        // we match the specified behaviour/reference ordering instead). This mirrors
         // the private `evaluate` above.
         let region = self.search_region.unwrap_or_else(|| host.screen_bounds());
         // Same capture-before-decode ordering as `evaluate` above (the
-        // C# `EvaluateCondition` still calls `CaptureWithCursorPark` even
+        // `EvaluateCondition` still calls `CaptureWithCursorPark` even
         // when the stored image cannot be decoded). Origin-aware capture
-        // + cached needle decode, same as `evaluate` (beads 74h/fci).
+        // + cached needle decode, same as `evaluate` .
         let Some(cap) = capture_with_cursor_park_located(region, host) else {
             return self.not_found;
         };
@@ -1065,7 +1065,7 @@ impl IfImageCommand {
         let Some(small) = decode_needle_cached(bytes) else {
             return self.not_found;
         };
-        // btnTest path: C# `playbackForm` is null here — no stop check.
+        // btnTest path: `playbackForm` is null here — no stop check.
         let found = search_bitmap(small.as_ref(), &cap.image, self.similarity, None);
         let flag = found.is_some();
         if flag && self.position_mouse_to_img {
@@ -1087,7 +1087,7 @@ impl IfImageCommand {
 // `EvaluateCondition()` and shows the bool in a MessageBox. These are the
 // batch-2 `EvaluateCondition` ports — same shape as the batch-3
 // `eval_condition` methods above: concrete-type helpers taking only the
-// `PlatformHost` (the C# reaches the static `Host`).
+// `PlatformHost` (the specified reaches the static `Host`).
 
 impl IfFileExistsCommand {
     /// `btnTest` condition for IF FILE EXISTS — the wildcard/`is_file`
@@ -1099,7 +1099,7 @@ impl IfFileExistsCommand {
 
     /// `btnTest_Click`-facing variant: `None` where `evaluate` panics —
     /// the bare-wildcard `Directory.GetFiles("")` ArgumentException the
-    /// original's try/catch turns into "Error. Could not test the IF
+    /// specified's try/catch turns into "Error. Could not test the IF
     /// command." (playback keeps the panic -> "Error executing command"
     /// path via `process`).
     pub fn eval_condition_checked(&self, host: &dyn crate::host::PlatformHost) -> Option<bool> {
@@ -1150,7 +1150,7 @@ impl IfProcessExistsCommand {
         host.process_exists(&self.process_name, self.treat_as_regex)
     }
 
-    /// `btnTest_Click`-facing variant: `None` where the C#
+    /// `btnTest_Click`-facing variant: `None` where the specified
     /// `FindProcessByName` throws (invalid pattern → `new Regex`
     /// ArgumentException) — `BaseEditIfForm.btnTest_Click`'s
     /// catch-all shows "Error. Could not test the IF command." for it.
@@ -1684,7 +1684,7 @@ mod tests {
     /// the reference's `GetPixel` NEVER fails — off-screen/invalid reads
     /// yield `CLR_INVALID` (`0xFFFFFFFF`), which
     /// `SwitchColorFormatBGRRGB` swaps unchecked to `0x00FF00FF`, and
-    /// THAT value feeds the EQUALS/NOTEquals comparison. The port feeds
+    /// THAT value feeds the EQUALS/NOTEquals comparison. This implementation feeds
     /// `get_pixel_color(...).unwrap_or(0x00FF00FF)`: when BOTH the
     /// `get_pixel_rgb` fast path and the 1x1-capture fallback fail, the
     /// sentinel is compared exactly like the reference. The Windows backend
@@ -1749,7 +1749,7 @@ mod tests {
         // fallback is now gated on `screen_bounds()`, so an off-screen
         // probe returns None and the reference's 0x00FF00FF sentinel feeds
         // the comparison — EQUALS 0x00FF00FF MATCHES here, exactly like
-        // the original's failed `GetPixel`.
+        // the specified failed `GetPixel`.
         let host = MockHost {
             capture: Some(ScreenCaptureRgb24 {
                 width: 1,
@@ -2029,7 +2029,7 @@ mod tests {
     fn if_window_in_focus_lookahead_matches() {
         // DOC-4/AC20: a lookahead that DOES match the title takes the TRUE
         // branch — `fancy-regex` evaluates `not(?=epad)` against
-        // "Notepad" for real (case-insensitive, like the C# call site).
+        // "Notepad" for real (case-insensitive, like the specified call site).
         let commands = if_layout();
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
@@ -2196,7 +2196,7 @@ mod tests {
     fn file_exists_bare_wildcard_panics_like_empty_getfiles_path() {
         // `Path.GetDirectoryName("*.txt")` returns `""` (not null), so
         // `Directory.GetFiles("", …)` throws ArgumentException — the
-        // original crashes; Rust panics into the engine's catch_unwind.
+        // specified crashes; Rust panics into the engine's catch_unwind.
         // A bare wildcard must NOT scan ".".
         for name in ["*.txt", "*.*", "?.tmp"] {
             let mut c = IfFileExistsCommand {

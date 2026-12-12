@@ -1,4 +1,4 @@
-// EditTypeEnvirForm — port of EditTypeEnvirForm.cs.
+// EditTypeEnvirForm — implementation of the specification.
 // Type Environment Variable: editable sorted dropdown of env var names
 // (live-filled by the Rust side from the process environment).
 // Verbatim typos kept: "evironment" in title, "variale" in label.
@@ -46,7 +46,7 @@ export component EditTypeEnvirForm inherits EditDialogBase {
     }
 
     // Dropdown overlay — declared last so it paints above sibling
-    // controls (a WinForms ComboBox dropdown is a top-level window).
+    // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if var-combo.open && var-combo.values.length > 0 : ComboPopup {
         x: 15px;
         y: 142px;
@@ -68,7 +68,7 @@ export component EditTypeEnvirForm inherits EditDialogBase {
         var-combo.focus-input();
     }
 
-    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// `SaveCommand` validation rejections call `Control.Focus()`
     /// on the offending field (plain focus, no SelectAll) — `focus-field`
     /// maps the reject key to that control.
     public function focus-field(key: string) {

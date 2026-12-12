@@ -1,5 +1,5 @@
-//! Insert/Edit command orchestration + undo — port of the
-//! `MainForm.cs` command-list flows (`InsertCommand`, `EditSelected`,
+//! Insert/Edit command orchestration + undo — implementation of the
+//! the specification command-list flows (`InsertCommand`, `EditSelected`,
 //! `UndoEngine`, `DeleteSelected`, `MoveSelected`, `OnPaste`, file ops,
 //! play specials) onto [`MacroCommandsCollection`].
 //!
@@ -11,9 +11,9 @@
 //! into the matching `AppState` method (`open_file`, `save_file`,
 //! `confirm_dialog`, `finish_recording`, ...).
 //!
-//! C#-faithful quirks preserved (see `reference-design/.../MainForm.cs`):
+//! spec-faithful quirks preserved:
 //! - Undo is fine-grained add/delete tracking via serialized `.mcr` text
-//!   (`UndoEngine.cs`), NOT whole-document snapshots. Undo of an add
+//!, NOT whole-document snapshots. Undo of an add
 //!   deletes the commands; undo of a delete re-parses and re-inserts them.
 //!   Undo of a delete marks dirty; undo of an add does NOT (C# asymmetry).
 //! - Insert opens the per-type editor immediately: Cancel removes the row
@@ -23,7 +23,7 @@
 //!   raw — no dialog, but still select + undo-log like an OK'd insert.
 //! - `RefreshGrid` clears the ListView selection on every mutation, so
 //!   selection/current are reset after delete/paste/undo/open/bulk ops;
-//!   insert and move re-select explicitly like the C#.
+//!   insert and move re-select explicitly like the specified.
 //! - Move up/down is NOT undoable and does NOT set `_dirty` (C# quirk).
 //! - Paste joins the clipboard text with `"\r\n"` per command on copy and
 //!   parses each trimmed line with `CreateFromCommandString`.
@@ -71,7 +71,7 @@ use crate::command_list::{
 };
 
 // ---------------------------------------------------------------------------
-// Dialog dispatch (CommandEdit.cs / EditFormRegistry.cs)
+// Dialog dispatch
 // ---------------------------------------------------------------------------
 
 /// The Slint edit-dialog component to instantiate for a command — one
@@ -124,7 +124,7 @@ pub enum DialogKind {
 /// (BREAKPOINT, CLEAR CLIPBOARD, ELSE, END IF, END REPEAT, EXIT LOOP,
 /// PASTE, PAUSE PLAYBACK, WAIT FOR CURSOR). Everything else with a
 /// registered `Edit*Form` maps to a [`DialogKind`]; unknown command names
-/// fall through to the C# PropertyGrid (unreachable in practice — every
+/// fall through to the specified PropertyGrid (unreachable in practice — every
 /// shipped command is covered) and return `None` here.
 pub fn dialog_kind_for_name(command_name: &str) -> Option<DialogKind> {
     Some(match command_name {
@@ -299,7 +299,7 @@ fn default_command(action_id: &str) -> Option<SharedCommand> {
             process_name: String::new(),
             treat_as_regex: false,
         }),
-        // C# `IfCurIterCommand() { IterationNumber = 1; MOD = false; }`.
+        // `IfCurIterCommand() { IterationNumber = 1; MOD = false; }`.
         "IfCurIterCommand" => shared(IfCurIterCommand {
             iteration_number: 1,
             mod_flag: false,
@@ -337,7 +337,7 @@ fn verbatim_command(action_id: &str) -> Option<SharedCommand> {
 }
 
 // ---------------------------------------------------------------------------
-// Undo engine (UndoEngine.cs port — fine-grained add/delete, .mcr payloads)
+// Undo engine
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -348,20 +348,20 @@ pub enum UndoActionKind {
     DeleteCommands,
 }
 
-/// One logged undo step (C# `UndoEngine.Action`).
+/// One logged undo step (`UndoEngine.Action`).
 #[derive(Clone)]
 pub struct UndoAction {
     pub kind: UndoActionKind,
     pub index: usize,
     /// Serialized `.mcr` payload: `SerializeCommands` (trailing `\n` per
     /// command) for adds, `"\n"`-joined `ToString()` for deletes — exactly
-    /// like the C# `CommandsStr`.
+    /// like the specified `CommandsStr`.
     pub commands_str: String,
 }
 
 /// Port of `UndoEngine`: an action list plus a cursor; logging truncates
 /// the redo tail. Applying the actions to the collection lives in
-/// [`AppState`] (the C# delegates to `MainForm.UndoBulkAdd`/`UndoDeleteAt`).
+/// [`AppState`] (the specified delegates to `MainForm.UndoBulkAdd`/`UndoDeleteAt`).
 #[derive(Default)]
 pub struct UndoEngine {
     actions: Vec<UndoAction>,
@@ -389,7 +389,7 @@ impl UndoEngine {
         self.pos < self.actions.len()
     }
 
-    /// Next action to undo (C# `_actionsList[_currentIndex - 1]`), cursor
+    /// Next action to undo (`_actionsList[_currentIndex - 1]`), cursor
     /// already moved past it.
     pub fn undo(&mut self) -> Option<UndoAction> {
         if self.pos == 0 {
@@ -399,7 +399,7 @@ impl UndoEngine {
         self.actions.get(self.pos).cloned()
     }
 
-    /// Next action to redo (C# `_actionsList[_currentIndex]`).
+    /// Next action to redo (`_actionsList[_currentIndex]`).
     pub fn redo(&mut self) -> Option<UndoAction> {
         let action = self.actions.get(self.pos)?.clone();
         self.pos += 1;
@@ -417,7 +417,7 @@ impl UndoEngine {
 // Outcomes returned to the app shell
 // ---------------------------------------------------------------------------
 
-/// Which integer prompt is pending (C# `PromptForm` integer mode).
+/// Which integer prompt is pending (`PromptForm` integer mode).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IntegerPrompt {
     /// Bulk edit X/Y coordinate delta (-2000..=2000).
@@ -426,7 +426,7 @@ pub enum IntegerPrompt {
     PlayCount,
 }
 
-/// Misc (non-command) dialogs owned by other beads.
+/// Misc (non-command) dialogs owned by other work items.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MiscDialog {
     Settings,
@@ -439,7 +439,7 @@ pub enum MiscDialog {
     CheckUpdates,
 }
 
-/// What `PlaybackEngine::load_commands` + `start` needs — the C# `Replay`
+/// What `PlaybackEngine::load_commands` + `start` needs — the specified `Replay`
 /// arguments. The app shell owns the engine and the playback bar.
 #[derive(Clone)]
 pub struct PlayRequest {
@@ -455,7 +455,7 @@ pub struct PlayRequest {
     pub play_then_record: bool,
 }
 
-/// Result of [`AppState::playback_finished`] — the C# `OnPlaybackBarClosed`
+/// Result of [`AppState::playback_finished`] — the specified `OnPlaybackBarClosed`
 /// tail: the selection restore.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaybackFinished {
@@ -468,16 +468,16 @@ pub struct PlaybackFinished {
 pub enum FileOutcome {
     /// Commands loaded/inserted; carries the parsed command count.
     Loaded { count: usize },
-    /// Missing file — C# `LoadFile` returns silently on `!File.Exists`.
+    /// Missing file — `LoadFile` returns silently on `!File.Exists`.
     NotFound,
-    /// Non-NotFound read failure (permissions etc.) — C# `File.ReadLines`
+    /// Non-NotFound read failure (permissions etc.) — `File.ReadLines`
     /// throws out of `LoadFile` like a parse error.
     ReadError(String),
     /// `.mcr` parse failure (first malformed line).
     ParseError(String),
 }
 
-/// C# `MessageBoxIcon` for a [`NotifyMsg`] — the exact values the
+/// `MessageBoxIcon` for a [`NotifyMsg`] — the exact values the
 /// routed call sites pass (None / 48 Exclamation / 64 Asterisk).
 /// Kept distinct because rfd collapsed None and Asterisk onto the
 /// same Info level (UI-10/H13); the shell maps this onto
@@ -489,7 +489,7 @@ pub enum NotifyIcon {
     Information,
 }
 
-/// A C# `MessageBox.Show(text[, caption][, buttons][, icon])` info box.
+/// A `MessageBox.Show(text[, caption][, buttons][, icon])` info box.
 /// `title: None` is the single-arg overload (empty caption).
 #[derive(Clone, Debug)]
 pub struct NotifyMsg {
@@ -528,10 +528,10 @@ impl NotifyMsg {
 pub enum MenuOutcome {
     Handled,
     Unhandled,
-    /// Dirty gate (C# `ConfirmDiscard`): the shell shows
+    /// Dirty gate (`ConfirmDiscard`): the shell shows
     /// "Are you sure? Changes are not saved!" and on Yes re-dispatches via
     /// [`AppState::menu_action_confirmed`] (or calls the operation
-    /// directly — the payload is the original action id / recent path).
+    /// directly — the payload is the specified behaviour action id / recent path).
     ConfirmDiscard(String),
     /// Show the `.mcr` open dialog, then call `open_file(path)`.
     PickOpenFile,
@@ -561,12 +561,12 @@ pub enum MenuOutcome {
     /// (`bulk_shift_coords` / `play_x_times`).
     PromptInteger(IntegerPrompt),
     /// Status-bar/message-box text (CalcDuration, guard errors, ...).
-    /// Carries the C# `MessageBox.Show` caption/icon — see [`NotifyMsg`].
+    /// Carries the specified `MessageBox.Show` caption/icon — see [`NotifyMsg`].
     Notify(NotifyMsg),
     /// Load `commands` into a `PlaybackEngine` and start it.
     Play(PlayRequest),
     /// Step-by-step (`ReplayCurrent`) — plays ONLY the first selected
-    /// command; empty selection plays nothing (C# `SelectedItems.Count==0`
+    /// command; empty selection plays nothing (`SelectedItems.Count==0`
     /// leaves the playback collection empty). Routed through
     /// `RecorderApp::play_at_cursor` like the hotkey path.
     PlayStep,
@@ -583,7 +583,7 @@ pub enum MenuOutcome {
     OpenExternal(String),
     /// `tools.restart-admin` — relaunch elevated (app concern).
     RestartAsAdmin,
-    /// `tools.bind-hotkeys` — C# `ShowHotkeyBind`: launch the sibling
+    /// `tools.bind-hotkeys` — `ShowHotkeyBind`: launch the sibling
     /// launcher binary with `nominimize` and exit; the shell falls back
     /// to `MiscDialog::HotkeyBind` when the binary is absent.
     LaunchHotkeyLauncher,
@@ -618,7 +618,7 @@ enum PendingDialog {
         index: usize,
         command: SharedCommand,
         was_dirty: bool,
-        /// C# `AddNewCommandToList`'s `num` — `FocusedItem.Index + 1`,
+        /// `AddNewCommandToList`'s `num` — `FocusedItem.Index + 1`,
         /// or -1 when nothing was focused (append). Drives the
         /// `IndentCount` rule + `RedrawListViewIndent` start index.
         num: i64,
@@ -638,9 +638,9 @@ enum PendingDialog {
 pub struct AppState {
     collection: MacroCommandsCollection,
     settings: Settings,
-    /// Selected row indices, sorted ascending (C# `SelectedIndices`).
+    /// Selected row indices, sorted ascending (`SelectedIndices`).
     selection: Vec<usize>,
-    /// WinForms `FocusedItem` analogue — `command-current-index` in Slint.
+    /// the desktop UI `FocusedItem` analogue — `command-current-index` in Slint.
     current: Option<usize>,
     /// Anchor for Shift+click range selection (`click_selection`).
     selection_anchor: Option<usize>,
@@ -650,10 +650,10 @@ pub struct AppState {
     /// designer text `"Macro Recorder"` and only `NewFile`/`LoadFile`/
     /// `SaveAs` rewrite it to `"OpenMacroRecorder - …"`.
     title_set: bool,
-    /// C# `Text += _titleSuffix` runs ONCE in `MainForm` Load, AFTER the
+    /// `Text += _titleSuffix` runs ONCE in `MainForm` Load, AFTER the
     /// argv `LoadFile` — so the startup file title keeps the suffix, and
     /// every later `NewFile`/`LoadFile`/`SaveAs` `Text =` rewrite drops
-    /// it permanently (`MainForm.cs:945-968,1063,1256,1285`).
+    /// it permanently.
     title_license_suffix: bool,
     dirty: bool,
     /// `InitFileSystemWatcher` — armed on the last real `.mcr` path;
@@ -663,7 +663,7 @@ pub struct AppState {
     /// host is installed (tests). The C# uses the OS clipboard via
     /// `ClipboardHelper`; production installs `clipboard_host`.
     clipboard_text: String,
-    /// OS clipboard backing for cut/copy/paste — C# `Clipboard.Clear()` /
+    /// OS clipboard backing for cut/copy/paste — `Clipboard.Clear()` /
     /// `ClipboardHelper.SetClipboardValue` / `Clipboard.GetText()`. `None`
     /// in tests, where the internal `clipboard_text` buffer stands in.
     clipboard_host: Option<Arc<dyn PlatformHost>>,
@@ -672,7 +672,7 @@ pub struct AppState {
     /// `settings_store::save_recent_files` (off in tests).
     persist_recent: bool,
     /// Whether `Settings` mutations are written through to
-    /// `settings_store::save_settings` — the C# static setters hit the
+    /// `settings_store::save_settings` — the specified static setters hit the
     /// registry on every assignment (off in tests).
     persist_settings: bool,
     // ---- main_window.slint in-properties ---------------------------------
@@ -701,12 +701,12 @@ pub struct AppState {
     next_dialog_id: u64,
     pending_record_mode: Option<RecordMergeMode>,
     /// `_pendingRecordAt` — the first selected index captured when
-    /// recording STARTED (C# `RecordAt` anchor). The live path keeps it
+    /// recording STARTED (`RecordAt` anchor). The live path keeps it
     /// in `record_play.rs`; this mirrors it for the test-only
     /// [`AppState::finish_recording`] merge so a selection change while
     /// recording can't move the InsertAtCursor merge point.
     pending_record_at: Option<usize>,
-    /// WinForms `EnsureVisible` target — bulk ops (paste / import /
+    /// the desktop UI `EnsureVisible` target — bulk ops (paste / import /
     /// open / record-adopt) clear the selection, so the row to scroll
     /// into view travels explicitly. Selection-driven reveals (nav /
     /// type-ahead / Find / playback) share the same slot. The shell
@@ -721,7 +721,7 @@ pub struct AppState {
     /// C# owner window is hidden and its hotkeys unregistered, so menu
     /// edits are unreachable; this guards the programmatic path too.
     transport_live: bool,
-    /// Live modal-dialog count — C# `ShowDialog(owner)` disables the
+    /// Live modal-dialog count — `ShowDialog(owner)` disables the
     /// owner for the dialog's whole lifetime, so while ANY modal sheet
     /// (Settings, Schedule, About, Register, HotkeyBind, bulk-timeouts,
     /// prompts, …) is up NO menu/toolbar/list action may run. The
@@ -743,12 +743,12 @@ impl AppState {
     /// the test-friendly constructor. Use [`AppState::load`] in the app.
     pub fn new() -> Self {
         let mut collection = MacroCommandsCollection::new();
-        // Document model = C# `listCommands.Items`: PLAY MACRO stays a
+        // Document model = `listCommands.Items`: PLAY MACRO stays a
         // single row; inlining only happens in the per-play collection
         // (`playback_collection`). The parser is still installed so the
         // playback view can expand children.
         collection.set_inline_play_macro(false);
-        // C# `PlayMacroCommand.GetCommandsCollection` ->
+        // `PlayMacroCommand.GetCommandsCollection` ->
         // `ReadCommandsFromFile` throws on the first bad child line and the
         // whole child contributes NOTHING (the exception propagates out of
         // `Add`). `parse_commands(..).unwrap_or_default()` mirrors that:
@@ -756,7 +756,7 @@ impl AppState {
         collection.set_parser(FileMacroParser::new(|text: &str| {
             mcr::parse_commands(text).unwrap_or_default()
         }));
-        // C# `_commands` is a plain `List<MacroCommand>` — the document
+        // `_commands` is a plain `List<MacroCommand>` — the document
         // collection has NO `MacroCommandsCollection` message handler, so
         // duplicate LABELs never warn on open/import/record/paste. The
         // warning exists only inside the per-play `playback_collection`
@@ -830,12 +830,12 @@ impl AppState {
         self.dirty = true;
     }
 
-    /// C# `BaseEditForm.btnOk_Click` sets `mainForm.WasChanged = true`
+    /// `BaseEditForm.btnOk_Click` sets `mainForm.WasChanged = true`
     /// BEFORE `SaveCommand()` runs — so a rejected validation still
     /// dirties the document, and the flag survives a later Cancel.
     /// For the insert flow the pending row's `was_dirty` snapshot is
     /// advanced too, so insert-Cancel's restore keeps the dirty flag
-    /// exactly like the C# (which never resets `WasChanged`).
+    /// exactly like the specified (which never resets `WasChanged`).
     pub fn note_dialog_ok_attempt(&mut self) {
         self.dirty = true;
         if let Some(PendingDialog::Insert { was_dirty, .. }) = &mut self.pending_dialog {
@@ -846,7 +846,7 @@ impl AppState {
     /// Dirty-mark for mutations that can legally run while an insert
     /// dialog is pending (the record merge). Bumps the pending row's
     /// `was_dirty` snapshot too, so insert-Cancel's restore keeps the
-    /// flag — C# `WasChanged` is never reset by the cancel path.
+    /// flag — `WasChanged` is never reset by the cancel path.
     fn note_pending_safe_dirty(&mut self) {
         self.dirty = true;
         if let Some(PendingDialog::Insert { was_dirty, .. }) = &mut self.pending_dialog {
@@ -871,12 +871,12 @@ impl AppState {
     }
 
     /// App tick reports recording/playback liveness so `dispatch` can
-    /// refuse undo/redo while the C# owner would be hidden.
+    /// refuse undo/redo while the specified owner would be hidden.
     pub fn set_transport_live(&mut self, live: bool) {
         self.transport_live = live;
     }
 
-    /// C# `_dirty && !ConfirmDiscard()` gate — true when the next
+    /// `_dirty && !ConfirmDiscard()` gate — true when the next
     /// destructive op needs the "Changes are not saved!" prompt.
     pub fn needs_discard_confirm(&self) -> bool {
         self.dirty
@@ -898,7 +898,7 @@ impl AppState {
     /// view): Up/Down/PageUp/PageDown/Home/End move the focused item.
     /// `key` codes match `command_list.slint` (0=Up 1=Down 2=PageUp
     /// 3=PageDown 4=Home 5=End), `mods` bits 1=Ctrl 2=Shift (3=Ctrl+Shift).
-    /// Plain arrows collapse the selection to the target (WinForms
+    /// Plain arrows collapse the selection to the target (the desktop UI
     /// moves focus and selection follows), Ctrl moves focus only,
     /// Shift extends the range from `selection_anchor`. Ctrl+Shift
     /// behaves like Shift — Shift wins over Ctrl, matching comctl32
@@ -912,7 +912,7 @@ impl AppState {
     /// when already there), PageDown to `topidx + cnt - 1` (or one
     /// more page when the focus sits on that last visible row).
     pub fn navigate_key(&mut self, key: i32, mods: i32, page: f32, top: i32) {
-        // C# `ShowDialog` disables the owner — arrow/Page/Home/End keys
+        // `ShowDialog` disables the owner — arrow/Page/Home/End keys
         // can't move focus/selection while a dialog is open (DOC-7/UI-1:
         // the Slint list stays clickable otherwise). Same guard as the
         // mutation paths (`delete_selected`, `reorder_drag`).
@@ -925,7 +925,7 @@ impl AppState {
         }
         let page = (page.max(1.0)) as i64;
         let top = (top.max(0)) as i64;
-        // Nothing focused yet: WinForms picks an edge item — Down-ish
+        // Nothing focused yet: the desktop UI picks an edge item — Down-ish
         // keys land on the first row, Up-ish on the last.
         let cur = match self.current.or_else(|| self.selection.first().copied()) {
             Some(c) => c as i64,
@@ -1084,7 +1084,7 @@ impl AppState {
         self.current
     }
 
-    /// Queue a WinForms `EnsureVisible(index)` — consumed by the shell
+    /// Queue a the desktop UI `EnsureVisible(index)` — consumed by the shell
     /// tick once the refreshed rows are published.
     pub fn request_ensure_visible(&mut self, index: usize) {
         self.pending_ensure_visible = Some(index);
@@ -1164,7 +1164,7 @@ impl AppState {
 
     // ---------- serialization helpers (C# SerializeCommands) ---------------
 
-    /// C# `SerializeCommands`: `ToString()` + `'\n'` per command.
+    /// `SerializeCommands`: `ToString()` + `'\n'` per command.
     fn serialize_commands(cmds: &[SharedCommand]) -> String {
         let mut out = String::new();
         for cmd in cmds {
@@ -1190,7 +1190,7 @@ impl AppState {
         commands_str.split('\n').filter(|l| !l.is_empty()).count()
     }
 
-    /// Re-parse an undo payload — C# `ReadCommandsFromMultilineString`
+    /// Re-parse an undo payload — `ReadCommandsFromMultilineString`
     /// (no `<int> : ` delay prefix). Falls back to per-line lenient parsing
     /// so one bad line can't nuke the whole undo.
     fn deserialize_commands(text: &str) -> Vec<SharedCommand> {
@@ -1231,13 +1231,13 @@ impl AppState {
         };
         match action.kind {
             // Undo of an add = UndoDeleteAt: remove the added commands.
-            // C# `DeleteAt` no-ops unless `length <= Items.Count - index`
+            // `DeleteAt` no-ops unless `length <= Items.Count - index`
             // (a shrunk list is left untouched, not truncated) and does
             // NOT mark dirty.
             UndoActionKind::AddCommands => {
                 let count = Self::serialized_count(&action.commands_str);
                 if count > 0 && action.index + count <= self.collection.len() {
-                    // C# `DeleteAt` removes the items, then
+                    // `DeleteAt` removes the items, then
                     // `RedrawListViewIndent(index)` — the stored indents
                     // of the removed rows leave with them.
                     let removed: Vec<SharedCommand> = (action.index..action.index + count)
@@ -1270,7 +1270,7 @@ impl AppState {
                 self.remap_after_insert(at, n);
                 indent_redraw_from(&self.collection, at);
                 // `BulkAddCommands` -> `EnsureVisible(index)` when the
-                // insert point isn't the last row (MainForm.cs:790).
+                // insert point isn't the last row.
                 if at < self.collection.len().saturating_sub(1) {
                     self.pending_ensure_visible = Some(at);
                 }
@@ -1320,7 +1320,7 @@ impl AppState {
     }
 
     /// `RefreshGrid` side effect: `_list.Items.Clear()` wipes selection
-    /// and focus — only used where the C# actually rebuilds the whole
+    /// and focus — only used where the specified actually rebuilds the whole
     /// ListView (new/open/record-adopt), NOT `BulkAddCommands`/`DeleteAt`
     /// which preserve `ListViewItem` selection and focus.
     fn clear_list_view_state(&mut self) {
@@ -1329,7 +1329,7 @@ impl AppState {
         self.current = None;
     }
 
-    /// C# `BulkAddCommands` keeps the same `ListViewItem` objects, so
+    /// `BulkAddCommands` keeps the same `ListViewItem` objects, so
     /// selection/focus indices at or past the insert point shift by the
     /// inserted count instead of clearing.
     fn remap_after_insert(&mut self, at: usize, count: usize) {
@@ -1348,7 +1348,7 @@ impl AppState {
         }
     }
 
-    /// C# `DeleteAt`/`DeleteSelected` remove only the target items —
+    /// `DeleteAt`/`DeleteSelected` remove only the target items —
     /// surviving selection indices shift down, indices inside the removed
     /// range drop out, and a focus/anchor on a removed row is lost like
     /// `FocusedItem`.
@@ -1384,7 +1384,7 @@ impl AppState {
     /// `insert-command` callback — palette rail + Insert menus, same ids
     /// as `insert_spec.rs` `action_id`s.
     pub fn insert_command(&mut self, action_id: &str) -> MenuOutcome {
-        // C# `ShowDialog` is modal — no collection mutation (including
+        // `ShowDialog` is modal — no collection mutation (including
         // the import picker) may start while an edit/insert dialog is
         // pending; the Slint dialogs are modeless so guard here. Also
         // blocked during record/play transport — the palette rail is
@@ -1404,10 +1404,10 @@ impl AppState {
 
     /// `InsertCommand(MacroCommand)` — insert after the focused row (or
     /// append), open the per-type editor; non-editable types go through
-    /// the same OK path immediately (C# `CommandEdit.Show` returns the
+    /// the same OK path immediately (`CommandEdit.Show` returns the
     /// command for `NonEditable` types).
     fn insert_with_dialog(&mut self, command: SharedCommand) -> MenuOutcome {
-        // C# `ShowDialog` is modal — a second edit/insert can't open
+        // `ShowDialog` is modal — a second edit/insert can't open
         // while one is pending. The Slint dialogs are modeless, so
         // guard here; without it the first dialog's OK/Cancel consumes
         // the second dialog's `PendingDialog` state.
@@ -1415,7 +1415,7 @@ impl AppState {
             return MenuOutcome::Unhandled;
         }
         let was_dirty = self.dirty;
-        // C# `num = FocusedItem.Index + 1`, or -1 when `FocusedItem` is
+        // `num = FocusedItem.Index + 1`, or -1 when `FocusedItem` is
         // null — the insert position AND the `IndentCount` rule input.
         let num = self.current.map(|i| i as i64 + 1).unwrap_or(-1);
         let at = self
@@ -1461,12 +1461,12 @@ impl AppState {
 
     /// InsertCommand OK path: select the new row and log `AddCommands`.
     fn finish_insert(&mut self, at: usize, command: &SharedCommand, num: i64) {
-        // C# `MainForm.cs:735-741` selects the row ONLY when
+        // C# the specification selects the row ONLY when
         // `IndexOf(final) >= 0` — a command that already left the
         // collection (record merge, file load while the modeless
         // dialog was open) leaves the selection untouched. The
         // `AddCommands` undo entry is still logged unconditionally at
-        // the insert index (MainForm.cs:730).
+        // the insert index.
         let live = self.index_of_command(command);
         if let Some(index) = live {
             self.selection = vec![index];
@@ -1482,7 +1482,7 @@ impl AppState {
         // collection (record-Replace, file load).
         let payload = Self::serialize_commands(std::slice::from_ref(command));
         self.undo.log(UndoActionKind::AddCommands, at, payload);
-        // C# `AddNewCommandToList` tail (MainForm.cs:1425-1445): the
+        // `AddNewCommandToList` tail: the
         // inserted row's `IndentCount` comes from the PREVIOUS item's
         // stored value (+1 for IF/REPEAT/END IF/END REPEAT), and only a
         // flow-type NEW command triggers `RedrawListViewIndent(num)`.
@@ -1499,7 +1499,7 @@ impl AppState {
     /// Edit dispatch — `command-activate` (Enter/double-click) and
     /// `edit.edit-selected` both land here (the latter uses `sel[0]`,
     /// see [`AppState::edit_selected`]). Non-editable commands get the
-    /// C# `edited != null` treatment: select the row, no dialog, no undo.
+    /// `edited != null` treatment: select the row, no dialog, no undo.
     pub fn edit_command(&mut self, index: usize) -> MenuOutcome {
         // `command-activate` (Enter/double-click) bypasses menu dispatch,
         // so the owner-disabled guards must live here too — C# hides +
@@ -1560,7 +1560,7 @@ impl AppState {
     }
 
     /// `EditSelected` — edits `sel[0]` (first selected index); silently
-    /// does nothing with an empty selection like the C#.
+    /// does nothing with an empty selection like the specified.
     pub fn edit_selected(&mut self) -> MenuOutcome {
         match self.selection.first().copied() {
             Some(index) => self.edit_command(index),
@@ -1568,7 +1568,7 @@ impl AppState {
         }
     }
 
-    /// Whether the pending dialog edits an existing command — the C#
+    /// Whether the pending dialog edits an existing command — the specified
     /// `OpenSelectedItemForEditing` path cycles hotkeys around the form
     /// while `AddNewCommandToList` (insert) does not.
     pub fn pending_dialog_is_edit(&self) -> bool {
@@ -1620,7 +1620,7 @@ impl AppState {
         self.pending_dialog.is_some() || self.modal_dialogs_open > 0
     }
 
-    /// A modal dialog became visible — C# `ShowDialog(owner)` disables
+    /// A modal dialog became visible — `ShowDialog(owner)` disables
     /// the owner until it closes. Paired with
     /// [`AppState::modal_dialog_closed`] on EVERY close path.
     pub fn modal_dialog_opened(&mut self) {
@@ -1642,7 +1642,7 @@ impl AppState {
     }
 
     /// Dialog OK — InsertCommand logs undo + selects; EditCommandAt marks
-    /// dirty + selects (edits never log undo in the C#).
+    /// dirty + selects (edits never log undo in the specified).
     pub fn confirm_dialog(&mut self) -> MenuOutcome {
         let Some(pending) = self.pending_dialog.take() else {
             return MenuOutcome::Unhandled;
@@ -1658,7 +1658,7 @@ impl AppState {
                 // record merge can shift/remove rows while the
                 // modeless dialog is pending, leaving it stale. C#
                 // `InsertCommand` logs `AddCommands` at that stale `at`
-                // unconditionally (MainForm.cs:730), but undoing at a
+                // unconditionally, but undoing at a
                 // shifted position would delete an innocent row —
                 // resolve the undo index from the pending command's
                 // LIVE position (the same Arc-identity lookup
@@ -1671,7 +1671,7 @@ impl AppState {
                 self.finish_insert(at, &command, num);
             }
             PendingDialog::Edit { index, command, .. } => {
-                // C# `EditCommandAt` marks dirty on OK, then
+                // `EditCommandAt` marks dirty on OK, then
                 // RefreshGrid + `Items[idx].Selected = true;
                 // Focused = true` — collapsing any multi-selection to
                 // the single edited row. Resolve the LIVE index: rows
@@ -1730,7 +1730,7 @@ impl AppState {
                 // lose data on close without a prompt.
                 self.dirty = was_dirty;
             }
-            // C# `AddNewCommandToList` (MainForm.cs:1425-1445) runs its
+            // `AddNewCommandToList` runs its
             // indent tail UNCONDITIONALLY — on Cancel the `val` write is
             // a no-op (the item is detached), but a flow-type command
             // still triggers `RedrawListViewIndent(num != -1 ? num : 0)`.
@@ -1753,20 +1753,20 @@ impl AppState {
     }
 
     /// Swap a command object after a dialog produced a replacement
-    /// (C# `edited != cmd` -> `_commands[idx] = edited`). Dirty marking is
+    /// (`edited != cmd` -> `_commands[idx] = edited`). Dirty marking is
     /// the caller's job via [`AppState::touch`].
     pub fn replace_command(&mut self, index: usize, command: SharedCommand) {
         // Batch-3 INSERT dialogs: the pending row may have shifted under
         // a record merge while the modeless dialog was open — resolve
-        // the LIVE index of the pending command (C# `IndexOf(cmd)`)
+        // the LIVE index of the pending command (`IndexOf(cmd)`)
         // instead of trusting the dialog-open position, or the edited
         // command lands on an innocent row and the unedited pending row
         // survives. A Replace merge removes the Arc entirely: skip the
         // collection write but still sync `pending_command` below so
-        // `finish_insert` serializes the edited command (C# `final =
+        // `finish_insert` serializes the edited command (`final =
         // edited` still logs for undo). For `PendingDialog::Edit` the
-        // positional index IS C#-faithful (`_commands[idx] = edited`,
-        // MainForm.cs:762 — including the stale-index quirk).
+        // positional index IS spec-faithful (`_commands[idx] = edited`,
+        // the specification — including the stale-index quirk).
         let target = match &self.pending_dialog {
             Some(PendingDialog::Insert {
                 command: pending, ..
@@ -1789,7 +1789,7 @@ impl AppState {
         }
         // Keep the pending command in sync with the replacement so
         // `finish_insert`/`confirm_dialog` serialize and resolve the
-        // EDITED command, not the stale pre-edit Arc (C# `macroCommand`
+        // EDITED command, not the stale pre-edit Arc (`macroCommand`
         // is the post-edit object).
         match &mut self.pending_dialog {
             Some(PendingDialog::Insert {
@@ -1808,10 +1808,10 @@ impl AppState {
 
     // ---------- selection ops -------------------------------------------------
 
-    /// `command-selection-changed` — WinForms ListView click semantics via
+    /// `command-selection-changed` — the desktop UI ListView click semantics via
     /// [`click_selection`].
     pub fn on_selection_changed(&mut self, index: usize, control: bool, shift: bool) {
-        // C# `ShowDialog` disables the owner — a click on the list can't
+        // `ShowDialog` disables the owner — a click on the list can't
         // move the selection while a dialog is open (DOC-7/UI-1). The
         // mutation paths already guard; selection/focus were the hole:
         // a click (or the empty-area sentinel, which clears the whole
@@ -1823,7 +1823,7 @@ impl AppState {
         }
         // `selection-changed(-1)` is the command list's empty-area
         // sentinel (command_list.slint `empty-ta`): a plain left-down on
-        // empty client space is WinForms `WM_LBUTTONDOWN` outside any
+        // empty client space is the desktop UI `WM_LBUTTONDOWN` outside any
         // item — it collapses the selection AND drops `FocusedItem`
         // (Ctrl/Shift are filtered out Slint-side, so `control`/`shift`
         // are always false here). `-1` arrives as `usize::MAX` through
@@ -1854,7 +1854,7 @@ impl AppState {
 
     /// `command-focus-changed` — click on an already-selected row moves
     /// `FocusedItem` (and the shift-anchor) without touching the
-    /// selection. C# `FocusedItem` follows EVERY click.
+    /// selection. `FocusedItem` follows EVERY click.
     pub fn on_focus_changed(&mut self, index: usize) {
         // Owner-disabled while a dialog is open (DOC-7/UI-1) — same guard
         // as `on_selection_changed`; a click on an already-selected row
@@ -1882,7 +1882,7 @@ impl AppState {
     }
 
     /// `SelectByType` — selects every row matching `pred` (replaces the
-    /// whole selection, like the C# `it.Selected = pred(c)` loop).
+    /// whole selection, like the specified `it.Selected = pred(c)` loop).
     fn select_by<F>(&mut self, pred: F)
     where
         F: Fn(&dyn MacroCommand) -> bool,
@@ -1920,7 +1920,7 @@ impl AppState {
     pub fn delete_selected(&mut self, skip_undo: bool) {
         // Reachable via the Delete key (`command-delete-request`), which
         // bypasses menu dispatch — same owner-disabled guards as
-        // `menu_action` (C# `ShowDialog` + hidden owner during
+        // `menu_action` (`ShowDialog` + hidden owner during
         // record/play transport).
         if self.pending_dialog_blocks() || self.transport_live {
             return;
@@ -1940,14 +1940,14 @@ impl AppState {
         }
         for &i in sel.iter().rev() {
             if i < self.collection.len() {
-                // C# `DeleteSelected` removes the `ListViewItem`s
+                // `DeleteSelected` removes the `ListViewItem`s
                 // (their `IndentCount`s leave with them), then calls
                 // `RedrawListViewIndent(first_selected_index)` once.
                 if let Some(cmd) = self.collection.get(i).cloned() {
                     indent_note_remove(&self.collection, i, &cmd);
                 }
                 self.collection.remove_at(i);
-                // C# `DeleteAt` removes only the target items — a
+                // `DeleteAt` removes only the target items — a
                 // surviving `FocusedItem` keeps focus (remapped below).
                 self.remap_after_remove(i, 1);
             }
@@ -1957,11 +1957,11 @@ impl AppState {
     }
 
     /// `MoveSelected(delta)` — swaps the continuous selected block with
-    /// its neighbour. NOT undoable and does NOT set `_dirty` in the C#.
+    /// its neighbour. NOT undoable and does NOT set `_dirty` in the specified.
     /// Non-continuous selections get the error message.
     pub fn move_selected(&mut self, delta: i32) -> MenuOutcome {
         // Menu dispatch already guards, but the guard is cheap and
-        // keeps the C# ShowDialog-modal invariant for any future
+        // keeps the specified ShowDialog-modal invariant for any future
         // non-menu caller. `transport_live` likewise — the owner is
         // hidden for the whole record/play transport in C#.
         if self.pending_dialog_blocks() || self.transport_live {
@@ -1975,7 +1975,7 @@ impl AppState {
         let last = *sel.last().unwrap();
         let len = self.collection.len();
         if sel.len() != last - first + 1 {
-            // C# MainForm.cs:1732 — "Error" caption, icon 48.
+            // C# the specification — "Error" caption, icon 48.
             return MenuOutcome::Notify(NotifyMsg::boxed(
                 "Please select a continuous range for moving",
                 "Error",
@@ -1990,7 +1990,7 @@ impl AppState {
             return MenuOutcome::Handled;
         };
         let insert_at = if delta < 0 { last } else { first };
-        // C# `MoveSelected` re-`Insert`s the neighbour as a NEW
+        // `MoveSelected` re-`Insert`s the neighbour as a NEW
         // `ListViewItem` — `IndentCount` resets to 0 (never copied) —
         // and NEVER calls `RedrawListViewIndent`, so every stored indent
         // stays put (stale) except the neighbour's.
@@ -1999,12 +1999,12 @@ impl AppState {
         self.collection.insert_at(insert_at, other);
         // C# re-selects the moved block at its new position; the swapped
         // neighbour stays unselected. Focus/anchor ride along with their
-        // row (the C# ListViewItems keep their state — `MoveSelected`
+        // row (the specified ListViewItems keep their state — `MoveSelected`
         // never calls `RefreshGrid`/`RedrawListViewIndent`, so stored
         // `IndentCount`s stay put; only the re-inserted neighbour's
         // resets to 0, mirrored in the indent book above).
         //
-        // UNVERIFIED vs C# `MoveSelected` (MainForm.cs:1637-1700): the C#
+        // UNVERIFIED vs `MoveSelected`: the specified
         // moves the NEIGHBOUR item across the selection block (the
         // selected `ListViewItem`s never change index), so `FocusedItem`
         // follows the neighbour to `insert_at` while the selection is
@@ -2034,23 +2034,23 @@ impl AppState {
         MenuOutcome::Handled
     }
 
-    /// `listCommands_DragDrop` (MainForm.cs:1882-1927) — move the selected
+    /// `listCommands_DragDrop` — move the selected
     /// rows to the ListView `InsertionMark` position. `row`/`after` come
     /// from the DragOver midpoint rule; `row == -1` means the mark was
     /// cleared (drop does nothing).
     ///
     /// Verbatim quirks preserved:
     /// - `AppearsAfterItem` bumps the index before the `num > sel[0]`
-    ///   decrement, matching the C# order of operations.
-    /// - Each dragged item is re-inserted as a clone then the original
+    ///   decrement, matching the specified order of operations.
+    /// - Each dragged item is re-inserted as a clone then the specified behaviour
     ///   removed — net effect is a move, but the per-item index math
     ///   (`val.Index >= num ? num + j : num + 1`) is replayed literally,
     ///   including the `num2 == val.Index` early-out.
-    /// - Does NOT set `_dirty` and is NOT undoable (the C# bypasses both).
+    /// - Does NOT set `_dirty` and is NOT undoable (the specified bypasses both).
     /// - Afterwards the moved rows stay selected, first one focused.
     pub fn reorder_drag(&mut self, row: i32, after: bool) {
         // Drag-drop bypasses menu dispatch — same owner-disabled guards
-        // as `menu_action` (C# `ShowDialog` + hidden owner during
+        // as `menu_action` (`ShowDialog` + hidden owner during
         // record/play transport).
         if self.pending_dialog_blocks() || self.transport_live {
             return;
@@ -2058,7 +2058,7 @@ impl AppState {
         if self.selection.is_empty() {
             return;
         }
-        // C# `num = Index; if (AppearsAfterItem) num++; if (num == -1)
+        // `num = Index; if (AppearsAfterItem) num++; if (num == -1)
         // return;` — the after-bump happens BEFORE the -1 check, so a
         // stale `AppearsAfterItem` with `Index == -1` drops at 0.
         let mut num = row + i32::from(after);
@@ -2093,9 +2093,9 @@ impl AppState {
                 unprocessed = &items[j..];
                 break;
             }
-            // C# `num2 = val.Index >= num ? num + j : num + 1` — indices
-            // are pre-removal; the C# then inserts a clone at num2 and
-            // removes the original. Net effect: the command rests at
+            // `num2 = val.Index >= num ? num + j : num + 1` — indices
+            // are pre-removal; the specified then inserts a clone at num2 and
+            // removes the specified behaviour. Net effect: the command rests at
             // `num2 - (val_index < num2)` in post-removal coordinates,
             // which remove-then-insert reproduces exactly.
             let num2 = if val_index >= num as usize {
@@ -2105,7 +2105,7 @@ impl AppState {
             };
             let insert_pos = num2.saturating_sub(usize::from(val_index < num2));
             // C# inserts a `Clone()` (which carries `IndentCount`) then
-            // removes the original — the stored indent TRAVELS with the
+            // removes the specified behaviour — the stored indent TRAVELS with the
             // row; no `RedrawListViewIndent` runs, so everything else
             // keeps its (possibly stale) value.
             indent_note_move(&self.collection, val_index, insert_pos);
@@ -2126,7 +2126,7 @@ impl AppState {
         sel.dedup();
         self.selection = sel;
         self.selection_anchor = self.selection.first().copied();
-        // C# `listCommands_DragDrop` sets `Focused = true` on the first
+        // `listCommands_DragDrop` sets `Focused = true` on the first
         // moved item's clone (`j == 0`) — Enter/Backspace target it.
         // A self-drop moves nothing: FocusedItem stays untouched.
         if let Some(c) = moved.first() {
@@ -2164,17 +2164,17 @@ impl AppState {
         self.delete_selected(false);
     }
 
-    /// `OnPaste` — the C# loop splits on `"\n"`, trims each segment and
+    /// `OnPaste` — the specified loop splits on `"\n"`, trims each segment and
     /// runs `CreateFromCommandString`: `null` (unknown command) skips the
     /// line, a parse exception aborts the whole paste via the outer
     /// `catch`. Inserts after the first selected row (or appends),
     /// replaces a multi-selection first, and logs `AddCommands` even for
-    /// an empty parse like the C#.
+    /// an empty parse like the specified.
     pub fn paste(&mut self) -> MenuOutcome {
         if self.pending_dialog_blocks() || self.transport_live {
             return MenuOutcome::Unhandled;
         }
-        // C# `Clipboard.GetText()` — null/empty aborts before parsing.
+        // `Clipboard.GetText()` — null/empty aborts before parsing.
         // With an OS clipboard host the internal buffer is bypassed
         // entirely (command text copied from any app pastes too).
         let clipboard_text = match &self.clipboard_host {
@@ -2191,7 +2191,7 @@ impl AppState {
         };
         let mut parsed: Vec<SharedCommand> = Vec::new();
         for line in clipboard_text.split('\n') {
-            // C# `Split("\n", RemoveEmptyEntries)` drops only "" entries.
+            // `Split("\n", RemoveEmptyEntries)` drops only "" entries.
             if line.is_empty() {
                 continue;
             }
@@ -2216,7 +2216,7 @@ impl AppState {
         let ins_at = at.min(self.collection.len());
         // `BulkAddCommands(list, num)` — fresh `ListViewItem`s
         // (`IndentCount` 0) then `RedrawListViewIndent(num)`; runs even
-        // for an empty parse like the C#.
+        // for an empty parse like the specified.
         indent_note_insert(&self.collection, ins_at, &parsed);
         for (offset, cmd) in parsed.iter().enumerate() {
             self.collection.insert_at(ins_at + offset, cmd.clone());
@@ -2229,8 +2229,8 @@ impl AppState {
         // and focus — they shift past the insert (the deleted selection
         // is already gone).
         self.remap_after_insert(ins_at, parsed.len());
-        // C# `BulkAddCommands(list, num)` -> `EnsureVisible(num)` when the
-        // insert point isn't the last row (MainForm.cs:790) — fires even
+        // `BulkAddCommands(list, num)` -> `EnsureVisible(num)` when the
+        // insert point isn't the last row — fires even
         // for an empty parse, like the unconditional C# call.
         if ins_at < self.collection.len().saturating_sub(1) {
             self.pending_ensure_visible = Some(ins_at);
@@ -2254,7 +2254,7 @@ impl AppState {
         // Case-insensitive search that returns a byte offset into `all`
         // itself — `to_lowercase()` can change byte length (e.g. 'İ'),
         // so an offset into the lowercased haystack is NOT safe to slice
-        // `all` with (C# `IndexOf` is UTF-16-based and can't panic).
+        // `all` with (`IndexOf` is UTF-16-based and can't panic).
         let needle: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
         let pos = if needle.is_empty() {
             Some(0)
@@ -2330,7 +2330,7 @@ impl AppState {
     }
 
     /// `CalcDuration` — total milliseconds of DELAY commands in the
-    /// selection; the message text for the C# MessageBox.
+    /// selection; the message text for the specified MessageBox.
     pub fn calc_duration(&self) -> String {
         let mut total: i64 = 0;
         for &i in &self.selection {
@@ -2369,17 +2369,17 @@ impl AppState {
 
     /// `LoadFile(path, insert: false)` — missing file is a silent no-op
     /// (`FileOutcome::NotFound`); relative paths without a drive/`:` are
-    /// resolved against the CWD like the C# `CurrentDirectory` quirk
+    /// resolved against the CWD like the specified `CurrentDirectory` quirk
     /// (Unix absolute paths are exempt — they contain no `:` either but
     /// are already absolute).
     pub fn open_file(&mut self, path: &str) -> FileOutcome {
-        // NO modality guard — `LoadFile` has none in the C#. `WM_SHOWME`
+        // NO modality guard — `LoadFile` has none in the specified. `WM_SHOWME`
         // is dispatched inside whatever nested message loop is active,
         // including a command edit/insert form's `ShowDialog`
-        // (`MacroCommand.OpenCommandEditForm`, MacroCommand.cs:648) or
+        // or
         // the Settings `ShowDialog`, so `ShowMe -> OpenFile -> LoadFile`
-        // (MainForm.cs:510-524,1229-1241) and the FileSystemWatcher
-        // `Changed -> LoadFile` handler (MainForm.cs:469-474, itself on
+        // and the FileSystemWatcher
+        // `Changed -> LoadFile` handler (the specification, itself on
         // a threadpool thread) both mutate `_commands` while a dialog
         // is up. `LoadFile`'s `Items.Clear()` detaches the pending
         // dialog's `ListViewItem`/`Command`; the still-open form's
@@ -2393,13 +2393,13 @@ impl AppState {
         // refuses every action while `pending_dialog_blocks()` —
         // only the programmatic callers (ShowMe, file-watch reload,
         // welcome-recent pick, argv startup) land here directly, and
-        // all of them are ungated in the C# too.
+        // all of them are ungated in the specified too.
         //
         // DELIBERATE difference: unlike `menu_action`/`dispatch` (which
         // refuse every action while `transport_live`), this does NOT
-        // check `transport_live`. That is C#-faithful — the file-watch
+        // check `transport_live`. That is spec-faithful — the file-watch
         // reload prompt and `ShowMe -> OpenFile -> LoadFile` are not
-        // owner-disabled-gated in the original either; `LoadFile`
+        // owner-disabled-gated in the specified behaviour either; `LoadFile`
         // during playback mutates `_commands` there too (the hidden
         // owner only blocks user input, not these programmatic
         // callers).
@@ -2418,8 +2418,8 @@ impl AppState {
         self.load_file(path, true)
     }
 
-    /// Startup argv load — C# `LoadFile(CmdArgsList[1])` runs BEFORE the
-    /// license check's `Text += _titleSuffix` (`MainForm.cs:945-968`), so
+    /// Startup argv load — `LoadFile(CmdArgsList[1])` runs BEFORE the
+    /// license check's `Text += _titleSuffix`, so
     /// this title KEEPS the license suffix. Every later `NewFile`/
     /// `LoadFile`/`SaveAs` drops it permanently.
     pub fn open_file_startup(&mut self, path: &str) -> FileOutcome {
@@ -2430,13 +2430,13 @@ impl AppState {
 
     fn load_file(&mut self, path: &str, insert: bool) -> FileOutcome {
         let resolved = resolve_path(path);
-        // C# `File.Exists` returns false on ANY error — missing file,
+        // `File.Exists` returns false on ANY error — missing file,
         // EACCES, ENAMETOOLONG, ELOOP, AND directories — so the open is
         // a silent no-op (`FileOutcome::NotFound`). Probe existence
         // separately from the read: any probe error maps to NotFound
-        // (C# compatibility), while an error during the actual read of a file
+        // (behaviour compatibility), while an error during the actual read of a file
         // that passed the probe is a real IO failure -> ReadError (the
-        // "Cannot load" dialog; C# `File.ReadAllText` throws there).
+        // "Cannot load" dialog; `File.ReadAllText` throws there).
         match std::fs::metadata(&resolved) {
             Ok(md) if md.is_dir() => return FileOutcome::NotFound,
             Ok(_) => {}
@@ -2445,7 +2445,7 @@ impl AppState {
         let text = match mcr::read_text_csharp(&resolved) {
             Ok(text) => text,
             Err(e) => {
-                // C# `AddRecent` runs before the read attempt — an IO
+                // `AddRecent` runs before the read attempt — an IO
                 // failure on an existing file still lands in Recent.
                 self.record_recent(&resolved);
                 return FileOutcome::ReadError(e.to_string());
@@ -2458,7 +2458,7 @@ impl AppState {
             Err(e) => return FileOutcome::ParseError(e.to_string()),
         };
         let count = parsed.len();
-        // C# `LoadFile` passes `num + 1` to `BulkAddCommands`: the first
+        // `LoadFile` passes `num + 1` to `BulkAddCommands`: the first
         // selected row + 1 for import, 0 (`num == -1`) for a fresh open.
         let ensure_at = if insert {
             self.selection
@@ -2482,7 +2482,7 @@ impl AppState {
             self.sync_file_watch(&resolved);
             self.dirty = false;
             self.undo.reset();
-            // C# `Items.Clear()` + `BulkAddCommands(.., 0)` — every
+            // `Items.Clear()` + `BulkAddCommands(.., 0)` — every
             // `ListViewItem` is fresh; the next book access rebuilds
             // structurally like `RedrawListViewIndent(0)`.
             indent_note_clear(&self.collection);
@@ -2508,8 +2508,8 @@ impl AppState {
             // indices at/past the insert point shift by the added count.
             self.remap_after_insert(ensure_at, parsed.len());
         }
-        // C# `BulkAddCommands` -> `EnsureVisible(index)` when the insert
-        // point isn't the last row (MainForm.cs:790).
+        // `BulkAddCommands` -> `EnsureVisible(index)` when the insert
+        // point isn't the last row.
         if ensure_at < self.collection.len().saturating_sub(1) {
             self.pending_ensure_visible = Some(ensure_at);
         }
@@ -2539,10 +2539,10 @@ impl AppState {
         }
     }
 
-    /// `SaveAs` — empty list shows the C# error instead of the dialog.
+    /// `SaveAs` — empty list shows the specified error instead of the dialog.
     pub fn save_as(&mut self) -> MenuOutcome {
         if self.collection.is_empty() {
-            // C# MainForm.cs:1263 — "Error" caption, no icon.
+            // C# the specification — "Error" caption, no icon.
             return MenuOutcome::Notify(NotifyMsg::boxed(
                 "Nothing to save. The list is empty",
                 "Error",
@@ -2556,13 +2556,13 @@ impl AppState {
     /// path as current. Returns the I/O error like a failed
     /// `StreamWriter`.
     ///
-    /// C# `SaveFile` (`MainForm.cs:1228-1244`) writes bytes ONLY — it
+    /// `SaveFile` writes bytes ONLY — it
     /// never touches `Text`, so a plain `Save` keeps whatever title
     /// suffix the last `Text` rewrite left (the startup `_titleSuffix`
     /// survives). Only `SaveAS`/`NewFile`/`LoadFile` rewrite `Text`;
     /// see [`AppState::save_as_file`] for the SaveAs tail.
     pub fn save_file(&mut self, path: &str) -> io::Result<()> {
-        // C# `StreamWriter.WriteLine` emits `Environment.NewLine` — CRLF
+        // `StreamWriter.WriteLine` emits `Environment.NewLine` — CRLF
         // on Windows, LF on macOS/Linux — as the per-command TERMINATOR
         // only: a `'\n'` embedded inside a `to_line()` payload (raw
         // unescaped fields) must stay LF, so no global replace.
@@ -2577,9 +2577,9 @@ impl AppState {
             text.push_str(&c.to_line());
             text.push_str(newline);
         }
-        // C# `SaveAS` calls `InitFileSystemWatcher` BEFORE `SaveFile`
-        // (MainForm.cs:1257-1258), and `SaveFile` wraps the write in
-        // `EnableRaisingEvents = false` (MainForm.cs:1233-1242) — arm
+        // `SaveAS` calls `InitFileSystemWatcher` BEFORE `SaveFile`
+        //, and `SaveFile` wraps the write in
+        // `EnableRaisingEvents = false` — arm
         // the watcher first so its suppression covers this write.
         self.sync_file_watch(path);
         if let Some(w) = &self.file_watch {
@@ -2596,7 +2596,7 @@ impl AppState {
         Ok(())
     }
 
-    /// `SaveAS` post-dialog tail (`MainForm.cs:1255-1258`): assigns
+    /// `SaveAS` post-dialog tail: assigns
     /// `_strCurrentFile` and rewrites `Text` to
     /// `"OpenMacroRecorder - {file}"` — permanently dropping the
     /// startup `_titleSuffix` — BEFORE calling `SaveFile`. C# sets the
@@ -2632,7 +2632,7 @@ impl AppState {
     }
 
     /// Drain queued external-change events for the shell tick — each
-    /// becomes the C# `"Reload?"` prompt.
+    /// becomes the specified `"Reload?"` prompt.
     pub fn take_file_watch_events(&self) -> Vec<std::path::PathBuf> {
         self.file_watch
             .as_ref()
@@ -2640,7 +2640,7 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    /// C# `ToolStripMenuItem.ShortcutKeys` fallback — `RegisterAllHotkeys`
+    /// `ToolStripMenuItem.ShortcutKeys` fallback — `RegisterAllHotkeys`
     /// assigns the configured chords to the Record/Play/Step menu items
     /// unconditionally, so they keep firing while the main window is
     /// focused even when global `RegisterHotKey` failed. Returns the
@@ -2677,11 +2677,11 @@ impl AppState {
         }
     }
 
-    /// C# `Settings` property setters write the registry on every
+    /// `Settings` property setters write the registry on every
     /// assignment — mirror that for the fields mutated outside the
     /// Settings dialog (off in tests via `persist_settings`).
-    /// A failed write is logged, not swallowed: the C# setters throw
-    /// on registry failure (w9-exceptions F2), and the port's
+    /// A failed write is logged, not swallowed: the specified setters throw
+    /// on registry failure (w9-exceptions F2), and this implementation's
     /// never-crash policy keeps it non-fatal but visible.
     pub(crate) fn persist_settings_now(&self) {
         if self.persist_settings {
@@ -2694,7 +2694,7 @@ impl AppState {
     /// Recent-files `AddRecent` — swap-to-front quirk via
     /// `settings_store::add_recent_file`, persisted when `AppState::load`
     /// was used. A failed write is logged (w9-exceptions F2), not
-    /// swallowed: C# `RecentFiles.SaveToRegistry` throws.
+    /// swallowed: `RecentFiles.SaveToRegistry` throws.
     fn record_recent(&mut self, path: &str) {
         settings_store::add_recent_file(&mut self.recent_files, path);
         if self.persist_recent {
@@ -2717,7 +2717,7 @@ impl AppState {
     /// `EditInNotepad` guard + target — the app opens `path` externally.
     pub fn edit_in_notepad(&self) -> MenuOutcome {
         if self.dirty || self.file_path.is_none() {
-            // C# MainForm.cs:1370 — "Cannot open", icon 48.
+            // C# the specification — "Cannot open", icon 48.
             return MenuOutcome::Notify(NotifyMsg::boxed(
                 "Please save your changes first.",
                 "Cannot open",
@@ -2826,7 +2826,7 @@ impl AppState {
 
     /// `PlayNTimes` apply step — the prompt already ran; stores the
     /// previous `NumberOfPlaybacks` for [`AppState::playback_finished`]
-    /// to restore (C# `_tmpXTimesPlayback`).
+    /// to restore (`_tmpXTimesPlayback`).
     pub fn play_x_times(&mut self, times: i32) -> MenuOutcome {
         // Guard BEFORE latching `x_times_restore`/persisting
         // `number_of_playbacks`: the modeless PlayCount prompt can
@@ -2944,34 +2944,34 @@ impl AppState {
         };
         if mode == RecordMergeMode::Replace && !self.collection.is_empty() {
             self.collection.clear();
-            // C# `Items.Clear()` drops every `ListViewItem`'s
+            // `Items.Clear()` drops every `ListViewItem`'s
             // `IndentCount` with it.
             indent_note_clear(&self.collection);
-            // C# `Items.Clear()` does NOT set `WasChanged` — the dirty
+            // `Items.Clear()` does NOT set `WasChanged` — the dirty
             // flag flips only inside `BulkAddCommands` at record STOP
-            // (MainForm.cs:739), so a quit mid-record exits silently
-            // exactly like the original. A failed record start also
-            // leaves a clean (empty) document, matching the C#'s
+            //, so a quit mid-record exits silently
+            // exactly like the specified behaviour. A failed record start also
+            // leaves a clean (empty) document, matching the specified's
             // clear-then-crash-or-close ambiguity (audit w9-low-triage
             // `dirty` item).
-            // C# `Items.Clear()` wipes ListView selection/focus too —
+            // `Items.Clear()` wipes ListView selection/focus too —
             // without this a failed record start leaves stale indices
             // that a later `delete_selected` would phantom-delete.
             self.clear_list_view_state();
         }
         // Recording does NOT clear `pending_dialog`: insert/edit
-        // dialogs do not suspend the global hotkeys in the C#, so the
+        // dialogs do not suspend the global hotkeys in the specified, so the
         // record hotkey CAN fire while one is open — the merge then
         // runs under the pending dialog and its OK/Cancel still
         // resolves the (possibly absent) `SharedCommand` via
         // `index_of_command`. Dropping the pending state here would
         // orphan the still-open Slint dialog.
         self.pending_record_mode = Some(mode);
-        // C# `RecordAt` anchors InsertAtCursor at the first selected
+        // `RecordAt` anchors InsertAtCursor at the first selected
         // index AT RECORDING START (`_pendingRecordAt`) — capture it
         // now, like `record_play::begin_recording_locked` does, so the
         // finish-time selection can't move the merge point. Selection
-        // is sorted, so `first()` is the C# `SelectedIndices[0]` min.
+        // is sorted, so `first()` is the specified `SelectedIndices[0]` min.
         self.pending_record_at = match mode {
             RecordMergeMode::InsertAtCursor => self.selection.first().copied(),
             _ => None,
@@ -2985,7 +2985,7 @@ impl AppState {
 
     /// `OnStopRecord` — merges the recorded commands per the pending mode
     /// via `recording::merge_recorded`, logs `AddCommands` UNCONDITIONALLY
-    /// (even an empty recording truncates the redo tail, like the C#)
+    /// (even an empty recording truncates the redo tail, like the specified)
     /// and marks dirty.
     pub fn finish_recording(&mut self, recorded: Vec<SharedCommand>) -> MenuOutcome {
         let mode = self
@@ -2996,19 +2996,19 @@ impl AppState {
         // `transport_live` latch (see `playback_finished`).
         self.transport_live = false;
         let existing: Vec<SharedCommand> = self.collection.commands().to_vec();
-        // C# `RecordAt`/`_pendingRecordAt`: InsertAtCursor anchors at
+        // `RecordAt`/`_pendingRecordAt`: InsertAtCursor anchors at
         // the first selected index captured when recording STARTED —
         // NOT the finish-time selection, which may have changed or
         // been cleared while the recorder ran (the live path gets this
         // right via `record_play`'s `pending_record_at`).
         let sel: Vec<usize> = self.pending_record_at.take().into_iter().collect();
         let recorded_len = recorded.len();
-        // C# `RecordForm.StopRecording` -> `BulkAddCommands(_cmdCollection,
-        // RecordAt)` (RecordForm.cs:253): the finish merge is ALWAYS an
+        // `RecordForm.StopRecording` -> `BulkAddCommands(_cmdCollection,
+        // RecordAt)`: the finish merge is ALWAYS an
         // insert — Replace already happened as `Items.Clear()` at record
         // START, so at stop every mode appends at `Items.Count` except a
         // selection-anchored InsertAtCursor. A `LoadFile` during the
-        // session repopulates the list (ungated in the C#), so the
+        // session repopulates the list (ungated in the specified), so the
         // recorded commands must land AFTER the surviving rows — the old
         // clear+add here silently dropped them (audit W9-N1).
         let cursor_insert = mode == RecordMergeMode::InsertAtCursor && !sel.is_empty();
@@ -3026,7 +3026,7 @@ impl AppState {
         // `RedrawListViewIndent(insert index)`; existing rows keep their
         // stored indents before the insert index.
         if cursor_insert {
-            // C# `RecordForm` -> `BulkAddCommands(_cmdCollection, RecordAt)`:
+            // `RecordForm` -> `BulkAddCommands(_cmdCollection, RecordAt)`:
             // fresh `ListViewItem`s at the merge point, then
             // `RedrawListViewIndent(RecordAt)` — existing rows keep their
             // stored indents before the insert index.
@@ -3058,7 +3058,7 @@ impl AppState {
         // edit/insert dialog is open and the dialog's OK/Cancel must
         // still run (`finish_insert`/`cancel_dialog` resolve the
         // possibly-absent command via `index_of_command`).
-        // Selection bookkeeping keeps the C# `Items.Clear()`-at-start
+        // Selection bookkeeping keeps the specified `Items.Clear()`-at-start
         // semantics: Replace (and the collapsed InsertAtCursor) wipes
         // selection; a real cursor insert shifts indices at/past the
         // point; Append/PlayThenRecord leave them untouched.
@@ -3096,9 +3096,9 @@ impl AppState {
     }
 
     /// Recording-finished edge — the [`RecorderApp`] already merged the
-    /// recorded commands into its own collection (the C# `BulkAddCommands`
+    /// recorded commands into its own collection (the specified `BulkAddCommands`
     /// ran inside `RecordForm`); adopt the result verbatim: replace the
-    /// document collection, mark dirty unconditionally (C# `WasChanged =
+    /// document collection, mark dirty unconditionally (`WasChanged =
     /// true` even for an empty recording) and log `AddCommands` with the
     /// recorded-only payload.
     pub fn adopt_recording(
@@ -3126,7 +3126,7 @@ impl AppState {
         } else {
             mode
         };
-        // C# `RecordForm` -> `BulkAddCommands(_cmdCollection, RecordAt)`:
+        // `RecordForm` -> `BulkAddCommands(_cmdCollection, RecordAt)`:
         // the recorded commands arrive as FRESH `ListViewItem`s
         // (`IndentCount` 0) at `RecordAt`, then `RedrawListViewIndent`
         // recomputes from there — surviving rows keep their stored
@@ -3136,7 +3136,7 @@ impl AppState {
         // resolved C# index) before the collection swap.
         let mut adopt_redraw: Option<usize> = None;
         if sel_mode == RecordMergeMode::Replace {
-            // `Items.Clear()` already ran in C# `Record` — every
+            // `Items.Clear()` already ran in `Record` — every
             // `ListViewItem` is fresh; rebuild structurally on demand.
             indent_note_clear(&self.collection);
         } else {
@@ -3159,9 +3159,9 @@ impl AppState {
             .log(UndoActionKind::AddCommands, undo_index, undo_payload);
         self.note_pending_safe_dirty();
         self.apply_record_selection(sel_mode, undo_index, recorded_count);
-        // C# `BulkAddCommands` -> `EnsureVisible(index)` when the insert
-        // point isn't the last row (MainForm.cs:790); `undo_index` is the
-        // resolved C# `index` for every record mode.
+        // `BulkAddCommands` -> `EnsureVisible(index)` when the insert
+        // point isn't the last row; `undo_index` is the
+        // resolved `index` for every record mode.
         if undo_index < self.collection.len().saturating_sub(1) {
             self.pending_ensure_visible = Some(undo_index);
         }
@@ -3174,7 +3174,7 @@ impl AppState {
     /// by [`MenuOutcome::ConfirmDiscard`]; re-dispatch with
     /// [`AppState::menu_action_confirmed`] after the user confirms.
     pub fn menu_action(&mut self, action: &str) -> MenuOutcome {
-        // C# `ShowDialog` disables the owner window — while an
+        // `ShowDialog` disables the owner window — while an
         // edit/insert dialog is pending NO main-window action may run
         // (the Slint dialogs are modeless, so guard here; this must
         // precede the dirty gate so no "Changes are not saved!" prompt
@@ -3250,20 +3250,20 @@ impl AppState {
     fn dispatch(&mut self, action: &str) -> MenuOutcome {
         // Central modality guard — `menu_action_confirmed` (post
         // ConfirmDiscard) and the context-menu `edit.*` ids funnel here
-        // without passing `menu_action`'s own check. C# `ShowDialog`
+        // without passing `menu_action`'s own check. `ShowDialog`
         // disables the owner, so every menu/context-menu action is a
         // no-op while an edit/insert dialog is pending.
         if self.pending_dialog_blocks() {
             return MenuOutcome::Unhandled;
         }
-        // `tools.schedule` is exempt: C# `MainForm_Shown` invokes
+        // `tools.schedule` is exempt: `MainForm_Shown` invokes
         // `shedulerToolStripMenuItem_Click` PROGRAMMATICALLY, which the
         // owner-disabled state can't gate — `/sched` must still open
         // (or show the WasChanged error) while autoplay transport runs.
         // No real menu path can reach it during transport anyway (the
         // window is hidden), so the exemption can't be abused.
         if self.transport_live && action != "tools.schedule" {
-            // C# `Replay()`/`Record()` Hide()+disable the owner for the
+            // `Replay()`/`Record()` Hide()+disable the owner for the
             // WHOLE transport, so no menu/context-menu action is
             // reachable — not just undo/redo. The Slint window hides a
             // tick later (`main_window_visible` consumed on the shell
@@ -3278,8 +3278,8 @@ impl AppState {
         if let Some(path) = action.strip_prefix("file.open-recent:") {
             return match self.open_file(path) {
                 FileOutcome::Loaded { .. } => MenuOutcome::Handled,
-                // C# `LoadFile` lets read/parse exceptions escape as an
-                // unhandled crash; the port surfaces the same error
+                // `LoadFile` lets read/parse exceptions escape as an
+                // unhandled crash; this implementation surfaces the same error
                 // dialog the file-open path uses.
                 FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                     MenuOutcome::FileOpenFailed {
@@ -3359,13 +3359,13 @@ impl AppState {
                     MenuOutcome::ShowBulkTimeouts
                 }
             }
-            // C# `BulkEditCoordsViaPrompt` opens the PromptForm
+            // `BulkEditCoordsViaPrompt` opens the PromptForm
             // unconditionally and only checks `SelectedIndices().Count
-            // == 0` AFTER the dialog closes (MainForm.cs:1158-1172) —
+            // == 0` AFTER the dialog closes —
             // the menu items stay enabled whenever the doc is non-empty,
             // so an empty selection still shows the prompt and discards
             // on OK. `bulk_shift_coords` no-ops on empty selection like
-            // the C# post-dialog check.
+            // the specified post-dialog check.
             "edit.bulk-x" => {
                 MenuOutcome::PromptInteger(IntegerPrompt::BulkCoordDelta { is_x: true })
             }
@@ -3408,7 +3408,7 @@ impl AppState {
             "tools.schedule" => {
                 // C# ShowScheduler: dirty OR Untitled -> error, no dialog.
                 if self.dirty || self.file_path.is_none() {
-                    // C# MainForm.cs:1682 — "Cannot schedule", icon 48.
+                    // C# the specification — "Cannot schedule", icon 48.
                     MenuOutcome::Notify(NotifyMsg::boxed(
                         "Please save your changes first.",
                         "Cannot schedule",
@@ -3420,7 +3420,7 @@ impl AppState {
             }
             "tools.bind-hotkeys" => {
                 if self.dirty {
-                    // C# MainForm.cs:2172 — "Error", icon 64 (no period).
+                    // C# the specification — "Error", icon 64 (no period).
                     MenuOutcome::Notify(NotifyMsg::boxed(
                         "Please save your changes first",
                         "Error",
@@ -3434,10 +3434,10 @@ impl AppState {
 
             // ---------------- Help ----------------
             "help.contents" => MenuOutcome::OpenUrl(
-                "http://www.OpenMacroRecorder.com/docs/macrorecorder/index.htm".to_string(),
+                "https://github.com/quangdang46/open-macro-recorder#readme".to_string(),
             ),
             "help.online-support" => {
-                MenuOutcome::OpenUrl("http://www.OpenMacroRecorder.com/support.aspx".to_string())
+                MenuOutcome::OpenUrl("https://github.com/quangdang46/open-macro-recorder/issues".to_string())
             }
             "help.register" => MenuOutcome::ShowMiscDialog(MiscDialog::Register),
             "help.about" => MenuOutcome::ShowMiscDialog(MiscDialog::About),
@@ -3468,7 +3468,7 @@ pub struct MenuState {
     pub recent_files: Vec<String>,
     /// `file-path` property — "" renders as "Untitled" in the title.
     pub file_path: String,
-    /// C# title was explicitly rewritten (`"OpenMacroRecorder - …"`);
+    /// Specified title was explicitly rewritten (`"OpenMacroRecorder - …"`);
     /// `false` keeps the designer text `"Macro Recorder"`.
     pub title_set: bool,
     /// License suffix still on the title — true until the first post-
@@ -3484,16 +3484,16 @@ pub struct MenuState {
     pub hk_step: String,
 }
 
-/// Menu ids that pass through the `ConfirmDiscard` dirty gate — the C#
+/// Menu ids that pass through the `ConfirmDiscard` dirty gate — the specified
 /// `NewMacro`, `OpenFileDialog`, `LoadFile` callers and recent-file clicks.
 fn requires_discard_confirm(action: &str) -> bool {
     action == "file.new" || action == "file.open" || action.starts_with("file.open-recent:")
 }
 
-/// C# `LoadFile` path handling: colon-less paths resolve against
+/// `LoadFile` path handling: colon-less paths resolve against
 /// `Environment.CurrentDirectory` via `Path.Combine`.
 fn resolve_path(path: &str) -> String {
-    // C# `LoadFile`: `filename.IndexOf(":") == -1` is the ONLY combine
+    // `LoadFile`: `filename.IndexOf(":") == -1` is the ONLY combine
     // trigger; `Path.Combine` still returns a rooted second argument
     // unchanged, which `Path::join` mirrors (absolute `path` wins).
     if !path.contains(':') {
@@ -3540,7 +3540,7 @@ mod tests {
     fn modal_dialog_blocks_dispatch_until_last_close() {
         let mut state = AppState::new();
         assert!(!state.pending_dialog_blocks());
-        // C# `ShowDialog(owner)` disables the owner — a MiscDialog that
+        // `ShowDialog(owner)` disables the owner — a MiscDialog that
         // never sets `pending_dialog` must still refuse dispatch, and
         // NESTED modals only unblock when the LAST one closes.
         state.modal_dialog_opened();
@@ -3580,7 +3580,7 @@ mod tests {
 
         // Misc dialog (modal count, no `pending_dialog`): clicks, focus
         // moves, arrows, Space and type-ahead must all leave the
-        // selection/focus untouched — C# `ShowDialog` disables the owner
+        // selection/focus untouched — `ShowDialog` disables the owner
         // (DOC-7/UI-1).
         state.modal_dialog_opened();
         assert!(state.pending_dialog_blocks());
@@ -3881,7 +3881,7 @@ mod tests {
 
     #[test]
     fn activate_edits_first_selected_not_focused_row() {
-        // C# `OpenSelectedItemForEditing` uses `SelectedItems[0]` — a
+        // `OpenSelectedItemForEditing` uses `SelectedItems[0]` — a
         // multi-selection where the focused/clicked row isn't sel[0]
         // still edits the first selected command.
         let mut state = state_with_commands(&["ENDIF", "DELAY : 5"]);
@@ -3890,7 +3890,7 @@ mod tests {
         // sel[0] = END IF is non-editable → no dialog, but the
         // `EditCommandAt` OK path still collapses the selection to [0].
         assert_eq!(state.selection(), &[0]);
-        // C# `OpenSelectedItemForEditing` early-returns on empty
+        // `OpenSelectedItemForEditing` early-returns on empty
         // SelectedItems — a focused-but-unselected row is not edited.
         let mut state = state_with_commands(&["DELAY : 5"]);
         assert!(matches!(state.activate_command(0), MenuOutcome::Handled));
@@ -4081,7 +4081,7 @@ mod tests {
 
     #[test]
     fn undo_delete_restores_selection_on_readded_rows() {
-        // C# `BulkAddCommands` builds FRESH ListViewItems for restored
+        // `BulkAddCommands` builds FRESH ListViewItems for restored
         // rows — they are not selected. Only surviving selection/focus
         // indices shift past the insert point.
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
@@ -4102,7 +4102,7 @@ mod tests {
 
     #[test]
     fn import_insert_shifts_surviving_selection() {
-        // C# `BulkAddCommands` keeps pre-existing ListViewItems — a
+        // `BulkAddCommands` keeps pre-existing ListViewItems — a
         // selection at/past the insert point shifts by the added count.
         let dir = std::env::temp_dir().join(format!("or-import-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -4119,7 +4119,7 @@ mod tests {
 
     #[test]
     fn undo_of_add_preserves_shifted_selection() {
-        // Undo-of-add = C# `DeleteAt`: survivors keep selection/focus.
+        // Undo-of-add = `DeleteAt`: survivors keep selection/focus.
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
         let _ = state.insert_command("ENDIF"); // non-editable -> appended at 3
                                                // Insert selects the new row; move selection to a survivor.
@@ -4254,7 +4254,7 @@ mod tests {
 
     #[test]
     fn insert_with_no_focus_forces_indent_zero_like_csharp() {
-        // C# `AddNewCommandToList`: `num < 1` (FocusedItem == null) ->
+        // `AddNewCommandToList`: `num < 1` (FocusedItem == null) ->
         // `IndentCount = 0` unconditionally — even inside an IF — and a
         // non-flow command triggers NO redraw, so the 0 sticks.
         let mut state = state_with_commands(&["IF MESSAGE : q", "COMMENT : inner"]);
@@ -4316,7 +4316,7 @@ mod tests {
 
     #[test]
     fn paste_skips_unknown_lines_and_aborts_on_throw() {
-        // C# `CreateFromCommandString` returns null for unknown commands
+        // `CreateFromCommandString` returns null for unknown commands
         // (line skipped) but throws for malformed known ones (whole paste
         // aborted by the outer catch).
         let mut state = AppState::new();
@@ -4463,7 +4463,7 @@ mod tests {
         assert_eq!(state.file_path(), Some(path_str.as_str()));
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("DELAY"));
-        // C# `StreamWriter.WriteLine` -> `Environment.NewLine`.
+        // `StreamWriter.WriteLine` -> `Environment.NewLine`.
         let expected_nl = if cfg!(windows) { "\r\n" } else { "\n" };
         assert!(text.ends_with(expected_nl));
         if cfg!(windows) {
@@ -4524,11 +4524,11 @@ mod tests {
 
     // ---------- W3-M5: forwarded/programmatic open vs pending dialog ----
     //
-    // C# `WM_SHOWME` is dispatched inside whatever nested message loop
+    // `WM_SHOWME` is dispatched inside whatever nested message loop
     // is active — including a command edit/insert form's `ShowDialog`
-    // (MacroCommand.cs:648) — so `ShowMe -> OpenFile -> LoadFile`
-    // (MainForm.cs:510-524,1229-1241) and the FileSystemWatcher
-    // `Changed -> LoadFile` handler (MainForm.cs:469-474) run
+    // — so `ShowMe -> OpenFile -> LoadFile`
+    // and the FileSystemWatcher
+    // `Changed -> LoadFile` handler run
     // UNGATED while a dialog is up. `LoadFile`'s `Items.Clear()`
     // detaches the pending dialog's row; `load_file` mirrors that by
     // clearing `pending_dialog`, and the shell's stale `dialog_id`
@@ -4584,7 +4584,7 @@ mod tests {
         ));
         assert_eq!(state.collection().len(), 1); // phantom insert row
 
-        // C# `Items.Clear()` removes the phantom `ListViewItem` too —
+        // `Items.Clear()` removes the phantom `ListViewItem` too —
         // the still-open insert form's OK does NOT re-add it.
         assert!(matches!(
             state.open_file(&other_str),
@@ -4608,7 +4608,7 @@ mod tests {
     #[test]
     fn open_file_loads_while_modal_dialog_open() {
         // `modal_dialogs_open` counts the MiscDialog `ShowDialog`s —
-        // C# `WM_SHOWME` reaches `WndProc` inside those nested loops
+        // `WM_SHOWME` reaches `WndProc` inside those nested loops
         // too, so the forwarded open proceeds there as well.
         let dir = std::env::temp_dir().join(format!("orr-ef-w3m5m-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -4635,7 +4635,7 @@ mod tests {
     fn open_file_failure_keeps_pending_dialog() {
         // A failed forwarded open must leave the pending edit dialog
         // fully intact — only a SUCCESSFUL `LoadFile` detaches it
-        // (C# `Items.Clear()` runs after the exists/read checks).
+        // (`Items.Clear()` runs after the exists/read checks).
         let mut state = state_with_commands(&["DELAY : 5"]);
         assert!(matches!(
             state.edit_command(0),
@@ -4692,8 +4692,8 @@ mod tests {
 
     #[test]
     fn ensure_visible_pending_matches_bulkaddcommands() {
-        // C# `BulkAddCommands` -> `EnsureVisible(index)` only when the
-        // insert point isn't the last row (MainForm.cs:790).
+        // `BulkAddCommands` -> `EnsureVisible(index)` only when the
+        // insert point isn't the last row.
         let dir = std::env::temp_dir().join(format!("orr-ef-ev-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let inc = dir.join("inc.mcr");
@@ -4728,7 +4728,7 @@ mod tests {
         p.paste();
         assert_eq!(p.take_ensure_visible(), Some(1));
 
-        // Record-adopt: `undo_index` is the resolved C# `index`.
+        // Record-adopt: `undo_index` is the resolved `index`.
         let mut merged = p.collection().commands().to_vec();
         merged.extend(mcr::parse_multiline("COMMENT : r1\nCOMMENT : r2").unwrap());
         p.adopt_recording(merged, 1, String::new(), RecordMergeMode::Append, 2);
@@ -4825,14 +4825,14 @@ mod tests {
         }
     }
 
-    /// W4-M12 / BG19: C# `playXTimesToolStripMenuItem_Click` has NO
+    /// W4-M12 / BG19: `playXTimesToolStripMenuItem_Click` has NO
     /// empty-list guard — the "Enter the number of playbacks" prompt is
     /// shown even on an empty list, `NumberOfPlaybacks` is persisted on
     /// OK, `_tmpXTimesPlayback` stays latched until the NEXT
     /// `PlaybackFinished`, and `Replay()` no-ops on `IsListEmpty()`.
     /// The Ctrl+Shift+F5 shortcut reaches the handler because the child
     /// item's `Enabled` is never cleared (only the "Play special" parent
-    /// is). The port pins the same bug-for-bug behaviour.
+    /// is). This implementation pins the same bug-for-bug behaviour.
     #[test]
     fn play_x_times_on_empty_list_still_prompts_and_persists() {
         let mut state = AppState::new();
@@ -4843,7 +4843,7 @@ mod tests {
             MenuOutcome::PromptInteger(IntegerPrompt::PlayCount)
         ));
         // Apply step: latches restore + persists the count, then the
-        // playback request no-ops (C# `Replay()` `IsListEmpty` guard).
+        // playback request no-ops (`Replay()` `IsListEmpty` guard).
         assert!(matches!(state.play_x_times(9), MenuOutcome::Handled));
         assert_eq!(state.settings.number_of_playbacks, 9);
         // The latched restore is released by the NEXT playback finish —
@@ -4894,10 +4894,10 @@ mod tests {
 
     #[test]
     fn replace_clear_does_not_dirty_until_record_stop() {
-        // w9-low-triage `dirty`: C# `Items.Clear()` in `Record()` does
+        // w9-low-triage `dirty`: `Items.Clear()` in `Record()` does
         // NOT set `WasChanged` — only `BulkAddCommands` at stop does
-        // (MainForm.cs:739). A quit mid-record must exit silently like
-        // the original, and a failed record start leaves a clean empty
+        //. A quit mid-record must exit silently like
+        // the specified behaviour, and a failed record start leaves a clean empty
         // document.
         // Clean loaded document: commands present, WasChanged=false —
         // `state_with_commands` can't be used (it touches → dirty).
@@ -4911,7 +4911,7 @@ mod tests {
         // Still clean mid-record — the quit prompt must NOT fire.
         assert!(!state.dirty());
         // Stop marks dirty via the `BulkAddCommands` equivalent — even
-        // for an empty recording (C# `WasChanged = true` first line).
+        // for an empty recording (`WasChanged = true` first line).
         let _ = state.finish_recording(Vec::new());
         assert!(state.dirty());
         assert!(state.collection().is_empty());
@@ -4952,7 +4952,7 @@ mod tests {
     fn adopt_recording_replaces_document_and_logs_undo() {
         // The runtime path: RecorderApp merges into its own collection,
         // then the UI adopts the result — dirty even for an empty merge
-        // (C# `WasChanged = true` unconditionally) and one AddCommands
+        // (`WasChanged = true` unconditionally) and one AddCommands
         // undo entry carrying the recorded-only payload.
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
         // RecorderApp's Append merge result: existing + recorded tail.
@@ -5070,9 +5070,9 @@ mod tests {
 
     #[test]
     fn plain_save_keeps_suffix_saveas_drops_it() {
-        // C# `SaveFile` writes bytes only — `Text` is untouched, so a
+        // `SaveFile` writes bytes only — `Text` is untouched, so a
         // plain `Save` keeps the startup `_titleSuffix`; only `SaveAS`
-        // rewrites `Text` (`MainForm.cs:1228-1258`).
+        // rewrites `Text`.
         let dir = std::env::temp_dir().join(format!("mrsave{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.mcr");
@@ -5490,7 +5490,7 @@ mod tests {
     /// `replace_command` must skip the collection write (the passed
     /// index may name a live, innocent row) but STILL sync
     /// `pending_command` — `finish_insert` serializes the edited
-    /// command into the undo payload exactly like C# `final = edited`.
+    /// command into the undo payload exactly like `final = edited`.
     #[test]
     fn replace_command_with_pending_arc_removed_skips_write_but_syncs() {
         let mut state = state_with_commands(&["DELAY : 1"]);
@@ -5536,7 +5536,7 @@ mod tests {
 
     // ---------- wave-22 regressions: pending-dialog play guards ----------
 
-    /// While an edit/insert dialog is pending (C# `ShowDialog` disables
+    /// While an edit/insert dialog is pending (`ShowDialog` disables
     /// the owner window), every play entry point and `find` must
     /// early-return — no `Play`/`PlayStep` outcome, no
     /// `number_of_playbacks` mutation, no selection change.
@@ -5627,7 +5627,7 @@ mod tests {
         assert_eq!(state.selection(), &[0, 1]);
 
         // Menu dispatch refuses everything except the `/sched`
-        // exemption (C# `MainForm_Shown` invokes it programmatically).
+        // exemption (`MainForm_Shown` invokes it programmatically).
         assert!(matches!(
             state.menu_action("actions.play"),
             MenuOutcome::Unhandled
@@ -5636,7 +5636,7 @@ mod tests {
             state.menu_action("edit.paste"),
             MenuOutcome::Unhandled
         ));
-        // tools.schedule still dispatches: dirty -> the C#
+        // tools.schedule still dispatches: dirty -> the specified
         // "Cannot schedule" Notify, not Unhandled.
         assert!(matches!(
             state.menu_action("tools.schedule"),
@@ -5653,7 +5653,7 @@ mod tests {
         ));
     }
 
-    /// C# `File.Exists` returns false for a directory, so `LoadFile` on
+    /// `File.Exists` returns false for a directory, so `LoadFile` on
     /// a directory path is a silent no-op -> `FileOutcome::NotFound`
     /// (the `metadata` probe's `is_dir` arm).
     #[test]

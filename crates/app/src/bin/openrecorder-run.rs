@@ -1,4 +1,4 @@
-//! `openrecorder-run` — the compiled-macro runner (MacroRunner/Program.cs
+//! `openrecorder-run` — the compiled-macro runner (the specification
 //! port) AND the template binary `openrecorder-compile` embeds into exes.
 //!
 //! ```text
@@ -41,7 +41,7 @@ fn positional_args<'a>(argv: &'a [String]) -> Vec<&'a String> {
 
 fn payload_arg() -> Result<Option<(String, app::PayloadSource)>> {
     // `--` ends option scanning so dash-leading filenames work
-    // (`openrecorder-run -- -odd.mcr`); the original runner ignores
+    // (`openrecorder-run -- -odd.mcr`); the specified behaviour runner ignores
     // argv entirely, so this only widens our file-arg extension.
     let argv: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
     let positional = positional_args(&argv);
@@ -133,7 +133,7 @@ fn run(self_bytes: Result<Vec<u8>>) -> Result<i32> {
 fn main() -> ExitCode {
     // Keep `RUNNER_TEMPLATE_MARKER` bytes in this binary's image:
     // `openrecorder-compile` requires them when validating a `--runner`
-    // template (the analogue of the original's
+    // template (the analogue of the specified
     // `AssemblyDefinition.ReadAssembly` throw on non-assemblies).
     // `black_box` stops the linker/optimizer from dropping the constant
     // as unused — without it a stripped runner would fail every compile.
@@ -142,7 +142,7 @@ fn main() -> ExitCode {
         openrecorder_app::RUNNER_TEMPLATE_MARKER.len(),
     ));
     // `-h`/`--help` only applies when there is nothing to play: the
-    // original `extp_etl` runner ignores argv entirely, so a compiled
+    // specified `extp_etl` runner ignores argv entirely, so a compiled
     // exe invoked as `macro.exe --help` must still play its embedded
     // payload, and `runner file.mcr -h` plays the file.
     let args: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();

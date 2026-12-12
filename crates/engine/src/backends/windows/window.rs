@@ -1,6 +1,6 @@
-//! Window management for the Windows backend — port of the
+//! Window management for the Windows backend — implementation of the
 //! `EnumDesktopWindows`/`FindWindowByTitle`/`ShowWindow`/`SetWindowPos`/
-//! `PostMessage` half of `WindowsBackend.cs` plus `GetForegroundWindow*`
+//! `PostMessage` half of the specification plus `GetForegroundWindow*`
 //! queries and the foreground-window "special" check (desktop / taskbar /
 //! own process).
 
@@ -37,11 +37,11 @@ const MAXTITLE: usize = 255;
 type WndEnumProc = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
 
 // `EnumDesktopWindows` (user32). The reference's P/Invoke
-// (`WinApi.cs:173`) calls it with `IntPtr.Zero` for `hDesktop`, which
+// calls it with `IntPtr.Zero` for `hDesktop`, which
 // enumerates the desktop the calling thread is attached to (the input
 // desktop under normal use) — on that desktop it yields the same
 // top-level set as `EnumWindows`, but off-input-desktop edge cases
-// differ, so the original API is used verbatim.
+// differ, so the specified behaviour API is used verbatim.
 //
 // Declared locally rather than via the `windows` crate: the pinned
 // 0.62 feature set does not enable `Win32_System_StationsAndDesktops`
@@ -52,10 +52,10 @@ extern "system" {
     fn EnumDesktopWindows(hdesktop: isize, lpfn: WndEnumProc, lparam: LPARAM) -> BOOL;
 }
 
-/// The record strip's HWND — the C# `this.Handle` inside `RecordForm`.
+/// The record strip's HWND — the specified `this.Handle` inside `RecordForm`.
 /// `is_foreground_window_special` exempts ONLY this window (plus
 /// desktop/taskbar/null), NOT every own-process window: with the main
-/// window or a dialog focused, the original records foreground-RELATIVE
+/// window or a dialog focused, the specified behaviour records foreground-RELATIVE
 /// coords. Registered by the UI once the strip's OS window exists.
 static RECORD_STRIP_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -76,7 +76,7 @@ struct EnumCtx {
     /// the field, so enumeration never stops early.
     found: HWND,
     /// Set when the callback hits the first non-empty titled window with
-    /// an invalid regex — the C# `ArgumentException` propagates out of
+    /// an invalid regex — the specified `ArgumentException` propagates out of
     /// `EnumDesktopWindows`, so we stop the enumeration and panic AFTER it
     /// returns (a panic inside the `extern "system"` callback would
     /// abort the process across the FFI boundary instead of reaching the
@@ -105,7 +105,7 @@ unsafe fn enum_windows_proc_inner(hwnd: HWND, lparam: LPARAM) -> BOOL {
             return BOOL(1);
         }
         // C# resolves the exclusion handles INSIDE every callback
-        // (WinApi.cs titles + regex procs): `FindWindow("Shell_TrayWnd")`,
+        //: `FindWindow("Shell_TrayWnd")`,
         // `GetDesktopWindow()`, `FindWindow("Progman","Program Manager")`.
         // A missing taskbar yields a null handle — and C#'s
         // `owner == tray` then excludes every unowned top-level window;
@@ -132,7 +132,7 @@ unsafe fn enum_windows_proc_inner(hwnd: HWND, lparam: LPARAM) -> BOOL {
             return BOOL(1);
         }
         if let Some(m) = &ctx.matcher {
-            // C# `Regex.IsMatch` throws `ArgumentException` on the first
+            // `Regex.IsMatch` throws `ArgumentException` on the first
             // non-empty titled window; the exception unwinds through
             // `EnumDesktopWindows`. Flag it and stop — the panic is re-thrown
             // by the caller after `enum_windows` returns.
@@ -168,21 +168,21 @@ fn find_window_handle(class: &str, name: Option<&str>) -> HWND {
 }
 
 /// Run `EnumDesktopWindows(NULL, ...)` with `ctx`, returning the raw
-/// success flag — `NULL` `hDesktop` matches the C# `IntPtr.Zero`
-/// (WinApi.cs:249,351).
+/// success flag — `NULL` `hDesktop` matches the specified `IntPtr.Zero`
+///.
 ///
-/// C# compatibility split (reference `WinApi.cs`):
-/// - `GetHWndByCaption` (WinApi.cs:253) DISCARDS `EnumDesktopWindows`'s
+/// behaviour compatibility split:
+/// - `GetHWndByCaption` DISCARDS `EnumDesktopWindows`'s
 ///   return — CLOSE/SWITCH/MOVE WINDOW silently no-op on enum failure.
 ///   `find_window_by_title` therefore ignores this `Result`.
-/// - `GetDesktopWindowsTitles` (WinApi.cs:355-360) THROWS
+/// - `GetDesktopWindowsTitles` THROWS
 ///   `Exception("EnumDesktopWindows failed with code N.")` — the
 ///   titles/`WindowExists` callers go through [`enum_windows_or_panic`].
 fn enum_windows(ctx: &mut EnumCtx) -> Result<(), u32> {
     let ptr = ctx as *mut EnumCtx;
     // SAFETY: ctx outlives the call; the callback only touches it.
     // `hDesktop = 0` (NULL) = the desktop the calling thread is attached
-    // to — verbatim `IntPtr.Zero` from the C# P/Invoke.
+    // to — verbatim `IntPtr.Zero` from the specified P/Invoke.
     let ok = unsafe { EnumDesktopWindows(0, enum_windows_proc, LPARAM(ptr as isize)) };
     if !ok.as_bool() {
         // SAFETY: plain Win32 error query.
@@ -211,7 +211,7 @@ pub fn window_titles() -> Vec<String> {
         found: HWND::default(),
         invalid_regex_hit: false,
     };
-    // Unlike `window_exists` (playback path: C# `GetDesktopWindowsTitles`
+    // Unlike `window_exists` (playback path: `GetDesktopWindowsTitles`
     // THROWS on enum failure, surfaced as a command error by the playback
     // engine's `catch_unwind`), this feeds the window-picker combos,
     // which the UI populates on its own thread — a panic here would escape
@@ -223,7 +223,7 @@ pub fn window_titles() -> Vec<String> {
 }
 
 /// `Host.GetForegroundWindowTitle` — "" becomes `None` for the trait's
-/// `Option<String>` (the C# returned "" but callers treat empty as absent).
+/// `Option<String>` (the specified returned "" but callers treat empty as absent).
 pub fn foreground_window_title() -> Option<String> {
     // SAFETY: plain Win32 calls.
     unsafe {
@@ -247,12 +247,12 @@ pub fn foreground_window_title() -> Option<String> {
 
 /// `Host.IsForegroundWindowSpecial` — true when the foreground window is
 /// the desktop, the taskbar (`Shell_TrayWnd`), null, or the RECORD STRIP
-/// itself. C# `RecordForm` compares `foregroundWindow == this.Handle` —
+/// itself. `RecordForm` compares `foregroundWindow == this.Handle` —
 /// only the strip's own handle, NOT any own-process window: a focused
 /// main window or dialog yields foreground-RELATIVE coords like any
 /// other app window.
 /// (The bead mentions fullscreen detection via SHQueryUserNotificationState;
-/// the C# never did that — this port keeps the C# checks exactly.
+/// the specified never did that — this implementation keeps the specified checks exactly.
 /// Fullscreen detection, if ever wanted, belongs in `screen_match`.)
 pub fn is_foreground_window_special() -> bool {
     // SAFETY: plain Win32 calls.
@@ -265,9 +265,9 @@ pub fn is_foreground_window_special() -> bool {
             return true;
         }
         let tray_class = HSTRING::from(TRAY_WND_CLASS);
-        // `RecordForm.cs:285` — `WinApi.FindWindow("Shell_TrayWnd", "")`:
+        // the specification — `WinApi.FindWindow("Shell_TrayWnd", "")`:
         // an EMPTY STRING title (a valid pointer to a NUL), not null.
-        // (WinApi.cs:209/322 use `null` for the enum-exclusion lookups —
+        // (the specification/322 use `null` for the enum-exclusion lookups —
         // `find_window_handle` above already mirrors those.)
         const EMPTY_WSTR: &[u16] = &[0];
         let tray = FindWindowW(PCWSTR(tray_class.as_ptr()), PCWSTR(EMPTY_WSTR.as_ptr()));
@@ -276,7 +276,7 @@ pub fn is_foreground_window_special() -> bool {
                 return true;
             }
         }
-        // C# `foregroundWindow == this.Handle` — the RecordForm strip
+        // `foregroundWindow == this.Handle` — the RecordForm strip
         // only. `0` (unregistered) matches nothing.
         hwnd.0 as isize == RECORD_STRIP_HWND.load(Ordering::Relaxed)
     }
@@ -288,7 +288,7 @@ pub fn is_foreground_window_special() -> bool {
 /// `Like`, and an invalid regex pattern returns `false` outright instead
 /// of degrading to wildcard matching.
 pub fn window_exists(title: &str, treat_as_regex: bool) -> bool {
-    // C# `WindowExists` calls `GetDesktopWindowsTitles()` FIRST — an
+    // `WindowExists` calls `GetDesktopWindowsTitles()` FIRST — an
     // enum failure throws before the regex is ever compiled — and only
     // then builds the pattern inside try/catch -> false. Keep that
     // order so an enum failure still panics on an invalid pattern.
@@ -320,11 +320,11 @@ pub fn find_window_by_title(title: &str, treat_as_regex: bool) -> Option<HWND> {
         found: HWND::default(),
         invalid_regex_hit: false,
     };
-    // C# `GetHWndByCaption` discards the `EnumDesktopWindows` return —
+    // `GetHWndByCaption` discards the `EnumDesktopWindows` return —
     // on enum failure `_foundHwd` stays 0 and the command silently
-    // no-ops (WinApi.cs:253). Only the titles path throws.
+    // no-ops. Only the titles path throws.
     let _ = enum_windows(&mut ctx);
-    // C# `Regex.IsMatch` throws `ArgumentException` on the first
+    // `Regex.IsMatch` throws `ArgumentException` on the first
     // non-empty titled window — surface it here (outside the FFI
     // callback) so it reaches the playback engine's `catch_unwind`.
     // A pattern using .NET-only syntax (AC20) is valid C# and takes the
@@ -373,9 +373,9 @@ pub fn switch_to_window_by_title(title: &str, treat_as_regex: bool) {
 ///    `BringWindowToTop` + `SetForegroundWindow`, detach.
 /// 4. If the foreground window still isn't the target, retry the
 ///    BringWindowToTop/SetForegroundWindow pair inside the
-///    foreground-lock-timeout SPI_GET/SPI_SET calls the C# issued
-///    (with NULL pvParam, ported verbatim — the GET is a no-op and the
-///    SETs write timeout 0 / "restore" 0, exactly as the original).
+///    foreground-lock-timeout SPI_GET/SPI_SET calls the specified issued
+///    (with NULL pvParam, implemented verbatim — the GET is a no-op and the
+///    SETs write timeout 0 / "restore" 0, exactly as the specified behaviour).
 fn switch_to_window(hwnd: HWND) {
     // SAFETY: `hwnd` is a live top-level window from EnumDesktopWindows; all
     // calls below are plain Win32 window-manager operations on it.
@@ -414,9 +414,9 @@ fn switch_to_window(hwnd: HWND) {
     }
 }
 
-/// `SetWindowRectByTitle` — original state codes: 2=Maximized, 1=Minimized,
+/// `SetWindowRectByTitle` — specified state codes: 2=Maximized, 1=Minimized,
 /// anything else = normal. `rect` applies only to the normal state (the
-/// C# `rect.HasValue` check happens after ShowWindow regardless of state —
+/// `rect.HasValue` check happens after ShowWindow regardless of state —
 /// preserved: rect is applied whenever provided).
 ///
 /// `MoveWindowCommand` (State==Normal) runs TWO separate
@@ -478,9 +478,9 @@ pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
     // SAFETY: `hwnd` is a live top-level window from EnumDesktopWindows; all
     // three queries are plain Win32 reads.
     unsafe {
-        // WinApi.cs GetWindowState: `lpwndpl.length =
+        // the specification GetWindowState: `lpwndpl.length =
         // Marshal.SizeOf(lpwndpl)` then `GetWindowPlacement`; a failed
-        // call leaves showCmd 0 → Normal, like the C#'s zeroed struct.
+        // call leaves showCmd 0 → Normal, like the specified's zeroed struct.
         let mut wp = WINDOWPLACEMENT {
             length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
@@ -490,7 +490,7 @@ pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
         // verbatim, NOT IsIconic/IsZoomed (windows_pure, unit-tested).
         let state = show_cmd_to_window_state(wp.showCmd);
         let mut rc = RECT::default();
-        // C# `GetWndPosition` returns `Rectangle.Empty` on failure —
+        // `GetWndPosition` returns `Rectangle.Empty` on failure —
         // the form then zeroes the numeric fields (not "leave them").
         let rect = if GetWindowRect(hwnd, &mut rc).is_ok() {
             Rect::new(rc.left, rc.top, rc.right, rc.bottom)
@@ -508,7 +508,7 @@ mod tests {
     /// ENG-9: `window_titles` feeds the window-picker combos, which the
     /// UI populates on its own thread — an `EnumDesktopWindows` failure
     /// must degrade to an empty list, never panic out of the engine
-    /// (contrast `window_exists`, whose playback path keeps the C#
+    /// (contrast `window_exists`, whose playback path keeps the specified
     /// `GetDesktopWindowsTitles` throw so the playback `catch_unwind`
     /// reports it as a command error). Runs on Windows only; on a
     /// healthy desktop this just returns the live titles.

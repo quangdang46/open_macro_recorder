@@ -1,4 +1,4 @@
-// ScheduleForm — port of src-reference/MacroRecorder/MacroRecorder/ScheduleForm.cs (425x248 client).
+// ScheduleForm — implementation of the specification (425x248 client).
 // Creates a scheduled task; requires a saved macro file (MacroFilePath).
 
 import { DialogKeyScope, GroupBoxPanel, DlgButton } from "../edit_dialog_base.slint";
@@ -27,16 +27,16 @@ export component ScheduleForm inherits DialogWindow {
     in-out property <int> frequency: 3;
     in-out property <int> hours: 0;
     in-out property <int> minutes: 1;
-    // C# `dateTimePicker1`: WinForms DateTimePicker @ (242,74,149x20),
+    // `dateTimePicker1`: the desktop UI DateTimePicker @ (242,74,149x20),
     // Format=Custom(8), CustomFormat="yyyy-MM-dd  HH:mm" (note the TWO
     // spaces between date and time). The C# control shows a dropdown
     // calendar button (no UpDown spinners for Custom format) and its
     // Value feeds `trigger.StartBoundary` (all modes) plus `DayOfWeek`
-    // (Weekly) and `Day` (Monthly). The port keeps the value as
+    // (Weekly) and `Day` (Monthly). This implementation keeps the value as
     // y/m/d/h/m ints like `DateTimePicker.Value` — Slint can't parse the
     // CustomFormat string, so Rust formats/parses it at the boundary
     // (FirstRunDateTime). The picker's text is editable: it commits on
-    // Enter/focus-loss and reverts invalid input, like the C# control;
+    // Enter/focus-loss and reverts invalid input, like the specified control;
     // per-section caret editing remains a known gap.
     in-out property <int> first-run-year: 2024;
     in-out property <int> first-run-month: 1;
@@ -44,7 +44,7 @@ export component ScheduleForm inherits DialogWindow {
     in-out property <int> first-run-hour: 0;
     in-out property <int> first-run-minute: 0;
     // The picker's editable text buffer — two-way bound so Rust can
-    // restore the canonical text when a commit fails to parse (the C#
+    // restore the canonical text when a commit fails to parse (the specified
     // DateTimePicker reverts invalid input on leave).
     in-out property <string> first-run-edit-text: "";
     // Picker text commit (Enter / focus loss) — Rust parses via
@@ -53,7 +53,7 @@ export component ScheduleForm inherits DialogWindow {
     callback first-run-commit(string);
     // Calendar popup visibility — internal to the dialog; the click-away
     // layer below binds to this so a click outside closes the dropdown
-    // (WinForms focus-loss behaviour) without reaching the controls.
+    // (the desktop UI focus-loss behaviour) without reaching the controls.
     property <bool> cal-popup-open: false;
     // "Today" for the picker's calendar highlight — Slint has no clock,
     // so Rust sets the local date once (date part of
@@ -93,7 +93,7 @@ export component ScheduleForm inherits DialogWindow {
         width: 75px;
         height: 23px;
         text: "OK";
-        // C# `AcceptButton` — themed default-button border.
+        // `AcceptButton` — themed default-button border.
         default-button: true;
         clicked => { root.ok(); }
     }
@@ -186,7 +186,7 @@ export component ScheduleForm inherits DialogWindow {
             x: 100px;
             y: 113px;
             text: "hr";
-            // C# lblHr.Enabled=false until "Every" — WinForms disabled
+            // C# lblHr.Enabled=false until "Every" — the desktop UI disabled
             // Label renders GrayText, not black.
             color: root.frequency == 4 ? #000000 : #6d6d6d;
         }

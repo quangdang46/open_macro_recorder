@@ -1,5 +1,5 @@
 //! Platform input-tap plumbing for the recording session — the missing
-//! half of `RecorderApp::begin_recording` (E2E-VERIFICATION.md Bug 2).
+//! half of `RecorderApp::begin_recording` (internal design notes Bug 2).
 //!
 //! The engine owns two different tap shapes:
 //!
@@ -67,7 +67,7 @@ impl InputTapHandle {
         {
             // Drop runs InputHook's unhook + thread joins — the
             // dispatcher drains every event enqueued before the unhook
-            // (C# `WinInputHook.Stop` -> `UninstallHooks` ordering), so
+            // (`WinInputHook.Stop` -> `UninstallHooks` ordering), so
             // the stop/pause trim that follows sees the triggering
             // event as the command-list tail.
             self.hook = None;
@@ -84,7 +84,7 @@ impl InputTapHandle {
 
     /// Windows drain barrier — see `Inner::drain_input_tap`. No-op
     /// where the tap delivers synchronously (macOS CGEventTap runs the
-    /// feed inside the tap callback, like the C# hook proc).
+    /// feed inside the tap callback, like the specified hook proc).
     #[cfg(windows)]
     pub(crate) fn flush(&self) {
         if let Some(hook) = &self.hook {
@@ -102,7 +102,7 @@ impl Drop for InputTapHandle {
 /// Install the platform input tap feeding `inner`. Returns `Err` when the
 /// OS refuses the hook (missing Accessibility/Input Monitoring permission
 /// on macOS, `SetWindowsHookEx` failure on Windows) — the caller treats
-/// that like the C# `Start()` returning false.
+/// that like the specified `Start()` returning false.
 #[cfg(target_os = "macos")]
 pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, String> {
     use openrecorder_engine::MacInputRecorder;
@@ -178,7 +178,7 @@ pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, Stri
 /// `accepting` is the session `Recorder`'s hook-time gate flag
 /// (`Recorder::accepting_flag`): the LL hook procs drop events while it
 /// reads false, so input during pause/after stop is never enqueued —
-/// the xplat's `_recording && !_paused`-inside-the-proc behaviour.
+/// the cross-platform design's `_recording && !_paused`-inside-the-proc behaviour.
 #[cfg(windows)]
 pub(crate) fn start_input_tap(
     inner: Weak<Inner>,
@@ -196,7 +196,7 @@ pub(crate) fn start_input_tap(
         accepting,
     )
     .map_err(|e| e.to_string())?;
-    // C# `RecordForm_Load` stamps `_timeHolder` only after the hooks
+    // `RecordForm_Load` stamps `_timeHolder` only after the hooks
     // install — re-arm the delay clock now that events can flow.
     if let Some(inner) = ready_inner.upgrade() {
         inner.note_input_source_ready();
@@ -234,7 +234,7 @@ pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, Stri
 }
 
 /// No platform input backend on this OS (BSD/…) — recording must
-/// NOT silently succeed: `begin_recording` treats `Err` like the C#
+/// NOT silently succeed: `begin_recording` treats `Err` like the specified
 /// `SystemHook.InstallHooks` `SetWindowsHookEx` failure (roll back the
 /// session and surface the reason) instead of showing the record strip
 /// over a recorder that can never capture an event (audit W4-M5).

@@ -167,7 +167,7 @@ fn malformed_edge_aborts_at_first_bad_line() {
 
 /// `21-edge-errors.mcr`: the first factory error is the `FIND IMAGE`
 /// line (line 2) — `Qk1G` is valid base64 but not a decodable image, and
-/// the C# ctor has no try/catch so the whole file parse aborts.
+/// the specified ctor has no try/catch so the whole file parse aborts.
 #[test]
 fn edge_errors_fixture_aborts_at_line_2() {
     let err = match parse(&format!("{FIXTURE_DIR}/21-edge-errors.mcr")) {
@@ -310,7 +310,7 @@ fn malformed_lines_behave_per_manifest() {
 
 /// Missing/short field tails: every line aborts the parse with
 /// `array[N] out of range` (or a nested parse error) instead of
-/// defaulting, matching the C# ctor indexing straight into `array[]`.
+/// defaulting, matching the specified ctor indexing straight into `array[]`.
 #[test]
 fn short_field_lines_error() {
     for line in [
@@ -467,9 +467,9 @@ fn play_macro_marker_and_fixture_pair() {
     );
 }
 
-// -- adversarial/edge-case parse fidelity (C# `ReadCommandsFromFile` quirks) --
+// -- adversarial/edge-case parse fidelity (`ReadCommandsFromFile` quirks) --
 
-/// C# `StreamReader.ReadLine` treats lone `\r` as a line terminator —
+/// `StreamReader.ReadLine` treats lone `\r` as a line terminator —
 /// Rust `str::lines` does not. `DELAY : 1\rDELAY : 2` is TWO commands.
 #[test]
 fn lone_cr_splits_lines_like_readline() {
@@ -560,7 +560,7 @@ fn decode_csharp_bytes_invalid_utf8_is_lossy() {
     assert_eq!(mcr::decode_csharp_bytes(&odd), "A\u{FFFD}");
 }
 
-/// C# `GetCodeByKey`: `IndexOf("KeyCode") > -1` → `int.Parse(Substring(7))`
+/// `GetCodeByKey`: `IndexOf("KeyCode") > -1` → `int.Parse(Substring(7))`
 /// throws on malformed input — the whole file parse aborts.
 #[test]
 fn keyboard_keycode_malformed_aborts() {
@@ -575,7 +575,7 @@ fn keyboard_keycode_malformed_aborts() {
     assert_eq!(names(&unk), vec!["KEYBOARD".to_string()]);
 }
 
-/// C# `FindImageCommand`/`IfImageCommand` ctors have no try/catch —
+/// `FindImageCommand`/`IfImageCommand` ctors have no try/catch —
 /// `Convert.FromBase64String`/`Image.FromStream` throw, aborting the load.
 #[test]
 fn image_commands_reject_bad_payloads() {
@@ -585,7 +585,7 @@ fn image_commands_reject_bad_payloads() {
     assert!(mcr::parse_commands("IF IMAGE : aGVsbG8gd29ybGQ= : 0 : 0 : 0 : 0").is_err());
 }
 
-// -- numeric boundaries & int.Parse/uint.Parse overflow (MacroCommand.cs) --
+// -- numeric boundaries & int.Parse/uint.Parse overflow --
 
 /// `File.OpenText` strips the UTF-8 BOM; the decoded text carries no
 /// U+FEFF into the parser or any serialized line.
@@ -632,7 +632,7 @@ fn long_type_text_line_parses_and_round_trips() {
     assert_eq!(cmds[0].lock().unwrap().to_line(), line);
 }
 
-/// `int.Parse` accepts the full i32 range for `DELAY` (MacroCommand.cs:175);
+/// `int.Parse` accepts the full i32 range for `DELAY`;
 /// i32 overflow is a `FormatException`/`OverflowException` -> ParseError.
 #[test]
 fn delay_i32_boundaries() {
@@ -651,7 +651,7 @@ fn delay_i32_boundaries() {
 
 /// The `<int> : ` delay prefix uses `int.TryParse`: i32 extremes parse
 /// (emitting `DELAY` before the consumed remainder), one past fails and the
-/// whole line stays unknown (MacroCommand.cs:96-110 area).
+/// whole line stays unknown.
 #[test]
 fn delay_prefix_i32_boundaries() {
     let cmds = mcr::parse_commands("2147483647 : DELAY").unwrap();
@@ -667,7 +667,7 @@ fn delay_prefix_i32_boundaries() {
 }
 
 /// `WAIT FOR USER`: `PauseInMilliseconds = Math.Abs(int.Parse(array[4]))`
-/// sits OUTSIDE any try (MacroCommand.cs:319) — `Math.Abs(int.MinValue)`
+/// sits OUTSIDE any try — `Math.Abs(int.MinValue)`
 /// throws and aborts the whole file parse.
 #[test]
 fn wait_for_user_int_minvalue_aborts_parse() {
@@ -681,7 +681,7 @@ fn wait_for_user_int_minvalue_aborts_parse() {
 }
 
 /// `WAIT FOR`/`WAIT FOR PROCESS`: the ms/regex tail sits inside ONE try
-/// (MacroCommand.cs:267-275, 491-499) — `Math.Abs(int.MinValue)` is caught,
+/// — `Math.Abs(int.MinValue)` is caught,
 /// leaving the defaults (ms=0, regex=false) while the command still
 /// returns and serializes with the defaults.
 #[test]
@@ -703,7 +703,7 @@ fn wait_for_tail_int_minvalue_keeps_defaults() {
 
 /// `uint.Parse` boundaries: `FIND PIXEL`'s `Color` and
 /// `IF PIXEL COLOR EQUALS`'s `Color` accept u32::MAX and reject u32::MAX+1
-/// (MacroCommand.cs:462, 510).
+///.
 #[test]
 fn uint_color_boundaries() {
     let ok = mcr::parse_commands("FIND PIXEL : 4294967295 : 0").unwrap();
@@ -718,7 +718,7 @@ fn uint_color_boundaries() {
 /// `Mouse` coords are `int.Parse` (i32 extremes OK); the event field goes
 /// through `Enum.Parse`, so an in-i32-range number is `Other(v)` and an
 /// out-of-range number throws `OverflowException` — uncaught, a parse
-/// error (MouseCommand.cs:47-57, MacroCommand.cs:190-223).
+/// error.
 #[test]
 fn mouse_coord_and_event_boundaries() {
     let cmds = mcr::parse_commands("Mouse : 2147483647 : -2147483648 : Click : 0 : 0 : 0").unwrap();

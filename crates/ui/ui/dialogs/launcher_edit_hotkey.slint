@@ -1,9 +1,9 @@
-// LauncherEditHotkeyForm — port of the launcher's EditHotkeyForm.cs
-// (reference-design `MacroLauncher.WinForms`, designer layout preserved):
+// LauncherEditHotkeyForm — implementation of the launcher's the specification
+// (the reference design `MacroLauncher.the desktop UI`, designer layout preserved):
 // FixedDialog ClientSize 363x136, Form.Text "Edit Hotkey",
 // StartPosition=CenterParent, no min/max box.
 //
-// Layout (designer InitializeComponent, WinForms client coords 1:1):
+// Layout (designer InitializeComponent, the desktop UI client coords 1:1):
 //   label1  "Macro file:"      @12,17  (AutoSize)
 //   tbPath  TextBox            @96,14  174x20  (TabIndex 1)
 //   btnBrowse "browse..."      @276,12 75x23   (TabIndex 2)
@@ -23,7 +23,7 @@
 //   * DialogKeyScope maps Enter -> `ok()` / Esc -> `cancel()`
 //     (AcceptButton/CancelButton equivalents), gated by `enter-commits`
 //     so a FOCUSED button (browse/OK/Cancel) activates itself on Enter
-//     like WinForms — same mechanism as EditDialogBase's btn-keys.
+//     like the desktop UI — same mechanism as EditDialogBase's btn-keys.
 //   * OpenFileDialog ("Macro files|*.mcr") is a `browse()` callback; the
 //     host supplies the picker (rfd is not a ui dependency yet).
 
@@ -45,7 +45,7 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Edit Hotkey";
-    // C# `$this.Icon` — the launcher form's dedicated 16px icon
+    // `$this.Icon` — the launcher form's dedicated 16px icon
     // (EditHotkeyForm/SettingsForm share it), not the app icon.
     caption-icon: @image-url("../../../../assets/launcher/Icons/form_icon.png");
 
@@ -78,7 +78,7 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
         height: parent.height;
         // hotkeyControl1 focused: bare Enter stores the chord first, then OK.
         hotkey-focused: hk.has-focus;
-        // WinForms activates the FOCUSED button on Enter: while browse,
+        // the desktop UI activates the FOCUSED button on Enter: while browse,
         // OK or Cancel holds focus, Enter must reach the button's own
         // handler (WinKeyScope `enter-activates`) instead of committing
         // ok() — Enter on "browse..." opens the picker, Enter on Cancel
@@ -135,7 +135,7 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
         y: 101px;
         width: 75px;
         text: "OK";
-        // C# `AcceptButton` — themed default-button border.
+        // `AcceptButton` — themed default-button border.
         default-button: true;
         clicked => { root.ok(); }
     }

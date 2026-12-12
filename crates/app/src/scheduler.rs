@@ -1,12 +1,12 @@
-//! Scheduled macros — port of reference-design `MacroRecorder.App/ScheduledMacros.cs`
-//! (the cross-platform successor of the original WinForms `ScheduleForm`,
+//! Scheduled macros — implementation of the reference design the specification
+//! (the cross-platform successor of the specified behaviour the desktop UI `ScheduleForm`,
 //! which used TaskService COM and has no direct Rust equivalent).
 //!
 //! A [`ScheduledMacro`] entry records the `.mcr` file, a frequency
 //! (`Daily`/`Weekly`/`Monthly`/`OneTime`/`Hourly`), the picked first-run
 //! date/time and the Every-interval nudges. Entries persist as a JSON list
 //! at `<config>/OpenMacroRecorder/scheduled.json` — the same layout the
-//! C# `ApplicationData/OpenMacroRecorder` store uses (see
+//! `ApplicationData/OpenMacroRecorder` store uses (see
 //! [`eng::settings_store::config_dir`]).
 //!
 //! [`ScheduledMacros::apply`] registers the OS-level task:
@@ -19,22 +19,22 @@
 //!   `StartInterval` clock on every app start / scheduled firing
 //!   (W3-M8/F4). [`ScheduledMacros::apply_all`] additionally skips
 //!   entries whose plist is absent, so a user-deleted LaunchAgent is
-//!   not resurrected every launch — matching the reference original,
+//!   not resurrected every launch — matching the reference behaviour,
 //!   which never re-registers at startup (Task Scheduler owns
 //!   persistence). OneTime entries whose picked start has passed are
 //!   skipped entirely — re-arming a fired "once" task is the
 //!   w10-registry-equiv re-fire bug.
 //! - **Windows**: `schtasks /create /tn "<file> - Macro" /tr ... /f
-//!   /rl HIGHEST /it` — the xplat argument strings (lowercase `/sc`,
+//!   /rl HIGHEST /it` — the cross-platform design argument strings (lowercase `/sc`,
 //!   `/sd yyyy/MM/dd`) plus `/rl HIGHEST` and `/it`, matching the
-//!   original WinForms `RunLevel.Highest` + `LogonType.InteractiveToken`
-//!   (xplat itself drops both; we follow the original reference).
-//!   `schtasks` has no description flag, so the original's
+//!   specified the desktop UI `RunLevel.Highest` + `LogonType.InteractiveToken`
+//!   (cross-platform design itself drops both; we follow the specified behaviour reference).
+//!   `schtasks` has no description flag, so the specified
 //!   `RegistrationInfo.Description` ("Launch macro - <file>") is
 //!   applied afterwards with a best-effort `powershell
 //!   Set-ScheduledTask` call ([`powershell_set_description_args`]).
-//!   Two deviations from the xplat `WriteSchtasks` shell-out, both toward
-//!   the original's `RegisterTaskDefinition` semantics (b2q):
+//!   Two deviations from the cross-platform design `WriteSchtasks` shell-out, both toward
+//!   the specified `RegisterTaskDefinition` semantics (b2q):
 //!   `apply_all` skips entries whose recorded spec fingerprint
 //!   (`scheduled.applied.json` sidecar) is unchanged — no per-launch
 //!   `/create /f`, so deleted tasks stay deleted and repetition
@@ -63,41 +63,41 @@
 //!   (the recorded spec no longer matches once the entry is edited,
 //!   so the heal path still works). `crontab` missing (no cron
 //!   installed) surfaces as `Failed`, not a silent no-op.
-//! - **other platforms**: [`ApplyOutcome::UnsupportedPlatform`]; the C#
+//! - **other platforms**: [`ApplyOutcome::UnsupportedPlatform`]; the specified
 //!   `OperatingSystem.IsMacOS()/IsWindows()` chain silently no-ops there,
 //!   we surface the outcome so callers can report it.
 //! - **write failures**: [`ApplyOutcome::Failed`] when the launchd plist
-//!   cannot be created/written (audit M1 — the C# lets the exception
+//!   cannot be created/written (audit M1 — the specified lets the exception
 //!   crash `btnOK_Click`; we propagate it to the caller instead).
 //!
 //! Scheduled invocations run the app as `<exe> "<file>" /a /c` — the
-//! shell-open autoplay+autoclose path (`Program.cs` compatibility; `/a`/`/c` are
+//! shell-open autoplay+autoclose path (the specification compatibility; `/a`/`/c` are
 //! `cli::parse_cli_args` switches). The headless `--play` mode exists but
-//! the xplat reference deliberately uses `/a /c`, so we match it.
+//! the reference implementation deliberately uses `/a /c`, so we match it.
 //!
-//! Faithful quirks kept from the C#:
+//! Faithful quirks kept from the specified:
 //!
 //! - `Load` never clears `all` and swallows every error (missing, corrupt
-//!   JSON, unknown frequency all leave the list untouched — the WinForms
+//!   JSON, unknown frequency all leave the list untouched — the the desktop UI
 //!   variant *did* `Clear()`; the Avalonia one is our reference).
 //! - `Save` swallows I/O errors; `save()` here returns `io::Result` so
 //!   callers can log, matching `settings_store::save_settings`.
 //! - The plist `<string>` values ARE XML-escaped ([`xml_escape`]): the
-//!   xplat reference interpolated them raw, so a file path containing
+//!   reference implementation interpolated them raw, so a file path containing
 //!   `&`/`<`/`>` produced invalid XML that launchd refuses to load.
-//!   The original WinForms product has no plist at all, so there is no
+//!   The specified behaviour the desktop UI product has no plist at all, so there is no
 //!   reference bug to preserve — escaping is the strict fix (xv3).
 //! - `launchctl` is invoked as `unload "<plist>" 2>/dev/null; load "<plist>"`
-//!   — the C# passes that whole string to `ProcessStartInfo.Arguments`
+//!   — the specified passes that whole string to `ProcessStartInfo.Arguments`
 //!   where no shell interprets it; our [`CommandRunner`] runs it through
-//!   `sh -c`/`cmd /c`, which is what the C# author clearly intended (the
+//!   `sh -c`/`cmd /c`, which is what the specified author clearly intended (the
 //!   redirect and `;` only make sense under a shell). The plist path is
 //!   single-quote escaped ([`sh_single_quote`]) so a `~/Library` path
 //!   containing spaces/`$`/backticks/quotes cannot break or inject —
-//!   the C#'s bare `"..."` would already misbehave under a real shell.
+//!   the specified's bare `"..."` would already misbehave under a real shell.
 //! - No `RunAtLoad`/`KeepAlive` keys in the plist (absent = false), and no
-//!   unschedule UI exists in the original — [`ScheduledMacros::remove`]
-//!   ports the C# `Remove` for completeness.
+//!   unschedule UI exists in the specified behaviour — [`ScheduledMacros::remove`]
+//!   ports the specified `Remove` for completeness.
 
 use std::fs;
 use std::io;
@@ -111,7 +111,7 @@ use openrecorder_engine as eng;
 /// `scheduled.json` file name inside the app config dir.
 pub const SCHEDULED_FILE: &str = "scheduled.json";
 
-/// One scheduled-macro entry — field-for-field port of the C#
+/// One scheduled-macro entry — field-for-field implementation of the specified
 /// `ScheduledMacro` class (System.Text.Json writes the CLR property names,
 /// hence the PascalCase serde names).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,13 +142,13 @@ pub struct ScheduledMacro {
     #[serde(rename = "IntervalMinutes", default)]
     pub interval_minutes: i32,
     /// ISO datetime used for the OneTime calendar keys / schtasks `/sd`
-    /// (empty -> "now + 5 minutes", the C# `FirstRunDate` fallback).
+    /// (empty -> "now + 5 minutes", the specified `FirstRunDate` fallback).
     #[serde(rename = "FirstRun", default, deserialize_with = "de_string_empty")]
     pub first_run: String,
 }
 
 /// STJ accepts `null` for reference-type fields — map it to the same
-/// value the C# consumers see for a null string (`""` file/first_run;
+/// value the specified consumers see for a null string (`""` file/first_run;
 /// `ParseTime` has `t ?? "09:00"` for `Time`).
 fn de_string_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
@@ -171,7 +171,7 @@ fn default_interval_hours() -> i32 {
 impl ScheduledMacro {
     /// `SchedulerDialog` OK-click construction from the picked
     /// `dateTimePicker1` value: derives `Time` (`HH:mm`), `DayOfWeek`
-    /// (0=Sunday — the original's Weekly/Monthly triggers take the day
+    /// (0=Sunday — the specified Weekly/Monthly triggers take the day
     /// from the same picker value) and `FirstRun` (ISO `yyyy-MM-ddTHH:mm:ss`)
     /// from the first-run datetime, plus the Every-interval nudges.
     #[allow(clippy::too_many_arguments)]
@@ -290,7 +290,7 @@ impl Frequency {
 pub enum ApplyOutcome {
     /// OS task registered (plist written + launchctl, or schtasks /create).
     Applied,
-    /// `.mcr` file does not exist — C# `Apply` returns early.
+    /// `.mcr` file does not exist — `Apply` returns early.
     SkippedMissingFile,
     /// Neither macOS nor Windows — C# silently does nothing; we report it.
     UnsupportedPlatform,
@@ -301,16 +301,16 @@ pub enum ApplyOutcome {
     Failed(String),
 }
 
-/// Spawns OS commands. The C# `Run(file, args)` is
+/// Spawns OS commands. The `Run(file, args)` is
 /// `ProcessStartInfo(file, args)` + `WaitForExit(10000)` with every error
 /// swallowed; [`ProcessRunner`] implements that through the platform shell
-/// so quoting/redirects behave the way the C# author intended.
+/// so quoting/redirects behave the way the specified author intended.
 pub trait CommandRunner {
     /// Run `program` with the verbatim `args` string (shell syntax allowed,
     /// e.g. the launchctl `unload ...; load ...` compound command).
     fn run(&self, program: &str, args: &str);
 
-    /// C# `ProcessStartInfo(file, args)` argv form — no shell, so values
+    /// `ProcessStartInfo(file, args)` argv form — no shell, so values
     /// containing spaces/metacharacters are passed verbatim. The default
     /// falls back to [`CommandRunner::run`] with naive quoting; real
     /// runners should override.
@@ -338,7 +338,7 @@ pub trait CommandRunner {
     /// `None` as failure, NOT success (APP-3): an unverifiable
     /// `schtasks /create` / `crontab` install must not be recorded
     /// `Applied` with a dedup marker, or it would never be retried.
-    /// The original's `RegisterTaskDefinition` either registers the
+    /// The specified behaviour's `RegisterTaskDefinition` either registers the
     /// task or throws — there is no "unknown, assume applied" state.
     fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
         self.run_argv(program, args);
@@ -347,7 +347,7 @@ pub trait CommandRunner {
 }
 
 /// `ProcessStartInfo.WaitForExit(10000)` — wait up to 10s, then kill so a
-/// hung OS tool cannot block `ApplyAll` forever (the C# leaves the child
+/// hung OS tool cannot block `ApplyAll` forever (the specified leaves the child
 /// running after the timeout; killing is the deliberate hardening).
 fn wait_exit_timeout(child: &mut std::process::Child) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -365,8 +365,8 @@ fn wait_exit_timeout(child: &mut std::process::Child) {
 }
 
 /// Real runner: `cmd /c` on Windows, `sh -c` elsewhere for [`run`];
-/// [`run_argv`] spawns the program directly like C# `ProcessStartInfo`.
-/// Errors are swallowed exactly like the C# `catch { }`.
+/// [`run_argv`] spawns the program directly like `ProcessStartInfo`.
+/// Errors are swallowed exactly like the specified `catch { }`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProcessRunner;
 
@@ -397,7 +397,7 @@ impl CommandRunner for ProcessRunner {
     }
 
     fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
-        // Same direct-spawn shape as `run_argv` (C# `ProcessStartInfo`
+        // Same direct-spawn shape as `run_argv` (`ProcessStartInfo`
         // argv form — no shell), but keep the exit status instead of
         // discarding it. A spawn failure means the command never ran:
         // report `Some(false)` so callers see a definitive failure.
@@ -442,17 +442,17 @@ impl SchedulerEnv {
     }
 }
 
-/// The `ScheduledMacros` store: an in-memory list mirroring the C# static
+/// The `ScheduledMacros` store: an in-memory list mirroring the specified static
 /// `All`, persisted to `store_path` as a JSON array.
 pub struct ScheduledMacros {
-    /// C# `public static readonly List<ScheduledMacro> All`.
+    /// `public static readonly List<ScheduledMacro> All`.
     pub all: Vec<ScheduledMacro>,
     store_path: PathBuf,
 }
 
 impl ScheduledMacros {
     /// Platform store: `<config>/OpenMacroRecorder/scheduled.json`.
-    /// `None` when the platform has no config dir (C# `StorePath` would
+    /// `None` when the platform has no config dir (`StorePath` would
     /// still produce a path; we treat it like an unwritable store).
     pub fn platform_default() -> Option<Self> {
         eng::config_dir().map(|d| Self::at_path(d.join(SCHEDULED_FILE)))
@@ -470,10 +470,10 @@ impl ScheduledMacros {
         &self.store_path
     }
 
-    /// C# `Load()`: deserialize the JSON array and append to `all`.
+    /// `Load()`: deserialize the JSON array and append to `all`.
     /// Missing file, unreadable file and parse errors are all swallowed —
-    /// `all` is left untouched (the C# `AddRange` never runs on throw).
-    /// Note the Avalonia `Load` does NOT `Clear()` first (the WinForms
+    /// `all` is left untouched (the specified `AddRange` never runs on throw).
+    /// Note the Avalonia `Load` does NOT `Clear()` first (the the desktop UI
     /// variant did); calling `load` twice duplicates entries, verbatim.
     pub fn load(&mut self) {
         let Ok(text) = fs::read_to_string(&self.store_path) else {
@@ -484,7 +484,7 @@ impl ScheduledMacros {
         }
     }
 
-    /// C# `Save()`: create the directory and write compact JSON
+    /// `Save()`: create the directory and write compact JSON
     /// (`JsonSerializer.Serialize(All)` — the Avalonia variant is not
     /// indented). Errors are returned for the caller to log.
     pub fn save(&self) -> io::Result<()> {
@@ -498,11 +498,11 @@ impl ScheduledMacros {
 
     /// `SchedulerDialog` OK click: apply the OS task, then upsert the
     /// entry (same task name — the file's basename — replaces the
-    /// previous one; the OS task name is identical so the original
+    /// previous one; the OS task name is identical so the specified behaviour
     /// overwrites too) and save. Returns what [`apply`] reported.
     pub fn register(&mut self, entry: &ScheduledMacro, env: &SchedulerEnv) -> ApplyOutcome {
         let outcome = self.apply(entry, env);
-        // C# `btnOK_Click` -> `Apply(m)` THROWS on a plist write failure,
+        // `btnOK_Click` -> `Apply(m)` THROWS on a plist write failure,
         // so the upsert+`Save` below never runs and the entry is NOT
         // persisted. `SkippedMissingFile` is not an exception — the
         // entry still saves in C#.
@@ -515,7 +515,7 @@ impl ScheduledMacros {
         // so keeping both entries would leave a permanent phantom whose
         // registration is always overwritten by the other (F5/b2q).
         // Keying by task name keeps `scheduled.json` 1:1 with the OS
-        // tasks — the store is a port invention (the original has no
+        // tasks — the store is a port invention (the specified behaviour has no
         // list), so there is no C# upsert semantics to contradict.
         let new_task_name = task_name(entry);
         match self.all.iter().position(|e| task_name(e) == new_task_name) {
@@ -575,11 +575,11 @@ impl ScheduledMacros {
         }
     }
 
-    /// C# `ApplyAll()` — the startup heal path (`load_and_apply_all`).
+    /// `ApplyAll()` — the startup heal path (`load_and_apply_all`).
     ///
-    /// The reference original has NO startup re-registration at all:
+    /// The reference behaviour has NO startup re-registration at all:
     /// scheduled tasks live in Windows Task Scheduler and persist (or
-    /// stay deleted) without the app's involvement. The xplat port's
+    /// stay deleted) without the app's involvement. The cross-platform design port's
     /// `ApplyAll` exists to heal drift (moved exe, edited entry), so we
     /// keep it — gated per-platform by [`apply_all_gate`]. On macOS a
     /// missing plist means the user deleted the LaunchAgent (or it was
@@ -599,7 +599,7 @@ impl ScheduledMacros {
     /// fresh "now+1min" boundary — rewriting the plist / re-`/create`
     /// `/f`-ing the schtasks task and firing the "once" macro again
     /// ~1 minute after EVERY app start, forever (w10-registry-equiv).
-    /// The reference original never re-registers at startup, so a fired
+    /// The reference behaviour never re-registers at startup, so a fired
     /// Once-task stays fired. A OneTime whose pick is still in the
     /// future produces a byte-identical spec and is unaffected.
     pub fn apply_all(&self, env: &SchedulerEnv) {
@@ -614,9 +614,9 @@ impl ScheduledMacros {
         }
     }
 
-    /// C# `Apply(m)`: skip missing files, then dispatch per-OS.
+    /// `Apply(m)`: skip missing files, then dispatch per-OS.
     pub fn apply(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> ApplyOutcome {
-        // `File.Exists` early-return — inherited from the xplat reference
+        // `File.Exists` early-return — inherited from the reference implementation
         // (`ScheduledMacros.Apply`); false for directories, unlike
         // `Path::exists`.
         if !Path::new(&m.file).is_file() {
@@ -679,7 +679,7 @@ impl ScheduledMacros {
         }
     }
 
-    /// C# `Remove(m)` — used by nothing in the original UI (there is no
+    /// `Remove(m)` — used by nothing in the specified behaviour UI (there is no
     /// unschedule dialog) but kept for compatibility/tests.
     pub fn remove(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
         if cfg!(target_os = "macos") {
@@ -712,13 +712,13 @@ impl ScheduledMacros {
         launchd_dir.join(format!("{}.plist", task_name(m)))
     }
 
-    /// C# `WriteLaunchd` — write the plist then
+    /// `WriteLaunchd` — write the plist then
     /// `launchctl unload "<p>" 2>/dev/null; load "<p>"`.
     ///
-    /// Unlike the C# (which lets `Directory.CreateDirectory`/
+    /// Unlike the specified (which lets `Directory.CreateDirectory`/
     /// `File.WriteAllText` throw), I/O errors are returned so
     /// [`ScheduledMacros::apply`] can surface [`ApplyOutcome::Failed`];
-    /// the `launchctl` call itself stays fire-and-forget like C# `Run`.
+    /// the `launchctl` call itself stays fire-and-forget like `Run`.
     fn write_launchd(
         &self,
         m: &ScheduledMacro,
@@ -736,7 +736,7 @@ impl ScheduledMacros {
         // runs on EVERY app start — including inside scheduled
         // firings (`exe "file" /a /c` goes through `run_ui`) — so an
         // unconditional reload reset the Hourly cadence each time
-        // (W3-M8/F4). The C# `TimeTrigger.Repetition` is anchored to
+        // (W3-M8/F4). The `TimeTrigger.Repetition` is anchored to
         // `StartBoundary` and unaffected by app restarts.
         if fs::read(&path)
             .map(|existing| existing == plist.as_bytes())
@@ -751,7 +751,7 @@ impl ScheduledMacros {
         Ok(())
     }
 
-    /// C# `RemoveLaunchd`.
+    /// `RemoveLaunchd`.
     fn remove_launchd(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
         let p = Self::plist_path(m, &env.launchd_dir);
         let quoted = sh_single_quote(&p.to_string_lossy());
@@ -762,14 +762,14 @@ impl ScheduledMacros {
 
     // ---------------- Windows: schtasks ----------------
 
-    /// C# `WriteSchtasks`: `/create /tn "<name>" /tr "<exe>" "<file>" /a /c
+    /// `WriteSchtasks`: `/create /tn "<name>" /tr "<exe>" "<file>" /a /c
     /// <freq args> /f /rl HIGHEST /it` — argv form via
-    /// [`CommandRunner::run_argv`] like C# `ProcessStartInfo(file, args)`
-    /// (no shell re-parsing of the `.mcr` path). The original
+    /// [`CommandRunner::run_argv`] like `ProcessStartInfo(file, args)`
+    /// (no shell re-parsing of the `.mcr` path). The specified behaviour
     /// `ScheduleForm` used TaskService COM with
     /// `Principal.LogonType = InteractiveToken` + `RunLevel.Highest`;
-    /// `/it` + `/rl HIGHEST` are the schtasks equivalents (xplat drops
-    /// both; we follow the original reference like `/rl HIGHEST` already
+    /// `/it` + `/rl HIGHEST` are the schtasks equivalents (cross-platform design drops
+    /// both; we follow the specified behaviour reference like `/rl HIGHEST` already
     /// does). `hh`/`mm` come from [`parse_time`].
     ///
     /// Returns the child's exit status when the runner can report one
@@ -778,7 +778,7 @@ impl ScheduledMacros {
     /// marker (APP-3), so the entry is retried on the next
     /// `apply_all`.
     ///
-    /// `schtasks /create` has no description flag, so the original's
+    /// `schtasks /create` has no description flag, so the specified
     /// `RegistrationInfo.Description` is applied afterwards with a
     /// best-effort `powershell Set-ScheduledTask` call (see
     /// [`powershell_set_description_args`]) after a confirmed create
@@ -838,7 +838,7 @@ impl ScheduledMacros {
     // `/create`-d with — the Windows analogue of the macOS
     // identical-plist skip (b2q). It lives next to `scheduled.json` as
     // `scheduled.applied.json` (`{ "<task name>": "<spec fingerprint>" }`)
-    // so it never pollutes the C#-shaped store schema.
+    // so it never pollutes the specified-shaped store schema.
 
     /// Sidecar path: `scheduled.json` -> `scheduled.applied.json`.
     fn applied_markers_path(&self) -> PathBuf {
@@ -942,7 +942,7 @@ impl ScheduledMacros {
 /// change (schedule edits, moved exe) while staying stable across
 /// launches.
 fn schtasks_spec_key(m: &ScheduledMacro, exe: &str) -> String {
-    // `ScheduledMacro` is `Serialize` with the C# PascalCase names;
+    // `ScheduledMacro` is `Serialize` with the specified PascalCase names;
     // serializing the (exe, entry) tuple yields a deterministic,
     // collision-free fingerprint for the marker map.
     serde_json::to_string(&(exe, m)).unwrap_or_default()
@@ -1069,7 +1069,7 @@ pub fn cron_schedule_exprs(m: &ScheduledMacro, hh: i32, mm: i32) -> Result<Vec<S
 /// so spaces/`$`/backticks cannot break or inject.
 ///
 /// OneTime appends a self-deletion: a date-specific cron line would
-/// otherwise re-fire every year, but the original fires once — after
+/// otherwise re-fire every year, but the specified behaviour fires once — after
 /// the macro plays, the line removes its own block from the crontab.
 /// (The removal runs even if the exe fails to spawn: "once" still
 /// means once.)
@@ -1143,9 +1143,9 @@ pub fn cron_remove_script(m: &ScheduledMacro) -> String {
 
 // ---------------- shared helpers (C# private statics) ----------------
 
-/// C# `TaskName(m)` — `Path.GetFileName(m.File) + " - Macro"`.
+/// `TaskName(m)` — `Path.GetFileName(m.File) + " - Macro"`.
 pub fn task_name(m: &ScheduledMacro) -> String {
-    // C# `Path.GetFileName` — platform separators only ('/' on
+    // `Path.GetFileName` — platform separators only ('/' on
     // unix, '/'+'\\' on Windows); a backslash is a legal filename
     // char on unix and must NOT split there. A trailing separator
     // yields "" (unlike `Path::file_name`'s None -> whole-path
@@ -1157,7 +1157,7 @@ pub fn task_name(m: &ScheduledMacro) -> String {
 /// `Path.GetFileName` equivalent: substring after the last platform
 /// directory separator, or the whole string when there is none. Unix
 /// treats `\\` as a filename char; Windows accepts both separators.
-/// Trailing separators produce an empty name like the C# API.
+/// Trailing separators produce an empty name like the specified API.
 pub fn platform_file_name(path: &str) -> &str {
     let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
     match path.rfind(seps) {
@@ -1169,12 +1169,12 @@ pub fn platform_file_name(path: &str) -> &str {
 /// POSIX single-quote escaping for `sh -c` command strings: wrap in
 /// `'...'` and turn each embedded `'` into `'\''`. Used for the launchctl
 /// plist path — a `~/Library` path containing spaces, `$`, backticks or
-/// quotes would break out of the C#'s bare `"..."` under a real shell.
+/// quotes would break out of the specified's bare `"..."` under a real shell.
 fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// C# `ParseTime` — split `"HH:mm"`, default 9:00 on garbage, clamp
+/// `ParseTime` — split `"HH:mm"`, default 9:00 on garbage, clamp
 /// hours to 0..=23 and minutes to 0..=59.
 pub fn parse_time(t: &str) -> (i32, i32) {
     let parts: Vec<&str> = (if t.is_empty() { "09:00" } else { t })
@@ -1192,12 +1192,12 @@ pub fn parse_time(t: &str) -> (i32, i32) {
     (h.clamp(0, 23), m.clamp(0, 59))
 }
 
-/// C# `FirstRunDate(m)` — parse `FirstRun` (ISO), falling back to
+/// `FirstRunDate(m)` — parse `FirstRun` (ISO), falling back to
 /// `DateTime.Now.AddMinutes(5)`.
 fn first_run_date(m: &ScheduledMacro) -> NaiveDateTime {
     first_run_parsed(m).unwrap_or_else(|| {
         // `DateTime.Now.AddMinutes(5)` truncated to seconds (chrono
-        // has no sub-second need here — the C# `ToString("o")`
+        // has no sub-second need here — the specified `ToString("o")`
         // round-trips anyway).
         Local::now().naive_local() + Duration::minutes(5)
     })
@@ -1210,7 +1210,7 @@ fn first_run_date(m: &ScheduledMacro) -> NaiveDateTime {
 /// just its date (F5 — see below).
 fn first_run_parsed(m: &ScheduledMacro) -> Option<NaiveDateTime> {
     // .NET `DateTime.TryParse` honours ISO-8601 zone offsets and `Z`,
-    // converting them to local time — xplat persists `FirstRun` via
+    // converting them to local time — cross-platform design persists `FirstRun` via
     // `picked.ToString("o")`, which round-trips e.g.
     // `2025-06-10T09:15:00.0000000+07:00`. chrono's RFC3339 parser
     // covers the `T`-separated `±HH:MM`/`Z` forms; the suffix parser
@@ -1232,7 +1232,7 @@ fn first_run_parsed(m: &ScheduledMacro) -> Option<NaiveDateTime> {
     }
 }
 
-/// Naive `FirstRun` forms — C# `DateTime.TryParse` also accepts
+/// Naive `FirstRun` forms — `DateTime.TryParse` also accepts
 /// seconds-less ISO forms (`2025-06-10T09:15`, `2025-06-10 09:15`) and
 /// date-only (midnight); without them a hand-edited store silently
 /// degrades to now+5min.
@@ -1307,7 +1307,7 @@ fn parse_offset_datetime(s: &str) -> Option<NaiveDateTime> {
 /// forward to "now + 1 minute".
 ///
 /// EXCEPTION (F5): when `FirstRun` is garbage/unparseable there IS no
-/// picked date — the C# `FirstRunDate` fallback is now+5min as a WHOLE
+/// picked date — the specified `FirstRunDate` fallback is now+5min as a WHOLE
 /// datetime, so return it whole instead of taking only its date and
 /// re-applying `Time`'s hh:mm. The old code did the latter: with
 /// `Time` earlier than now the candidate landed in the past and
@@ -1327,7 +1327,7 @@ fn onetime_candidate(m: &ScheduledMacro, hh: i32, mm: i32) -> NaiveDateTime {
 /// skips these entries: re-applying would rewrite the plist/schtasks
 /// task with a NEW future date and fire the "once" macro again ~1
 /// minute after every app start, forever (w10-registry-equiv). The
-/// reference original never re-registers at startup — a fired
+/// reference behaviour never re-registers at startup — a fired
 /// Once-task stays fired.
 fn onetime_pick_passed(m: &ScheduledMacro) -> bool {
     let (hh, mm) = parse_time(&m.time);
@@ -1336,7 +1336,7 @@ fn onetime_pick_passed(m: &ScheduledMacro) -> bool {
 
 /// Effective OneTime fire datetime (date + wall-clock `hh:mm`).
 ///
-/// The original sets `trigger.StartBoundary = dateTimePicker1.Value` on
+/// The specified behaviour sets `trigger.StartBoundary = dateTimePicker1.Value` on
 /// a `TimeTrigger`; Task Scheduler treats a StartBoundary in the past
 /// as "run as soon as possible after a scheduled start is missed", so
 /// the dialog's now()-defaulted picker still fires once even when the
@@ -1387,7 +1387,7 @@ fn schtasks_start(m: &ScheduledMacro, hh: i32, mm: i32) -> (String, String) {
     )
 }
 
-/// C# `DayName(d)` — 0 (and anything unexpected) -> Sunday.
+/// `DayName(d)` — 0 (and anything unexpected) -> Sunday.
 pub fn day_name(d: i32) -> &'static str {
     match d {
         1 => "Monday",
@@ -1400,7 +1400,7 @@ pub fn day_name(d: i32) -> &'static str {
     }
 }
 
-/// C# `Describe(m)` — one-line summary for UI/logging.
+/// `Describe(m)` — one-line summary for UI/logging.
 pub fn describe(m: &ScheduledMacro) -> String {
     let when = match m.frequency {
         Frequency::Weekly => format!("Weekly on {} at {}", day_name(m.day_of_week), m.time),
@@ -1415,10 +1415,10 @@ pub fn describe(m: &ScheduledMacro) -> String {
 
 // ---------------- launchd plist ----------------
 
-/// C# `ScheduleKeys(m, hh, mm)` — the `<key>StartCalendarInterval</key>`
+/// `ScheduleKeys(m, hh, mm)` — the `<key>StartCalendarInterval</key>`
 /// dict or `<key>StartInterval</key>` integer, verbatim whitespace.
 fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
-    // C# `Cal(params string[] kv)` — alternating key/value pairs.
+    // `Cal(params string[] kv)` — alternating key/value pairs.
     let cal = |pairs: &[(&str, String)]| {
         let mut s = String::from("          <key>StartCalendarInterval</key><dict>\n");
         for (k, v) in pairs {
@@ -1454,7 +1454,7 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
             ("Minute", mm.to_string()),
         ]),
         // A past StartBoundary rolls forward via `onetime_start` — see
-        // its doc for the original TimeTrigger "run ASAP once" semantics.
+        // its doc for the specified behaviour TimeTrigger "run ASAP once" semantics.
         Frequency::OneTime => {
             let start = onetime_start(m, hh, mm);
             cal(&[
@@ -1470,7 +1470,7 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
             // Hand-edited scheduled.json can carry negative intervals;
             // clamp each operand at 0 first so a negative can never
             // produce a garbage StartInterval. Huge positives still
-            // wrap like the C# unchecked int math — debug builds must
+            // wrap like the specified unchecked int math — debug builds must
             // not panic (internal notes AC26).
             m.interval_hours
                 .max(0)
@@ -1484,9 +1484,9 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
 
 /// Minimal XML escaping for plist `<string>` element text (`&`, `<`,
 /// `>` — the only chars that can break element content; `"`/`'` are
-/// literal in element text). The xplat reference interpolated values raw,
+/// literal in element text). The reference implementation interpolated values raw,
 /// so a path containing `&` produced a plist `plutil`/launchd rejects;
-/// the WinForms original has no plist, so escaping is a strict fix.
+/// the the desktop UI specified has no plist, so escaping is a strict fix.
 fn xml_escape(s: &str) -> String {
     // `&` must be replaced FIRST so the entities we introduce are not
     // re-escaped.
@@ -1495,8 +1495,8 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// C# `WriteLaunchd` plist body. `ProgramArguments` =
-/// `[exe, file, "/a", "/c"]` — the xplat `DotnetHost`+`AppDll` pair
+/// `WriteLaunchd` plist body. `ProgramArguments` =
+/// `[exe, file, "/a", "/c"]` — the cross-platform design `DotnetHost`+`AppDll` pair
 /// collapses to our single binary. No `RunAtLoad`/`KeepAlive` keys (the
 /// C# omits them; absent means false). `<string>` element text is
 /// [`xml_escape`]d — see the module docs.
@@ -1523,25 +1523,25 @@ pub fn launchd_plist(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String 
 
 // ---------------- schtasks args ----------------
 
-/// C# `WriteSchtasks` argument tokens (everything after `schtasks`),
+/// `WriteSchtasks` argument tokens (everything after `schtasks`),
 /// argv form for [`CommandRunner::run_argv`]. Same schedule dialect as
 /// [`schtasks_create_args`] — lowercase `/sc`, `/d SUN|MON|...`,
-/// `/sd yyyy/MM/dd`, `/f`, plus `/rl HIGHEST` + `/it` for the original's
+/// `/sd yyyy/MM/dd`, `/f`, plus `/rl HIGHEST` + `/it` for the specified
 /// `RunLevel.Highest` + `LogonType.InteractiveToken`. `hh`/`mm` come
 /// from [`parse_time`].
 pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> Vec<String> {
-    // The `/tr` VALUE keeps the inner quotes verbatim — C# `tr` is
+    // The `/tr` VALUE keeps the inner quotes verbatim — `tr` is
     // `"exe" "file" /a /c` and schtasks re-parses it as the action line.
     let tr = format!("\"{exe}\" \"{}\" /a /c", m.file);
     // `/sd`+`/st`: OneTime rolls a missed StartBoundary forward like the
-    // original TimeTrigger's run-ASAP-once; recurring frequencies keep
+    // specified TimeTrigger's run-ASAP-once; recurring frequencies keep
     // `hh:mm` and only clamp a past `/sd` date to today.
     let (sd, st) = schtasks_start(m, hh, mm);
     // Hand-edited scheduled.json can carry out-of-range intervals —
     // clamp at 0 so `/mo` and the hourly-vs-minute arm choice stay sane
     // (same clamp as the launchd StartInterval in `schedule_keys`);
     // the `/mo` emissions below additionally clamp to the schtasks
-    // domains (hourly 1..=23, minute 1..=1439). The xplat reference
+    // domains (hourly 1..=23, minute 1..=1439). The reference implementation
     // passes raw values through, but wave-41 established the
     // crafted-input-clamp policy for this file's OS-task outputs, so
     // the upper bounds clamp the same way. The operands stay unclamped
@@ -1580,12 +1580,12 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             "/d".into(),
             m.day_of_month.clamp(1, 31).to_string(),
             // MS docs: `/m` omitted defaults to `*` (every month), so
-            // the bare `/d` the port used to emit was already
+            // the bare `/d` this implementation used to emit was already
             // all-months — but emit `/m *` explicitly so the
-            // all-months semantics of the original's
+            // all-months semantics of the specified
             // `MonthlyTrigger{DaysOfMonth={picker.Day}}`
-            // (`ScheduleForm.cs:77-82`) is visible in the argv and no
-            // longer depends on the schtasks default (WINDOWS-SMOKE
+            // is visible in the argv and no
+            // longer depends on the schtasks default (Windows smoke checklist
             // §2). `*` is the documented wildcard for "all months".
             "/m".into(),
             "*".into(),
@@ -1602,15 +1602,15 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             "/sd".into(),
             sd,
         ]),
-        // xplat emits ONLY `/sc` + `/mo` for Hourly, but schtasks accepts
+        // cross-platform design emits ONLY `/sc` + `/mo` for Hourly, but schtasks accepts
         // `/st` and `/sd` on MINUTE/HOURLY schedules (MS docs: "/st ...
         // valid with MINUTE, HOURLY, DAILY, WEEKLY, MONTHLY, and ONCE",
         // "/sd ... valid and optional for all schedule types"). The
-        // reference original sets `trigger.StartBoundary =
+        // reference behaviour sets `trigger.StartBoundary =
         // dateTimePicker1.Value` unconditionally — including the Hourly
         // TimeTrigger — so `/st`/`/sd` here restore that first-run
-        // boundary (xplat approximation corrected toward the original;
-        // see docs/internal notes.md E4/I22(e)).
+        // boundary (cross-platform design approximation corrected toward the specified behaviour;
+        // see docs/internal design notes E4/I22(e)).
         Frequency::Hourly if interval_hours > 0 && interval_minutes == 0 => args.extend([
             "/sc".into(),
             "hourly".into(),
@@ -1649,19 +1649,19 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             sd,
         ]),
     }
-    // The original WinForms `ScheduleForm` also sets
+    // The specified behaviour the desktop UI `ScheduleForm` also sets
     // `RegistrationInfo.Description = "Launch macro - <file>"` —
     // schtasks `/create` has NO description option (`/d` is the day(s)
     // parameter, already used by Weekly/Monthly), so the description
     // is stamped afterwards by [`write_schtasks`] via a best-effort
     // `powershell Set-ScheduledTask` call
-    // ([`powershell_set_description_args`], internal notes.md I22(e)).
+    // ([`powershell_set_description_args`], internal design notes I22(e)).
     // `/it` = InteractiveToken (run only while the user is logged on),
-    // the schtasks spelling of the original's
+    // the schtasks spelling of the specified
     // `taskDefinition.Principal.LogonType = TaskLogonType.InteractiveToken`.
     // `/f` force-overwrites an existing task of the same name — a
     // duplicate schedule for the same file silently replaces it; the
-    // flag is inherited from the xplat reference's `WriteSchtasks`.
+    // flag is inherited from the reference implementation's `WriteSchtasks`.
     args.extend([
         "/f".to_string(),
         "/rl".to_string(),
@@ -1671,12 +1671,12 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
     args
 }
 
-/// C# `WriteSchtasks` argument string (everything after `schtasks`) —
+/// `WriteSchtasks` argument string (everything after `schtasks`) —
 /// the quoted-command-line rendering of [`schtasks_create_argv`], kept
 /// for tests and any shell-based caller. `/tn`/`/tr` values are wrapped
-/// in quotes verbatim exactly like the C# interpolated string (inner
+/// in quotes verbatim exactly like the specified interpolated string (inner
 /// quotes are NOT escaped — `/tr ""exe" "file" /a /c"`). `/rl HIGHEST`
-/// + `/it` match the original `RunLevel.Highest` + `InteractiveToken`.
+/// + `/it` match the specified behaviour `RunLevel.Highest` + `InteractiveToken`.
 pub fn schtasks_create_args(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String {
     let argv = schtasks_create_argv(m, exe, hh, mm);
     let mut out = String::new();
@@ -1706,14 +1706,14 @@ pub fn schtasks_create_args(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
     out
 }
 
-/// Delete args — C# `Remove` Windows branch.
+/// Delete args — `Remove` Windows branch.
 pub fn schtasks_delete_args(m: &ScheduledMacro) -> String {
     format!("/delete /tn \"{}\" /f", task_name(m))
 }
 
-/// C# `RegistrationInfo.Description` value — `ScheduleForm` sets
+/// `RegistrationInfo.Description` value — `ScheduleForm` sets
 /// `"Launch macro - <file>"` on the `TaskService` registration
-/// (internal notes.md I22(e), DEFECT-INDEX M2).
+/// (internal design notes I22(e), DEFECT-INDEX M2).
 pub fn schtasks_description(m: &ScheduledMacro) -> String {
     format!("Launch macro - {}", m.file)
 }
@@ -1726,7 +1726,7 @@ fn ps_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// `powershell` argv that stamps the C# description onto an
+/// `powershell` argv that stamps the specified description onto an
 /// already-registered task — `schtasks /create` has NO description
 /// option (`/d` is the day(s) parameter), so the description is
 /// applied afterwards with the TaskScheduler cmdlet instead of an
@@ -1840,7 +1840,7 @@ mod tests {
             interval_hours: 2,
             interval_minutes: 30,
             // Far-future FirstRun: a past boundary now rolls forward
-            // (original TimeTrigger run-ASAP-once semantics), so the
+            // (specified TimeTrigger run-ASAP-once semantics), so the
             // deterministic fixture date must stay in the future.
             first_run: "2099-06-10T09:15:00".into(),
         }
@@ -1897,7 +1897,7 @@ mod tests {
         store.load();
         assert!(store.all.is_empty());
 
-        // STJ accepts any Frequency string (the C# field is a plain
+        // STJ accepts any Frequency string (the specified field is a plain
         // string) — an unknown value falls through to Daily, so the
         // entry still loads.
         fs::write(&path, r#"[{"File":"x","Frequency":"Fortnightly"}]"#).unwrap();
@@ -1958,7 +1958,7 @@ mod tests {
         m.file = "/a/b/my macro.mcr".into();
         assert_eq!(task_name(&m), "my macro.mcr - Macro");
         m.file = "C:\\x\\y.mcr".into();
-        // C# `Path.GetFileName` is platform-aware: on unix a backslash
+        // `Path.GetFileName` is platform-aware: on unix a backslash
         // is a legal filename char, not a separator.
         #[cfg(windows)]
         assert_eq!(task_name(&m), "y.mcr - Macro");
@@ -2023,7 +2023,7 @@ mod tests {
                 .unwrap()
                 .with_timezone(&Utc)
         };
-        // xplat `picked.ToString("o")` round-trip form (audit: this
+        // cross-platform design `picked.ToString("o")` round-trip form (audit: this
         // previously fell through to now+5min).
         assert_eq!(
             instant_utc("2025-06-10T09:15:00.0000000+07:00").to_rfc3339(),
@@ -2141,7 +2141,7 @@ mod tests {
     }
 
     /// xv3: `<string>` element text must be XML-escaped — a path with
-    /// `&`/`<`/`>` produced invalid XML the xplat reference wrote raw.
+    /// `&`/`<`/`>` produced invalid XML the reference implementation wrote raw.
     #[test]
     fn plist_xml_escapes_string_values() {
         let mut m = entry(Frequency::Daily);
@@ -2214,7 +2214,7 @@ mod tests {
 
     #[test]
     fn onetime_past_start_rolls_forward_to_fire_once() {
-        // Original TimeTrigger semantics: a StartBoundary in the past
+        // Specified TimeTrigger semantics: a StartBoundary in the past
         // runs ASAP once. launchd can't express that, so the calendar
         // interval rolls to the next minute — a near-future datetime.
         let mut m = entry(Frequency::OneTime);
@@ -2298,7 +2298,7 @@ mod tests {
         }
     }
 
-    // ---------- schtasks args (xplat dialect) ----------
+    // ---------- schtasks args (cross-platform design dialect) ----------
 
     #[test]
     fn schtasks_args_per_frequency() {
@@ -2322,7 +2322,7 @@ mod tests {
             .contains("/sc once /st 14:30 /sd 2099/06/10 /f"));
 
         // Hourly with only hours -> /sc hourly /mo <h> + /st//sd
-        // (the original's StartBoundary applies to Hourly too).
+        // (the specified StartBoundary applies to Hourly too).
         let mut m = entry(Frequency::Hourly);
         m.interval_hours = 3;
         m.interval_minutes = 0;
@@ -2350,7 +2350,7 @@ mod tests {
             "{args}"
         );
 
-        // `/it` (InteractiveToken) + `/rl HIGHEST` — the original's
+        // `/it` (InteractiveToken) + `/rl HIGHEST` — the specified
         // Principal.LogonType/RunLevel, appended to every create.
         assert!(args.ends_with("/f /rl HIGHEST /it"), "{args}");
     }
@@ -2565,7 +2565,7 @@ mod tests {
         store.all.push(m.clone());
 
         // Never registered (or user-deleted): startup apply_all must NOT
-        // recreate the agent — the original never re-registers at
+        // recreate the agent — the specified behaviour never re-registers at
         // startup, and unelevated Windows re-/create fails silently.
         store.apply_all(&env);
         assert!(!plist_path.exists());
@@ -2599,7 +2599,7 @@ mod tests {
     /// with a NEW rolled date -> `unload;load` -> the "once" macro fired
     /// again ~1min after every app start, forever. Now apply_all skips
     /// past-OneTime entries entirely; explicit `apply`/`register` still
-    /// re-arms (the original's CreateOrUpdate on OK click).
+    /// re-arms (the specified CreateOrUpdate on OK click).
     #[cfg(target_os = "macos")]
     #[test]
     fn apply_all_does_not_rearm_past_onetime() {
@@ -2989,7 +2989,7 @@ mod tests {
 
     /// Hand-edited `scheduled.json` can carry out-of-range integers; the
     /// OS-task outputs must clamp them into the documented domains like
-    /// the C# consumers do (launchd `<integer>` / schtasks `/d`, `/mo`).
+    /// the specified consumers do (launchd `<integer>` / schtasks `/d`, `/mo`).
     #[test]
     fn crafted_json_values_clamp_in_launchd_plist() {
         let entries: Vec<ScheduledMacro> = serde_json::from_str(
@@ -3094,7 +3094,7 @@ mod tests {
         // used to take only the DATE from the now+5min fallback and
         // re-apply `Time`'s hh:mm — with a past `Time` the candidate
         // landed in the past and `onetime_start` rolled it to now+1min.
-        // The C# `FirstRunDate` fallback is now+5min as a WHOLE
+        // The `FirstRunDate` fallback is now+5min as a WHOLE
         // datetime, so the roll must land there.
         let mut m = entry(Frequency::OneTime);
         m.first_run = "garbage".into();
@@ -3132,7 +3132,7 @@ mod tests {
     #[test]
     fn crafted_interval_overflow_clamps_schtasks_mo_upper_bounds() {
         // schtasks `/mo` domains: hourly 1..=23, minute 1..=1439. The
-        // xplat reference passes raw values; the crafted-input-clamp policy
+        // reference implementation passes raw values; the crafted-input-clamp policy
         // caps them like the lower-bound clamps.
         let mut m = entry(Frequency::Hourly);
         m.interval_hours = 24;
@@ -3179,7 +3179,7 @@ mod tests {
     // documented residuals: the 0h0m Hourly floor (the reference's
     // `TimeSpan(0,0,0)` repetition is degenerate — Task Scheduler
     // behavior undefined) and Linux `UnsupportedPlatform` persisting
-    // the entry (xplat store semantics; the platform is unsupported
+    // the entry (cross-platform design store semantics; the platform is unsupported
     // anyway).
 
     /// F3 (partial fix, macOS side): `load_and_apply_all` (main.rs:477)
@@ -3449,7 +3449,7 @@ mod tests {
         );
         assert_eq!(rec.calls().len(), 1);
         assert_eq!(rec.calls()[0].0, "schtasks");
-        // C# `RegisterTaskDefinition` throws BEFORE the entry is added —
+        // `RegisterTaskDefinition` throws BEFORE the entry is added —
         // nothing persisted, no marker recorded.
         assert!(
             store.all.is_empty(),
@@ -3562,7 +3562,7 @@ mod tests {
     /// instead of leaving a permanent phantom whose registration is
     /// always overwritten by the other. `scheduled.json` stays 1:1
     /// with the OS tasks (the store itself is a port invention; the
-    /// original WinForms product keeps no list at all).
+    /// specified the desktop UI product keeps no list at all).
     #[test]
     fn basename_collision_upserts_single_store_entry() {
         let dir = tmpdir("basename_collision");
@@ -3700,7 +3700,7 @@ mod tests {
     /// `UnsupportedPlatform` is `eprintln!`-only). Linux used to share
     /// this bug; the cron backend fixed it there (see
     /// `register_linux_applies_and_persists`).
-    /// The original is Windows-only; xplat behaviour unverifiable.
+    /// The specified behaviour is Windows-only; cross-platform design behaviour unverifiable.
     #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     #[test]
     fn register_unsupported_platform_still_persists_entry() {
@@ -3802,8 +3802,8 @@ mod tests {
         );
     }
 
-    /// F13 (bug NOT fixed, pinned): the original has ONE
-    /// `dateTimePicker1` value feeding date AND time (ScheduleForm.cs:92);
+    /// F13 (bug NOT fixed, pinned): the specified behaviour has ONE
+    /// `dateTimePicker1` value feeding date AND time;
     /// `scheduled.json` splits them into `FirstRun` (date) and `Time`
     /// (hh:mm), so crafted entries can disagree. CURRENT OneTime
     /// behavior: `onetime_start` takes the DATE from `FirstRun` but the

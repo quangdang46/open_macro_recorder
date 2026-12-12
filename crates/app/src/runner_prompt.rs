@@ -1,6 +1,6 @@
 //! Compiled-runner interactive prompts — the `openrecorder-run` /
-//! compiled-exe port of the extp_etl prompt surfaces
-//! (`src-reference/ExeTemplate/MacroRecorder/`):
+//! compiled-exe implementation of the extp_etl prompt surfaces
+//! (`reference/ExeTemplate/MacroRecorder/`):
 //!
 //! | Engine call            | C# surface                                          |
 //! |------------------------|-----------------------------------------------------|
@@ -18,7 +18,7 @@
 //! Architecture mirrors the recorder's `UiRequest` channel
 //! (`crates/ui/src/record_play.rs`): the playback worker thread calls
 //! the [`PlaybackHost`] methods, which forward a [`RunnerPromptRequest`]
-//! over an mpsc channel and BLOCK on a reply — exactly like the C#
+//! over an mpsc channel and BLOCK on a reply — exactly like the specified
 //! playback thread blocking inside `MessageBox.Show`/`ShowDialog`. The
 //! Slint event loop (driven by [`crate::playback_strip`]) drains the
 //! channel and shows a [`RunnerPromptDialog`] per request.
@@ -48,7 +48,7 @@ include!(concat!(env!("OUT_DIR"), "/runner_prompt.rs"));
 /// so a pending dialog's reply slot stays a single cloneable
 /// `Rc<RefCell<Option<Sender<PromptReply>>>>` — needed because BOTH the
 /// `answered` callback and the window `close-requested` handler must be
-/// able to deliver the reply (C# `PromptForm` has no CancelButton: the
+/// able to deliver the reply (`PromptForm` has no CancelButton: the
 /// caption X still returns the current values; `IF MESSAGE`'s X
 /// resolves to No like Win32 `MessageBox` YesNo).
 #[derive(Debug, Clone)]
@@ -203,7 +203,7 @@ impl eng::PlaybackHost for RunnerPlaybackHost {
     }
 
     /// `TopMostMessageBox(..., "Message", OK, icon 64)` — modal OK; the
-    /// worker blocks on the reply like the C# playback thread inside
+    /// worker blocks on the reply like the specified playback thread inside
     /// `MessageBox.Show`. Headless fallback keeps the `Console.WriteLine`
     /// behaviour (`HeadlessHost::show_message_blocking` -> `show_message`).
     fn show_message_blocking(&self, text: &str) {
@@ -258,7 +258,7 @@ impl eng::PlaybackHost for RunnerPlaybackHost {
         }
     }
 
-    /// `REPEAT` prompt-for-count — `PromptForm` Integer mode; the C#
+    /// `REPEAT` prompt-for-count — `PromptForm` Integer mode; the specified
     /// designer opens `Value=1` and callers pass that as the default.
     /// With no UI to answer, the `HeadlessHost` fallback applies
     /// (DOC-13: asks on a terminal).
@@ -478,11 +478,11 @@ impl PromptService {
     }
 
     /// Read the dialog's current field values into a [`PromptReply`] —
-    /// the C# "read on ANY close" semantics shared by `answered` and
+    /// the specified "read on ANY close" semantics shared by `answered` and
     /// `close-requested`.
     fn answer_for(dlg: &RunnerPromptDialog, mode: i32, fallback: &PromptReply) -> PromptReply {
         match mode {
-            // PromptForm Integer — parse + clamp like the C#
+            // PromptForm Integer — parse + clamp like the specified
             // NumericUpDown (Min=0, Max=100000); an unparsable entry
             // falls back to the engine default like an unanswered
             // headless prompt.
@@ -624,7 +624,7 @@ impl PromptService {
 /// Drive the Slint event loop with NO strip window — only the prompt
 /// dialogs + an invisible anchor that keeps the loop alive. Used when
 /// `ui` is allowed but the strip was suppressed (`hideplaybox=1`, or
-/// Slint couldn't build the strip): the C# PlaybackForm is merely
+/// Slint couldn't build the strip): the specified PlaybackForm is merely
 /// `Visible=false` in that case and its `TopMostMessageBox`/`PromptForm`
 /// dialogs still appear.
 ///
@@ -763,7 +763,7 @@ mod tests {
         assert_eq!(worker.join().unwrap(), 42);
     }
 
-    /// `answer_for` clamps like the C# NumericUpDown (0..=100000) and
+    /// `answer_for` clamps like the specified NumericUpDown (0..=100000) and
     /// falls back to the engine default on unparsable input.
     #[test]
     fn int_answer_parse_and_clamp() {

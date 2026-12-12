@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0 License"></a>
   <img src="https://img.shields.io/badge/Rust-stable-orange.svg" alt="Rust">
   <img src="https://img.shields.io/badge/UI-Slint-2379f4.svg" alt="Slint UI">
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg" alt="Windows, macOS, Linux">
@@ -16,13 +16,12 @@
 
 OpenMacroRecorder records your mouse and keyboard, lets you edit the recorded
 steps in a visual command list, and plays them back reliably — the classic
-macro-recorder workflow, rebuilt as a fast, cross-platform native app with
+macro-recorder workflow, built as a fast, cross-platform native app with
 [Rust](https://www.rust-lang.org/) and [Slint](https://slint.dev/).
 
-It is a clean-room, feature-compatibility reimplementation of the OpenMacroRecorder Macro
-Recorder experience: the same `.mcr` macro format, the same 48 commands, the
-same dialogs and hotkeys — so existing macros keep working, on Windows, macOS,
-and Linux.
+Macros are stored in the plain-text `.mcr` format with 48 commands covering
+input, logic, screen search, windows, files, and system actions — on Windows,
+macOS, and Linux.
 
 > **Status: active development.** The engine, playback, recording, and most
 > features work today (900+ automated tests). The UI is feature-complete in
@@ -53,8 +52,8 @@ and Linux.
 - **Compile macros to standalone EXE** files you can share and run anywhere
 - **Scheduler** — run macros on a schedule (Windows Task Scheduler, macOS,
   and Linux crontab backends)
-- **`.mcr` file compatibility** — open, edit, and save macros in the classic
-  format, including file association and double-click playback
+- **`.mcr` macro files** — open, edit, and save macros in the plain-text
+  `.mcr` format, including file association and double-click playback
 - **Cross-platform backends** — Windows (Win32 low-level hooks), macOS
   (event taps), and Linux/X11 (XInput2 recording, EWMH window control,
   screen capture); Wayland sessions are detected and reported honestly
@@ -66,9 +65,9 @@ OpenMacroRecorder aims to be the open alternative:
 
 | | OpenMacroRecorder |
 |---|---|
-| Price | Free, MIT-licensed |
+| Price | Free, Apache-2.0 licensed |
 | Platforms | Windows, macOS, Linux |
-| Macro format | `.mcr` compatible |
+| Macro format | Plain-text `.mcr` |
 | Compile to EXE | Yes |
 | Image/pixel search | Yes |
 | Source | 100% Rust, no Electron |
@@ -92,7 +91,7 @@ cargo build --release --workspace
 
 On Linux you also need the usual X11/Wayland development libraries
 (`libxkbcommon-dev`, `libfontconfig-dev`, XCB/X11 dev packages, PipeWire dev
-headers) — see `docs/` for platform notes.
+headers) from your distribution's package manager.
 
 Run the tests:
 
@@ -108,7 +107,6 @@ crates/
             settings, platform backends, image/metafile matching
   ui/       Slint frontend: recorder, editor dialogs, launcher, play strip
   app/      CLI, .mcr association, scheduler, compile-to-EXE + runner
-docs/       Compatibility notes, divergences, and verification reports
 ```
 
 The engine is UI-independent and fully testable headlessly; the Slint UI is a
@@ -123,22 +121,15 @@ compatibility; `RUN CSHARP` via `dotnet`.
 
 Still in progress: final pixel-level UI verification and screenshots,
 real-desktop smoke tests on Windows/macOS, native Wayland input/capture
-(portal/libei), and metafile glyph-text rendering. Known differences from the
-original are tracked openly in [`docs/internal notes.md`](docs/internal notes.md).
+(portal/libei), and metafile glyph-text rendering.
 
 ## Contributing
 
-Issues and pull requests are welcome. Please keep changes focused, add tests
-for engine behaviour, and check `docs/internal notes.md` before "fixing" a quirk
-— some odd behaviours are deliberate compatibility with the original.
+Issues and pull requests are welcome. Please keep changes focused and add
+tests for engine behaviour. See [AGENTS.md](AGENTS.md) for build and test
+conventions.
 
 ## License
 
-[MIT](LICENSE) © OpenMacroRecorder contributors.
+[Apache-2.0](LICENSE) © OpenMacroRecorder contributors.
 
----
-
-*OpenMacroRecorder is an independent open-source project and is not
-affiliated with or endorsed by OpenMacroRecorder. "OpenMacroRecorder" is a trademark
-of its respective owner; it is mentioned only to describe format
-compatibility.*

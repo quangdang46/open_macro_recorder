@@ -1,5 +1,5 @@
-// Right-click context menu — port of `MainForm.BuildContextMenu`
-// (reference-design/src/MacroRecorder.WinForms/MainForm.cs L512-546): a
+// Right-click context menu — implementation of `MainForm.BuildContextMenu`
+//: a
 // `ContextMenuStrip` with `ImageScalingSize = 24x24`, cloned from the
 // Edit menu minus non-clonables. The "Insert" submenu carries the
 // `GetCloneInsertSpec` tree (built by context_menu.rs from
@@ -15,7 +15,7 @@
 // order: `ContextMenuLeafPanel`, `ContextMenuSubPanel`,
 // `ContextMenuPanel`, then the `ContextMenu` overlay.
 //
-// Metrics (WinForms ContextMenuStrip): ~30px item rows with a 24px
+// Metrics (the desktop UI ContextMenuStrip): ~30px item rows with a 24px
 // image column, thin separator rules. `submenu-height` is the pixel
 // height of a node's children popup — precomputed in
 // crates/ui/src/context_menu.rs because Slint can't sum a model
@@ -28,7 +28,7 @@
 // Insert subtree carries insert_spec action ids verbatim —
 // context_menu::is_edit_action splits the two dispatch targets.
 //
-// Interaction: submenus open on hover (WinForms) or click and stay open
+// Interaction: submenus open on hover (the desktop UI) or click and stay open
 // while the pointer is over the row OR its popup; hovering another row
 // switches/closes them. Any press outside the panel dismisses the whole
 // menu; Escape is handled by the command list's FocusScope
@@ -84,10 +84,10 @@ export component ContextMenuLeafPanel inherits Rectangle {
     in property <[ContextMenuLeaf]> items;
     // `key-sel` is the keyboard-highlighted row (-1 = none) — owned by
     // MainWindow's `context_nav` state machine; renders like hover.
-    // `in-out` because WinForms `ToolStripItem` SELECTS on mouse-enter:
+    // `in-out` because the desktop UI `ToolStripItem` SELECTS on mouse-enter:
     // row hover writes the hovered index back up so Enter/Space act on
     // the row under the pointer (and the highlight persists after the
-    // pointer leaves, like WinForms `Selected`).
+    // pointer leaves, like the desktop UI `Selected`).
     in-out property <int> key-sel: -1;
 
     private property <length> item-row-h: 30px;
@@ -96,7 +96,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
-    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
     drop-shadow-color: #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
@@ -114,7 +114,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
             width: 100%;
 
             if item.separator : Rectangle {
-                // WinForms dropdown separators are inset under the
+                // the desktop UI dropdown separators are inset under the
                 // check/image gutter (~x32 from the popup edge, reference
                 // File-menu pixels), not nearly full-width.
                 x: 32px;
@@ -125,7 +125,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
                 height: 1px;
                 background: #a0a0a0;
             }
-            // Swallow clicks on separators — WinForms does nothing there.
+            // Swallow clicks on separators — the desktop UI does nothing there.
             if item.separator : TouchArea {
                 width: 100%;
                 height: 100%;
@@ -134,11 +134,11 @@ export component ContextMenuLeafPanel inherits Rectangle {
             if !item.separator : r := Rectangle {
                 width: 100%;
                 height: 100%;
-                // Keyboard highlight is identical to hover (WinForms
+                // Keyboard highlight is identical to hover (the desktop UI
                 // ToolStripMenuItem highlight); disabled rows never lit.
                 // Hover writes `key-sel` on enter, so `has-hover` is not
                 // an OR term — it would keep the hovered row lit after
-                // the selection moved elsewhere (two lit rows; WinForms
+                // the selection moved elsewhere (two lit rows; the desktop UI
                 // ToolStripDropDown has one Selected).
                 property <bool> lit: item.enabled
                     && root.key-sel == i;
@@ -152,7 +152,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
                     width: 24px;
                     height: 24px;
                     source: item.icon;
-                    // WinForms ToolStripMenuItem greys disabled item
+                    // the desktop UI ToolStripMenuItem greys disabled item
                     // images (GrayText #6d6d6d, same as the label);
                     // `colorize` draws the source as an alpha mask in
                     // that colour. Transparent = no colorization.
@@ -164,7 +164,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
                     width: parent.width - 43px - 14px
                         - (item.shortcut != "" ? 100px : 0px);
                     text: item.label;
-                    // WinForms dropdown highlight: white on #316ac5.
+                    // the desktop UI dropdown highlight: white on #316ac5.
                     color: lit ? #ffffff
                         : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
@@ -191,7 +191,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     // No `enabled: item.enabled` — a DISABLED row must
-                    // still consume the click as a no-op (WinForms keeps
+                    // still consume the click as a no-op (the desktop UI keeps
                     // the menu open; an unconsumed press would hit the
                     // outside-catcher and dismiss the whole menu — same
                     // swallow as separators).
@@ -200,7 +200,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
                             root.item-activated(item.action);
                         }
                     }
-                    // WinForms selects the item under the mouse — feed
+                    // the desktop UI selects the item under the mouse — feed
                     // the hovered row into the shared sel state so
                     // Enter/Space can't act on a stale keyboard row
                     // (and hover+Enter activates it). Only `true`
@@ -227,7 +227,7 @@ export component ContextMenuSubPanel inherits Rectangle {
     // Keyboard highlights — this panel's rows (`context-nav-sel-sub`)
     // plus the forwarded leaf selection for the popup
     // (`context-nav-sel-leaf`). -1 = none. Both `in-out`: mouse hover
-    // selects the row under the pointer (WinForms `ToolStripItem`
+    // selects the row under the pointer (the desktop UI `ToolStripItem`
     // mouse-enter select) and writes the index back so Enter/Right
     // never act on a stale keyboard highlight; a mouse-driven popup
     // switch also clears `sel-leaf` since the new leaf dropdown has
@@ -236,7 +236,7 @@ export component ContextMenuSubPanel inherits Rectangle {
     in-out property <int> sel-leaf: -1;
     // Viewport width (body px) and this panel's absolute x — used to
     // flip leaf popups left when they'd overflow the right edge
-    // (WinForms ContextMenuStrip behaviour).
+    // (the desktop UI ContextMenuStrip behaviour).
     in property <length> vp-w: 100000px;
     in property <length> abs-left: 0px;
 
@@ -246,7 +246,7 @@ export component ContextMenuSubPanel inherits Rectangle {
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
-    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
     drop-shadow-color: #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
@@ -264,7 +264,7 @@ export component ContextMenuSubPanel inherits Rectangle {
             width: 100%;
 
             if item.separator : Rectangle {
-                // WinForms dropdown separators are inset under the
+                // the desktop UI dropdown separators are inset under the
                 // check/image gutter (~x32 from the popup edge, reference
                 // File-menu pixels), not nearly full-width.
                 x: 32px;
@@ -287,7 +287,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                 // Single-selection rule: hover writes `key-sel` on
                 // enter, so `has-hover` is not an OR term. The open-sub
                 // term keeps the submenu owner lit while its popup is
-                // open (WinForms pressed state) even after the pointer
+                // open (the desktop UI pressed state) even after the pointer
                 // moves into the popup.
                 property <bool> lit: item.enabled
                     && ((has-popup && root.open-sub == i)
@@ -300,7 +300,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                     width: 24px;
                     height: 24px;
                     source: item.icon;
-                    // WinForms ToolStripMenuItem greys disabled item
+                    // the desktop UI ToolStripMenuItem greys disabled item
                     // images (GrayText #6d6d6d, same as the label);
                     // `colorize` draws the source as an alpha mask in
                     // that colour. Transparent = no colorization.
@@ -337,7 +337,7 @@ export component ContextMenuSubPanel inherits Rectangle {
 
                 // AutoToolTip — the item text (see ContextMenuLeafPanel:
                 // no context-menu item carries an explicit ToolTipText).
-                // Submenu parents show it too (WinForms ToolStripItem).
+                // Submenu parents show it too (the desktop UI ToolStripItem).
                 if item.label != "" : Tooltip {
                     text: @markdown("\{item.label}");
                 }
@@ -346,7 +346,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     // No `enabled: item.enabled` — a DISABLED row must
-                    // still consume the click as a no-op (WinForms keeps
+                    // still consume the click as a no-op (the desktop UI keeps
                     // the menu open; an unconsumed press would hit the
                     // outside-catcher and dismiss the whole menu — same
                     // swallow as separators).
@@ -367,7 +367,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                             }
                         }
                     }
-                    // WinForms opens submenus on hover AND selects the
+                    // the desktop UI opens submenus on hover AND selects the
                     // row under the pointer — sync both the popup index
                     // and the shared sel state so Enter/Right act on
                     // the hovered row, not a stale keyboard highlight.
@@ -393,14 +393,14 @@ export component ContextMenuSubPanel inherits Rectangle {
             // right edge; declared last so it paints on top. `if`
             // destroys it when closed, resetting its state. Flips to the
             // parent's left when it would overflow the body's right edge
-            // (WinForms ContextMenuStrip behaviour).
+            // (the desktop UI ContextMenuStrip behaviour).
             if !item.separator && item.children.length > 0 && root.open-sub == i
                 : ContextMenuLeafPanel {
                 property <bool> flip: root.abs-left + root.width - 1px
                     + item.submenu-width * 1px > root.vp-w;
                 x: flip ? 1px - item.submenu-width * 1px : root.width - 1px;
                 y: 0px;
-                // WinForms auto-sizes each dropdown to its widest item —
+                // the desktop UI auto-sizes each dropdown to its widest item —
                 // the designer `Size.Width` carried on `submenu-width`.
                 width: item.submenu-width * 1px;
                 height: item.submenu-height * 1px;
@@ -427,7 +427,7 @@ export component ContextMenuPanel inherits Rectangle {
     // Keyboard highlights — this panel's rows (`context-nav-sel-top`)
     // plus the forwarded sub/leaf selections for the open popups.
     // All `in-out`: mouse hover selects the row under the pointer
-    // (WinForms `ToolStripItem` mouse-enter select) and writes the
+    // (the desktop UI `ToolStripItem` mouse-enter select) and writes the
     // index back so Enter/Right never act on a stale keyboard
     // highlight; a mouse-driven popup open/switch also clears the
     // deeper sel state since the new dropdowns have no selection yet.
@@ -435,12 +435,12 @@ export component ContextMenuPanel inherits Rectangle {
     in-out property <int> sel-sub: -1;
     in-out property <int> sel-leaf: -1;
     // Viewport width (body px) — submenus flip left when they'd overflow
-    // the body's right edge (WinForms ContextMenuStrip behaviour). This
+    // the body's right edge (the desktop UI ContextMenuStrip behaviour). This
     // panel's absolute x is `root.x` (direct child of `ContextMenu`).
     in property <length> vp-w: 100000px;
 
     // Switching the open submenu row closes its leaf popup — same as
-    // WinForms, where only one popup path stays open.
+    // the desktop UI, where only one popup path stays open.
     changed open-sub => { root.open-sub2 = -1; }
 
     private property <length> item-row-h: 30px;
@@ -449,7 +449,7 @@ export component ContextMenuPanel inherits Rectangle {
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
-    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
     drop-shadow-color: #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
@@ -467,7 +467,7 @@ export component ContextMenuPanel inherits Rectangle {
             width: 100%;
 
             if item.separator : Rectangle {
-                // WinForms dropdown separators are inset under the
+                // the desktop UI dropdown separators are inset under the
                 // check/image gutter (~x32 from the popup edge, reference
                 // File-menu pixels), not nearly full-width.
                 x: 32px;
@@ -490,7 +490,7 @@ export component ContextMenuPanel inherits Rectangle {
                 // Single-selection rule: hover writes `key-sel` on
                 // enter, so `has-hover` is not an OR term. The open-sub
                 // term keeps the submenu owner lit while its popup is
-                // open (WinForms pressed state) even after the pointer
+                // open (the desktop UI pressed state) even after the pointer
                 // moves into the popup.
                 property <bool> lit: item.enabled
                     && ((has-popup && root.open-sub == i)
@@ -503,7 +503,7 @@ export component ContextMenuPanel inherits Rectangle {
                     width: 24px;
                     height: 24px;
                     source: item.icon;
-                    // WinForms ToolStripMenuItem greys disabled item
+                    // the desktop UI ToolStripMenuItem greys disabled item
                     // images (GrayText #6d6d6d, same as the label);
                     // `colorize` draws the source as an alpha mask in
                     // that colour. Transparent = no colorization.
@@ -540,7 +540,7 @@ export component ContextMenuPanel inherits Rectangle {
 
                 // AutoToolTip — the item text (see ContextMenuLeafPanel:
                 // no context-menu item carries an explicit ToolTipText).
-                // Submenu parents show it too (WinForms ToolStripItem).
+                // Submenu parents show it too (the desktop UI ToolStripItem).
                 if item.label != "" : Tooltip {
                     text: @markdown("\{item.label}");
                 }
@@ -549,7 +549,7 @@ export component ContextMenuPanel inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     // No `enabled: item.enabled` — a DISABLED row must
-                    // still consume the click as a no-op (WinForms keeps
+                    // still consume the click as a no-op (the desktop UI keeps
                     // the menu open; an unconsumed press would hit the
                     // outside-catcher and dismiss the whole menu — same
                     // swallow as separators).
@@ -567,7 +567,7 @@ export component ContextMenuPanel inherits Rectangle {
                             }
                         }
                     }
-                    // WinForms opens submenus on hover AND selects the
+                    // the desktop UI opens submenus on hover AND selects the
                     // row under the pointer — sync both the popup index
                     // and the shared sel state so Enter/Right act on
                     // the hovered row, not a stale keyboard highlight.
@@ -595,7 +595,7 @@ export component ContextMenuPanel inherits Rectangle {
             // Submenu popup — child of the row so it anchors to the
             // row's right edge; declared last so it paints on top. Flips
             // to the panel's left when it would overflow the body's right
-            // edge (WinForms ContextMenuStrip behaviour).
+            // edge (the desktop UI ContextMenuStrip behaviour).
             if !item.separator && item.children.length > 0 && root.open-sub == i
                 : ContextMenuSubPanel {
                 property <bool> flip: root.x + root.width - 1px
@@ -632,7 +632,7 @@ export component ContextMenu inherits Rectangle {
     // bound so mouse hover and keyboard Right/Left share popup state;
     // `sel-*` are the highlighted row indices per level — all `in-out`
     // so row hover inside the panels can write the selection back
-    // (WinForms `ToolStripItem` selects on mouse-enter), exactly like
+    // (the desktop UI `ToolStripItem` selects on mouse-enter), exactly like
     // the `menu-sel-*` bindings for the menu bar.
     in-out property <int> open-sub1: -1;
     in-out property <int> open-sub2: -1;

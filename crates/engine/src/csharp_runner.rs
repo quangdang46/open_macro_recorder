@@ -1,13 +1,13 @@
 //! `RUN CSHARP` execution via a `dotnet` subprocess (internal notes A1).
 //!
-//! The C# original compiles the `CSharpCode` payload in-memory (CodeDom /
+//! The C# specified compiles the `CSharpCode` payload in-memory (CodeDom /
 //! Roslyn) and invokes `Program.Main`. There is no Roslyn equivalent in
 //! Rust, so when a .NET SDK is present this module shells out to it:
 //! a throwaway SDK-style project is built in a temp dir and the produced
 //! DLL is run, with stdio inherited so `Console` output and any GUI the
-//! script opens behave like the in-process original. Compile errors are
-//! parsed back into the original's `"Line N: msg"` shape and surfaced
-//! through the same `ShowMessage` channel the original uses for compile
+//! script opens behave like the in-process specified. Compile errors are
+//! parsed back into the specified `"Line N: msg"` shape and surfaced
+//! through the same `ShowMessage` channel the specified behaviour uses for compile
 //! failures.
 //!
 //! When no usable `dotnet` is found the caller falls back to the honest
@@ -19,13 +19,13 @@
 //! the newest installed runtime wins. If a `Microsoft.WindowsDesktop.App`
 //! runtime is present the project targets `net<M>.0-windows` with
 //! `UseWindowsForms` so the stock template (`MessageBox.Show`) and user
-//! WinForms code compile; otherwise it targets plain `net<M>.0` and
-//! WinForms references fail to compile with a clear `Line N` error
+//! the desktop UI code compile; otherwise it targets plain `net<M>.0` and
+//! the desktop UI references fail to compile with a clear `Line N` error
 //! instead of silently doing something else.
 //!
 //! The build is bounded (5 minutes — a stuck NuGet restore must not hang
 //! playback forever) and both phases poll the playback stop flag, killing
-//! the child when playback stops, mirroring the original's synchronous
+//! the child when playback stops, mirroring the specified synchronous
 //! `Main` invocation on the playback thread.
 
 use std::fs::File;
@@ -41,7 +41,7 @@ pub const DOTNET_ENV_VAR: &str = "OPENRECORDER_DOTNET";
 
 /// Upper bound for the `dotnet build` phase. A restore that cannot finish
 /// (offline first run, broken SDK) must not wedge playback forever; the
-/// run phase has no wall-clock bound — like the original's synchronous
+/// run phase has no wall-clock bound — like the specified synchronous
 /// `Main` call, a user script may run as long as it likes, and playback
 /// stop still kills it.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -54,7 +54,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub enum RunCSharpOutcome {
     /// The script ran and `Main` returned 0.
     Executed,
-    /// The build failed; the message is already in the original's
+    /// The build failed; the message is already in the specified
     /// `"Line N: msg"` shape (or a plain line when unparseable).
     CompileError(String),
     /// No usable `dotnet` executable/runtime was found.
@@ -98,7 +98,7 @@ fn parse_runtime_line(line: &str) -> Option<Runtime> {
 }
 
 /// Pick the target framework from the installed runtimes: newest
-/// `Microsoft.WindowsDesktop.App` (WinForms-capable) wins, else newest
+/// `Microsoft.WindowsDesktop.App` (the desktop UI-capable) wins, else newest
 /// `Microsoft.NETCore.App`. Returns `(tfm, use_windows_forms)`.
 fn select_target_framework(runtimes: &[Runtime]) -> Option<(String, bool)> {
     let best = |framework: &str| {
@@ -125,8 +125,8 @@ fn csproj(tfm: &str, use_windows_forms: bool) -> String {
 }
 
 /// `dotnet build` diagnostics look like
-/// `Program.cs(3,5): error CS1002: ; expected` — extract the
-/// `"Line N: msg"` form the original reports. Lines that do not match
+/// the specification — extract the
+/// `"Line N: msg"` form the specified behaviour reports. Lines that do not match
 /// are kept verbatim (first 10) so nothing is silently swallowed.
 fn parse_compile_errors(build_output: &str) -> Vec<String> {
     let mut errors = Vec::new();
@@ -295,8 +295,8 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
         WaitOutcome::Finished(_) => {}
     }
 
-    // 4. Run the built DLL with inherited stdio, like the original's
-    // in-process `Main` (Console output visible, WinForms windows open).
+    // 4. Run the built DLL with inherited stdio, like the specified
+    // in-process `Main` (Console output visible, the desktop UI windows open).
     let dll = dir.join("bin").join("Release").join(&tfm).join("run.dll");
     let mut run = dotnet_base(&dll.to_string_lossy());
     run.current_dir(&dir);
@@ -429,7 +429,7 @@ mod tests {
     /// The stub honours `$STUB_MODE`:
     /// - `ok`: lists .NETCore 8.0, build creates both candidate DLLs and
     ///   exits 0, running a DLL appends `ran` to `$STUB_MARKER`.
-    /// - `compile-error`: build prints a `Program.cs(3,5)` error, exit 1.
+    /// - `compile-error`: build prints a the specification error, exit 1.
     /// - `windowsdesktop`: lists WindowsDesktop 9.0 (+ .NETCore 9.0).
     /// - `sleep`: like `ok`, but running a DLL sleeps 30s (stop test).
     #[cfg(unix)]

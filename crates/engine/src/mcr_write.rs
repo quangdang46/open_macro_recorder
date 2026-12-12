@@ -1,16 +1,16 @@
 //! `.mcr` / compiled-EXE **writer** — the `ToString()`-per-line
 //! serialization side of `MacroCommand.ReadCommandsFromFile`'s inverse
-//! (C# `MainForm.cs`/`MainWindow.axaml.cs` `foreach (var c in _commands)
-//! w.WriteLine(c.ToString())` and `CompileMacro.cs` `commands[i].ToString()
+//! (C# the specification/the specification `foreach (var c in _commands)
+//! w.WriteLine(c.ToString())` and the specification `commands[i].ToString()
 //! + "\n"`).
 //!
 //! Every command's line text comes from [`MacroCommand::to_line`]; this
 //! module only owns the framing:
 //!
 //! * [`serialize_commands`] — one `to_line()` + `'\n'` per command. Newline
-//!   is always LF: the C# file-save path uses `StreamWriter.WriteLine`
+//!   is always LF: the specified file-save path uses `StreamWriter.WriteLine`
 //!   (`Environment.NewLine`), but the fixture corpus is LF-only and the
-//!   compiled-EXE writer hardcodes `"\n"` (`CompileMacro.cs:53`), so LF is
+//!   compiled-EXE writer hardcodes `"\n"`, so LF is
 //!   the canonical port output on every platform.
 //! * [`serialize_commands_with_delay_prefixes`] — same, but a plain
 //!   `DELAY : <ms>` (no randomize, ms > 0) immediately followed by another
@@ -20,7 +20,7 @@
 //! * [`CompiledExeSettings`] / [`parse_compiled_exe_trailer`] /
 //!   [`extract_compiled_exe_trailer`] / [`serialize_with_trailer`] — the
 //!   `abortkey=…;pausekey=…;hideplaybox=…;blockinput=…` trailer
-//!   (`CompileMacro.cs:53-64` writer, `MacroRunner/Program.cs` reader).
+//!.
 //!
 //! Round-trip notes (intentional normalizations, all parse-equivalent):
 //! * `"500 : DELAY"` parses to `DelayCommand(500)` and serializes back as
@@ -29,7 +29,7 @@
 //!   list, so they cannot be re-emitted.
 //! * Commands whose `to_line()` is lossy by design (e.g. `REPEAT`'s raw
 //!   `PromptText`, `SET CLIPBOARD`'s unescaped `" : "`) serialize the same
-//!   flawed text the C# `ToString()` produces.
+//!   flawed text the specified `ToString()` produces.
 
 use std::io;
 use std::path::Path;
@@ -39,7 +39,7 @@ use crate::primitives::{culture_starts_with, HotkeyModifiers};
 use crate::settings::Settings;
 
 /// Serialize commands to `.mcr` text: `to_line()` + `'\n'` per command,
-/// LF newlines (see module docs). Mirror of the C#
+/// LF newlines (see module docs). Mirror of the specified
 /// `w.WriteLine(c.ToString())` loop.
 pub fn serialize_commands(commands: &[SharedCommand]) -> String {
     let mut out = String::new();
@@ -94,13 +94,13 @@ pub fn serialize_commands_with_delay_prefixes(commands: &[SharedCommand]) -> Str
 
 /// Write `commands` to `path` as `.mcr` text — [`serialize_commands`]
 /// output with `Environment.NewLine` line endings (CRLF on Windows, LF
-/// elsewhere), UTF-8, no BOM. Mirrors the C# `StreamWriter(path)` +
+/// elsewhere), UTF-8, no BOM. Mirrors the specified `StreamWriter(path)` +
 /// `WriteLine` save; IO errors propagate.
 pub fn write_commands_to_file(
     path: impl AsRef<Path>,
     commands: &[SharedCommand],
 ) -> io::Result<()> {
-    // C# `StreamWriter.WriteLine(c.ToString())`: the platform newline is
+    // `StreamWriter.WriteLine(c.ToString())`: the platform newline is
     // the line TERMINATOR only — a `'\n'` embedded inside a `to_line()`
     // (unescaped label/caption/filename fields) stays LF. A global
     // `replace('\n', newline)` would corrupt those on Windows.
@@ -115,11 +115,11 @@ pub fn write_commands_to_file(
 }
 
 // ---------------------------------------------------------------------------
-// Compiled-EXE trailer (CompileMacro.cs writer / MacroRunner Program.cs reader)
+// Compiled-EXE trailer
 // ---------------------------------------------------------------------------
 
 /// Settings trailer appended after the command lines when compiling a macro
-/// to a standalone EXE — `CompileMacro.cs:53-64`:
+/// to a standalone EXE — the specification:
 /// `abortkey=N;abortkeymod=N;pausekey=N;pausekeymod=N;hideplaybox=0|1;blockinput=0|1`
 /// (no trailing newline; the runner finds it as the last line starting with
 /// `"abortkey="`). Field names mirror [`Settings`].
@@ -166,7 +166,7 @@ impl From<&Settings> for CompiledExeSettings {
 }
 
 impl CompiledExeSettings {
-    /// The trailer line exactly as `CompileMacro.cs` writes it —
+    /// The trailer line exactly as the specification writes it —
     /// `string.Format("abortkey={0};abortkeymod={1};pausekey={2};pausekeymod={3};hideplaybox={4};blockinput={5}", …)`
     /// with bools as `"1"`/`"0"` and NO trailing newline.
     pub fn trailer_line(&self) -> String {
@@ -186,11 +186,11 @@ impl CompiledExeSettings {
     }
 }
 
-/// Parse one trailer line. NOTE: the real `extp_etl` `Program.cs`
+/// Parse one trailer line. NOTE: the real `extp_etl` the specification
 /// `ReadSettings` is POSITIONAL — `array[0].Substring(9)` …
 /// `array[5].Substring(11)` with throwing `int.Parse` and no key
 /// names. This keyed/lenient parse is the documented I16 divergence.
-/// `hideplaybox`/`blockinput` are the original's
+/// `hideplaybox`/`blockinput` are the specified
 /// `Substring == "1"` string compare (only the exact byte `1` is true —
 /// `hideplaybox=01`, `hideplaybox= 1`, `hideplaybox=2` are all false),
 /// and the `*mod` values cast to [`HotkeyModifiers`]. Missing keys keep
@@ -199,17 +199,17 @@ impl CompiledExeSettings {
 /// `StartsWith` gate (collation-ignorables skipped, e.g.
 /// `"abortk\u{AD}ey="` still matches).
 pub fn parse_compiled_exe_trailer(line: &str) -> Option<CompiledExeSettings> {
-    // NO trim — extp_etl `Program.cs` passes the raw `Split("\n")` line
+    // NO trim — extp_etl the specification passes the raw `Split("\n")` line
     // (a trailing `\r` survives) to `ReadSettings`, whose
     // `Substring == "1"` bool compares see it: `blockinput=1\r` is
-    // FALSE in the original. Only the numeric keys tolerate whitespace
+    // FALSE in the specified behaviour. Only the numeric keys tolerate whitespace
     // (`int.Parse`/`TryParse` allow it).
     if !culture_starts_with(line, "abortkey=") {
         return None;
     }
     let mut s = CompiledExeSettings::default();
     for part in line.split(';').filter(|p| !p.is_empty()) {
-        // C# `part.Split('=', 2)` — at most two fields, so a value may
+        // `part.Split('=', 2)` — at most two fields, so a value may
         // contain '=' (it then fails int.TryParse and is skipped).
         let Some((key, value)) = part.split_once('=') else {
             continue;
@@ -254,12 +254,12 @@ pub fn compiled_exe_trailer_line(payload: &str) -> Option<String> {
 }
 
 /// Apply a raw trailer line to persisted [`Settings`] — the
-/// `MacroRunner/Program.cs` `ApplySettings` contract: only keys actually
+/// the specification `ApplySettings` contract: only keys actually
 /// present in the line are overwritten; absent keys keep the user's
 /// loaded settings (unlike [`CompiledExeSettings`] which defaults the
 /// missing ones).
 pub fn apply_compiled_exe_trailer(settings: &mut Settings, line: &str) {
-    // Same no-trim rule as `parse_compiled_exe_trailer` — the original's
+    // Same no-trim rule as `parse_compiled_exe_trailer` — the specified
     // `Substring == "1"` sees the raw line including any `\r`.
     if !culture_starts_with(line, "abortkey=") {
         return;
@@ -297,7 +297,7 @@ pub fn apply_compiled_exe_trailer(settings: &mut Settings, line: &str) {
 }
 
 /// Split a compiled-EXE payload into `(macro_text, settings)` — the
-/// `extp_etl` `Program.cs` line loop: EVERY `'\n'`-separated line
+/// `extp_etl` the specification line loop: EVERY `'\n'`-separated line
 /// starting with `"abortkey="` is consumed by `ReadSettings` (each call
 /// overwrites all six fields, so the LAST one wins wholesale) and every
 /// other line — before, between, and after trailers — is macro text.
@@ -321,7 +321,7 @@ pub fn extract_compiled_exe_trailer(payload: &str) -> (String, Option<CompiledEx
 
 /// Serialize for compile-to-EXE: command lines (`serialize_commands`,
 /// each `to_line()` + `'\n'`) followed by the settings trailer with NO
-/// trailing newline — byte-for-byte the `CompileMacro.cs` resource layout.
+/// trailing newline — byte-for-byte the the specification resource layout.
 pub fn serialize_with_trailer(
     commands: &[SharedCommand],
     settings: &CompiledExeSettings,
@@ -550,7 +550,7 @@ mod tests {
         let s = parse_compiled_exe_trailer("abortkey=1;hideplaybox=1;blockinput=01").unwrap();
         assert!(s.hide_play_wnd);
         assert!(!s.block_input_on_playback); // "01" != "1"
-                                             // Value containing '=' fails int.TryParse like the C#.
+                                             // Value containing '=' fails int.TryParse like the specified.
         let s = parse_compiled_exe_trailer("abortkey=1=2").unwrap();
         assert_eq!(s.abort_play_key, Settings::default().abort_play_key);
     }
@@ -616,7 +616,7 @@ mod tests {
         let (text, settings) = extract_compiled_exe_trailer("abortkey=1\nabortkey=2");
         assert_eq!(text, "");
         assert_eq!(settings.unwrap().abort_play_key, 2);
-        // Lines AFTER the trailer are still macro text — the C#
+        // Lines AFTER the trailer are still macro text — the specified
         // iterates every line and only `abortkey=` lines become settings.
         let (text, settings) = extract_compiled_exe_trailer("abortkey=2\nDELAY : 5");
         assert_eq!(text, "DELAY : 5");
@@ -729,8 +729,8 @@ mod tests {
     ///   `LABEL`/`COMMENT`, unknown commands) drop out on the first pass.
     /// * Commands with lossy `to_line()` by C# design (`REPEAT` raw
     ///   `PromptText`, unescaped `" : "` in `SET CLIPBOARD`/`OPEN WEBSITE`)
-    ///   serialize the same flawed text the C# writes — and re-parse
-    ///   corrupted exactly like the C# would.
+    ///   serialize the same flawed text the specified writes — and re-parse
+    ///   corrupted exactly like the specified would.
     #[test]
     fn fixture_corpus_roundtrip_fixpoint() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/mcr");
@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(
             macro_text,
             // Trailing '\n' — the fixture's final newline leaves an
-            // empty post-trailer segment, kept like the C# line loop.
+            // empty post-trailer segment, kept like the specified line loop.
             "DELAY : 500\nMouse : 100 : 200 : Click : 0 : 0 : 0\nKeyboard : A : KeyPress\nTYPE TEXT : hello{#crlf#}world :: !\n"
         );
         let settings = settings.unwrap();

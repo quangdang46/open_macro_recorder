@@ -1,29 +1,29 @@
-// Shared chrome + WinForms-style primitives for the Edit*Form dialogs.
+// Shared chrome + the desktop UI-style primitives for the Edit*Form dialogs.
 //
-// Port of BaseEditForm.cs / BaseEditIfForm.cs:
+// Port of the specification / the specification:
 //   ClientSize 504x375, FormBorderStyle.FixedDialog (no min/max box),
 //   lblTitle @12,9 (AutoSize), btnOk 75x23 @336,340 "OK" (AcceptButton),
 //   btnCancel 75x23 @417,340 (CancelButton), StartPosition=CenterParent,
 //   ShowInTaskbar=false, Form.Text = "Edit selected command".
 // BaseEditIfForm adds lblHelp link @343,9 "more help about IF statements"
-// (HotTrack blue, underline in WinForms — approximated by colour here) and
+// (HotTrack blue, underline in the desktop UI — approximated by colour here) and
 // btnTest 134x23 @12,340 "Test the IF statement...".
 //
-// All geometry uses the designer's WinForms client coords 1:1 (96dpi px).
+// All geometry uses the designer's the desktop UI client coords 1:1 (96dpi px).
 // Controls are hand-rolled (Rectangle/Text/TextInput) rather than styled
-// widgets so the 20-23px control metrics match WinForms.
+// widgets so the 20-23px control metrics match the desktop UI.
 //
-// Window chrome: `DialogWindow` supplies the no-frame WinForms caption
+// Window chrome: `DialogWindow` supplies the no-frame the desktop UI caption
 // (32px) + client area; the window height is 407px = 375 client + 32.
 
 import { DialogWindow } from "dialog_window.slint";
 
-/// WinForms GroupBox approximation: 1px border with the caption drawn on the
+/// the desktop UI GroupBox approximation: 1px border with the caption drawn on the
 /// top border (caption background knocks out the border line). Children are
 /// placed in designer coords relative to the group box's top-left corner.
 export component GroupBoxPanel inherits Rectangle {
     in property <string> title: "";
-    /// WinForms `GroupBox.Enabled`: disabling keeps the frame/border
+    /// the desktop UI `GroupBox.Enabled`: disabling keeps the frame/border
     /// identical but draws the caption text in GrayText.
     in property <bool> enabled: true;
     border-width: 1px;
@@ -53,15 +53,15 @@ export component GroupBoxPanel inherits Rectangle {
     }
 }
 
-/// WinForms `DrawFocusRect` approximation: a 1px dotted border drawn just
+/// the desktop UI `DrawFocusRect` approximation: a 1px dotted border drawn just
 /// inside the control bounds in the window text colour (black here).
-/// WinForms uses ~2px dash / ~2px gap dots; Slint borders are solid only,
+/// the desktop UI uses ~2px dash / ~2px gap dots; Slint borders are solid only,
 /// so the dashes are built from small rectangles. Place it as the last
 /// child of a focusable control, bound `visible:` to the scope's
 /// `has-focus` so it draws above the control face but below popups.
 export component WinFocusRect inherits Rectangle {
     in property <color> line-color: #000000;
-    // WinForms draws the focus rectangle ~1px inside the control bounds.
+    // the desktop UI draws the focus rectangle ~1px inside the control bounds.
     in property <length> inset: 1px;
     width: 100%;
     height: 100%;
@@ -118,17 +118,17 @@ export component WinFocusRect inherits Rectangle {
     }
 }
 
-/// FocusScope for WinForms button-style controls (Button, CheckBox,
+/// FocusScope for the desktop UI button-style controls (Button, CheckBox,
 /// RadioButton, LinkLabel): Space performs the same action as a mouse
 /// click (`space-pressed`); every other key is rejected so the dialog's
 /// DialogKeyScope still sees Enter/Escape. Keyboard focus and Tab
 /// traversal come from FocusScope itself — bind `enabled` to the
 /// control's and show `WinFocusRect` on `has-focus`.
 export component WinKeyScope inherits FocusScope {
-    /// WinForms: Space on a focused Button/CheckBox/RadioButton/LinkLabel
+    /// the desktop UI: Space on a focused Button/CheckBox/RadioButton/LinkLabel
     /// performs the control's click action.
     callback space-pressed();
-    /// WinForms `RadioButton`: bare Up/Left/Down/Right move `Checked`
+    /// the desktop UI `RadioButton`: bare Up/Left/Down/Right move `Checked`
     /// within the focused group (wrapping). Only the radio components
     /// opt in (`arrow-nav`); buttons/checkboxes/links keep arrows falling
     /// through to the dialog. `arrow-nav` defaults to false so existing
@@ -136,10 +136,10 @@ export component WinKeyScope inherits FocusScope {
     in property <bool> arrow-nav: false;
     callback arrow-prev();
     callback arrow-next();
-    /// WinForms `Button` also activates on Enter (the FOCUSED button, not
+    /// the desktop UI `Button` also activates on Enter (the FOCUSED button, not
     /// the AcceptButton). Only DlgButton sets this — CheckBox/RadioButton/
     /// LinkLabel keep the default so Enter still reaches the dialog's
-    /// AcceptButton logic like the original.
+    /// AcceptButton logic like the specified behaviour.
     in property <bool> enter-activates: false;
 
     capture-key-pressed(event) => {
@@ -147,7 +147,7 @@ export component WinKeyScope inherits FocusScope {
             root.space-pressed();
             return accept;
         }
-        // Bare Enter on a button: WinForms keyData == Keys.Return with no
+        // Bare Enter on a button: the desktop UI keyData == Keys.Return with no
         // Keys.Modifiers bits — `meta` is NOT excluded (Win is not a
         // Keys modifier, so Win+Enter still activates the button), same
         // reasoning as DialogKeyScope's Escape branch.
@@ -157,7 +157,7 @@ export component WinKeyScope inherits FocusScope {
             root.space-pressed();
             return accept;
         }
-        // Radio-group arrows (UI-7 F5): WinForms moves `Checked` within
+        // Radio-group arrows (UI-7 F5): the desktop UI moves `Checked` within
         // the focused group on bare Up/Left (previous) and Down/Right
         // (next), wrapping. Only radios opt in (`arrow-nav`); `meta` IS
         // excluded here (Win+Arrow is a window-management chord, not a
@@ -178,28 +178,28 @@ export component WinKeyScope inherits FocusScope {
     }
 }
 
-/// WinForms Button approximation (75x23 default, UseVisualStyleBackColor).
+/// the desktop UI Button approximation (75x23 default, UseVisualStyleBackColor).
 export component DlgButton inherits Rectangle {
     in property <string> text: "";
     in property <bool> enabled: true;
-    // C# `FontStyle.Bold` buttons (TrialForm Evaluate, expired-state
+    // `FontStyle.Bold` buttons (TrialForm Evaluate, expired-state
     // Purchase).
     in property <bool> bold: false;
-    // WinForms `Form.AcceptButton`: the default pushbutton is drawn with
+    // the desktop UI `Form.AcceptButton`: the default pushbutton is drawn with
     // the themed *default* border — a visibly darker outline than sibling
     // buttons so keyboard users can see which button Enter hits. The
     // exact uxtheme metrics aren't recoverable from the reference
     // source (the border is theme-drawn, not a managed color), so this
     // uses the standard Win7 look: same 1px border, darker colour while
     // enabled — #6d6d6d vs the normal #a6a6a6. Disabled buttons show no
-    // default distinction, matching WinForms.
+    // default distinction, matching the desktop UI.
     in property <bool> default-button: false;
     height: 23px;
 
     // Win7-themed push button: rounded corners, subtle vertical face
     // gradient (near-white top -> #f0f0f0-ish bottom), state shifts
     // (hover lightens with a blue tint, press darkens). Disabled is
-    // the flat grey plate WinForms draws.
+    // the flat grey plate the desktop UI draws.
     border-radius: 3px;
     border-width: 1px;
     border-color: !root.enabled ? #c8c8c8
@@ -212,13 +212,13 @@ export component DlgButton inherits Rectangle {
                 ? @linear-gradient(180deg, #f4f9ff 0%, #dce9f7 100%)
                 : @linear-gradient(180deg, #fdfdfd 0%, #f5f5f5 50%, #ededed 100%)));
 
-    // WinForms keyboard focus: the scope is the Tab stop, Space clicks,
+    // the desktop UI keyboard focus: the scope is the Tab stop, Space clicks,
     // and the dotted focus rectangle shows while it has focus.
     kb-scope := WinKeyScope {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
-        // WinForms: Enter activates the FOCUSED Button (its Click), so a
+        // the desktop UI: Enter activates the FOCUSED Button (its Click), so a
         // focused Cancel button cancels instead of firing AcceptButton.
         enter-activates: true;
         space-pressed => { root.clicked(); }
@@ -237,7 +237,7 @@ export component DlgButton inherits Rectangle {
 
         ta := TouchArea {
             enabled <=> root.enabled;
-            // WinForms gives a control focus on mouse-down, not on click.
+            // the desktop UI gives a control focus on mouse-down, not on click.
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
                     kb-scope.focus();
@@ -256,7 +256,7 @@ export component DlgButton inherits Rectangle {
     /// `Control.HasFocus` — true while this button owns keyboard focus.
     out property <bool> has-focus: kb-scope.has-focus;
 
-    /// `Control.Focus()` — moves WinForms keyboard focus to this button.
+    /// `Control.Focus()` — moves the desktop UI keyboard focus to this button.
     /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
     public function focus-control() {
         kb-scope.focus();
@@ -265,7 +265,7 @@ export component DlgButton inherits Rectangle {
     callback clicked();
 }
 
-/// WinForms TextBox / NumericUpDown approximation: white sunken field with a
+/// the desktop UI TextBox / NumericUpDown approximation: white sunken field with a
 /// 1px border. `single-line: false` gives a multiline TextBox (word-wrap,
 /// Enter inserts newlines, vertical scrollbar like ScrollBars.Vertical).
 export component DlgEdit inherits Rectangle {
@@ -273,7 +273,7 @@ export component DlgEdit inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> read-only: false;
     in property <bool> single-line: true;
-    // WinForms TextBox.ScrollBars: `None` (the default) draws no scrollbar
+    // the desktop UI TextBox.ScrollBars: `None` (the default) draws no scrollbar
     // even when multiline text overflows; `Vertical` always draws one.
     // Only EditCSharpForm sets ScrollBars.Vertical — every other multiline
     // editor leaves the default None.
@@ -334,7 +334,7 @@ export component DlgEdit inherits Rectangle {
         selection-foreground-color: #ffffff;
     }
 
-    // Vertical scrollbar — WinForms ScrollBars.Vertical: drawn only when
+    // Vertical scrollbar — the desktop UI ScrollBars.Vertical: drawn only when
     // `show-scrollbar` is set (ScrollBars.None, the default, draws none even
     // when content overflows). `view` is the track viewport height;
     // `max-scroll` is the wrapped content overflow measured by the probe.
@@ -385,20 +385,20 @@ export component DlgEdit inherits Rectangle {
         }
     }
 
-    /// Moves focus to the inner TextInput (WinForms `Control.Focus()`),
+    /// Moves focus to the inner TextInput (the desktop UI `Control.Focus()`),
     /// e.g. EditHotkeyForm refocuses tbPath after a failed OK.
     public function focus-input() {
         ti.focus();
     }
 
-    /// `TextBox.SelectAll()` — C# `BaseEditForm` selects the whole
+    /// `TextBox.SelectAll()` — `BaseEditForm` selects the whole
     /// contents when the dialog opens (`ActiveControl` + select).
     public function select-all-input() {
         ti.select-all();
     }
 }
 
-/// WinForms CheckBox approximation: 13px box + label, 17px row height.
+/// the desktop UI CheckBox approximation: 13px box + label, 17px row height.
 /// `checked` is two-way bound by the parent (`checked <=> root.foo`).
 export component DlgCheckBox inherits Rectangle {
     in-out property <bool> checked: false;
@@ -412,7 +412,7 @@ export component DlgCheckBox inherits Rectangle {
         y: (parent.height - 13px) / 2;
         width: 13px;
         height: 13px;
-        // WinForms checkbox glyph: 13px box, ~#7a7a7a border, white face.
+        // the desktop UI checkbox glyph: 13px box, ~#7a7a7a border, white face.
         background: #ffffff;
         border-width: 1px;
         border-color: root.enabled ? #7a7a7a : #a0a0a0;
@@ -429,7 +429,7 @@ export component DlgCheckBox inherits Rectangle {
         }
     }
 
-    // WinForms keyboard focus: Space toggles like a click, Tab stops here,
+    // the desktop UI keyboard focus: Space toggles like a click, Tab stops here,
     // and the dotted focus rectangle shows while focused.
     kb-scope := WinKeyScope {
         width: 100%;
@@ -473,7 +473,7 @@ export component DlgCheckBox inherits Rectangle {
     /// `Control.HasFocus` — true while this check box owns keyboard focus.
     out property <bool> has-focus: kb-scope.has-focus;
 
-    /// `Control.Focus()` — moves WinForms keyboard focus to this check box.
+    /// `Control.Focus()` — moves the desktop UI keyboard focus to this check box.
     /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
     public function focus-control() {
         kb-scope.focus();
@@ -482,14 +482,14 @@ export component DlgCheckBox inherits Rectangle {
     callback toggled();
 }
 
-/// WinForms RadioButton approximation: 14px circle + label. `checked` is an
+/// the desktop UI RadioButton approximation: 14px circle + label. `checked` is an
 /// `in` property — the parent owns exclusivity (bind `checked: sel == N`,
 /// `clicked => { sel = N; }`).
 export component DlgRadioButton inherits Rectangle {
     in property <bool> checked: false;
     in property <bool> enabled: true;
     in property <string> text: "";
-    /// WinForms treats a radio GROUP as one tab stop that lands on the
+    /// the desktop UI treats a radio GROUP as one tab stop that lands on the
     /// checked radio. Bind this to the same expression as `checked` so
     /// exactly one radio per group stays in the Tab order.
     in property <bool> tab-stop: true;
@@ -502,7 +502,7 @@ export component DlgRadioButton inherits Rectangle {
         width: 13px;
         height: 13px;
         border-radius: 6.5px;
-        // WinForms radio glyph: circle with ~#7a7a7a border.
+        // the desktop UI radio glyph: circle with ~#7a7a7a border.
         border-width: 1px;
         border-color: root.enabled ? #7a7a7a : #a0a0a0;
         background: #ffffff;
@@ -517,7 +517,7 @@ export component DlgRadioButton inherits Rectangle {
         }
     }
 
-    // WinForms keyboard focus: Space selects like a click, Tab stops here
+    // the desktop UI keyboard focus: Space selects like a click, Tab stops here
     // only when this radio is its group's representative (`tab-stop`),
     // and the dotted focus rectangle shows while focused. Bare arrows move
     // the selection within the focused group (UI-7 F5): `arrow-prev` /
@@ -562,7 +562,7 @@ export component DlgRadioButton inherits Rectangle {
     /// `Control.HasFocus` — true while this radio button owns keyboard focus.
     out property <bool> has-focus: kb-scope.has-focus;
 
-    /// `Control.Focus()` — moves WinForms keyboard focus to this radio button.
+    /// `Control.Focus()` — moves the desktop UI keyboard focus to this radio button.
     /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
     public function focus-control() {
         kb-scope.focus();
@@ -577,7 +577,7 @@ export component DlgRadioButton inherits Rectangle {
     callback arrow-next();
 }
 
-/// Editable WinForms ComboBox (DropDownStyle=DropDown): a text field plus a
+/// Editable the desktop UI ComboBox (DropDownStyle=DropDown): a text field plus a
 /// "▼" caret button and an in-place dropdown fed by `values`. Picking an
 /// item sets `text` + `current-index` and fires `activated`. Typing custom
 /// text leaves `current-index` untouched (Rust glue may reset it to -1).
@@ -586,9 +586,9 @@ export component EditableCombo inherits Rectangle {
     in-out property <string> text: "";
     in-out property <int> current-index: -1;
     in property <bool> enabled: true;
-    // C# `DropDownStyle=DropDownList` (2) — display-only, no typing.
+    // `DropDownStyle=DropDownList` (2) — display-only, no typing.
     in property <bool> read-only: false;
-    // WinForms dropdown shows ~8-10 items; cap keeps it inside the dialog.
+    // the desktop UI dropdown shows ~8-10 items; cap keeps it inside the dialog.
     in property <length> dropdown-max-height: 200px;
     // When true the in-place dropdown is suppressed and the dialog must
     // render a `ComboPopup` overlay instead (see ComboPopup below).
@@ -596,20 +596,20 @@ export component EditableCombo inherits Rectangle {
     height: 21px;
 
     in-out property <bool> open: false;
-    // Keyboard-highlighted dropdown row (WinForms tracks a separate
+    // Keyboard-highlighted dropdown row (the desktop UI tracks a separate
     // "current" item while the list is open).
     in-out property <int> highlighted-index: -1;
     private property <length> dd-height:
         min(root.dropdown-max-height, max(0, root.values.length) * 22px);
 
     // Opening always highlights the currently selected item, like
-    // WinForms resetting the dropdown's current position on show.
+    // the desktop UI resetting the dropdown's current position on show.
     changed open => {
         if (root.open) {
             root.highlighted-index = root.current-index;
         }
     }
-    // WinForms SelectedIndex displays the item text — programmatic
+    // the desktop UI SelectedIndex displays the item text — programmatic
     // index sets (dialog load) must sync `text` too, or DropDownList
     // combos render blank. User picks already set both; typed custom
     // text never touches current-index so it is preserved.
@@ -627,7 +627,7 @@ export component EditableCombo inherits Rectangle {
 
     // FocusScope wraps the text field so its capture-key-pressed runs
     // BEFORE the dialog's DialogKeyScope (capture order is innermost
-    // first): an open dropdown owns Esc/Enter/arrows, matching WinForms
+    // first): an open dropdown owns Esc/Enter/arrows, matching the desktop UI
     // where the ComboBox consumes them before the form's
     // ProcessDialogKey/AcceptButton logic.
     kb-scope := FocusScope {
@@ -640,10 +640,10 @@ export component EditableCombo inherits Rectangle {
         // The tab stop is the inner TextInput `ti` (only it receives
         // typed text); the scope exists for capture-key-pressed, which
         // still runs as ti's ancestor. Skipping it here keeps the combo a
-        // single WinForms tab stop instead of two.
+        // single the desktop UI tab stop instead of two.
         focus-on-tab-navigation: false;
 
-        // WinForms closes the dropdown when focus leaves the ComboBox
+        // the desktop UI closes the dropdown when focus leaves the ComboBox
         // (clicking another field). The scope itself is never the focus
         // item (ti is the tab stop), so this watches ti.has-focus below.
 
@@ -676,7 +676,7 @@ export component EditableCombo inherits Rectangle {
                 }
                 return reject;
             }
-            // Closed: Down / Alt+Down / F4 open the dropdown (WinForms).
+            // Closed: Down / Alt+Down / F4 open the dropdown (the desktop UI).
             if (event.text == Key.DownArrow || event.text == Key.F4) {
                 if (root.values.length > 0) {
                     root.open = true;
@@ -700,7 +700,7 @@ export component EditableCombo inherits Rectangle {
             selection-background-color: #3e89f3;
             selection-foreground-color: #ffffff;
 
-            // WinForms closes the dropdown when focus leaves the ComboBox.
+            // the desktop UI closes the dropdown when focus leaves the ComboBox.
             changed has-focus => {
                 if (!self.has-focus && root.open) {
                     root.open = false;
@@ -713,7 +713,7 @@ export component EditableCombo inherits Rectangle {
     /// keyboard focus.
     out property <bool> has-focus: kb-scope.has-focus || ti.has-focus;
 
-    /// `ComboBox.Focus()` — C# `BaseEditForm.ActiveControl` focuses a
+    /// `ComboBox.Focus()` — `BaseEditForm.ActiveControl` focuses a
     /// ComboBox but does not select its text (only TextBox and
     /// NumericUpDown get `Select(0, len)`).
     public function focus-input() {
@@ -746,7 +746,7 @@ export component EditableCombo inherits Rectangle {
             enabled <=> root.enabled;
             clicked => {
                 root.open = !root.open;
-                // WinForms keeps logical focus in the ComboBox; focus() is
+                // the desktop UI keeps logical focus in the ComboBox; focus() is
                 // also what arms the has-focus -> close-on-defocus path.
                 if (root.open) {
                     ti.focus();
@@ -755,7 +755,7 @@ export component EditableCombo inherits Rectangle {
         }
     }
 
-    // WinForms ComboBox is a tab stop (kb-scope) and shows the dotted
+    // the desktop UI ComboBox is a tab stop (kb-scope) and shows the dotted
     // focus rectangle around the whole control incl. the caret button.
     // `ti` can own focus directly (clicks land on the TextInput), so the
     // rect shows for either.
@@ -769,7 +769,7 @@ export component EditableCombo inherits Rectangle {
         width: parent.width;
         height: root.dd-height;
         background: #ffffff;
-        // WinForms dropdown list border (~#7a7a7a).
+        // the desktop UI dropdown list border (~#7a7a7a).
         border-width: 1px;
         border-color: #7a7a7a;
 
@@ -798,7 +798,7 @@ export component EditableCombo inherits Rectangle {
                 }
 
                 item-touch := TouchArea {
-                    // WinForms moves the keyboard highlight under the
+                    // the desktop UI moves the keyboard highlight under the
                     // pointer so Enter commits the hovered row.
                     pointer-event(ev) => {
                         if (ev.kind == PointerEventKind.move) {
@@ -820,7 +820,7 @@ export component EditableCombo inherits Rectangle {
 }
 
 /// Dialog-level dropdown for an `EditableCombo` declared with
-/// `external-popup: true`. A WinForms ComboBox dropdown is a top-level
+/// `external-popup: true`. A the desktop UI ComboBox dropdown is a top-level
 /// window that always paints above sibling controls; Slint has no z-index
 /// and no way to read another element's position, so dialogs that declare
 /// combos early for C# TabIndex order render this overlay as the LAST
@@ -841,7 +841,7 @@ export component ComboPopup inherits Rectangle {
 
     height: min(root.dd-max-height, max(0, root.values.length) * 22px);
     background: #ffffff;
-    // WinForms dropdown list border (~#7a7a7a).
+    // the desktop UI dropdown list border (~#7a7a7a).
     border-width: 1px;
     border-color: #7a7a7a;
 
@@ -880,7 +880,7 @@ export component ComboPopup inherits Rectangle {
             }
 
             item-touch := TouchArea {
-                // WinForms moves the keyboard highlight under the
+                // the desktop UI moves the keyboard highlight under the
                 // pointer so Enter commits the hovered row.
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.move) {
@@ -900,13 +900,13 @@ export component ComboPopup inherits Rectangle {
     callback activated(string);
 }
 
-/// WinForms LinkLabel "?" help affordance (AutoSize ~13x13, link colour).
+/// the desktop UI LinkLabel "?" help affordance (AutoSize ~13x13, link colour).
 export component QuestionLink inherits Rectangle {
     width: 13px;
     height: 13px;
     in property <bool> enabled: true;
 
-    // WinForms keyboard focus: LinkLabel is a tab stop, Space "clicks" the
+    // the desktop UI keyboard focus: LinkLabel is a tab stop, Space "clicks" the
     // link, and the dotted focus rectangle shows while focused.
     kb-scope := WinKeyScope {
         width: 100%;
@@ -918,7 +918,7 @@ export component QuestionLink inherits Rectangle {
             width: 100%;
             height: 100%;
             text: "?";
-            // WinForms LinkLabel defaults: LinkColor = Color.Blue
+            // the desktop UI LinkLabel defaults: LinkColor = Color.Blue
             // (#0000FF), ActiveLinkColor = Color.Red (#FF0000) on hover.
             // VisitedLinkColor (#800080) is never reached — the help
             // link doesn't navigate.
@@ -958,7 +958,7 @@ export component QuestionLink inherits Rectangle {
     /// `Control.HasFocus` — true while this link owns keyboard focus.
     out property <bool> has-focus: kb-scope.has-focus;
 
-    /// `Control.Focus()` — moves WinForms keyboard focus to this link.
+    /// `Control.Focus()` — moves the desktop UI keyboard focus to this link.
     /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
     public function focus-control() {
         kb-scope.focus();
@@ -967,7 +967,7 @@ export component QuestionLink inherits Rectangle {
     callback clicked();
 }
 
-/// WinForms AcceptButton/CancelButton keyboard semantics for dialogs:
+/// the desktop UI AcceptButton/CancelButton keyboard semantics for dialogs:
 /// Enter commits (`ok`), Escape cancels (`cancel`).
 ///
 /// Wrap a dialog's whole content in this scope (it must be an ancestor of
@@ -980,25 +980,25 @@ export component QuestionLink inherits Rectangle {
 /// focused") on dialogs whose multiline text box should keep Enter for
 /// newlines — e.g. `enter-commits: !editor.input-has-focus`.
 ///
-/// Escape is unconditional, matching WinForms `CancelButton` (Esc cancels
+/// Escape is unconditional, matching the desktop UI `CancelButton` (Esc cancels
 /// even from a multiline TextBox).
 export component DialogKeyScope inherits FocusScope {
     // No default size: percentages need a sized parent, which only exists
     // at the use site inside a Window — set `width/height: 100%` there.
-    // The scope is the dialog "form", not a control: WinForms has no tab
+    // The scope is the dialog "form", not a control: the desktop UI has no tab
     // stop for the form itself, so exclude it from Tab traversal (it stays
     // focusable programmatically and on click for Enter/Escape handling).
     focus-on-tab-navigation: false;
     in property <bool> enter-commits: true;
     /// True while a `HotkeyControl` descendant has keyboard focus.
-    /// WinForms order is `HotkeyControl_KeyDown` (stores the chord)
+    /// the desktop UI order is `HotkeyControl_KeyDown` (stores the chord)
     /// BEFORE `ProcessDialogKey` fires the AcceptButton — so a bare
     /// Enter must reach the control first. When set, the capture-phase
     /// Enter branch below rejects and the bubble-phase `key-pressed`
     /// performs the commit after the chord is stored. Dialogs bind this
     /// to `hotkey-control.has-focus`.
     in property <bool> hotkey-focused: false;
-    // Set by a dialog's `focus-primary()` when C# `ActiveControl` points at
+    // Set by a dialog's `focus-primary()` when `ActiveControl` points at
     // an editable field: the scope must not reclaim focus on open.
     in-out property <bool> field-focus-claimed: false;
 
@@ -1006,7 +1006,7 @@ export component DialogKeyScope inherits FocusScope {
     callback cancel();
 
     capture-key-pressed(event) => {
-        // WinForms `Form.ProcessDialogKey` only matches the EXACT
+        // the desktop UI `Form.ProcessDialogKey` only matches the EXACT
         // `Keys.Escape` — modified Escapes (Ctrl/Alt/Shift) fall through
         // to KeyDown (e.g. HotkeyControl captures "Control + Escape" or
         // shows "Shift + Invalid key") instead of cancelling. `meta` is
@@ -1018,7 +1018,7 @@ export component DialogKeyScope inherits FocusScope {
             root.cancel();
             return accept;
         }
-        // WinForms IsDialogKey only matches bare Enter — Ctrl/Alt/Shift+Enter
+        // the desktop UI IsDialogKey only matches bare Enter — Ctrl/Alt/Shift+Enter
         // falls through to KeyDown (e.g. HotkeyControl rejects it as an
         // invalid chord instead of committing the dialog). `meta` is NOT
         // excluded: Win is not a `Keys` modifier, so Win+Enter still hits
@@ -1031,7 +1031,7 @@ export component DialogKeyScope inherits FocusScope {
                 // before the control's `key-pressed`, so rejecting here
                 // lets it store the chord first; its bare-Enter reject
                 // then bubbles back to `key-pressed` below which fires
-                // ok() — the WinForms KeyDown -> ProcessDialogKey order.
+                // ok() — the the desktop UI KeyDown -> ProcessDialogKey order.
                 return reject;
             }
             root.ok();
@@ -1043,7 +1043,7 @@ export component DialogKeyScope inherits FocusScope {
     // Bubble phase (focused item -> ancestors): only reached for a bare
     // Enter that capture-key-pressed rejected because `hotkey-focused`
     // was set — i.e. the HotkeyControl already stored the chord. This is
-    // the AcceptButton half of the WinForms sequence.
+    // the AcceptButton half of the the desktop UI sequence.
     key-pressed(event) => {
         if (event.text == Key.Return && root.enter-commits
             && !event.modifiers.control && !event.modifiers.alt
@@ -1055,7 +1055,7 @@ export component DialogKeyScope inherits FocusScope {
     }
 
     // Grab focus when the dialog opens so Enter/Escape work before the
-    // first click or Tab (WinForms gives the AcceptButton the initial
+    // first click or Tab (the desktop UI gives the AcceptButton the initial
     // dialog-key processing regardless of focus).
     focus-timer := Timer {
         interval: 1ms;
@@ -1075,7 +1075,7 @@ export component DialogKeyScope inherits FocusScope {
 /// then places its content controls. OK/Cancel/Test/Help clicks surface as
 /// callbacks; field values are exposed as in-out properties per dialog.
 export component EditDialogBase inherits DialogWindow {
-    // Custom WinForms caption (no-frame, from DialogWindow): 32px bar +
+    // Custom the desktop UI caption (no-frame, from DialogWindow): 32px bar +
     // 375px client = 407px outer, matching the measured C# Form extent.
     preferred-width: 504px;
     preferred-height: 407px;
@@ -1108,7 +1108,7 @@ export component EditDialogBase inherits DialogWindow {
         color: #000000;
     }
 
-    // lblHelp (BaseEditIfForm): underlined HotTrack label in WinForms.
+    // lblHelp (BaseEditIfForm): underlined HotTrack label in the desktop UI.
     // It is a plain Label with a Click handler — NOT a tab stop (C#
     // TabIndex 3 is inert on Labels), so it stays mouse-only here.
     // Slint Text has no text-decoration, so the underline is
@@ -1147,7 +1147,7 @@ export component EditDialogBase inherits DialogWindow {
     // focus belongs to the dialog's `focus-primary()`.
     btn-keys := DialogKeyScope {
         field-focus-claimed: true;
-        // WinForms activates the FOCUSED button on Enter: while OK,
+        // the desktop UI activates the FOCUSED button on Enter: while OK,
         // Cancel or Test holds focus, Enter must reach the button's own
         // handler (WinKeyScope `enter-activates`) instead of committing
         // ok() — Enter on Cancel cancels, Enter on Test tests.
@@ -1162,7 +1162,7 @@ export component EditDialogBase inherits DialogWindow {
             width: 75px;
             height: 23px;
             text: "OK";
-            // C# `AcceptButton = btnOk` on every BaseEditForm — the
+            // `AcceptButton = btnOk` on every BaseEditForm — the
             // themed default-button border marks which button Enter hits.
             default-button: true;
             clicked => { root.ok(); }
@@ -1192,7 +1192,7 @@ export component EditDialogBase inherits DialogWindow {
         }
     }
 
-    /// `Control.Focus()` on btnOk — dialogs whose C# `ActiveControl` is
+    /// `Control.Focus()` on btnOk — dialogs whose `ActiveControl` is
     /// the OK button call this from their `focus-primary()`.
     public function focus-ok-button() {
         btnOk.focus-control();

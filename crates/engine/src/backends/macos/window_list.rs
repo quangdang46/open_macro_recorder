@@ -1,8 +1,8 @@
-//! Direct `CGWindowListCopyWindowInfo` access — a port of xplat
+//! Direct `CGWindowListCopyWindowInfo` access — a implementation of cross-platform design
 //! `MacOSBackend.GetOnscreenWindows`/`WindowInfo`. xcap's `Window` API
-//! does not expose `kCGWindowLayer` (needed for the C#
+//! does not expose `kCGWindowLayer` (needed for the specified
 //! `GetFrontWindow`/`GetWindowTitles` layer-0 filter) and its capture
-//! path uses `kCGWindowListOptionAll` instead of the C#'
+//! path uses `kCGWindowListOptionAll` instead of the specified'
 //! `kCGWindowListOptionOnScreenOnly`.
 
 use std::ffi::c_void;
@@ -17,13 +17,13 @@ use core_graphics::window::{
     CGWindowListOption,
 };
 
-/// One `CGWindowListCopyWindowInfo` row — xplat `WindowInfo`.
+/// One `CGWindowListCopyWindowInfo` row — cross-platform design `WindowInfo`.
 #[derive(Debug, Clone)]
 pub struct WindowEntry {
     /// `kCGWindowOwnerName` (the app name used by activate/AppleScript).
     pub owner: String,
     /// `kCGWindowOwnerPID` — the owning process id. The process-identity
-    /// analogue of the C# `foregroundWindow == this.Handle` /
+    /// analogue of the specified `foregroundWindow == this.Handle` /
     /// own-process checks: robust where `owner` (a display name) is not
     /// — a renamed binary or localized app name cannot spoof it
     /// (w2-backend-semantics 6.3 / bead `open-recorder-rs-qa3`). `-1`
@@ -34,13 +34,13 @@ pub struct WindowEntry {
     /// `kCGWindowLayer` — 0 for ordinary app windows.
     pub layer: i32,
     /// `kCGWindowBounds` as `(x, y, width, height)` in points; `None`
-    /// when the key is absent (the C# `WindowInfo` defaults all four
+    /// when the key is absent (the specified `WindowInfo` defaults all four
     /// fields to 0 in that case).
     pub bounds: Option<(f64, f64, f64, f64)>,
 }
 
 impl WindowEntry {
-    /// C# `GetFrontWindowBounds`: `(int)X, (int)Y, (int)(X+Width),
+    /// `GetFrontWindowBounds`: `(int)X, (int)Y, (int)(X+Width),
     /// (int)(Y+Height)` — each component truncated independently, and a
     /// missing bounds dict yields the all-zero rect, not `None`.
     pub fn bounds_rect(&self) -> crate::primitives::Rect {
@@ -101,7 +101,7 @@ fn parse_entry(dict: &CFDictionary) -> WindowEntry {
         }
         // SAFETY: kCGWindowBounds is a CFDictionary of X/Y/Width/Height.
         let b = unsafe { CFDictionary::wrap_under_get_rule(ptr as _) };
-        // C# `CFDictGetDouble` defaults each missing key to 0 — a
+        // `CFDictGetDouble` defaults each missing key to 0 — a
         // partial bounds dict keeps the present components, it does
         // NOT collapse the whole rect to all-zero.
         Some((
@@ -115,7 +115,7 @@ fn parse_entry(dict: &CFDictionary) -> WindowEntry {
         owner: string_value(dict, "kCGWindowOwnerName"),
         owner_pid: number_i32(dict, "kCGWindowOwnerPID").unwrap_or(-1),
         name: string_value(dict, "kCGWindowName"),
-        // C# `(int)CFDictGetDouble(...)` — truncate like `as i32`.
+        // `(int)CFDictGetDouble(...)` — truncate like `as i32`.
         layer: number_f64(dict, "kCGWindowLayer").unwrap_or(0.0) as i32,
         bounds,
     }
@@ -155,7 +155,7 @@ pub fn onscreen_windows() -> Vec<WindowEntry> {
 /// apps — over-inclusive vs the Windows input-desktop scope, but
 /// strictly better than missing minimized windows entirely (WINDOW
 /// EXISTS / WAIT FOR WINDOW / SWITCH|CLOSE|MOVE WINDOW all operate on
-/// iconic windows in the original). Desktop elements are excluded.
+/// iconic windows in the specified behaviour). Desktop elements are excluded.
 pub fn all_windows() -> Vec<WindowEntry> {
     windows_with_options(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements)
 }

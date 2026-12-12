@@ -1,11 +1,11 @@
 # .mcr fixture corpus
 
 Fixtures for the OpenMacroRecorder `.mcr` text format, derived from the
-clean-room analysis at `/Users/tranquangdang21/Projects/OpenMacroRecorder-re`
-(`src-reference/MacroRecorder/MacroRecorder/MacroCommand.cs` —
+analysis at `/Users/tranquangdang21/Projects/the reference notes`
+(`reference/MacroRecorder/MacroRecorder/MacroCommand.cs` —
 `CreateFromCommandString`, `ReadCommandsFromFile` — and the flat
-`src-reference/MacroRecorder/MacroRecorder/*Command.cs` `ToString()`
-writers). Older `reference-design` citations were historical; that tree was
+`reference/MacroRecorder/MacroRecorder/*Command.cs` `ToString()`
+writers). Older the reference design citations were historical; that tree was
 removed 2026-11-29.
 
 ## Global format rules (apply to every file)
@@ -172,7 +172,7 @@ removed 2026-11-29.
 - Trailing `" :"` strip interaction.
 - `SET CLIPBOARD` lines 6 and 12 unescape to text containing `" : "`;
   `to_line` emits it raw, so those two lines do not round-trip
-  (C#-faithful — see `04-text-clipboard.mcr`).
+  (spec-faithful — see `04-text-clipboard.mcr`).
 
 ### `15-compiled-exe-trailer.mcr` — compiled EXE trailer
 - Normal commands followed by the
@@ -218,7 +218,7 @@ presses), plus the `DELAY : 20000 / COMMENT : compatibility / DELAY : 20000`
 sequence.
 
 ### `19-verify-test.mcr` — real-world sample
-Real-world sample originally copied from `OpenMacroRecorder-verify/test/test.mcr`
+Real-world sample originally copied from `a real-world sample macro`
 (the only real `.mcr` found on disk; that tree was removed 2026-11-29 —
 kept here as a corpus fixture).
 
@@ -327,7 +327,7 @@ count is now derived from the directory rather than hardcoded).
 | `57-raw-fields-more` | Non-unescaped raw fields keep `::` literal: `PLAY MACRO` Filename, `OPEN FILE` Filename+Arguments, `REPEAT` PromptText, `SET CLIPBOARD` PromptText, `GOTO`/`LABEL` names. Note the C# setter quirks surface in `to_line`: `REPEAT : 2 : 1 : ...` emits `REPEAT : 0 : ...` (prompt flag setter zeroes the count) and `SET CLIPBOARD : t : 1 : ...` emits empty text (enabling `PromptForValue` clears `Text`) — both re-parse to the same signature. 8 commands. |
 | `58-alt-keywords-null` | The reference binary's alternate display names are NOT parseable keywords: `END IF`, `END REPEAT`, `OPEN URL` (with and without fields) all yield null. Anchors `REPEAT`/`ENDREPEAT`/`DELAY` -> 3 commands. |
 | `59-parse-error-edges` | ABORT fixture — every one of its 29 lines independently produces `ParseError` (missing `array[N]` outside try blocks, `uint.Parse`/`int.Parse` failures, `R`/`C`/double coordinate prefixes -> `int.Parse("")`/`int.Parse("C10")`, `Math.Abs(int.MinValue)` OverflowException in `WAIT FOR USER` outside try, i32 delay overflow, trailing `" : :"`/`" ::"` strip leftovers -> `int.Parse("100 :")`/`int.Parse("100 ::")`, embedded `KeyCode` -> `Substring(7)` misalignment). File aborts at line 1; per-line coverage in `mcr_parse.rs::parse_error_edge_lines_all_error`. |
-| `60-nonidempotent-trailing-colon` | `TYPE TEXT : hi : :` -> single `" :"` strip leaves text `hi :`; `to_line` re-escapes `" : "` but cannot repair a trailing `" :"`, so it emits `TYPE TEXT : hi :` which re-parses (strip) to `hi` — genuinely non-idempotent, C#-faithful. In `NON_IDEMPOTENT_FIXTURES`; `unstable_payload_indices` flags it via the new `to_line().ends_with(" :")` check. 2 commands. |
+| `60-nonidempotent-trailing-colon` | `TYPE TEXT : hi : :` -> single `" :"` strip leaves text `hi :`; `to_line` re-escapes `" : "` but cannot repair a trailing `" :"`, so it emits `TYPE TEXT : hi :` which re-parses (strip) to `hi` — genuinely non-idempotent, spec-faithful. In `NON_IDEMPOTENT_FIXTURES`; `unstable_payload_indices` flags it via the new `to_line().ends_with(" :")` check. 2 commands. |
 | `61-wait-for-partial-tail` | Partial try-block tails: 4-field `WAIT FOR`/`WAIT FOR PROCESS` (`... : appear : 5000` with no regex field) keeps `ms=5000` — `array[3]` assigns before the missing `array[4]` throws inside the same try; bad-ms `notanint` discards BOTH fields (ms=0, regex=false); minimal 1-field caption forms for `CLOSE WINDOW`/`SWITCH TO WINDOW`/`IF WINDOW EXISTS`/`IF WINDOW IN FOCUS`/`IF PROCESS EXISTS` (regex try swallows missing `array[2]`). 8 commands. |
 
 ## Fixtures 70-83 — W4 adversarial fuzz corpus (audit/fixtures-proposals)
@@ -346,7 +346,7 @@ tests pin the PORT's actual behaviour, not reference-confirmed outcomes.
 | `70-fuzz-culture-ignorable` | U+00AD soft hyphen / U+2060 / U+00A0 inside keyword, delay-prefix, separator and `KeyCode`/`R10` positions — ordinal vs linguistic `StartsWith`/`IndexOf`/`EndsWith`. Aborts line 9 (`int.Parse` on `\u{ad}R10`). | ABORT (VERIFY) |
 | `71-fuzz-enumparse-events` | `Mouse` event-name battery: whitespace-padded names, numeric discriminants (`522`, `+522`, `0522`, `0x204`, `5.0`, `-1`, `-2`), case variants, comma lists, u64 overflow; each emitted with `: 0` tail and bare (bare `Wheel` exposes the `array[4]` read -> abort line 2). | ABORT (VERIFY) |
 | `72-fuzz-image-payloads` | `FIND IMAGE`/`IF IMAGE` payload battery: real PNG/BMP/GIF/JPEG/TIFF/ICO decode + re-encode to canonical BMP; synthetic EMF/WMF headers; truncated/corrupt/invalid-base64/whitespace-only payloads; raw `\x0b` inside payload (only space/tab/CR/LF ignored). Aborts line 1 (field arity). | ABORT (VERIFY) |
-| `73-fuzz-multiline-crlf` | CRLF file through BOTH entries: file entry yields 23 commands; `parse_multiline` passes raw `Split('\n')` segments (trailing `\r` kept, matching the reference `ReadCommandsFromMultilineString`) so the 9 bare-keyword lines are SKIPPED -> 14 commands. File-vs-multiline divergence is reference-faithful — documented in `docs/internal notes.md` (I11/BG18). | VALID (23 file / 14 multiline) |
+| `73-fuzz-multiline-crlf` | CRLF file through BOTH entries: file entry yields 23 commands; `parse_multiline` passes raw `Split('\n')` segments (trailing `\r` kept, matching the reference `ReadCommandsFromMultilineString`) so the 9 bare-keyword lines are SKIPPED -> 14 commands. File-vs-multiline divergence is reference-faithful — documented in `docs/internal design notes` (I11/BG18). | VALID (23 file / 14 multiline) |
 | `74-fuzz-encoding-boms` | UTF-8 BOM + `DELAY`/`Mouse` -> 2 commands via `read_text_csharp`. | VALID (2 cmds) |
 | `74-fuzz-encoding-boms-invalid-utf8.bin` | Invalid UTF-8 battery (overlong, surrogate-in-UTF-8, truncated, 5-byte, `F8`, `FF`, >U+10FFFF) -> 15 U+FFFD; aborts line 3 (`DELAY : 7<FFFD>`). `.bin` — not scanned by corpus sweeps; dedicated test only. | ABORT (VERIFY) |
 | `74-fuzz-encoding-boms-lone-surrogate` | UTF-16LE BOM with lone surrogates -> U+FFFD at both ends; only `Mouse` survives -> 1 command. | VALID (1 cmd) |

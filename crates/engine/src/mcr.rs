@@ -1,6 +1,6 @@
 //! Port of `MacroCommand.ReadCommandsFromFile` /
 //! `ReadCommandsFromMultilineString` / `CreateFromCommandString`
-//! (C# `reference-design/src/MacroEngine/MacroCommand.cs:81-404`).
+//!.
 //!
 //! # Architecture
 //!
@@ -15,7 +15,7 @@
 //! * [`parse_multiline`] / [`parse_multiline_with`] — multiline-string port
 //!   (`ReadCommandsFromMultilineString`): `Split('\n')`, skip
 //!   `IsNullOrWhiteSpace`, segment into [`parse_command_string`] — **no
-//!   delay-prefix handling** and **no `\r` trim**: the reference original
+//!   delay-prefix handling** and **no `\r` trim**: the reference behaviour
 //!   passes the raw segment (trailing `\r` included) to
 //!   `CreateFromCommandString`.
 //! * [`parse_line`] — one raw line including the optional `<int> : ` delay
@@ -63,7 +63,7 @@
 //!     survive literally.
 //!   - No unescape at all for `LABEL`, `COMMENT`, `GOTO`, etc.
 //! * All `int`/`uint` parsing and array indexing — return `Err(message)` for
-//!   malformed fields, mirroring C# `int.Parse`/`array[n]` throws.
+//!   malformed fields, mirroring `int.Parse`/`array[n]` throws.
 //! * Coordinate prefixes `R`/`C`, rect field orders, base64 image payloads,
 //!   etc. — see the fixture corpus manifest (`tests/fixtures/mcr/MANIFEST.md`).
 
@@ -78,7 +78,7 @@ use crate::primitives::{
 };
 
 /// Parse error carrying the 1-based source line number and the raw
-/// (untrimmed) line text, mirroring where the C# `CreateFromCommandString`
+/// (untrimmed) line text, mirroring where the specified `CreateFromCommandString`
 /// throw surfaces inside `ReadCommandsFromFile`.
 #[derive(Debug, Clone)]
 pub struct ParseError {
@@ -124,13 +124,13 @@ pub enum MatchedLine<'a> {
     /// The whole line equals `keyword` verbatim (C# bare `switch (vData)`
     /// cases like `ENDIF`, `PAUSE PLAYBACK`, `WAIT FOR CURSOR`).
     Bare { keyword: &'a str },
-    /// The line starts with `keyword` and `payload` is the result of the C#
+    /// The line starts with `keyword` and `payload` is the result of the specified
     /// `Substring(offset)` char-count slice (`LABEL` -> 8, `COMMENT` -> 10).
     /// Not separator-split and not unescaped.
     Prefixed { keyword: &'a str, payload: String },
     /// The line was split on `" : "` after the trailing `" :"` strip;
     /// `fields[0]` is `keyword` and `fields` keeps every field verbatim,
-    /// including empty ones (C# `StringSplitOptions.None`).
+    /// including empty ones (`StringSplitOptions.None`).
     Fields {
         keyword: &'a str,
         fields: Vec<&'a str>,
@@ -143,7 +143,7 @@ pub enum MatchedLine<'a> {
 pub struct ParsedCommand {
     pub command: SharedCommand,
     /// `PLAY MACRO : file` target filename, for collection-level inlining
-    /// (C# `PlayList.Add`'s `item is PlayMacroCommand` check that rewrites the
+    /// (`PlayList.Add`'s `item is PlayMacroCommand` check that rewrites the
     /// sub-macro's labels with `#extN` suffixes). `None` for every other
     /// command — only the `PLAY MACRO` factory overrides
     /// [`CommandParser::play_macro_filename`].
@@ -156,7 +156,7 @@ pub struct ParsedCommand {
 /// typical; instances are shared behind the registry, so keep them stateless.
 pub trait CommandParser: Send + Sync {
     /// Whole-line keywords matched **verbatim** before the trailing `" :"`
-    /// strip and field split (C# `switch (vData)`: `BREAKPOINT`, `ENDIF`,
+    /// strip and field split (`switch (vData)`: `BREAKPOINT`, `ENDIF`,
     /// `ELSE`, `ENDREPEAT`, `EXIT LOOP`, `CLEAR CLIPBOARD`, `PAUSE PLAYBACK`,
     /// `PASTE`, `WAIT FOR CURSOR`). Case-sensitive, exact match only.
     fn bare_keywords(&self) -> &'static [&'static str] {
@@ -165,29 +165,29 @@ pub trait CommandParser: Send + Sync {
 
     /// Prefix-style commands as `(prefix, payload_offset)` pairs: a line
     /// starting with `prefix` yields `MatchedLine::Prefixed` whose payload is
-    /// the C# `Substring(offset)` char slice (`LABEL` -> 8, `COMMENT` -> 10).
+    /// the specified `Substring(offset)` char slice (`LABEL` -> 8, `COMMENT` -> 10).
     /// Checked after bare keywords and before the trailing-`" :"` strip; a
-    /// line shorter than `offset` chars is a parse error (the C#
+    /// line shorter than `offset` chars is a parse error (the specified
     /// `Substring` throw), never null.
     fn line_prefixes(&self) -> &'static [(&'static str, usize)] {
         &[]
     }
 
     /// Keywords matched against `fields[0]` after the trailing `" :"` strip
-    /// and `" : "` split — the big C# `switch (array[0])`. Case-sensitive.
+    /// and `" : "` split — the big `switch (array[0])`. Case-sensitive.
     fn field_keywords(&self) -> &'static [&'static str] {
         &[]
     }
 
     /// Build the command for a match. Return `Err(message)` for malformed
-    /// fields — this mirrors the C# `int.Parse`/`array[n]` throws that make
+    /// fields — this mirrors the specified `int.Parse`/`array[n]` throws that make
     /// `CreateFromCommandString` throw (and abort the whole file parse).
     /// `mcr` attaches the line number and raw line text.
     fn build(&self, matched: MatchedLine<'_>) -> Result<SharedCommand, String>;
 
     /// `PLAY MACRO` only: return the referenced filename (`fields[1]`) so the
     /// collection can inline the sub-macro with `#extN` label suffixes
-    /// (C# `PlayList.Add`). Default `None` — every other command ignores this.
+    /// (`PlayList.Add`). Default `None` — every other command ignores this.
     fn play_macro_filename(&self, fields: &[&str]) -> Option<String> {
         let _ = fields;
         None
@@ -259,10 +259,10 @@ fn delay_prefix(text: &str) -> Option<(usize, i32)> {
     Some((end, ms))
 }
 
-/// `Substring(start)` counting UTF-16 code units, like the C#
+/// `Substring(start)` counting UTF-16 code units, like the specified
 /// `Substring(8)`/`Substring(10)` used for `LABEL`/`COMMENT` — non-BMP
 /// chars count as 2 units. Returns `None` when the line has fewer than
-/// `start` UTF-16 units — the C# out-of-range throw. A boundary that
+/// `start` UTF-16 units — the specified out-of-range throw. A boundary that
 /// splits a surrogate pair yields a lone surrogate in C#; Rust `String`
 /// can't hold one, so `from_utf16_lossy` emits U+FFFD instead.
 pub(crate) fn substring_utf16(s: &str, start: usize) -> Option<String> {
@@ -314,24 +314,24 @@ fn build_matched(
 
 /// Port of `CreateFromCommandString`: bare keywords -> `LABEL`/`COMMENT`
 /// prefixes -> trailing-`" :"` strip -> `" : "` split -> `fields[0]` dispatch.
-/// Returns `Ok(None)` for unknown commands (the C# `default: return null`).
-/// NOTE the deliberate divergence: C# `ReadCommandsFromFile` inserts that
+/// Returns `Ok(None)` for unknown commands (the specified `default: return null`).
+/// NOTE the deliberate divergence: `ReadCommandsFromFile` inserts that
 /// null into the command list and `BulkAddCommands` then NRE-crashes on
 /// `item.FormatListItem` — 0.1.0 cannot open a file with unknown lines at
-/// all. The port skips them (never-crash policy), so newer-version `.mcr`
+/// all. This implementation skips them (never-crash policy), so newer-version `.mcr`
 /// files still open partially.
 fn command_from_string(
     text: &str,
     factories: &[Box<dyn CommandParser>],
     ctx: &LineCtx<'_>,
 ) -> Result<Option<ParsedCommand>, ParseError> {
-    // C# `switch (vData)` — exact, case-sensitive, before any stripping.
+    // `switch (vData)` — exact, case-sensitive, before any stripping.
     for f in factories {
         if f.bare_keywords().contains(&text) {
             return build_matched(&**f, MatchedLine::Bare { keyword: text }, ctx).map(Some);
         }
     }
-    // C# `StartsWith("LABEL")` / `StartsWith("COMMENT")` + `Substring` —
+    // `StartsWith("LABEL")` / `StartsWith("COMMENT")` + `Substring` —
     // culture-sensitive (CurrentCulture): collation-ignorable chars are
     // skipped, so `LA\u{AD}BEL` matches `LABEL`. The payload offset is
     // still the absolute UTF-16 `Substring(8)`/`Substring(10)`.
@@ -430,7 +430,7 @@ fn parse_raw_line(
 /// Parse ONE raw `.mcr` line (the `ReadCommandsFromFile` per-line pipeline,
 /// `<int> : ` delay prefix included). Returns the commands the line produces:
 /// empty for blank/whitespace-only/unknown/consumed lines, one normally, two
-/// when a positive delay prefix precedes a command. Errors mirror the C#
+/// when a positive delay prefix precedes a command. Errors mirror the specified
 /// throws (`Err(ParseError)` with `line == 1`).
 pub fn parse_line(
     line: &str,
@@ -457,7 +457,7 @@ pub fn parse_command_string_default(text: &str) -> Result<Option<ParsedCommand>,
 
 /// Port of `CreateFromCommandString` for a single already-delay-stripped
 /// line — bare keywords, `LABEL`/`COMMENT` prefixes, trailing-`" :"` strip,
-/// `" : "` split, `fields[0]` dispatch. `Ok(None)` = C# `return null`.
+/// `" : "` split, `fields[0]` dispatch. `Ok(None)` = `return null`.
 /// Errors are reported with `line == 1`; use [`parse_line`] when the line
 /// came from a file so real line numbers are attached.
 pub fn parse_command_string(
@@ -475,7 +475,7 @@ pub fn parse_command_string(
 }
 
 /// [`parse_command_string`] against the global registry — for callers
-/// that parse line-by-line the way the C# `Clipboard.GetText` paste loop
+/// that parse line-by-line the way the specified `Clipboard.GetText` paste loop
 /// does (unknown -> skip, parse failure -> abort the whole paste).
 pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, ParseError> {
     crate::command_parsers::register_all();
@@ -492,10 +492,10 @@ pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, Pa
 }
 
 // ---------------------------------------------------------------------------
-// File decoding — C# `File.OpenText`/`StreamReader` semantics
+// File decoding — `File.OpenText`/`StreamReader` semantics
 // ---------------------------------------------------------------------------
 
-/// Read a `.mcr` text file the way C# `File.OpenText` does: BOM sniffing
+/// Read a `.mcr` text file the way `File.OpenText` does: BOM sniffing
 /// (UTF-32 LE/BE, UTF-16 LE/BE, UTF-8 — UTF-32 first because `FF FE 00 00`
 /// prefixes the UTF-16LE BOM), then UTF-8 with U+FFFD replacement. Invalid
 /// bytes never fail the read; `Err` only on IO failure.
@@ -506,7 +506,7 @@ pub fn read_text_csharp(path: &str) -> std::io::Result<String> {
 
 /// `StreamReader` decode for in-memory bytes — same BOM sniff + lossy
 /// fallback as [`read_text_csharp`]. Used by the compiled-runner payload
-/// path, where the original `new StreamReader(stream)` never fails on
+/// path, where the specified behaviour `new StreamReader(stream)` never fails on
 /// byte content either.
 pub fn decode_csharp_bytes(bytes: &[u8]) -> String {
     decode_stream_reader(bytes)
@@ -570,7 +570,7 @@ fn decode_utf32(bytes: &[u8], little_endian: bool) -> String {
     out
 }
 
-/// C# `StreamReader.ReadLine` line splitting: `\r\n`, lone `\r` and `\n`
+/// `StreamReader.ReadLine` line splitting: `\r\n`, lone `\r` and `\n`
 /// are all terminators (Rust `str::lines` only handles `\n`/`\r\n`).
 /// Empty segments between consecutive terminators are yielded so error
 /// line numbers match the physical line count.
@@ -600,7 +600,7 @@ pub fn csharp_lines(text: &str) -> Vec<&str> {
 /// `ReadCommandsFromFile` port over in-memory text: skips `Trim() == ""`
 /// lines, applies the `<int> : ` delay prefix per line, and collects every
 /// parsed command. The first malformed line aborts with [`ParseError`]
-/// (the C# throw). Uses the global [`register_command_parser`] registry —
+/// (the specified throw). Uses the global [`register_command_parser`] registry —
 /// see [`parse_commands_with`] to pass factories explicitly.
 pub fn parse_commands(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
     crate::command_parsers::register_all();
@@ -653,7 +653,7 @@ pub fn parse_commands_detailed_with(
 /// (`Fn(&str) -> Vec<SharedCommand>`): parses like [`parse_commands`] but
 /// returns the commands collected **before the first error** instead of
 /// propagating it — matching this function's documented contract and the
-/// collection's "never an error" shape. (The C# `ReadCommandsFromFile`
+/// collection's "never an error" shape. (The `ReadCommandsFromFile`
 /// throws and loses the whole list; partial collection is strictly more
 /// useful for PLAY MACRO children, launcher replay and edit-flow import —
 /// a deliberate, documented divergence.) The failing line contributes
@@ -682,7 +682,7 @@ pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
 /// `ReadCommandsFromMultilineString` port: `Split('\n')` with
 /// `RemoveEmptyEntries`, skip `IsNullOrWhiteSpace` segments, then
 /// [`parse_command_string`] — **no `<int> : ` delay prefix** and **no
-/// `\r` trim**: the reference original passes the raw segment
+/// `\r` trim**: the reference behaviour passes the raw segment
 /// (trailing `\r` included) to `CreateFromCommandString`, so bare
 /// keywords keep their `\r` and miss the switch while `int.Parse`
 /// fields still accept it as trailing whitespace.
@@ -702,14 +702,14 @@ pub fn parse_multiline(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
 /// Segments are passed RAW (no `TrimEnd('\r')`) — the reference
 /// `ReadCommandsFromMultilineString` does not trim; an earlier
 /// approximation trimmed `\r` and has been reverted for 1:1 fidelity
-/// with the reference original.
+/// with the reference behaviour.
 pub fn parse_multiline_with(
     text: &str,
     factories: &[Box<dyn CommandParser>],
 ) -> Result<Vec<ParsedCommand>, ParseError> {
     let mut out = Vec::new();
     for (i, segment) in text.split('\n').enumerate() {
-        // C# `ReadCommandsFromMultilineString`: `IsNullOrWhiteSpace`
+        // `ReadCommandsFromMultilineString`: `IsNullOrWhiteSpace`
         // segment check on the RAW segment, then
         // `CreateFromCommandString(text)` on the UNTRIMMED segment —
         // a trailing `\r` stays in `vData`.
@@ -1155,7 +1155,7 @@ mod tests {
         let log = new_log();
         let f = std_factories(&log);
         // `ENDIF\r` is NOT the bare keyword `ENDIF` (the reference
-        // original passes the raw `\n`-split segment) — it falls through
+        // specified passes the raw `\n`-split segment) — it falls through
         // to the field split as unknown `ENDIF\r` and is skipped; the
         // LF-terminated `ENDIF` still matches.
         let cmds = parse_multiline_with("\n   \nENDIF\r\nENDIF\n", &f).unwrap();

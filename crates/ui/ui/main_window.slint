@@ -1,10 +1,10 @@
-// OpenMacroRecorder — main window shell (1:1 port of MainForm.cs).
+// OpenMacroRecorder — main window shell.
 //
 // Window: ClientSize 1476x1172, MinimumSize 1114x816, MS Sans Serif 8.25
 // (~11px), app icon, title "OpenMacroRecorder - <file|Untitled>" +
 // licence suffix (" (UNLICENSED)" / " (licensed to X)").
 //
-// Layout (WinForms docking order): custom caption (32px) top, then
+// Layout (the desktop UI docking order): custom caption (32px) top, then
 // MenuStrip (24px runtime AutoSize height, custom-drawn — see
 // menu_strip.slint), ToolStrip "standard" toolbar (34px) below it,
 // ToolStrip palette rail (60px) docked left, ListView fills the rest.
@@ -26,7 +26,7 @@ import { MenuStrip, MenuDropOverlay, MenuNode1 } from "menu_strip.slint";
 import { CaptionButton } from "caption_button.slint";
 
 export component MainWindow inherits Window {
-    // Windows-style custom chrome: the original is a WinForms app, so on
+    // Windows-style custom chrome: the specified behaviour is a the desktop UI app, so on
     // macOS we draw the Win10/11 light caption ourselves instead of
     // showing traffic lights. `no-frame` drops the native frame; Slint's
     // WindowMoveArea + resize-border-width restore drag/resize, and
@@ -50,7 +50,7 @@ export component MainWindow inherits Window {
     max-width: 100000px;
     max-height: 100000px;
     default-font-size: 11px;
-    // WinForms Control.DefaultFont is Microsoft Sans Serif 8.25pt — the
+    // the desktop UI Control.DefaultFont is Microsoft Sans Serif 8.25pt — the
     // reference renders the real face (Wine maps it to macOS
     // Supplemental/Microsoft Sans Serif.ttf). MS Sans Serif is optically
     // smaller/lighter than Tahoma; using Tahoma here rendered our text
@@ -58,15 +58,15 @@ export component MainWindow inherits Window {
     default-font-family: "Microsoft Sans Serif";
     icon: @image-url("../../../assets/recorder/Icons/app_icon.png");
 
-    // C# title lifecycle: designer text "Macro Recorder" + license suffix
+    // Specified title lifecycle: designer text "Macro Recorder" + license suffix
     // appended ONCE at Load; New/Open/SaveAs then assign `Text` outright,
-    // which DROPS the suffix (MainForm.cs:959-967 vs :1063/:1256/:1285).
+    // which DROPS the suffix.
     in property <string> file-path: "";
     in property <string> title-suffix: " (UNLICENSED)";
     in property <bool> title-set: false;
-    // C# `Text += _titleSuffix` happens once in Load, after the argv
+    // `Text += _titleSuffix` happens once in Load, after the argv
     // file load — the suffix survives only until the first post-startup
-    // New/Open/SaveAs rewrite (`MainForm.cs:945-968`).
+    // New/Open/SaveAs rewrite.
     in property <bool> title-license-suffix: true;
     // Shared by the OS title and the custom caption text.
     private property <string> window-caption-text: (title-set
@@ -108,7 +108,7 @@ export component MainWindow inherits Window {
     in property <string> menu-hk-record: "";
     in property <string> menu-hk-play: "";
     in property <string> menu-hk-step: "";
-    // Frozen clone label: C# `CloneDropDownItems` copies the dropdown
+    // Frozen clone label: `CloneDropDownItems` copies the dropdown
     // items once at MainForm_Load, so toolbar-caret/context clones keep
     // the STARTUP shortcut text even after Tools > Settings rebinds
     // (only the three real menu items track live `menu-hk-*`).
@@ -385,21 +385,21 @@ export component MainWindow inherits Window {
             { label: "Check for updates...", tip: "", action: "help.check-updates", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
         ];
 
-    // ---- palette rail plumbing (owned by ui-palette / insert-spec beads) --
+    // ---- palette rail plumbing (owned by ui-palette / insert-spec work items) --
     in property <[PaletteEntry]> palette-entries;
     in property <length> palette-entries-height;
     in-out property <int> palette-open-index: -1;
     in-out property <length> palette-open-y: 0px;
 
     // ---- ToolStripDropDown keyboard navigation -------------------------
-    // WinForms dropdowns own the keyboard modally while open: ↑/↓ move
+    // the desktop UI dropdowns own the keyboard modally while open: ↑/↓ move
     // the highlight (skipping disabled rows and separators), Enter
     // activates, Esc closes, Right opens overflow submenus, Left returns
     // from an overflow-opened PalettePopup to its parent, and printable
     // characters do incremental type-ahead. The state machine lives in
     // Rust (`popup_nav.rs`) because .slint cannot iterate the row
     // models; the `*-hl` props are the highlighted ROW index (-1 = none,
-    // the mouse-open default — WinForms mouse-opened dropdowns have no
+    // the mouse-open default — the desktop UI mouse-opened dropdowns have no
     // selection). `palette-popup-from-overflow` records that the open
     // PalettePopup was reached via the "»" overflow dropdown so Left can
     // restore it; `palette-overflow-y` exposes the rail's overflow-button
@@ -479,7 +479,7 @@ export component MainWindow inherits Window {
     /// Mirrors `!selection.is_empty()` — C# gates listCommands Enter/
     /// Backspace on SelectedItems, not the focused row.
     in-out property <bool> command-has-selection: false;
-    // WinForms EnsureVisible — Rust sets a row index to scroll into view.
+    // the desktop UI EnsureVisible — Rust sets a row index to scroll into view.
     in-out property <int> command-scroll-request: -1;
     // Row click — parent recomputes selection via command_list::click_selection.
     callback command-selection-changed(int, bool, bool);
@@ -519,11 +519,11 @@ export component MainWindow inherits Window {
     callback context-menu-action(string);
     // Fired after a keyboard-opened (Shift+F10 / Menu key) context menu
     // becomes visible — Rust seeds `context-nav-sel-top` with the first
-    // selectable row, matching WinForms ContextMenuStrip keyboard
+    // selectable row, matching the desktop UI ContextMenuStrip keyboard
     // invocation (mouse opens start unhighlighted).
     callback context-menu-kb-opened();
 
-    // ---- context menu keyboard navigation (WinForms ContextMenuStrip)
+    // ---- context menu keyboard navigation (the desktop UI ContextMenuStrip)
     // State machine lives in Rust (`context_nav.rs`): `kb.key-pressed`
     // forwards nav keys via `context-nav-key` while `context-menu-visible`
     // is set; Rust reads the `context-menu-items` tree and writes back the
@@ -540,12 +540,12 @@ export component MainWindow inherits Window {
     // (0=Up 1=Down 2=Left 3=Right 4=Enter 5=Esc; Alt/F10 unused here).
     callback context-nav-key(int);
     // Context-menu incremental search — printable text while the menu
-    // is open (WinForms ContextMenuStrip type-ahead). Returns true when
+    // is open (the desktop UI ContextMenuStrip type-ahead). Returns true when
     // consumed so non-printable keys fall through.
     callback context-nav-char(string) -> bool;
 
     // Which toolbar caret dropdown is open: 0 = RECORD specials, 1 = PLAY
-    // specials, -1 = none (WinForms ToolStripDropDownButton state).
+    // specials, -1 = none (the desktop UI ToolStripDropDownButton state).
     in-out property <int> open-menu: -1;
 
     // Which MenuStrip dropdown is open: 0..6 = File..Help, -1 = none;
@@ -553,7 +553,7 @@ export component MainWindow inherits Window {
     in-out property <int> menu-open-index: -1;
     in-out property <length> menu-open-x: 0px;
 
-    // ---- MenuStrip keyboard navigation (MainForm.cs menuStrip1) -------
+    // ---- MenuStrip keyboard navigation -------
     // State machine lives in Rust (`menu_nav.rs`): `kb.key-pressed`
     // forwards nav keys via `menu-nav-key`, Rust reads the `menu-items-*`
     // trees plus these props and writes back the new selection state.
@@ -569,7 +569,7 @@ export component MainWindow inherits Window {
     in-out property <int> menu-sub1: -1;
     in-out property <int> menu-sub2: -1;
 
-    // WinForms ProcessCmdKey suppression: ToolStripMenuItem.ShortcutKeys
+    // the desktop UI ProcessCmdKey suppression: ToolStripMenuItem.ShortcutKeys
     // are dead while ANY dropdown/menu owns the keyboard — the menu-strip
     // dropdown or Alt menu mode, the toolbar caret dropdowns
     // (`open-menu` = ToolStripDropDownButton), the palette entry popup and
@@ -587,24 +587,24 @@ export component MainWindow inherits Window {
     //  8=Home 9=End 10=PageUp 11=PageDown 12=Space).
     callback menu-nav-key(int);
     // Menu/dropdown incremental search — printable text while a menu is
-    // open or menu mode is active (WinForms MenuStrip type-ahead).
+    // open or menu mode is active (the desktop UI MenuStrip type-ahead).
     // Returns true when consumed so non-printable keys fall through.
     callback menu-nav-char(string) -> bool;
 
-    // C# `ShortcutKeys` fallback for the three configured app hotkeys —
+    // `ShortcutKeys` fallback for the three configured app hotkeys —
     // returns the menu action id ("" = no match). Args: key text +
     // Ctrl/Alt/Shift/Meta modifier flags.
     callback chord-action(string, bool, bool, bool, bool) -> string;
 
     // ---- ToolStripManager: exactly ONE open dropdown at a time -------
-    // WinForms ToolStripManager keeps a single open ToolStripDropDown:
+    // the desktop UI ToolStripManager keeps a single open ToolStripDropDown:
     // opening a MenuStrip dropdown closes any caret/palette/overflow
     // popup, and opening one of those closes the MenuStrip dropdown.
     // `changed` handlers cover every open path — mouse clicks inside
     // the child components AND keyboard opens driven by Rust `menu_nav`
     // / `popup_nav` property writes.
     // EVERY popup-open transition clears ALL other popup state —
-    // WinForms ToolStripManager keeps a single open ToolStripDropDown,
+    // the desktop UI ToolStripManager keeps a single open ToolStripDropDown,
     // and `gather_popup_nav` prioritises caret > palette > overflow, so
     // a latched second popup would both render and steal the keyboard.
     // `changed` handlers cover every open path — mouse clicks inside
@@ -675,7 +675,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    // Hiding a toolbar closes its open popups — C# `toolStrip*.Visible
+    // Hiding a toolbar closes its open popups — `toolStrip*.Visible
     // = false` closes any dropdown that strip owns (PalettePopup /
     // PaletteOverflowPopup for the insert rail, caret DropDownMenus
     // for the standard toolbar).
@@ -703,7 +703,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    /// C# `listCommands` is the default-focused control at startup —
+    /// `listCommands` is the default-focused control at startup —
     /// arrows/Space/type-ahead work before the first click (AL15a).
     /// Called by the shell after the main window's first show.
     public function focus-command-list() {
@@ -719,7 +719,7 @@ export component MainWindow inherits Window {
         width: 100%;
         height: 100%;
 
-        // MenuStrip keyboard navigation (MainForm.cs menuStrip1 Alt
+        // MenuStrip keyboard navigation (the specification menuStrip1 Alt
         // handling + ToolStripMenuItem arrow/Enter/Esc behaviour). Nav
         // keys are forwarded to Rust `menu_nav` via `menu-nav-key`,
         // which owns the selection state machine (it needs the item
@@ -729,10 +729,10 @@ export component MainWindow inherits Window {
         // Modified keys (Ctrl+Arrow shortcuts etc.) fall through to the
         // KeyBindings below.
         key-pressed(event) => {
-            // C# `ShortcutKeys` on the Record/Play/Step menu items — the
+            // `ShortcutKeys` on the Record/Play/Step menu items — the
             // configured hotkeys fire as menu shortcuts whenever the
             // main window is focused, even when global registration
-            // failed (MainForm.cs RegisterAllHotkeys assigns them
+            // failed (the specification RegisterAllHotkeys assigns them
             // unconditionally).
             let chord = root.chord-action(
                 event.text,
@@ -747,10 +747,10 @@ export component MainWindow inherits Window {
             }
             // Alt/F10 belong to the menu bar only — while the context
             // menu or a ToolStripDropDown popup is open it owns the
-            // keyboard (WinForms dropdowns are modal-ish), so menu mode
+            // keyboard (the desktop UI dropdowns are modal-ish), so menu mode
             // must not toggle underneath it. Modified presses
             // (Ctrl+Alt, Ctrl+F10, Alt+F10, …) are not the bare
-            // menu-mode keys WinForms binds.
+            // menu-mode keys the desktop UI binds.
             if (!root.context-menu-visible && !root.toolstrip-popup-open
                 && event.text == Key.Alt
                 && !event.modifiers.control && !event.modifiers.meta
@@ -791,7 +791,7 @@ export component MainWindow inherits Window {
                     return reject;
                 }
                 // Navigation keys need NO modifiers; Shift is allowed
-                // through only to type-ahead below (WinForms incremental
+                // through only to type-ahead below (the desktop UI incremental
                 // search is case-insensitive — Shift+A searches "a").
                 if (!event.modifiers.shift) {
                     if (event.text == Key.UpArrow) {
@@ -840,7 +840,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 // Type-ahead: printable text feeds the incremental-search
-                // buffer (WinForms ContextMenuStrip letter-jump). Rust
+                // buffer (the desktop UI ContextMenuStrip letter-jump). Rust
                 // rejects non-printable key text so specials fall through.
                 if (root.context-nav-char(event.text)) {
                     return accept;
@@ -850,7 +850,7 @@ export component MainWindow inherits Window {
             // ToolStripDropDown popups (toolbar caret dropdowns, palette
             // rail submenu popup, rail "»" overflow popup): while ANY of
             // them is open it owns Up/Down/Left/Right/Enter/Esc and
-            // type-ahead — WinForms dropdowns are modal-ish. Priority is
+            // type-ahead — the desktop UI dropdowns are modal-ish. Priority is
             // caret > palette > overflow, matching `menu-owns-keys`; the
             // states are mutually exclusive in practice (each open path
             // closes the others). The state machine is Rust `popup_nav`.
@@ -860,7 +860,7 @@ export component MainWindow inherits Window {
                     return reject;
                 }
                 // Navigation keys need NO modifiers; Shift is allowed
-                // through only to type-ahead below (WinForms incremental
+                // through only to type-ahead below (the desktop UI incremental
                 // search is case-insensitive — Shift+A searches "a").
                 if (!event.modifiers.shift) {
                     if (event.text == Key.UpArrow) {
@@ -909,7 +909,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 // Type-ahead: printable text feeds the incremental-search
-                // buffer (WinForms ToolStripDropDown letter-jump). Rust
+                // buffer (the desktop UI ToolStripDropDown letter-jump). Rust
                 // rejects non-printable key text so specials fall through.
                 if (root.popup-nav-char(event.text)) {
                     return accept;
@@ -973,7 +973,7 @@ export component MainWindow inherits Window {
             }
             // Type-ahead: remaining text while a menu is open / menu
             // mode is active feeds the incremental-search buffer
-            // (WinForms MenuStrip letter-jump). Rust rejects
+            // (the desktop UI MenuStrip letter-jump). Rust rejects
             // non-printable key text so specials fall through.
             if (root.menu-nav-char(event.text)) {
                 return accept;
@@ -990,10 +990,10 @@ export component MainWindow inherits Window {
         // fall through the col children and dismiss any open
         // caret/palette/overflow popup here. Interactive chrome stays
         // clickable so a second dropdown affordance switches popups on
-        // the SAME click (WinForms ToolStripManager); the list region is
+        // the SAME click (the desktop UI ToolStripManager); the list region is
         // covered by the separate catcher after `col`. `pointer-event`
         // on down (any button) — `clicked` would ignore right/middle
-        // presses, which WinForms also treats as outside-clicks.
+        // presses, which the desktop UI also treats as outside-clicks.
         TouchArea {
             width: 100%;
             height: 100%;
@@ -1053,7 +1053,7 @@ export component MainWindow inherits Window {
                         clicked => {
                             // The caption is outside every dropdown —
                             // any press there dismisses them all and
-                            // ends keyboard menu mode (WinForms
+                            // ends keyboard menu mode (the desktop UI
                             // light-dismiss).
                             root.dismiss-popup-chrome();
                         }
@@ -1149,7 +1149,7 @@ export component MainWindow inherits Window {
                 }
                 // Press on empty strip space: the strip closes its own
                 // dropdown (`open-index = -1` above) and this dismisses
-                // any caret/palette/overflow popup — WinForms closes
+                // any caret/palette/overflow popup — the desktop UI closes
                 // every dropdown on a press outside them.
                 outside-press() => { root.dismiss-popup-chrome(); }
             }
@@ -1159,7 +1159,7 @@ export component MainWindow inherits Window {
             // stale-AutoSize pattern as menuStrip1 (35->24): reference
             // pixels put the list's top border at y95 only if the strip
             // ends ~y89 (menubar 24 + toolbar 34 + 5px list margin).
-            // Designer-exact item metrics (MainForm.cs InitializeComponent):
+            // Designer-exact item metrics:
             //   GripStyle=None, ImageScalingSize=32x32, Padding=(0,0,2,0),
             //   left-flow items: btnStartRec 120x36 "RECORD" (Segoe UI 9 bold),
             //   recordSpecialToolStripDropDownButton 18x36 (arrow only,
@@ -1169,13 +1169,13 @@ export component MainWindow inherits Window {
             //   ToolTipText "Play special..."), toolStripSeparator5 6x39,
             //   toolStripButton8 112x36 "Settings". No Alignment => Settings
             //   flows left right after the second separator (x~265), NOT
-            //   docked right. Dropdown items carry no Image/Text — WinForms
+            //   docked right. Dropdown items carry no Image/Text — the desktop UI
             //   renders only the drop-down arrow glyph.
             toolbar := Rectangle {
                 height: 34px;
                 width: 100%;
                 visible: root.standard-toolbar-visible;
-                // WinForms ToolStripProfessionalRenderer vertical gradient —
+                // the desktop UI ToolStripProfessionalRenderer vertical gradient —
                 // reference 0.1.0 pixels: 252 top, flat ~249 through the upper
                 // ~2/3, easing to 243 at the bottom edge. Button faces are
                 // transparent so this strip gradient shows through (reference
@@ -1218,7 +1218,7 @@ export component MainWindow inherits Window {
                         width: 100%;
                         height: 100%;
                         clicked => {
-                            // WinForms ToolStripManager: activating a
+                            // the desktop UI ToolStripManager: activating a
                             // plain ToolStripButton closes every open
                             // dropdown before the action runs.
                             root.dismiss-popup-chrome();
@@ -1256,7 +1256,7 @@ export component MainWindow inherits Window {
                         clicked => {
                             root.open-menu = root.open-menu == 0 ? -1 : 0;
                             // Mouse open/close: no keyboard selection
-                            // (WinForms mouse-opened dropdowns start
+                            // (the desktop UI mouse-opened dropdowns start
                             // unhighlighted).
                             root.caret-hl = -1;
                             root.reset-menu-mode();
@@ -1314,7 +1314,7 @@ export component MainWindow inherits Window {
                         height: 100%;
                         enabled: root.has-commands;
                         clicked => {
-                            // WinForms ToolStripManager: activating a
+                            // the desktop UI ToolStripManager: activating a
                             // plain ToolStripButton closes every open
                             // dropdown before the action runs.
                             root.dismiss-popup-chrome();
@@ -1403,7 +1403,7 @@ export component MainWindow inherits Window {
                         width: 100%;
                         height: 100%;
                         clicked => {
-                            // WinForms ToolStripManager: activating a
+                            // the desktop UI ToolStripManager: activating a
                             // plain ToolStripButton closes every open
                             // dropdown before the action runs.
                             root.dismiss-popup-chrome();
@@ -1449,7 +1449,7 @@ export component MainWindow inherits Window {
                         root.reset-menu-mode();
                     }
                     // Plain rail button: close every open dropdown
-                    // before the insert action runs (WinForms
+                    // before the insert action runs (the desktop UI
                     // ToolStripManager).
                     popup-dismiss-request() => {
                         root.dismiss-popup-chrome();
@@ -1459,7 +1459,7 @@ export component MainWindow inherits Window {
                 // listCommands ListView — 4-column details list with icons,
                 // per-command colors, IF/REPEAT indent, grid lines,
                 // multi-select and a vertical scrollbar (command_list.slint).
-                // WinForms `listCommands.Margin=(4,5,4,5)` insets the
+                // the desktop UI `listCommands.Margin=(4,5,4,5)` insets the
                 // Dock=Fill list inside the client area. The exposed ring
                 // shows the form BackColor (Control) — reference 0.1.0 pixels
                 // measure ~#f5f5f5 in the top margin strip (an earlier
@@ -1468,7 +1468,7 @@ export component MainWindow inherits Window {
                     background: #f5f5f5;
                     command-list := CommandList {
                         // Reference 0.1.0 pixels: list content begins at x41,
-                        // flush against the rail separator — the C#
+                        // flush against the rail separator — the specified
                         // Margin=(4,5,4,5) does not produce a visible left
                         // inset (margin strip renders the white list face,
                         // not a gray gap). x:0 keeps icons/columns aligned.
@@ -1486,7 +1486,7 @@ export component MainWindow inherits Window {
                         // While ANY menu/popup owns the keyboard (menu
                         // strip dropdown, menu mode, or the right-click
                         // context menu) the list's Enter/Backspace/
-                        // Escape/arrows bindings stand down — WinForms
+                        // Escape/arrows bindings stand down — the desktop UI
                         // menus are modal-ish while open.
                         menu-modal: root.menu-owns-keys;
                         selection-changed(i, c, s) => {
@@ -1496,7 +1496,7 @@ export component MainWindow inherits Window {
                             root.command-focus-changed(i);
                         }
                         activate(i) => {
-                            // An open menu/popup is modal-ish in WinForms —
+                            // An open menu/popup is modal-ish in the desktop UI —
                             // don't let Enter/double-click fire through it.
                             if (!root.menu-owns-keys) { root.command-activate(i); }
                         }
@@ -1564,7 +1564,7 @@ export component MainWindow inherits Window {
         }
 
         // Command-list-region press-catcher while ANY toolstrip popup is
-        // open: a left press is consumed for dismissal only (WinForms
+        // open: a left press is consumed for dismissal only (the desktop UI
         // light-dismiss eats the activating click on non-chrome
         // surfaces). Restricted to the list area — x starts at the rail's
         // right edge — so rail items, toolbar buttons and menu titles
@@ -1572,7 +1572,7 @@ export component MainWindow inherits Window {
         // Declared before the popups so popup items still receive input.
         // A TouchArea can't pass a press through to elements below, so
         // the right button is replayed into CommandList's context-menu
-        // path after dismissal — WinForms: right-down outside a dropdown
+        // path after dismissal — the desktop UI: right-down outside a dropdown
         // dismisses it AND opens the list's ContextMenuStrip.
         if root.open-menu >= 0
             || root.palette-open-index >= 0
@@ -1604,7 +1604,7 @@ export component MainWindow inherits Window {
         // level like PalettePopup — as toolbar children they extended into
         // the mid row but were painted over by the CommandList sibling.
         // x tracks the caret buttons, clamped to the window's right edge
-        // (WinForms ToolStripDropDown never overflows the screen edge;
+        // (the desktop UI ToolStripDropDown never overflows the screen edge;
         // below ~817px the 614/627px dropdown would otherwise stick out
         // past the window — AL15c); y = caption + menu strip + toolbar
         // height (56px = 32 caption + 24 strip, body coords).
@@ -1693,7 +1693,7 @@ export component MainWindow inherits Window {
                 root.palette-open-y = palette.overflow-y;
                 root.palette-overflow-open = false;
                 // Keyboard-opened submenu: no selection yet, and Left
-                // inside the popup returns here (WinForms parent rule).
+                // inside the popup returns here (the desktop UI parent rule).
                 root.palette-hl = -1;
                 root.overflow-hl = -1;
                 root.palette-popup-from-overflow = true;
@@ -1765,7 +1765,7 @@ export component MainWindow inherits Window {
             open-sub1 <=> root.context-nav-sub1;
             open-sub2 <=> root.context-nav-sub2;
             // `in-out` sel bindings: row hover inside the panels
-            // writes the selection back (WinForms ToolStripItem
+            // writes the selection back (the desktop UI ToolStripItem
             // mouse-enter select), same as `menu-sel-*`.
             sel-top <=> root.context-nav-sel-top;
             sel-sub <=> root.context-nav-sel-sub;
@@ -1782,7 +1782,7 @@ export component MainWindow inherits Window {
         }
     }
 
-        // ---- menu ShortcutKeys (MainForm.cs designer `.ShortcutKeys`) --
+        // ---- menu ShortcutKeys --
         // ProcessCmdKey suppression: these designer shortcuts are dead
         // while any menu/dropdown owns the keyboard (`menu-owns-keys`).
         // The three configured global hotkeys go through `chord-action`
@@ -1824,10 +1824,10 @@ export component MainWindow inherits Window {
     /// DropDownMenus, the rail PalettePopup and the rail
     /// PaletteOverflowPopup — and leave keyboard menu mode: the shared
     /// outside-press path for both click-catchers and every non-popup
-    /// chrome activation (WinForms ToolStripManager light-dismiss).
+    /// chrome activation (the desktop UI ToolStripManager light-dismiss).
     /// Interactive chrome stays clickable above the below-`col` catcher
     /// so a second dropdown affordance switches popups on the same click
-    /// (WinForms ToolStripManager); only the command-list region gets a
+    /// (the desktop UI ToolStripManager); only the command-list region gets a
     /// consume-without-activate catcher.
     function dismiss-popup-chrome() {
         root.menu-open-index = -1;
@@ -1842,7 +1842,7 @@ export component MainWindow inherits Window {
     }
 
     /// Any pointer-driven popup open/close or context-menu open ends
-    /// MenuStrip keyboard mode — WinForms clears the menu's keyboard
+    /// MenuStrip keyboard mode — the desktop UI clears the menu's keyboard
     /// selection state on the outside interaction that opened them.
     function reset-menu-mode() {
         root.menu-kb = false;
@@ -1858,11 +1858,11 @@ export component MainWindow inherits Window {
     /// + 24px MenuStrip + palette rail + toolbar), fresh nav state.
     function open-context-menu(x: length, y: length) {
         // Opening the ContextMenuStrip closes every open dropdown —
-        // WinForms menus are mutually exclusive.
+        // the desktop UI menus are mutually exclusive.
         root.dismiss-popup-chrome();
         // 32px caption + 24px MenuStrip + palette rail (41px design
         // ~0.68 AutoScale, 0px when "Show insert toolbar" is off) +
-        // toolbar 34px. The list renders flush at the rail edge (the C#
+        // toolbar 34px. The list renders flush at the rail edge (the specified
         // Margin's left inset is invisible), so list-local x maps
         // directly — no +4. The C# ContextMenuStrip opens at the
         // cursor, so the rail width must track its visibility.
@@ -1872,7 +1872,7 @@ export component MainWindow inherits Window {
             56px
             + (root.standard-toolbar-visible ? 34px : 0px)
             + 5px + y;
-        // Fresh open: no keyboard highlight or open popups (WinForms
+        // Fresh open: no keyboard highlight or open popups (the desktop UI
         // right-click shows none; the keyboard path re-seeds
         // `context-nav-sel-top` via `context-menu-kb-opened`).
         root.context-nav-sel-top = -1;

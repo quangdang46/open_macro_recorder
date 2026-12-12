@@ -70,27 +70,27 @@ pub mod vk {
 }
 
 /// `true` when the chord carries no key (vk_code == 0), matching
-/// `Hotkey.Empty` in the C# code (`(int)KeyCode == 0`).
+/// `Hotkey.Empty` in the specified code (`(int)KeyCode == 0`).
 pub fn is_empty(vk_code: i32) -> bool {
     vk_code == 0
 }
 
 /// `System.Windows.Forms.Keys.ToString()` for a VK-sized value — the
 /// exact text `HotkeyControl.Redraw` renders for `_hotkey`
-/// (`src-reference/MacroRecorder/MacroRecorder/HotkeyControl.cs:190-245`,
+/// (the specification,
 /// identical in the MacroLauncher tree). `Keys` is a flags enum, so
 /// values that decompose into named members render comma-joined
 /// (e.g. `7` -> `"LButton, XButton2"`); undefined values render as
 /// decimal (`64` -> `"64"`).
 ///
 /// Table verified verbatim against .NET Framework 4.x `Enum.ToString`
-/// via csc.exe under the Wine reference (docs/UI-PARITY.md §16) — the same
+/// via csc.exe under the Wine reference (docs/internal design notes §16) — the same
 /// output `hotkey_control.slint::keys-name` reproduces for the capture
 /// field. There is deliberately NO `Substring(1)` strip here: that
 /// quirk belongs only to `Hotkey.GetStringRepresentation` (vk 48-57,
 /// IL-verified) used by read-only displays — implemented in
 /// `engine::primitives::keys_representation`. An earlier version of
-/// this function copied the removed xplat `HotkeyBindings.KeyName`
+/// this function copied the removed cross-platform design `HotkeyBindings.KeyName`
 /// approximation (`vk <= 0x39` drops the first char, `"0x{vk:X2}"`
 /// fallback); the reference shows the real control never strips.
 pub fn key_name(vk_code: i32) -> String {
@@ -397,7 +397,7 @@ fn keys_flags_fallback(vk_code: i32) -> String {
 /// Engine `HotkeyModifiers` flags (Alt=1 Ctrl=2 Shift=4 Win=8) -> the
 /// `System.Windows.Forms.Keys` value `HotkeyControl` keeps in
 /// `_modifiers`: Keys.Shift=0x10000, Keys.Control=0x20000,
-/// Keys.Alt=0x40000 (HotkeyControl.cs `HotkeyModifiersNative` setter).
+/// Keys.Alt=0x40000.
 /// Win has no `Keys.Modifiers` bit — the setter drops it — so MOD_WIN
 /// contributes nothing here.
 pub fn modifiers_to_keys(modifier: i32) -> i32 {
@@ -437,7 +437,7 @@ pub fn modifiers_display(modifier: i32) -> String {
 
 /// `HotkeyControl.Redraw` display text for a programmatically loaded
 /// chord — `Redraw(bCalledProgramatically: true)`
-/// (HotkeyControl.cs:190-245, identical in the MacroLauncher tree):
+///:
 ///   * `_hotkey == 0 || 91 || 92` -> `"None"`
 ///   * `_modifiers == 0` -> `_hotkey.ToString()`
 ///   * else -> `_modifiers.ToString() + " + " + _hotkey.ToString()`,
@@ -510,7 +510,7 @@ pub fn vk_for_text(t: &str) -> i32 {
         "Return" => 13,
         "Escape" => 27,
         "Delete" => 46,
-        // WinForms `KeyEventArgs.KeyCode` reports the GENERIC
+        // the desktop UI `KeyEventArgs.KeyCode` reports the GENERIC
         // ShiftKey/ControlKey/Menu (16/17/18) for BOTH left and right
         // physical modifier presses — verified under the reference's .NET
         // Framework 4.x (VK_LSHIFT and VK_RSHIFT both give KeyCode 16).
@@ -891,7 +891,7 @@ mod tests {
             modifiers_display(MOD_SHIFT | MOD_CTRL | MOD_ALT),
             "Shift, Control, Alt"
         );
-        // Win has no Keys.Modifiers bit — dropped like the C# setter.
+        // Win has no Keys.Modifiers bit — dropped like the specified setter.
         assert_eq!(modifiers_display(MOD_WIN), "None");
         assert_eq!(modifiers_display(MOD_SHIFT | MOD_WIN), "Shift");
     }
@@ -957,10 +957,10 @@ mod tests {
     // ------------------------------------------------------------------
     // T11 (audit w4 §5): hotkey VK coverage table.
     //
-    // AC31 / AZ18 (docs/internal notes.md): Slint's `Key` enum cannot express
+    // AC31 / AZ18 (docs/internal design notes): Slint's `Key` enum cannot express
     // numpad VKs 96-111, media/volume/browser VKs 166-183 (except the single
     // `Back` alias -> 166), launch keys, IME/OEM extras, etc. Those chords
-    // are bindable in the original HotkeyControl but can NEVER arrive as
+    // are bindable in the specified behaviour HotkeyControl but can NEVER arrive as
     // `event.text` through the Slint control — the tests below pin exactly
     // which text keys DO map and which return -1, so the platform gap is
     // documented in code, not folklore.
@@ -1059,7 +1059,7 @@ mod tests {
         assert_eq!(vk_for_text("😀"), -1);
     }
 
-    /// AC31/AZ18 pin: VKs the original HotkeyControl can bind but Slint's
+    /// AC31/AZ18 pin: VKs the specified behaviour HotkeyControl can bind but Slint's
     /// `Key` enum cannot express. `vk_for_text` MUST return -1 for every
     /// one of these name spellings (no such `Key` variant exists), and no
     /// single char maps to their VKs — they are undeliverable through the

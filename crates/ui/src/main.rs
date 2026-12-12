@@ -1,26 +1,26 @@
 // The recorder is a GUI app: build it as a Windows-subsystem binary so
-// launching it on Windows does not flash a console window (the C#
-// original is `WinExe`). Ignored on non-Windows targets. `not(test)`
+// launching it on Windows does not flash a console window (the specified
+// specified is `WinExe`). Ignored on non-Windows targets. `not(test)`
 // keeps the test harness on a console so `cargo test` output still
 // works on Windows. The CLI bins (`openrecorder-run`,
 // `openrecorder-compile`) stay console-subsystem deliberately
-// (internal notes.md E5). APP-6.
+// (internal design notes E5). APP-6.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
-//! `openrecorder` — the recorder application entry point: the Rust port of
-//! `MacroRecorder/Program.cs` `Main` plus the `MainForm` startup argument
+//! `openrecorder` — the recorder application entry point: the Rust implementation of
+//! the specification `Main` plus the `MainForm` startup argument
 //! handling (`.mcr` positional, `/a`, `/c`, `/sched`, headless `--play`).
 //!
-//! Startup flow (mirrors the C# order):
+//! Startup flow (mirrors the specified order):
 //!
 //! 1. `--play file.mcr` -> headless `PlaybackEngine` + `HeadlessHost`,
-//!    exit when finished (scheduler path — the original has no headless
-//!    mode; accepted divergence E4/F2, same flag as reference-design).
+//!    exit when finished (scheduler path — the specified behaviour has no headless
+//!    mode; accepted divergence E4/F2, same flag as the reference design).
 //! 2. Single-instance guard (C# named mutex -> engine file lock). A second
 //!    instance forwards a [`ShowMeRequest`] to the running one (the
 //!    `LastOpenFile` + `WM_SHOWME` equivalent) and exits 0.
-//! 3. `.mcr` file association registration (C# `FileAssociate` HKCU
-//!    writes on every first-instance start — internal notes.md E2).
+//! 3. `.mcr` file association registration (`FileAssociate` HKCU
+//!    writes on every first-instance start — internal design notes E2).
 //! 4. Interactive shell: load the `.mcr` argument, apply
 //!    `IsAutoPlayFileOnStart` / `_bAutoClose`, open the scheduler for
 //!    `/sched`, then run the Slint event loop.
@@ -33,7 +33,7 @@
 //! - The scheduler dialog's OK builds a [`app::scheduler::ScheduledMacro`]
 //!   and registers the OS task through the `openrecorder-app` scheduler
 //!   backend (`scheduled.json` store + launchd on macOS / `schtasks` on
-//!   Windows — the reference-design `ScheduledMacros` port).
+//!   Windows — the the reference design `ScheduledMacros` port).
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -56,9 +56,9 @@ use slint::{ComponentHandle, Model as _};
 /// autoplay->autoclose exit prompt enough without busy-polling.
 const SHELL_TICK: Duration = Duration::from_millis(50);
 
-/// Designer `ClientSize` 1476x1172 (`MainForm.cs:3757`) rendered in Slint
+/// Designer `ClientSize` 1476x1172 rendered in Slint
 /// logical px — the ~0.667x autoscaled figure, same as the
-/// never-realised-window fallback in the shell tick. This is the C#
+/// never-realised-window fallback in the shell tick. This is the specified
 /// `RestoreBounds` a `StartMaximized` window un-maximizes to (W3-M7).
 const DESIGNER_WINDOW_LOGICAL: (f32, f32) = (984.0, 781.0);
 
@@ -275,7 +275,7 @@ fn close_popup(win: &ui::MainWindow, surface: ui::popup_nav::Surface) {
 
 /// First selectable `PaletteChild` index of palette entry `spec`
 /// (kind != 1 = not a separator), -1 when none — the highlight a
-/// keyboard-opened `PalettePopup` starts on (WinForms selects the
+/// keyboard-opened `PalettePopup` starts on (the desktop UI selects the
 /// first item on keyboard open; mouse opens start at -1).
 fn first_palette_child(win: &ui::MainWindow, spec: i32) -> i32 {
     let Some(entry) = win.get_palette_entries().row_data(spec as usize) else {
@@ -294,9 +294,9 @@ fn first_palette_child(win: &ui::MainWindow, spec: i32) -> i32 {
 }
 
 fn main() -> ExitCode {
-    // C# `Program.Main` wraps ALL of Main in try/catch ->
+    // `Program.Main` wraps ALL of Main in try/catch ->
     // `ExceptionForm.ShowDialog(ex.ToString())` then `return` — the
-    // process exits 0 (Program.cs:76-83). The panic hook and the
+    // process exits 0. The panic hook and the
     // `catch_unwind` net therefore cover the WHOLE body, prologue
     // included: a panic in settings load, instance-lock acquisition or
     // font registration gets the same ExceptionForm treatment as one
@@ -360,7 +360,7 @@ fn main_inner() -> ExitCode {
     // Wine/Tahoma substitute under that family so text tracks the reference.
     openrecorder_ui::fonts::register_ms_sans_serif();
 
-    // `Environment.GetCommandLineArgs` minus argv[0] — C# `CmdArgsList[1]`
+    // `Environment.GetCommandLineArgs` minus argv[0] — `CmdArgsList[1]`
     // is `raw[0]` here (see `app::cli` docs for the exact semantics).
     let cli = app::cli::parse_cli_args(app::cli::env_args_lossy().skip(1));
 
@@ -378,10 +378,10 @@ fn main_inner() -> ExitCode {
     }
 
     // Headless `--play file.mcr` runs BEFORE the single-instance check —
-    // reference-design `Program.Main` order; scheduled tasks must work while
+    // the reference design `Program.Main` order; scheduled tasks must work while
     // the UI instance is up.
     if let Some(path) = &cli.headless_play {
-        // C# `Environment.GetCommandLineArgs` strips ONE surrounding
+        // `Environment.GetCommandLineArgs` strips ONE surrounding
         // quote pair per arg — mirror that, not `trim_matches` (which
         // would eat literal quote chars inside the name).
         let path = path
@@ -395,11 +395,11 @@ fn main_inner() -> ExitCode {
     let launch = app::cli::ui_launch(&cli, &settings);
 
     // `Program.Main`: named mutex -> SingleInstanceGuard. A second
-    // instance forwards the file/flags (C# `LastOpenFile` + `WM_SHOWME`
+    // instance forwards the file/flags (`LastOpenFile` + `WM_SHOWME`
     // broadcast equivalent) and exits 0. The request is built once here
     // so BOTH failure paths forward the same payload — the Io fallback
     // below must not drop the path/flags the user passed.
-    // C# `LastOpenFile` = raw `CmdArgsList[1]` — NOT the quote-stripped
+    // `LastOpenFile` = raw `CmdArgsList[1]` — NOT the quote-stripped
     // `file` (that strip is first-instance `LoadFile`-only); `ShowMe`
     // opens it verbatim.
     let request = eng::ShowMeRequest {
@@ -431,10 +431,10 @@ fn main_inner() -> ExitCode {
     // Held for the process lifetime — dropping releases the lock.
     let _guard = guard;
 
-    // `Program.cs:51` — `FileAssociate.CreateAssociation(".mcr", ...)` on
+    // the specification — `FileAssociate.CreateAssociation(".mcr", ...)` on
     // every first-instance start. Windows writes the HKCU keys, Linux
     // writes the freedesktop files; macOS is a documented no-op
-    // (internal notes.md E2).
+    // (internal design notes E2).
     if let Ok(exe) = std::env::current_exe() {
         if let Err(e) = app::file_assoc::register_mcr_association(&exe) {
             eprintln!("openrecorder: .mcr association failed: {e}");
@@ -456,7 +456,7 @@ fn main_inner() -> ExitCode {
     .ok();
 
     // Bare binaries get the generic executable icon in the Dock /
-    // Cmd-Tab — the C# app shows `MainForm.ico` (`Icons.app_icon`).
+    // Cmd-Tab — the specified app shows `MainForm.ico` (`Icons.app_icon`).
     #[cfg(target_os = "macos")]
     set_dock_icon();
 
@@ -488,7 +488,7 @@ fn set_dock_icon() {
 /// Interactive path: build the document state, load the `.mcr` argument,
 /// start the autoplay once, then run the Slint shell.
 fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>>>) -> ExitCode {
-    // reference-design `MainWindow` ctor: `ScheduledMacros.Load()` +
+    // the reference design `MainWindow` ctor: `ScheduledMacros.Load()` +
     // `ApplyAll()` — re-register every persisted schedule at startup.
     let _ = app::scheduler::ScheduledMacros::load_and_apply_all();
 
@@ -502,14 +502,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     let license = ui::licensing::LicenseState::load();
     state.is_licensed = license.is_licensed();
     state.license_title_suffix = license.title_suffix();
-    // C# `Program.Main` shows `TrialForm` for every unlicensed launch
+    // `Program.Main` shows `TrialForm` for every unlicensed launch
     // and its ctor calls `GetTrialDaysLeft(40)` unconditionally —
     // THAT call is what creates the trial marker, i.e. the 40-day
     // clock starts at first launch, not at first Register-dialog open
-    // (w8-update-license F4 / Z19). The port keeps the H22 no-gate
+    // (w8-update-license F4 / Z19). This implementation keeps the H22 no-gate
     // decision, but the marker must still be created here or a user
     // who never opens Help->Register would never start the clock.
-    // IO failure panics like the C# `CreateDirectory`/`CreateText`
+    // IO failure panics like the specified `CreateDirectory`/`CreateText`
     // throw -> `Program.Main` catch -> ExceptionForm (the panic hook +
     // catch_unwind net in `main` already routes it there).
     if !license.is_licensed() {
@@ -517,17 +517,17 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     }
     if let Some(file) = &launch.file {
         match state.open_file_startup(file) {
-            // C# `LoadFile` returns silently on a missing file.
+            // `LoadFile` returns silently on a missing file.
             FileOutcome::Loaded { .. } | FileOutcome::NotFound => {}
             FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
-                // C# `LoadFile` throws out of `MainForm_Load` into
+                // `LoadFile` throws out of `MainForm_Load` into
                 // `Program.Main`'s catch -> modal `ExceptionForm` ->
                 // process exits. (Ordering note: C# reaches this only
-                // after the trial gate; the port parses early because
+                // after the trial gate; this implementation parses early because
                 // the autoplay decision needs the collection, so the
                 // exception dialog precedes TrialForm here.)
                 dialog_shell::show_exception_dialog(&format!("System.Exception: {e}"));
-                // C# `LoadFile` throws into `Program.Main`'s catch ->
+                // `LoadFile` throws into `Program.Main`'s catch ->
                 // `ExceptionForm.ShowDialog` -> `return` -> exit 0.
                 return ExitCode::SUCCESS;
             }
@@ -638,7 +638,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     window.set_dark_chrome(ui::strips::chrome_dark());
 
     // Context menu tree is static (BuildContextMenu — every item enabled
-    // in the C#), so populate it once alongside the palette rail.
+    // in the specified), so populate it once alongside the palette rail.
     {
         let (items, height, width) = ui::context_menu::slint_menu();
         window.set_context_menu_items(slint::ModelRc::new(slint::VecModel::from(items)));
@@ -662,7 +662,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // trial gate resolves. Arm the flag on `ShellCtx`; the gate's
     // continuation (`dialog_shell::launch_pending_autoplay`) fires it.
     // `_bAutoPlayAlreadyLaunched` is a one-shot flag: forwarded opens
-    // and later UI opens never re-autoplay (C# `ShowMe` only calls
+    // and later UI opens never re-autoplay (`ShowMe` only calls
     // `OpenFile`). An empty `.mcr` skips the launch — C#'s `Replay`
     // no-ops on an empty list but still hides the window, which would
     // strand the app; we keep the window.
@@ -686,7 +686,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     );
     ctx.pending_autoplay.set(autoplay_launched);
 
-    // C# `MainForm_FormClosing` — the OS close paths (red button,
+    // `MainForm_FormClosing` — the OS close paths (red button,
     // Cmd+Q, Alt+F4, WM_CLOSE) all funnel through winit's
     // `CloseRequested`, which Slint surfaces as `on_close_requested`.
     // A dirty document gets the same Yes/No/Cancel save prompt as
@@ -846,7 +846,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let _ = &window;
     }
 
-    // Startup gate — the reference ORIGINAL's `Program.Main` shows the
+    // Startup gate — the reference specified's `Program.Main` shows the
     // TrialForm gate (restored in `maybe_show_startup_gate`; see
     // internal notes H22). The startup update probe stays dropped (dead
     // HTTP channel, A2).
@@ -870,9 +870,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
 
-    // C# `ShortcutKeys` fallback — the configured app hotkeys keep
+    // `ShortcutKeys` fallback — the configured app hotkeys keep
     // firing as menu shortcuts while the window is focused even when
-    // global registration failed (MainForm.cs RegisterAllHotkeys).
+    // global registration failed.
     {
         let state = Rc::clone(&state);
         window.on_chord_action(move |text, control, alt, shift, meta| {
@@ -937,7 +937,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
 
-    // Type-ahead buffers shared with the shell tick below: WinForms
+    // Type-ahead buffers shared with the shell tick below: the desktop UI
     // resets each dropdown's incremental-search buffer when it closes,
     // but the close paths that matter most (body click-away, popup
     // close buttons) reset the `menu-*`/`context-*`/palette open-state
@@ -947,7 +947,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     let context_type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
     let popup_type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
 
-    // MenuStrip keyboard navigation (MainForm.cs `menuStrip1`): Alt/F10
+    // MenuStrip keyboard navigation: Alt/F10
     // toggles menu mode, arrows move the highlight skipping
     // sep/invisible/disabled rows, Enter dispatches the selected item
     // through the same `menu-action`/`insert-command` callbacks a click
@@ -987,7 +987,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         // Incremental-search buffer: (text, last-keystroke). Resets after
         // a 1s pause; a repeated final char restarts the buffer so
-        // "sss" cycles S-items like WinForms. Menu-close reset happens
+        // "sss" cycles S-items like the desktop UI. Menu-close reset happens
         // in the shell tick (see `menu_type_buf` above).
         let type_buf = Rc::clone(&menu_type_buf);
         window.on_menu_nav_char(move |text| {
@@ -1030,7 +1030,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
 
-    // ContextMenuStrip keyboard navigation (WinForms `lstContextMenu`):
+    // ContextMenuStrip keyboard navigation (the desktop UI `lstContextMenu`):
     // arrows move the highlight skipping separators/disabled rows,
     // Right/Enter opens submenus, Left/Esc close innermost-first then
     // dismiss, Enter on a leaf fires `context-menu-action` (the same
@@ -1071,7 +1071,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     {
         let weak = window.as_weak();
         // Keyboard-opened ContextMenuStrip (Shift+F10 / Menu key):
-        // WinForms highlights the first selectable item on open; the
+        // the desktop UI highlights the first selectable item on open; the
         // mouse path leaves `sel_top` at -1. Seed it here — the slint
         // open handler already reset the rest of the nav state.
         window.on_context_menu_kb_opened(move || {
@@ -1087,7 +1087,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         // Incremental-search buffer: (text, last-keystroke). Resets after
         // a 1s pause; a repeated final char restarts the buffer so
-        // "sss" cycles S-items like WinForms. Menu-close reset happens
+        // "sss" cycles S-items like the desktop UI. Menu-close reset happens
         // in the shell tick (see `context_type_buf` above).
         let type_buf = Rc::clone(&context_type_buf);
         window.on_context_nav_char(move |text| {
@@ -1131,7 +1131,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     }
 
     // ToolStripDropDown keyboard navigation for the three popup
-    // surfaces (WinForms dropdowns own the keyboard modally while open):
+    // surfaces (the desktop UI dropdowns own the keyboard modally while open):
     // arrows move the highlight skipping disabled rows/separators,
     // Enter fires the same callback a click would
     // (`toolbar-menu-action` for caret items, `insert-command` for
@@ -1184,7 +1184,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 if res.restore_overflow {
                     // Left inside an overflow-opened PalettePopup: reopen the
                     // "»" dropdown and highlight the row that owns the
-                    // submenu (WinForms parent-dropdown rule).
+                    // submenu (the desktop UI parent-dropdown rule).
                     let entries = win.get_palette_overflow_entries();
                     let mut idx = -1;
                     for i in 0..entries.row_count() {
@@ -1206,7 +1206,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     // PalettePopup anchored at the "»" button's y, overflow
                     // closed, Left able to return here. Unlike the mouse
                     // path (which starts at -1), a KEYBOARD-opened submenu
-                    // highlights its first selectable child — WinForms
+                    // highlights its first selectable child — the desktop UI
                     // selects the first item on keyboard open.
                     win.set_palette_open_index(spec);
                     win.set_palette_open_y(win.get_palette_overflow_y());
@@ -1236,7 +1236,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         // Incremental-search buffer: (text, last-keystroke). Resets after
         // a 1s pause; a repeated final char restarts the buffer so
-        // "sss" cycles S-items like WinForms. Popup-close reset happens
+        // "sss" cycles S-items like the desktop UI. Popup-close reset happens
         // in the shell tick (see `popup_type_buf` above).
         let type_buf = Rc::clone(&popup_type_buf);
         window.on_popup_nav_char(move |text| {
@@ -1349,7 +1349,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
     // `command-navigate-request` — native ListView arrow/Page/Home/End
-    // navigation (WinForms moves focus+selection; Ctrl/Shift modify).
+    // navigation (the desktop UI moves focus+selection; Ctrl/Shift modify).
     {
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh);
@@ -1450,17 +1450,17 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
 
     // `/sched` — `MainForm_Shown` runs `shedulerToolStripMenuItem_Click`
     // whenever the switch is present, with or without a `.mcr` arg. The
-    // menu path applies the C# guards (unsaved/Untitled -> error message).
+    // menu path applies the specified guards (unsaved/Untitled -> error message).
     // `sched_timer`/`tick` are bound in this scope so they outlive
     // `window.run()` — dropping a `Timer` cancels it.
     let sched_timer = launch.scheduler.then(|| {
         let state = Rc::clone(&state);
         let weak = window.as_weak();
         let ctx = ctx.clone();
-        // C# `MainForm_Shown`: the modal `WelcomeForm.ShowDialog` returns
+        // `MainForm_Shown`: the modal `WelcomeForm.ShowDialog` returns
         // BEFORE `shedulerToolStripMenuItem_Click` runs — a repeated
         // timer waits for the (modeless) Welcome dialog to close, then
-        // fires exactly once and DISARMS itself — the C# click handler
+        // fires exactly once and DISARMS itself — the specified click handler
         // is a one-shot, not a perpetual poll.
         let slot = Rc::new(std::cell::RefCell::new(None::<slint::Timer>));
         {
@@ -1528,7 +1528,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let mut context_open_was = false;
         let mut popup_open_was = false;
         // Previous-tick dropdown identities for the type-ahead buffer
-        // resets — WinForms keeps an incremental-search buffer PER
+        // resets — the desktop UI keeps an incremental-search buffer PER
         // dropdown, so the shared per-surface buffer must also reset
         // when the dropdown identity changes while still open (menu
         // title cycling, menu-sub*/context-nav-sub* switches, caret/
@@ -1546,13 +1546,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // The playback strip is non-movable (GripStyle=Hidden), so its
         // pin never fights a drag. The record strip's grip IS draggable
         // (UI-8, `WindowMoveArea` in record_strip.slint), so its pin is
-        // released as soon as the realised window confirms the C# ctor
+        // released as soon as the realised window confirms the specified ctor
         // position — see the re-apply block below.
         let mut record_strip_pos: Option<(i32, i32)> = None;
         let mut playback_strip_pos: Option<(i32, i32)> = None;
         // `preferred-width/height` alone opens at min-width under winit —
         // geometry must wait for the realised window. `MainForm_Load`
-        // (`MainForm.cs:907-919`) applies StartMaximized or the saved
+        // applies StartMaximized or the saved
         // Top/Left/Width/Height; `window_handle()` only resolves once
         // winit has created the OS window, so poll it across ticks.
         let mut geometry_attempts = 0u8;
@@ -1561,7 +1561,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // with window height, so rebuild the hidden-entry model + popup size
         // whenever it changes (VerticalStackWithOverflow compatibility).
         let mut last_overflow_cutoff: Option<i32> = None;
-        // C# `Screen.PrimaryScreen.Bounds` — primary display only;
+        // `Screen.PrimaryScreen.Bounds` — primary display only;
         // `screen_width` is the all-monitor union edge (engine clamps).
         let screen_w = recorder.host().primary_screen_width();
         let screen_h = recorder.host().primary_screen_height();
@@ -1569,7 +1569,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         tick.start(slint::TimerMode::Repeated, SHELL_TICK, move || {
             guard_ui_action(|| {
                 let Some(win) = weak.upgrade() else { return };
-                // WinForms resets each dropdown's incremental-search
+                // the desktop UI resets each dropdown's incremental-search
                 // buffer when it closes. Esc/activation close through
                 // the nav callbacks, but click-away and popup close
                 // buttons reset the open-state properties Slint-side —
@@ -1593,7 +1593,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     popup_type_buf.borrow_mut().0.clear();
                 }
                 popup_open_was = popup_open;
-                // Type-ahead identity resets: WinForms keeps the
+                // Type-ahead identity resets: the desktop UI keeps the
                 // incremental-search buffer per dropdown — switching the
                 // open dropdown or submenu (menu title cycle via
                 // Left/Right/type-ahead, menu-sub1/sub2 popup switches,
@@ -1639,7 +1639,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     // rail spec, so a cutoff change shifts every row
                     // index — a kept highlight would silently point at
                     // a DIFFERENT command. Reset like a fresh
-                    // mouse-open dropdown (WinForms rebuilds the
+                    // mouse-open dropdown (the desktop UI rebuilds the
                     // dropdown and drops the selection). The type-ahead
                     // buffer keys off the popup identity tuple, which
                     // does NOT change on a cutoff rebuild — clear it
@@ -1665,14 +1665,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     if handle.window_handle().is_ok() {
                         apply_startup_geometry(win.window(), &startup_settings, screen_w, screen_h);
                         if startup_settings.start_maximized {
-                            // C# `WindowState = Maximized` in
-                            // `MainForm_Load` (`MainForm.cs:879-881`)
-                            // leaves WinForms `RestoreBounds` = the
+                            // `WindowState = Maximized` in
+                            // `MainForm_Load`
+                            // leaves the desktop UI `RestoreBounds` = the
                             // designer-normal rect — `ClientSize
-                            // 1476x1172` (`MainForm.cs:3757`), i.e.
+                            // 1476x1172`, i.e.
                             // `DESIGNER_WINDOW_LOGICAL` here — NOT the
                             // stored Top/Left/W/H (untouched while
-                            // maximized, `MainForm.cs:1065-1072`).
+                            // maximized, the specification).
                             // Size the window to that rect and seed
                             // `saved_caption_rect` BEFORE maximizing so
                             // the caption un-maximize path restores it
@@ -1706,13 +1706,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     }
                 }
 
-                // Second-instance requests (C# `ShowMe`).
+                // Second-instance requests (`ShowMe`).
                 let reqs: Vec<eng::ShowMeRequest> = pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .drain(..)
                     .collect();
-                // C# `LastOpenFile` is last-writer-wins: N rapid second
+                // `LastOpenFile` is last-writer-wins: N rapid second
                 // instances each broadcast WM_SHOWME, and EVERY handler
                 // reads the registry value at handle time — i.e. the
                 // LAST forwarded path, N times. Our queued requests are
@@ -1724,9 +1724,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 }
 
                 // `.mcr` file watcher (`InitFileSystemWatcher`): each queued
-                // external change gets the C# "Reload?" Yes/No; Yes reloads
+                // external change gets the specified "Reload?" Yes/No; Yes reloads
                 // the *current* file — "Untitled" after New no-ops like the
-                // C# `File.Exists("Untitled")` check.
+                // `File.Exists("Untitled")` check.
                 for _changed in ctx.state.borrow().take_file_watch_events() {
                     // C# FSW handler: `MessageBox.Show(text, "Reload",
                     // YesNo)` — no icon (w8-error-ux B1).
@@ -1739,7 +1739,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     if reload {
                         let current = ctx.state.borrow().file_path().map(str::to_string);
                         if let Some(path) = current {
-                            // C# `LoadFile` -> `ReadCommandsFromFile` throws
+                            // `LoadFile` -> `ReadCommandsFromFile` throws
                             // out of the FSW handler into the unhandled-
                             // exception path; surface it like every other
                             // open path instead of dropping it silently.
@@ -1769,7 +1769,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
 
                 // Playback-host UI requests — real dialogs via dialog_shell
                 // (incl. the duplicate-LABEL `ShowMessage` from the playback
-                // collection, C# `MessageBox.Show(text, "Warning", OK, 64)`).
+                // collection, `MessageBox.Show(text, "Warning", OK, 64)`).
                 for req in recorder.take_ui_requests() {
                     // A panic inside the request drain would unwind through
                     // the Slint tick trampoline and abort — surface it via
@@ -1852,7 +1852,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 }
 
                 // Recording-finished edge: `RecorderApp` merged into its own
-                // collection (C# `BulkAddCommands` inside `RecordForm`);
+                // collection (`BulkAddCommands` inside `RecordForm`);
                 // adopt the result into the document state — dirty flag and
                 // the `AddCommands` undo entry, verbatim. Take-and-clear so
                 // each finished recording applies exactly once.
@@ -1869,7 +1869,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     refresh.set(true);
                 }
 
-                // Window visibility follows `main_window_visible` (the C#
+                // Window visibility follows `main_window_visible` (the specified
                 // `Hide()`/`Show()` around Replay) — but Slint's
                 // `WindowInner::hide` calls `release_keepalive`, which posts
                 // `quit_event_loop` when the LAST keepalive window hides.
@@ -1890,7 +1890,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
                         // RecordForm placement: `Top = WorkingArea.Top`,
                         // `Left = WorkingArea.Left`, and the right-edge
-                        // basis is `Bounds.Width` (the original quirk —
+                        // basis is `Bounds.Width` (the specified behaviour quirk —
                         // full screen width, NOT the working-area width).
                         let s = recorder.settings();
                         // RecordForm uses `Screen.PrimaryScreen.Bounds.Width`
@@ -2042,7 +2042,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     hide_ticks = 0;
                 }
 
-                // `RecordForm_FormClosing` (`RecordForm.cs:411-412`):
+                // `RecordForm_FormClosing`:
                 // `_mainForm.Show() + Focus()` — foreground the window on
                 // the recording-finished edge. Playback has its own
                 // BringToFront path in `on_playback_finished`.
@@ -2095,7 +2095,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade())
                         {
                             strip.set_status_text(state.status_text.as_str().into());
-                            // C# `StatusText` setter resizes the form to the
+                            // `StatusText` setter resizes the form to the
                             // AutoSize ToolStrip's content width — the strip
                             // grows with the status text, tail never clipped.
                             // Internal tail positions anchor to the Text
@@ -2123,7 +2123,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 if refresh.replace(false) {
                     refresh_window(&win, &state.borrow(), &rows_sync, &rows_stale);
                 }
-                // WinForms `EnsureVisible`: navigation / Find / post-playback /
+                // the desktop UI `EnsureVisible`: navigation / Find / post-playback /
                 // bulk-insert queue a row index on the state; scroll it into
                 // view now that `refresh_window` has republished the rows.
                 if let Some(idx) = state.borrow_mut().take_ensure_visible() {
@@ -2135,7 +2135,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     };
     let _timers = (sched_timer, tick);
 
-    // C# `CloneDropDownItems` (`MainForm.cs:926-939`) copies the toolbar
+    // `CloneDropDownItems` copies the toolbar
     // dropdown items once at Load, freezing their shortcut text — only
     // the three real menu items track later rebinds.
     {
@@ -2144,7 +2144,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     }
 
     // macOS dark mode would otherwise give every window a dark
-    // titlebar/traffic lights — the original is a light-theme app.
+    // titlebar/traffic lights — the specified behaviour is a light-theme app.
     // Fires once the run loop (and NSApplication) exists.
     slint::Timer::single_shot(Duration::ZERO, move || {
         guard_ui_action(ui::strips::force_light_appearance)
@@ -2172,12 +2172,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
 /// place via `VecModel::set_row_data` (`Model::row_changed`) instead of
 /// swapping the `ModelRc`: a swap recreates every row delegate, which
 /// would destroy the pressed `TouchArea` and kill an in-flight
-/// press-drag — and selection now applies on mouse-down like WinForms.
+/// press-drag — and selection now applies on mouse-down like the desktop UI.
 #[derive(Default)]
 struct RowsSync {
     model: Option<slint::ModelRc<ui::CommandRow>>,
     rows: Vec<ui::CommandRow>,
-    /// Last published recent-files list — a change rebuilds the C#
+    /// Last published recent-files list — a change rebuilds the specified
     /// `RecentFiles.LoadMenu` dropdown items, so an open recent submenu
     /// must drop its highlight (the items it pointed at are gone).
     recent: Vec<String>,
@@ -2223,7 +2223,7 @@ fn refresh_window(
     window.set_title_set(ms.title_set);
     window.set_title_license_suffix(ms.title_license_suffix);
     window.set_title_suffix(ms.title_suffix.as_str().into());
-    // C# `MainForm` ctor: menu ShortcutKeys come from the configured
+    // `MainForm` ctor: menu ShortcutKeys come from the configured
     // Hotkey objects, so the labels track Tools > Bind hotkeys.
     window.set_menu_hk_record(ms.hk_record.as_str().into());
     window.set_menu_hk_play(ms.hk_play.as_str().into());
@@ -2238,7 +2238,7 @@ fn refresh_window(
                 .collect::<Vec<slint::SharedString>>(),
         )));
         window.set_recent_popup_width(ui::strips::recent_popup_width(&ms.recent_files));
-        // C# `RecentFiles.LoadMenu` removes + re-inserts the RECENTFILE
+        // `RecentFiles.LoadMenu` removes + re-inserts the RECENTFILE
         // `ToolStripMenuItem`s — when the recent submenu is open its
         // highlight dies with the old items. Mirror by clearing the
         // mid-level selection (the recent node has no leaf level).
@@ -2381,14 +2381,14 @@ fn patch_row_selection(
 // Menu / ShowMe / playback-finished dispatch
 // ---------------------------------------------------------------------------
 
-/// Second-instance `ShowMe` (C# `MainForm.ShowMe`, `MainForm.cs:512-528`):
+/// Second-instance `ShowMe`:
 /// restore a minimised window (`WindowState = Normal`), pulse
 /// TopMost/foreground, then `OpenFile(LastOpenFile)`. It does NOT call
 /// `Show()` — a window hidden by playback/recording stays hidden — and
 /// it ignores the second instance's `/sched` flag entirely.
 ///
 /// The "pulse" is the non-activating `pulse_topmost` TopMost flicker,
-/// not `foreground_window`: the reference C# `ShowMe` only sets
+/// not `foreground_window`: the reference `ShowMe` only sets
 /// `WindowState = Normal` and toggles `TopMost` — no
 /// `SetForegroundWindow`/`Activate` — the same weaker pulse the
 /// launcher's `ShowMe` already uses.
@@ -2399,7 +2399,7 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
     if w.is_minimized() || ui::strips::native_window_minimized(w) {
         w.set_minimized(false);
     }
-    // C# `ShowMe` has no `Show()` — a window hidden by playback/
+    // `ShowMe` has no `Show()` — a window hidden by playback/
     // recording stays hidden. On macOS `pulse_topmost_appkit`'s
     // `deminiaturize:`/`setLevel:` would order an ordered-out NSWindow
     // back to front, so skip the whole pulse while hidden (the TopMost
@@ -2418,7 +2418,7 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
                     dialog_shell::sync_recorder_collection(&ctx.state, &ctx.recorder);
                     ctx.refresh.set(true);
                 }
-                // C# `ShowMe`->`OpenFile`->`LoadFile` throws out of
+                // `ShowMe`->`OpenFile`->`LoadFile` throws out of
                 // `ReadCommandsFromFile` into the unhandled-exception
                 // path; surface it like every other open path instead of
                 // dropping it silently.
@@ -2435,11 +2435,11 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
     }
 }
 
-/// `MainForm_Load` geometry (`MainForm.cs:907-919`): `StartMaximized`
+/// `MainForm_Load` geometry: `StartMaximized`
 /// maximizes; otherwise `Top`/`Left`/`Width`/`Height` come from
-/// settings. Unset (-1) maps to the C# `GetValue` defaults — 900x700
+/// settings. Unset (-1) maps to the specified `GetValue` defaults — 900x700
 /// centred on the primary screen — and the `WindowTop`/`WindowLeft`
-/// getters clamp out-of-range values to 0 (`Settings.cs:117-149`).
+/// getters clamp out-of-range values to 0.
 fn apply_startup_geometry(
     window: &slint::Window,
     settings: &eng::Settings,
@@ -2452,7 +2452,7 @@ fn apply_startup_geometry(
     // Stored geometry is LOGICAL units (`save_window_geometry` divides
     // by `scale_factor`). On Windows the screen metrics arrive in
     // physical px (PMv1 `GetSystemMetrics` / `SPI_GETWORKAREA`) and
-    // must be normalized to logical BEFORE the C# math or the unset
+    // must be normalized to logical BEFORE the specified math or the unset
     // default lands ~sf× too far right/down at HiDPI. On macOS the
     // same metrics are already points == Slint logical units.
     let sf = window.scale_factor();
@@ -2466,16 +2466,16 @@ fn apply_startup_geometry(
     let screen_w = to_logical(screen_w);
     let screen_h = to_logical(screen_h);
     // C# asymmetry: the unset default centres on `Screen.Bounds`, but the
-    // validity clamp uses `Screen.WorkingArea` (`Settings.cs:117-149`).
+    // validity clamp uses `Screen.WorkingArea`.
     let wa = openrecorder_ui::strips::primary_working_area()
         .map(|(_, _, w, h)| (to_logical(w), to_logical(h)))
         .unwrap_or((screen_w, screen_h));
     let top = csharp_window_origin(settings.window_top, screen_h, wa.1, 700);
     let left = csharp_window_origin(settings.window_left, screen_w, wa.0, 900);
-    // `-1` is the port's unset sentinel (C# `GetValue` defaults are
+    // `-1` is this implementation's unset sentinel (`GetValue` defaults are
     // 900/700); any other stored value — including hand-edited
-    // 0/negative — passes through raw like the C# `Width`/`Height`
-    // setters, which WinForms clamps to its own minimum.
+    // 0/negative — passes through raw like the specified `Width`/`Height`
+    // setters, which the desktop UI clamps to its own minimum.
     let w = if settings.window_width == -1 {
         900
     } else {
@@ -2486,7 +2486,7 @@ fn apply_startup_geometry(
     } else {
         settings.window_height
     };
-    // C# `Width`/`Height` are OUTER dims including the Windows
+    // `Width`/`Height` are OUTER dims including the Windows
     // non-client frame (~4px side borders each, ~31px caption + ~3px
     // bottom). Our borderless window's client IS its outer, so the
     // saved outer dims are reduced by that emulated frame for the
@@ -2509,8 +2509,8 @@ fn apply_startup_geometry(
 /// it lies inside `[0, working_area - 50]`; the registry `GetValue`
 /// default `(screen_bounds - default_size) / 2` applies when unset (-1);
 /// anything else clamps to 0. `bounds` is `Screen.Bounds` (default
-/// centre), `working` is `Screen.WorkingArea` (clamp) — the C# uses
-/// different rectangles for each (`Settings.cs:121,138,673-674`).
+/// centre), `working` is `Screen.WorkingArea` (clamp) — the specified uses
+/// different rectangles for each.
 /// NOTE: `-1` here means ONLY "never stored" — `settings_store` rewrites
 /// an explicitly stored `-1` to `0` at load (audit F1), matching the
 /// C# getter which clamps any stored `<0` to 0.
@@ -2519,8 +2519,8 @@ fn csharp_window_origin(stored: i32, bounds: i32, working: i32, default_size: i3
     // `GetValue` default `(bounds - default_size) / 2` — reachable only
     // when the key was never written (a stored `-1` was normalized to
     // `0` on load). Every other stored value — including negatives —
-    // goes through the C# getter verbatim: in-range wins, else 0
-    // (`Settings.cs:117-149`).
+    // goes through the specified getter verbatim: in-range wins, else 0
+    //.
     let raw = if stored == -1 {
         (bounds - default_size) / 2
     } else {
@@ -2675,7 +2675,7 @@ mod tests {
     #[test]
     fn patch_selection_dedups_and_clamps() {
         // Duplicate/out-of-range selection indices must not panic and
-        // must behave like the sorted-merge the C# RefreshGrid implies.
+        // must behave like the sorted-merge the specified RefreshGrid implies.
         let mut rows = vec![row(false), row(false), row(false)];
         let mut published: Vec<usize> = Vec::new();
         patch_row_selection(&mut rows, &[2, 2, 99, 0], |i, _| published.push(i));

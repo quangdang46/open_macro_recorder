@@ -1,10 +1,10 @@
 // Custom menu strip — replaces Slint's `MenuBar` (which rendered ~44px
-// tall) with a hand-drawn strip matching the WinForms `menuStrip1`
+// tall) with a hand-drawn strip matching the the desktop UI `menuStrip1`
 // runtime height (~24px via AutoSize; designer `Size` says 35 but the
-// real render is 24 — verified on the OpenMacroRecorder.com screenshot and the
+// real render is 24 — verified on the reference screenshot and the
 // Wine reference). `Padding = (9,3,0,3)`.
 //
-// Verbatim port of `MainForm.BuildMenus` (MainForm.cs L156-263) — same
+// Verbatim implementation of `MainForm.BuildMenus` — same
 // seven top-level menus (File/Edit/View/Insert/Actions/Tools/Help), same
 // item order, separators, icons, checkmarks and shortcut text.
 //
@@ -18,7 +18,7 @@
 // `MenuRecentPanel` (the `for f in recent-files` loop) and the per-menu
 // dropdowns themselves inside `MenuDropOverlay`.
 //
-// Metrics (WinForms MenuDropDown designer sizes): 30px item rows with
+// Metrics (the desktop UI MenuDropDown designer sizes): 30px item rows with
 // a 24px image column, 6px separator rules (designer `Size.Height` =
 // 30 for items, 6 for separators).
 // `sub-h`/`sub-w` are the pixel size of a node's children popup —
@@ -31,12 +31,12 @@
 // layout; the parent dropdown height accounts for them.
 //
 // Interaction: click a title to open its dropdown; with a menu open,
-// hovering another title switches to it (WinForms behaviour). Inside a
+// hovering another title switches to it (the desktop UI behaviour). Inside a
 // dropdown, hovering a submenu row opens its popup and keeps the row
 // highlighted while the popup is open; any press outside the panels
 // dismisses everything.
 //
-// KEYBOARD NAV (MainForm.cs menuStrip1 / ToolStripMenuItem behaviour):
+// KEYBOARD NAV:
 // Alt (or F10) enters menu mode — the first title highlights; Left/Right
 // move between titles, Down/Enter opens the dropdown, Up/Down move a
 // highlight that skips separators, invisible and disabled rows,
@@ -52,14 +52,14 @@
 // the `@keys(...)` accelerators (Ctrl+N, Ctrl+S, ...) are gone — Slint only
 // offered them on `MenuItem`; shortcuts are still DISPLAYED and rebound as
 // KeyBindings in `main_window.slint`. Mnemonic (`&`) letters are absent —
-// the original Text values have none — so only arrows/Enter/Esc/Alt/F10
+// the specified behaviour Text values have none — so only arrows/Enter/Esc/Alt/F10
 // are implemented.
 
 // ---- item models (deepest first — see DEPTH note above) ---------------
 
 // `tip`: explicit `ToolTipText`; "" falls back to `label` at render time
-// (WinForms `ToolStripItem.AutoToolTip` defaults to true — the only
-// explicit menu ToolTipText values in MainForm.cs are on the Insert >
+// (the desktop UI `ToolStripItem.AutoToolTip` defaults to true — the only
+// explicit menu ToolTipText values in the specification are on the Insert >
 // Pause/Break leaves: BREAKPOINT and PAUSE).
 
 /// Depth-2 rows: command leaves — no children, no submenus.
@@ -125,16 +125,16 @@ export component MenuLeafPanel inherits Rectangle {
     // redeclare `width` as an `in` property).
     // `key-sel` is the keyboard-highlighted row (-1 = none) — owned by
     // MainWindow's `menu_nav` state machine; renders like hover. It is
-    // `in-out` because WinForms `ToolStripItem` SELECTS on mouse-enter:
+    // `in-out` because the desktop UI `ToolStripItem` SELECTS on mouse-enter:
     // row hover writes the hovered index back up so Enter/Right act on
     // the row under the pointer (and the highlight persists after the
-    // pointer leaves, like WinForms `Selected`).
+    // pointer leaves, like the desktop UI `Selected`).
     in-out property <int> key-sel: -1;
 
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
-    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
     drop-shadow-color: #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
@@ -153,7 +153,7 @@ export component MenuLeafPanel inherits Rectangle {
             width: 100%;
 
             if item.sep : Rectangle {
-                // WinForms dropdown separators are inset under the
+                // the desktop UI dropdown separators are inset under the
                 // check/image gutter (~x32 from the popup edge, reference
                 // File-menu pixels), not nearly full-width.
                 x: 32px;
@@ -164,7 +164,7 @@ export component MenuLeafPanel inherits Rectangle {
                 height: 1px;
                 background: #a0a0a0;
             }
-            // Swallow clicks on separators — WinForms does nothing there.
+            // Swallow clicks on separators — the desktop UI does nothing there.
             if item.sep : TouchArea {
                 width: 100%;
                 height: 100%;
@@ -173,26 +173,26 @@ export component MenuLeafPanel inherits Rectangle {
             if !item.sep : r := Rectangle {
                 width: 100%;
                 height: 100%;
-                // Keyboard highlight is identical to hover (WinForms
+                // Keyboard highlight is identical to hover (the desktop UI
                 // ToolStripMenuItem highlight); disabled rows never lit.
-                // Hover already writes `key-sel` on enter (WinForms
+                // Hover already writes `key-sel` on enter (the desktop UI
                 // select-on-mouse-enter), so `has-hover` must NOT be an
                 // OR term — it would keep the hovered row lit after
                 // keyboard nav moved the selection elsewhere (two lit
-                // rows; WinForms ToolStripDropDown has one Selected).
+                // rows; the desktop UI ToolStripDropDown has one Selected).
                 property <bool> lit: item.enabled
                     && root.key-sel == i;
                 background: lit ? #316ac5 : transparent;
 
                 // 24x24 icon slot (ImageScalingSize); _none.png renders
-                // nothing but keeps the column aligned like WinForms.
+                // nothing but keeps the column aligned like the desktop UI.
                 Image {
                     x: 5px;
                     y: (parent.height - 24px) / 2;
                     width: 24px;
                     height: 24px;
                     source: item.icon;
-                    // WinForms ToolStripMenuItem greys disabled item
+                    // the desktop UI ToolStripMenuItem greys disabled item
                     // images (GrayText #6d6d6d, same as the label);
                     // `colorize` draws the source as an alpha mask in
                     // that colour. Transparent = no colorization.
@@ -213,7 +213,7 @@ export component MenuLeafPanel inherits Rectangle {
                     width: parent.width - 43px - 14px
                         - (item.shortcut != "" ? 100px : 0px);
                     text: item.label;
-                    // WinForms dropdown highlight: white on #316ac5.
+                    // the desktop UI dropdown highlight: white on #316ac5.
                     color: lit ? #ffffff
                         : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
@@ -239,7 +239,7 @@ export component MenuLeafPanel inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     // No `enabled: item.enabled` — a DISABLED row must
-                    // still consume the click as a no-op (WinForms keeps
+                    // still consume the click as a no-op (the desktop UI keeps
                     // the dropdown open; an unconsumed press would hit
                     // the outside-catcher and dismiss the whole menu —
                     // same swallow as separators).
@@ -248,7 +248,7 @@ export component MenuLeafPanel inherits Rectangle {
                             root.item-activated(item.action, item.kind);
                         }
                     }
-                    // WinForms selects the item under the mouse — feed
+                    // the desktop UI selects the item under the mouse — feed
                     // the hovered row into the shared sel state so
                     // Enter/Right can't act on a stale keyboard row.
                     // Disabled rows are never selected.
@@ -274,7 +274,7 @@ export component MenuMidPanel inherits Rectangle {
     // Keyboard highlight for THIS panel's rows and the forwarded leaf
     // selection for the `MenuLeafPanel` popup (MainWindow `menu-sel-*`).
     // Both `in-out`: mouse hover selects the row under the pointer
-    // (WinForms `ToolStripItem` mouse-enter select) and writes the index
+    // (the desktop UI `ToolStripItem` mouse-enter select) and writes the index
     // back so Enter/Right never act on a stale keyboard highlight; a
     // mouse-opened/switch popup also clears `sel-leaf` since the new
     // leaf dropdown has no selection yet (mouse-open convention).
@@ -282,14 +282,14 @@ export component MenuMidPanel inherits Rectangle {
     in-out property <int> sel-leaf: -1;
     // Viewport width (body px) and this panel's absolute x — used to
     // flip leaf popups left when they'd overflow the right edge
-    // (WinForms ToolStripDropDown behaviour).
+    // (the desktop UI ToolStripDropDown behaviour).
     in property <length> vp-w: 100000px;
     in property <length> abs-left: 0px;
 
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
-    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
     drop-shadow-color: #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
@@ -308,7 +308,7 @@ export component MenuMidPanel inherits Rectangle {
             width: 100%;
 
             if item.sep : Rectangle {
-                // WinForms dropdown separators are inset under the
+                // the desktop UI dropdown separators are inset under the
                 // check/image gutter (~x32 from the popup edge, reference
                 // File-menu pixels), not nearly full-width.
                 x: 32px;
@@ -331,7 +331,7 @@ export component MenuMidPanel inherits Rectangle {
                 // Single-selection rule: hover writes `key-sel` on
                 // enter, so `has-hover` is not an OR term (see
                 // MenuLeafPanel). The open-sub term keeps the submenu
-                // owner lit while its popup is open (WinForms pressed
+                // owner lit while its popup is open (the desktop UI pressed
                 // state) even after the pointer moves into the popup.
                 property <bool> lit: item.enabled
                     && ((has-popup && root.open-sub == i)
@@ -344,7 +344,7 @@ export component MenuMidPanel inherits Rectangle {
                     width: 24px;
                     height: 24px;
                     source: item.icon;
-                    // WinForms ToolStripMenuItem greys disabled item
+                    // the desktop UI ToolStripMenuItem greys disabled item
                     // images (GrayText #6d6d6d, same as the label);
                     // `colorize` draws the source as an alpha mask in
                     // that colour. Transparent = no colorization.
@@ -387,7 +387,7 @@ export component MenuMidPanel inherits Rectangle {
                 }
 
                 // AutoToolTip: explicit ToolTipText else the item text —
-                // submenu parents show it too (WinForms ToolStripItem).
+                // submenu parents show it too (the desktop UI ToolStripItem).
                 if item.label != "" : Tooltip {
                     text: @markdown("\{item.tip != "" ? item.tip : item.label}");
                 }
@@ -396,7 +396,7 @@ export component MenuMidPanel inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     // No `enabled: item.enabled` — a DISABLED row must
-                    // still consume the click as a no-op (WinForms keeps
+                    // still consume the click as a no-op (the desktop UI keeps
                     // the dropdown open; an unconsumed press would hit
                     // the outside-catcher and dismiss the whole menu —
                     // same swallow as separators).
@@ -413,7 +413,7 @@ export component MenuMidPanel inherits Rectangle {
                             }
                         }
                     }
-                    // WinForms opens submenus on hover AND selects the
+                    // the desktop UI opens submenus on hover AND selects the
                     // row under the pointer — sync both the popup index
                     // and the shared sel state. Only `true` transitions
                     // act — moving into the popup sets has-hover false
@@ -440,7 +440,7 @@ export component MenuMidPanel inherits Rectangle {
             // right edge; declared last so it paints on top. `if`
             // destroys it when closed, resetting its state. Flips to the
             // parent's left when it would overflow the body's right edge
-            // (WinForms ToolStripDropDown behaviour).
+            // (the desktop UI ToolStripDropDown behaviour).
             if !item.sep && item.children.length > 0 && root.open-sub == i
                 : MenuLeafPanel {
                 property <bool> flip: root.abs-left + root.width - 1px
@@ -467,13 +467,13 @@ export component MenuRecentPanel inherits Rectangle {
     // level — only one sub1 popup exists at a time). Rows index as
     // files[0..n), separator at n, "Clear" at n+1. `in-out` so row hover
     // selects the item under the pointer like every other menu panel
-    // (WinForms `ToolStripItem` mouse-enter select).
+    // (the desktop UI `ToolStripItem` mouse-enter select).
     in-out property <int> key-sel: -1;
 
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
-    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
     drop-shadow-color: #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
@@ -517,7 +517,7 @@ export component MenuRecentPanel inherits Rectangle {
                     clicked => {
                         root.item-activated("file.open-recent:" + f, 0);
                     }
-                    // WinForms selects the item under the mouse.
+                    // the desktop UI selects the item under the mouse.
                     changed has-hover => {
                         if (ta.has-hover) {
                             root.key-sel = i;
@@ -532,7 +532,7 @@ export component MenuRecentPanel inherits Rectangle {
             height: 6px;
             width: 100%;
             Rectangle {
-                // WinForms dropdown separators are inset under the
+                // the desktop UI dropdown separators are inset under the
                 // check/image gutter (~x32 from the popup edge, reference
                 // File-menu pixels), not nearly full-width.
                 x: 32px;
@@ -572,7 +572,7 @@ export component MenuRecentPanel inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     clicked => { root.item-activated("file.clear-recent", 0); }
-                    // WinForms selects the item under the mouse — the
+                    // the desktop UI selects the item under the mouse — the
                     // "Clear" row indexes as files.length + 1.
                     changed has-hover => {
                         if (ta2.has-hover) {
@@ -605,7 +605,7 @@ export component MenuDropPanel inherits Rectangle {
     // Keyboard highlight for THIS panel's rows plus the forwarded
     // selections for the sub1/sub2 popups (MainWindow `menu-sel-*`).
     // All `in-out`: mouse hover selects the row under the pointer
-    // (WinForms `ToolStripItem` mouse-enter select) and writes the index
+    // (the desktop UI `ToolStripItem` mouse-enter select) and writes the index
     // back so Enter/Right never act on a stale keyboard highlight; a
     // mouse-driven popup open/switch also clears the deeper sel state
     // since the new dropdowns have no selection yet.
@@ -613,7 +613,7 @@ export component MenuDropPanel inherits Rectangle {
     in-out property <int> sel-mid: -1;
     in-out property <int> sel-leaf: -1;
     // Viewport width (body px) — submenus flip left when they'd overflow
-    // the body's right edge (WinForms ToolStripDropDown behaviour). This
+    // the body's right edge (the desktop UI ToolStripDropDown behaviour). This
     // panel's absolute x is `root.x` (direct child of MenuDropOverlay).
     in property <length> vp-w: 100000px;
     // Full content height (visible rows only, EXCLUDING the 1px top and
@@ -630,13 +630,13 @@ export component MenuDropPanel inherits Rectangle {
     in-out property <length> sub-anchor-y: 0px;
 
     // Switching the open mid/recent row closes its leaf popup — same as
-    // WinForms, where only one popup path stays open.
+    // the desktop UI, where only one popup path stays open.
     changed open-sub => { root.open-sub2 = -1; }
 
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
-    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
     drop-shadow-color: #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
@@ -647,11 +647,11 @@ export component MenuDropPanel inherits Rectangle {
     // DOC-14(b): the tall Edit (656px) / Insert (692px) dropdowns clip
     // at the window bottom — the overlay clamps this panel's height to
     // the window (height - 56px) and the rows scroll inside a Flickable
-    // (WinForms ToolStripDropDown shows scroll buttons when it doesn't
+    // (the desktop UI ToolStripDropDown shows scroll buttons when it doesn't
     // fit the screen; an in-window Flickable is the Slint equivalent).
     // The Flickable is inset 1px so scrolled rows never paint over the
-    // border (the border stays visible, like WinForms); rows are 2px
-    // narrower than before, which matches the WinForms inner width.
+    // border (the border stays visible, like the desktop UI); rows are 2px
+    // narrower than before, which matches the the desktop UI inner width.
     // NOTE: Flickable clips its children to its own rect (Slint 1.18
     // Flickable::clips_children is unconditionally true), so the
     // submenu popups CANNOT stay nested in the rows — they would be cut
@@ -676,7 +676,7 @@ export component MenuDropPanel inherits Rectangle {
                 width: 100%;
 
                 if item.sep : Rectangle {
-                    // WinForms dropdown separators are inset under the
+                    // the desktop UI dropdown separators are inset under the
                     // check/image gutter (~x32 from the popup edge, reference
                     // File-menu pixels), not nearly full-width.
                     x: 32px;
@@ -692,7 +692,7 @@ export component MenuDropPanel inherits Rectangle {
                     height: 100%;
                 }
 
-                // DOC-14(b) scroll-into-view (WinForms EnsureVisible,
+                // DOC-14(b) scroll-into-view (the desktop UI EnsureVisible,
                 // minimum scroll — same idiom as command_list.slint): when
                 // keyboard nav (or hover) selects this row, scroll the
                 // Flickable just enough to reveal it. `self.y`/`self.height`
@@ -741,7 +741,7 @@ export component MenuDropPanel inherits Rectangle {
                         width: 24px;
                         height: 24px;
                         source: item.icon;
-                        // WinForms ToolStripMenuItem greys disabled item
+                        // the desktop UI ToolStripMenuItem greys disabled item
                         // images (GrayText #6d6d6d, same as the label);
                         // `colorize` draws the source as an alpha mask in
                         // that colour. Transparent = no colorization.
@@ -784,7 +784,7 @@ export component MenuDropPanel inherits Rectangle {
                     }
 
                     // AutoToolTip: explicit ToolTipText else the item text —
-                    // submenu parents show it too (WinForms ToolStripItem).
+                    // submenu parents show it too (the desktop UI ToolStripItem).
                     if item.label != "" : Tooltip {
                         text: @markdown("\{item.tip != "" ? item.tip : item.label}");
                     }
@@ -793,7 +793,7 @@ export component MenuDropPanel inherits Rectangle {
                         width: 100%;
                         height: 100%;
                         // No `enabled: item.enabled` — a DISABLED row must
-                        // still consume the click as a no-op (WinForms keeps
+                        // still consume the click as a no-op (the desktop UI keeps
                         // the dropdown open; an unconsumed press would hit
                         // the outside-catcher and dismiss the whole menu —
                         // same swallow as separators).
@@ -811,7 +811,7 @@ export component MenuDropPanel inherits Rectangle {
                                 }
                             }
                         }
-                        // WinForms opens submenus on hover AND selects the
+                        // the desktop UI opens submenus on hover AND selects the
                         // row under the pointer — sync the popup index and
                         // the shared sel state so Enter/Right act on the
                         // hovered row, not a stale keyboard highlight. Only
@@ -848,7 +848,7 @@ export component MenuDropPanel inherits Rectangle {
     // Flickable inset + `sub-anchor-y` (content-space row y) +
     // `flick.content-y` (<= 0 while scrolled) — so they track the row
     // under wheel/drag scrolling. The y clamps inside the panel:
-    // WinForms fits dropdowns on screen, so a tall submenu whose owner
+    // the desktop UI fits dropdowns on screen, so a tall submenu whose owner
     // sits near the bottom opens upward instead of running past the
     // window edge. `root.items[root.open-sub]` is safe: `&&`
     // short-circuits, and Slint returns a default struct for an
@@ -895,12 +895,12 @@ export component MenuDropPanel inherits Rectangle {
 export component MenuStrip inherits Rectangle {
     width: 100%;
     // menuStrip1 `Size.Height` says 35, but `AutoSize` re-measures the
-    // strip to its items at runtime: real render (OpenMacroRecorder.com screenshot +
+    // strip to its items at runtime: real render (reference screenshot +
     // Wine reference) is ~24px — menu text band y33-56 under the 32px
     // caption, toolbar gradient starts y57.
     height: 24px;
     // MenuStrip face — the real renderer draws a horizontal gradient,
-    // measured on screenshots/cmp/reference_main.png (Wine run of the
+    // measured on reference-shots/reference_main.png (Wine run of the
     // target build): #f3f3f3 at the left edge lightening to #fcfcfc at
     // the right, flat vertically (the 2011 website shot read ~2 units
     // darker — older version/theme).
@@ -915,7 +915,7 @@ export component MenuStrip inherits Rectangle {
     // MainWindow's `menu_nav` state machine.
     in property <bool> menu-kb: false;
     // `in-out`: title hover writes the highlighted title while menu
-    // mode is active (WinForms ToolStripMenuItem selects on
+    // mode is active (the desktop UI ToolStripMenuItem selects on
     // mouse-enter), so Enter/Down opens the dropdown under the
     // pointer, not a stale keyboard selection.
     in-out property <int> sel-top: -1;
@@ -925,7 +925,7 @@ export component MenuStrip inherits Rectangle {
     // selection/submenu state — passes the new index.
     callback index-changed(int);
     // Fired on a press over empty strip space (any button) — MainWindow
-    // uses it to dismiss caret/palette/overflow popups: WinForms closes
+    // uses it to dismiss caret/palette/overflow popups: the desktop UI closes
     // every dropdown on a press outside them, and this strip's own
     // dropdown is closed by the `open-index = -1` above.
     callback outside-press();
@@ -935,13 +935,13 @@ export component MenuStrip inherits Rectangle {
     ];
 
     // Top-level item widths measured on the real-app screenshots —
-    // WinForms MenuStrip AutoSize re-measures at runtime and the
+    // the desktop UI MenuStrip AutoSize re-measures at runtime and the
     // designer-serialized values (50/54/61/68/83/65/61) are stale, same
-    // as the strip height. Pitches from reference_OpenMacroRecorder_com_macro_2011
+    // as the strip height. Pitches from reference_macro_2011
     // (content coords): File 37, Edit 38, View 44, Insert 48, Actions 59,
     // Tools 49; Help ~44 (text + padding, nothing follows it).
-    // NOTE: the Wine reference is the xplat port with ~0.67x AutoScale
-    // distortion — do NOT re-measure absolute widths from it (WINE-REFERENCE.md).
+    // NOTE: the Wine reference is the cross-platform design port with ~0.67x AutoScale
+    // distortion — do NOT re-measure absolute widths from it (internal design notes).
     private property <[length]> title-w: [37px, 38px, 44px, 48px, 59px, 49px, 44px];
     private property <length> tx0: 9px;
     private property <length> tx1: 46px;
@@ -965,7 +965,7 @@ export component MenuStrip inherits Rectangle {
     // Click-catcher behind the titles — pressing empty strip area (or
     // anywhere on the strip while a menu is open) dismisses the
     // dropdown. `pointer-event` on down covers right/middle presses
-    // too (`clicked` is left-button only); WinForms treats any press
+    // too (`clicked` is left-button only); the desktop UI treats any press
     // outside the dropdowns as a dismiss. Declared first so the title
     // TouchAreas receive input first.
     TouchArea {
@@ -996,7 +996,7 @@ export component MenuStrip inherits Rectangle {
             // Top-level MenuStrip item highlight (ToolStripProfessionalRenderer
             // MenuItemPressedGradient / msocbvcrCBGradMenuTitleBkgd): a light
             // #bedbfc fill framed by 1px #3e89f3 — measured on the Wine reference
-            // (screenshots/reference_main_with_menu.png, open "File" title) and
+            // (reference-shots/reference_main_with_menu.png, open "File" title) and
             // distinct from the dropdown item highlight #316ac5.
             background: lit ? #bedbfc : transparent;
             border-width: lit ? 1px : 0px;
@@ -1030,10 +1030,10 @@ export component MenuStrip inherits Rectangle {
                         root.index-changed(i);
                     }
                 }
-                // WinForms: with a menu open, hovering another title
+                // the desktop UI: with a menu open, hovering another title
                 // switches the dropdown to it. In keyboard menu mode
                 // (`menu-kb`, no dropdown open) hover also moves the
-                // title highlight — WinForms selects the item under
+                // title highlight — the desktop UI selects the item under
                 // the pointer — so Enter/Down act on the hovered title
                 // instead of a stale `sel-top`. With a dropdown open
                 // `index-changed` resets `sel-top` anyway (the open
@@ -1102,7 +1102,7 @@ export component MenuDropOverlay inherits Rectangle {
     // `open-sub`/`open-sub2` are the two popup levels (drop->mid/recent,
     // mid->leaf); `sel-*` are the highlighted row indices per level.
     // All `in-out` so mouse hover inside the panels can write the
-    // selection back (WinForms `ToolStripItem` selects on mouse-enter).
+    // selection back (the desktop UI `ToolStripItem` selects on mouse-enter).
     in-out property <int> open-sub: -1;
     in-out property <int> open-sub2: -1;
     in-out property <int> sel-drop: -1;

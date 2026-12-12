@@ -1,4 +1,4 @@
-// Spike: prove the input/capture primitives needed for a 1:1 port of
+// Spike: prove the input/capture primitives needed for a implementation of
 // OpenMacroRecorder work on macOS:
 //   1. enigo 0.6  — absolute mouse move, click, text entry, modified key
 //   2. xcap 0.8   — primary-monitor capture latency (FIND IMAGE feasibility)

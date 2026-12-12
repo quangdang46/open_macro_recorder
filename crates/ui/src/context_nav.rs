@@ -1,4 +1,4 @@
-//! WinForms `ContextMenuStrip` keyboard navigation — the state machine
+//! the desktop UI `ContextMenuStrip` keyboard navigation — the state machine
 //! behind `MainWindow.context-nav-key` (the `lstContextMenu` popup's
 //! ToolStripMenuItem arrow/Enter/Esc/type-ahead behaviour).
 //!
@@ -18,7 +18,7 @@
 //!
 //! `sub1`/`sub2` are the open popup row indices (top->sub, sub->leaf).
 //! Selection never lands on `separator` or `enabled:false` rows —
-//! WinForms skips them entirely. There is no `visible` flag on the
+//! the desktop UI skips them entirely. There is no `visible` flag on the
 //! context-menu structs (every row renders).
 
 use crate::menu_nav::{NavKey, NavRow};
@@ -67,7 +67,7 @@ pub struct ContextNavResult {
     /// the menu (same routing as a mouse click on the row).
     pub activate: Option<String>,
     /// `true` when the whole menu should close without activating —
-    /// WinForms Esc/Left on the top level of a context menu.
+    /// the desktop UI Esc/Left on the top level of a context menu.
     pub dismiss: bool,
 }
 
@@ -88,9 +88,9 @@ fn last_sel(rows: &[NavRow]) -> i32 {
 }
 
 /// Next selectable row after `from` in direction `dir` (+1/-1);
-/// -1 when the level ends (WinForms does not wrap vertically). From
+/// -1 when the level ends (the desktop UI does not wrap vertically). From
 /// "no highlight" (-1) Down lands on the first selectable row and Up
-/// on the last — the WinForms `ToolStripDropDown` rule shared with
+/// on the last — the the desktop UI `ToolStripDropDown` rule shared with
 /// `menu_nav`/`popup_nav`.
 fn step(rows: &[NavRow], from: i32, dir: i32) -> i32 {
     // `from` can go stale when the row set shrinks under an open menu —
@@ -238,7 +238,7 @@ fn reset(s: &mut ContextNavState) {
     *s = ContextNavState::default();
 }
 
-/// Close the innermost popup only (WinForms Esc/Left inside a submenu).
+/// Close the innermost popup only (the desktop UI Esc/Left inside a submenu).
 /// Returns `false` when nothing was open — the caller then dismisses
 /// the whole menu.
 fn close_innermost(s: &mut ContextNavState) -> bool {
@@ -258,7 +258,7 @@ fn close_innermost(s: &mut ContextNavState) -> bool {
 }
 
 /// Left arrow: close the innermost popup; at the top level a context
-/// menu has no parent, so Left dismisses it (WinForms behaviour).
+/// menu has no parent, so Left dismisses it (the desktop UI behaviour).
 fn left_key(s: &mut ContextNavState, lvl: Level) -> bool {
     match lvl {
         Level::Top => true, // dismiss
@@ -387,7 +387,7 @@ pub fn nav_key(st: &ContextNavState, key: NavKey, ctx: &ContextNavCtx) -> Contex
 
 /// Index of the next selectable row whose `text` starts with `needle`
 /// (already lowercase), searching AFTER `from` and wrapping —
-/// WinForms menu/dropdown incremental search cycles. -1 when none.
+/// the desktop UI menu/dropdown incremental search cycles. -1 when none.
 fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
     let n = rows.len() as i32;
     if n == 0 {
@@ -407,7 +407,7 @@ fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
     -1
 }
 
-/// Context-menu incremental search (WinForms `ToolStripMenuItem`
+/// Context-menu incremental search (the desktop UI `ToolStripMenuItem`
 /// type-ahead). `needle` is the caller's accumulated lowercase buffer.
 /// Only moves the highlight — a matched row with a popup does NOT
 /// auto-open its submenu (same as arrow-key navigation, which requires
@@ -734,7 +734,7 @@ mod tests {
 
     #[test]
     fn vertical_inside_open_submenu_moves_sub_selection() {
-        // Once a popup is open, Up/Down navigate INSIDE it (WinForms:
+        // Once a popup is open, Up/Down navigate INSIDE it (the desktop UI:
         // the submenu owns the arrows until Left closes it).
         let st = ContextNavState {
             sel_top: 2,
@@ -827,7 +827,7 @@ mod tests {
 
     #[test]
     fn up_from_no_selection_lands_on_last_row() {
-        // WinForms ToolStripDropDown: Up with no highlight selects the
+        // the desktop UI ToolStripDropDown: Up with no highlight selects the
         // LAST selectable row.
         let st = ContextNavState::default();
         let t = top();

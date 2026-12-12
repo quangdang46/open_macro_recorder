@@ -9,7 +9,7 @@
 //! `GetImage` on the root window for capture). On a Wayland session
 //! it reaches XWayland clients only — native Wayland windows cannot
 //! be injected into or read without the portal/libei path, which
-//! stays out of scope (docs/internal notes.md B1/BJ1). The session is
+//! stays out of scope (docs/internal design notes B1/BJ1). The session is
 //! classified up front ([`linux_session`]: X11 / Wayland+XWayland /
 //! Wayland-native / headless) and every degraded or partial mode
 //! says so once on stderr at first backend use — in particular a
@@ -69,7 +69,7 @@ pub struct LinuxHost {
     /// Live `block_input(true)` grab thread, if input is currently
     /// blocked by this host. `None` = not blocked (the common case;
     /// `block_input(false)` is then a no-op success, like the
-    /// unconditional C# `BlockInput(false)` at finish/pause/stop).
+    /// unconditional `BlockInput(false)` at finish/pause/stop).
     block: Mutex<Option<BlockClient>>,
     last_injected_ms: AtomicI64,
 }
@@ -300,7 +300,7 @@ impl X11Capture {
 // (Trim-equality + Like, invalid regex = false), and
 // close/switch/move/info use the `GetHWndByCaption` matcher
 // (case-insensitive full-match + Like, or IgnoreCase regex; an
-// invalid regex panics like the C# `Regex.IsMatch` throw, a
+// invalid regex panics like the specified `Regex.IsMatch` throw, a
 // .NET-only-but-unevaluatable pattern logs and matches nothing).
 // One ordering difference: `_NET_CLIENT_LIST` is bottom-to-top
 // stacking order, so "last match wins" (the Windows enum
@@ -440,7 +440,7 @@ impl X11Capture {
         let matcher = super::windows_pure::build_matcher(title, treat_as_regex);
         let windows = self.list_windows();
         if matcher.invalid_regex && !windows.is_empty() {
-            // C# `Regex.IsMatch` throws on the first titled window;
+            // `Regex.IsMatch` throws on the first titled window;
             // surface it for the playback engine's `catch_unwind`,
             // exactly like the Windows backend.
             panic!("parsing \"{title}\": Invalid pattern");
@@ -1032,7 +1032,7 @@ fn merge_modal_state(existing: &[u32], modal: u32) -> Vec<u32> {
 }
 
 /// Make `dialog` a modal transient of `owner` on X11 — the Linux
-/// equivalent of WinForms `ShowDialog(owner)` disabling the owner
+/// equivalent of the desktop UI `ShowDialog(owner)` disabling the owner
 /// (UI-1): `WM_TRANSIENT_FOR` (ICCCM) ties the dialog to its owner
 /// and `_NET_WM_STATE_MODAL` (EWMH) tells the WM to keep it above
 /// the owner and refuse owner activation while it is up, the same
@@ -1169,9 +1169,9 @@ fn wheel_clicks(residual: i32, delta: i32) -> (i32, i32) {
 /// Windows VK code -> enigo key. Letters/digits go through
 /// `Key::Unicode` (layout-aware keysym lookup in enigo's X11
 /// transport); named keys use enigo's variants; OEM punctuation VKs
-/// (US-layout positions, as in the C# original) map to their US
+/// (US-layout positions, as in the specified specified) map to their US
 /// characters. `None` = no Linux equivalent (media/browser/IME VKs
-/// the original could send on Windows) — the caller no-ops, matching
+/// the specified behaviour could send on Windows) — the caller no-ops, matching
 /// the macOS backend's unmapped-VK behaviour.
 fn vk_to_key(vk: i32) -> Option<Key> {
     Some(match vk {
@@ -1472,7 +1472,7 @@ fn vk_to_keysym(vk: i32) -> Option<u32> {
 
 /// `HotkeyModifiers` (Alt=1 Ctrl=2 Shift=4 Win=8) -> X11 modifier
 /// mask bits (Shift=1, Control=4, Mod1/Alt=8, Mod4/Super=64).
-/// Unknown bits are dropped — the C# parser can store out-of-range
+/// Unknown bits are dropped — the specified parser can store out-of-range
 /// values, and `RegisterHotKey` would reject them; X11 has no bit
 /// to map them to.
 fn hotkey_mods_to_x11_mask(mods: crate::primitives::HotkeyModifiers) -> u16 {
@@ -1642,7 +1642,7 @@ impl LinuxInputRecorder {
 
     /// Connect and start capturing. `false` when there is no usable
     /// X11 display or the server lacks XInput2 — the caller treats
-    /// that like the C# `Start()` returning false, never a silent
+    /// that like the specified `Start()` returning false, never a silent
     /// empty recording.
     pub fn start(&mut self) -> bool {
         if self.join.is_some() {
@@ -2493,7 +2493,7 @@ impl PlatformHost for LinuxHost {
     /// Win32 `BlockInput` equivalent via XInput2 per-device grabs
     /// of the physical slaves (see the block-input section above):
     /// physical keyboard/mouse/touch is discarded while our own
-    /// XTEST injection still lands, exactly the C# playback
+    /// XTEST injection still lands, exactly the specified playback
     /// contract. Idempotent both ways — `true` while already
     /// blocked and `false` while not blocked are no-op successes,
     /// matching the unconditional C# call sites (start/resume pass

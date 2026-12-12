@@ -9,29 +9,29 @@
 //! install [`MacInputRecorder::set_event_handler`] for per-event delivery
 //! on the tap thread — and map each [`RecordedInputEvent`]:
 //!
-//! - `Key { vk, down }` -> `Recorder::on_key_event_macos` (the C#
+//! - `Key { vk, down }` -> `Recorder::on_key_event_macos` (the specified
 //!   `MacInputRecorder` keyup-skip clears `_justResumed`)
 //! - `UnmappedKey { key_up }` -> a just-resumed-clearing `Recorder` call
 //!   that records NOTHING — the reference clears `_justResumed` on unmapped
 //!   keyDown/flagsChanged before the `vk == 0` early return, and inside
 //!   the keyup skip arm (see the variant docs for the exact contract)
-//! - `Modifier { vk, down }` -> same (C# `RecordModifier` emits a plain
+//! - `Modifier { vk, down }` -> same (`RecordModifier` emits a plain
 //!   KeyboardCommand; `flagsChanged` inference already done here)
 //! - `MouseMove { x, y }` -> `Recorder::on_mouse_move`
 //! - `MouseButton { button, down, x, y }` -> `Recorder::on_mouse_button`;
 //!   `OtherMouse*` splits on `kCGMouseEventButtonNumber`: button 2 ->
 //!   `Middle` (the reference's mapping), 3+ -> `Extra` ->
 //!   `MouseEventCodes::Other(523/524)`, the inert `WM_XBUTTON*` codes
-//!   Windows records (W4-M1 — the xplat reference mapped every
+//!   Windows records (W4-M1 — the reference implementation mapped every
 //!   `OtherMouse*` to `Middle`, making buttons 3+ live middle clicks)
 //! - `Scroll { delta_y, delta_x }` -> `Recorder::on_mouse_wheel` with
 //!   `WheelScroll { code: Wheel, raw_delta: delta_y,
 //!   units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH, use_current_position: true }`
-//!   (note the C# `Math.Round` vs truncating `wheel_delta_units` caveat on
+//!   (note the specified `Math.Round` vs truncating `wheel_delta_units` caveat on
 //!   [`MACOS_SCROLL_UNITS_PER_NOTCH`])
 //!
 //! Events injected by this process (playback) are filtered out via
-//! [`is_injected_event`] — an improvement over the C# tap, which recorded
+//! [`is_injected_event`] — an improvement over the specified tap, which recorded
 //! its own injected events.
 
 use std::sync::{Arc, Mutex};
@@ -81,7 +81,7 @@ impl RecordedMouseButton {
 /// Port of `MacInputRecorder.RecordScroll`: the recorded `WheelDelta` is
 /// `round(delta / 3)` — playback sends `WheelDelta * 120` WHEEL_DELTA
 /// units, the injector maps that to `WheelDelta * 3` scroll lines, so /3
-/// round-trips faithfully. NOTE: the C# used `Math.Round`; the shared
+/// round-trips faithfully. NOTE: the specified used `Math.Round`; the shared
 /// `recording::wheel_delta_units` truncates — glue code should round
 /// explicitly to match.
 pub const MACOS_SCROLL_UNITS_PER_NOTCH: i32 = 3;
@@ -109,13 +109,13 @@ pub enum RecordedInputEvent {
     /// Scroll wheel. `delta_y` is the raw
     /// `kCGScrollWheelEventDeltaAxis1` value; convert with
     /// `round(delta / MACOS_SCROLL_UNITS_PER_NOTCH)` and record with
-    /// `UseCurrentPositionIgnoreXY` semantics (C# `RecordScroll`).
+    /// `UseCurrentPositionIgnoreXY` semantics (`RecordScroll`).
     /// Only Axis1 is read — horizontal scroll (Axis2) is never
     /// recorded, matching the reference (`delta_x` is always 0).
     Scroll { delta_y: i32, delta_x: i32 },
     /// Keyboard event whose macOS keycode has no VK mapping
     /// (`mac_keycode_to_vk` returned `None`, including keycodes outside
-    /// the `u16` range — the C# `(int)` cast simply fails the
+    /// the `u16` range — the specified `(int)` cast simply fails the
     /// `MacKeyMap` lookup the same way).
     ///
     /// The reference `MacInputRecorder.OnEvent` does NOT drop these before
@@ -301,7 +301,7 @@ fn convert_event(
             // 2 keeps the reference's unconditional Middle mapping; 3+
             // record as `Extra` -> `MouseEventCodes::Other(523/524)`,
             // matching the Windows backend's inert `WM_XBUTTON*`
-            // recording instead of the xplat reference's live Middle
+            // recording instead of the reference implementation's live Middle
             // clicks (W4-M1).
             let button_number =
                 event.get_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER);

@@ -1,4 +1,4 @@
-// TrialForm — port of src-reference/MacroRecorder/MacroRecorder/TrialForm.cs (305x217 client).
+// TrialForm — implementation of the specification (305x217 client).
 // "OpenMacroRecorder - evaluation": Evaluate / purchase, register group,
 // expired-state captions.
 
@@ -38,7 +38,7 @@ export component TrialForm inherits DialogWindow {
     callback evaluate();
     callback purchase();
     callback register();
-    // Caption close X — C# `ShowDialog() != OK` -> `Application.Exit`.
+    // Caption close X — `ShowDialog() != OK` -> `Application.Exit`.
     callback closed();
 
     // C# TrialForm sets no AcceptButton/CancelButton — bare Enter is a
@@ -82,7 +82,7 @@ export component TrialForm inherits DialogWindow {
         wrap: word-wrap;
     }
 
-    // btnEvaluate (18,62,124x23) bold in WinForms.
+    // btnEvaluate (18,62,124x23) bold in the desktop UI.
     btn-evaluate := DlgButton {
         x: 18px;
         y: 62px;
@@ -94,7 +94,7 @@ export component TrialForm inherits DialogWindow {
         clicked => { root.evaluate(); }
     }
     // btnPurchase (164,62,124x23): C# Text "See pricing && buy" renders
-    // as "See pricing & buy" (WinForms && escape); bold on trial-expired.
+    // as "See pricing & buy" (the desktop UI && escape); bold on trial-expired.
     DlgButton {
         x: 164px;
         y: 62px;

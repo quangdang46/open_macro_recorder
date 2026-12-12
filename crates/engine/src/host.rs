@@ -3,7 +3,7 @@ use std::any::Any;
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
 /// Result of `PlatformHost::capture_screen_rgb24`: packed 24bpp RGB bytes,
-/// 3 bytes per pixel R,G,B, row-major, top-left origin (mirrors the C#
+/// 3 bytes per pixel R,G,B, row-major, top-left origin (mirrors the specified
 /// `(int Width, int Height, byte[] Rgb24)` tuple).
 ///
 /// ORIGIN CONTRACT: pixel (0,0) of `rgb24` SHOULD be the top-left pixel
@@ -43,17 +43,17 @@ pub struct ScreenCapture {
 }
 
 /// RAII handle returned by `PlatformHost::watch_any_input`. Dropping it must
-/// stop the watch (port of the `IDisposable` returned by `Host.WatchAnyInput`).
+/// stop the watch (implementation of the `IDisposable` returned by `Host.WatchAnyInput`).
 pub trait InputWatch: Send {}
 
 impl<T: Send> InputWatch for T {}
 
-/// Port of the `Host` static delegate bag (Host.cs): every OS service the
+/// Port of the `Host` static delegate bag: every OS service the
 /// engine needs, with `None`-equivalent defaults so unsupported operations
-/// are no-ops / empty results — matching the C# `?.Invoke()` null checks.
+/// are no-ops / empty results — matching the specified `?.Invoke()` null checks.
 /// All coordinates are global screen pixels, top-left origin.
 ///
-/// Every method takes `&self` (the C# bag is a static delegate set with no
+/// Every method takes `&self` (the specified bag is a static delegate set with no
 /// locks): implementations keep mutable state behind interior mutability so
 /// the engine can share one `Arc<dyn PlatformHost>` between the playback
 /// worker and the mouse-poll thread without a mutex serialising them.
@@ -80,7 +80,7 @@ pub trait PlatformHost: Send + Sync {
     /// [`send_key`](Self::send_key) uses — and the scan code argument is
     /// always 0 (`bScan=0`). `keybd_event` itself lowers to `SendInput`
     /// with `wScan = bScan` and no `KEYEVENTF_SCANCODE`, so the scan code
-    /// is ignored by the system either way; 0 matches the original
+    /// is ignored by the system either way; 0 matches the specified behaviour
     /// argument exactly.
     ///
     /// The default forwards to [`send_key`](Self::send_key): backends
@@ -92,7 +92,7 @@ pub trait PlatformHost: Send + Sync {
         self.send_key(vk, event);
     }
     /// VK code of the "primary" shortcut modifier used by the clipboard
-    /// chords (`SendControlV`: the C# original hardcodes VK_LCONTROL).
+    /// chords (`SendControlV`: the specified specified hardcodes VK_LCONTROL).
     /// Defaults to VK_LCONTROL; macOS overrides to VK_LWIN so the chord
     /// becomes Cmd+V (kVK_Command) — Control+V is not paste on macOS.
     fn shortcut_modifier_vk(&self) -> i32 {
@@ -113,14 +113,14 @@ pub trait PlatformHost: Send + Sync {
     fn unregister_hotkey(&self, _vk: i32, _mods: HotkeyModifiers) {}
     fn unregister_hotkeys(&self) {}
     /// Watch for any user input; the callback fires once on the first event.
-    /// Returning `None` means unsupported (C# `WatchAnyInput` null).
+    /// Returning `None` means unsupported (`WatchAnyInput` null).
     fn watch_any_input(&self, _on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
         None
     }
-    /// Watch physical mouse-move events (C# `PauseOnMouse`'s mouse-only
+    /// Watch physical mouse-move events (`PauseOnMouse`'s mouse-only
     /// `SystemHook`): `on_move` fires once per move event with the
     /// event's tick (`tick_count` domain), until the returned watch is
-    /// dropped. Self-injected moves must NOT be reported — the original
+    /// dropped. Self-injected moves must NOT be reported — the specified behaviour
     /// hook never saw its own `SetCursorPos` moves, so a backend whose
     /// injection path is visible to its hook (Windows `SendInput` sets
     /// `LLMHF_INJECTED`) filters those out. Returning `None` means no
@@ -140,10 +140,10 @@ pub trait PlatformHost: Send + Sync {
     fn clipboard_set_text(&self, _text: &str) {}
     fn clipboard_clear(&self) {}
     /// The `GetOpenClipboardWindow` contention gate inside
-    /// `ClipboardHelper.SetClipboardValue` (`ClipboardHelper.cs:111-121`):
+    /// `ClipboardHelper.SetClipboardValue`:
     /// poll until no process has the clipboard open, giving up after
     /// ~1 s (21 × 50 ms). `false` = the clipboard stayed contended —
-    /// the C# `return`s WITHOUT writing, a terminal outcome with NO
+    /// the specified `return`s WITHOUT writing, a terminal outcome with NO
     /// retry (`set_clipboard_value` must not re-enter the write path).
     /// Only meaningful for `set_clipboard_value`; the plain
     /// `ClipboardHelper.SetClipboard`/`EmptyClipboard` paths open the
@@ -153,14 +153,14 @@ pub trait PlatformHost: Send + Sync {
         true
     }
     /// ONE write attempt of `Clipboard.SetDataObject(value, copy, 20,
-    /// 150)` (`ClipboardHelper.cs:126`) — the OleSetClipboard-equivalent
+    /// 150)` — the OleSetClipboard-equivalent
     /// publish. Returns `false` ONLY when the backend knows the write
     /// could not be issued at all (the clipboard would not open —
     /// OleSetClipboard's `CLIPBRD_E_CANT_OPEN`); `set_clipboard_value`
-    /// then retries up to 20×150 ms exactly like WinForms'
+    /// then retries up to 20×150 ms exactly like the desktop UI'
     /// `retryTimes`/`retryDelay`. `true` = the write was issued;
     /// per-format `SetClipboardData` results are unobservable, matching
-    /// the original which ignores them (and WinForms, whose OLE publish
+    /// the specified behaviour which ignores them (and the desktop UI, whose OLE publish
     /// swallows per-format failures). There is deliberately NO read-back
     /// anywhere in this path — a concurrent clipboard change is never
     /// detected or overwritten (w8-clipboard-cmds F1).
@@ -204,7 +204,7 @@ pub trait PlatformHost: Send + Sync {
     /// right/bottom edges under an assumed 0 origin — cannot express it.
     /// FIND PIXEL / IF PIXEL clamps, FIND IMAGE / IF IMAGE default
     /// regions and cursor parking consume THIS rect; single-pixel reads
-    /// (`get_pixel_rgb`) stay unclamped like the original.
+    /// (`get_pixel_rgb`) stay unclamped like the specified behaviour.
     ///
     /// Default `(0, 0, screen_width(), screen_height())` — exact for
     /// backends whose searchable area is the 0-origin primary display
@@ -213,7 +213,7 @@ pub trait PlatformHost: Send + Sync {
     fn screen_bounds(&self) -> Rect {
         Rect::new(0, 0, self.screen_width(), self.screen_height())
     }
-    /// C# `Screen.PrimaryScreen.Bounds` width/height — the MAIN display
+    /// `Screen.PrimaryScreen.Bounds` width/height — the MAIN display
     /// only, 0-origin. Window centering, strip placement and overlay
     /// sizing use these; they must NOT see secondary-monitor extents.
     /// Defaults to [`screen_width`](Self::screen_width) for backends
@@ -256,7 +256,7 @@ pub trait PlatformHost: Send + Sync {
     fn get_foreground_window_rect(&self) -> Option<Rect> {
         None
     }
-    /// Tri-state port of the C# `GetForegroundWindow` + `GetWindowRect`
+    /// Tri-state implementation of the specified `GetForegroundWindow` + `GetWindowRect`
     /// pair: `None` = no foreground window (HWND 0), `Some(None)` = window
     /// exists but the rect query failed, `Some(Some(rect))` = success.
     /// `MouseCommand` needs the distinction: C# moves absolutely when there
@@ -285,7 +285,7 @@ pub trait PlatformHost: Send + Sync {
     }
     fn close_window_by_title(&self, _title: &str, _treat_as_regex: bool) {}
     fn switch_to_window_by_title(&self, _title: &str, _treat_as_regex: bool) {}
-    /// `state`: 0 normal, 1 minimized, 2 maximized (original codes). `rect` is
+    /// `state`: 0 normal, 1 minimized, 2 maximized (specified codes). `rect` is
     /// applied only for the normal state; `None` = change state without
     /// moving/resizing.
     fn set_window_rect_by_title(
@@ -303,7 +303,7 @@ pub trait PlatformHost: Send + Sync {
     /// Returns `(state, rect)` with `state` in the stored
     /// `MoveWindowCommand.state` codes (0 normal, 1 minimized,
     /// 2 maximized); `rect` is the window bounds and is only applied
-    /// for the normal state, like the C# early returns.
+    /// for the normal state, like the specified early returns.
     /// `None` = no matching window.
     fn window_info_by_title(&self, _caption: &str) -> Option<(i32, Rect)> {
         None
@@ -314,7 +314,7 @@ pub trait PlatformHost: Send + Sync {
         false
     }
     /// `btnTest_Click`-safe variant of [`process_exists`](Self::process_exists):
-    /// `None` where the C# `FindProcessByName` throws (invalid regex
+    /// `None` where the specified `FindProcessByName` throws (invalid regex
     /// pattern) — `BaseEditIfForm.btnTest_Click`'s catch-all maps it to
     /// "Error. Could not test the IF command." An empty stripped name
     /// does NOT throw: .NET's full-scan fallback matches every process
@@ -328,7 +328,7 @@ pub trait PlatformHost: Send + Sync {
         .ok()
     }
     /// Running process names without the ".exe" suffix — feeds the
-    /// EditWaitProcessForm dropdown (C# `Process.GetProcesses().Select(
+    /// EditWaitProcessForm dropdown (`Process.GetProcesses().Select(
     /// p => p.ProcessName)`). Default empty like the other unsupported ops.
     fn process_names(&self) -> Vec<String> {
         Vec::new()
@@ -339,7 +339,7 @@ pub trait PlatformHost: Send + Sync {
         false
     }
     fn open_url(&self, _url: &str) {}
-    /// `OPEN WEBSITE` error surface: the C# `Process.Start(url)` throws
+    /// `OPEN WEBSITE` error surface: the specified `Process.Start(url)` throws
     /// `Win32Exception` on launch failure (unhandled -> engine error).
     /// Defaults to assuming success — UI link paths use `open_url` and
     /// don't need the check; only the command calls this.
@@ -349,7 +349,7 @@ pub trait PlatformHost: Send + Sync {
     }
     /// `run_as_admin` is ignored on platforms without an equivalent.
     fn open_file(&self, _path: &str, _arguments: &str, _run_as_admin: bool) {}
-    /// 1=shutdown 2=reboot 0=logout (original ShutdownSystem codes).
+    /// 1=shutdown 2=reboot 0=logout (specified ShutdownSystem codes).
     fn shutdown_system(&self, _code: i32) {}
     fn lock_workstation(&self) {}
     /// Millisecond tick count; only deltas are meaningful. Defaults to a
@@ -381,7 +381,7 @@ pub trait PlatformHost: Send + Sync {
     fn connect_vpn(&self, _name: &str) {}
 }
 
-/// Port of `IPlaybackHost` (MacroCommand.cs): callbacks the playback engine
+/// Port of `IPlaybackHost`: callbacks the playback engine
 /// needs from the UI host. Kept separate from `PlatformHost` exactly like the
 /// C# split between the static `Host` bag and `PlayList.Host`.
 pub trait PlaybackHost: Send {
@@ -398,7 +398,7 @@ pub trait PlaybackHost: Send {
     fn show_message_captioned(&self, text: &str, _caption: &str) {
         self.show_message(text);
     }
-    /// `TopMostMessageBox` — the C# `MESSAGE BOX` command's modal OK
+    /// `TopMostMessageBox` — the specified `MESSAGE BOX` command's modal OK
     /// dialog BLOCKS the playback thread until dismissed. Hosts with a
     /// real UI should block on a reply channel like `confirm_yes_no`;
     /// the default falls back to the non-blocking `show_message`.

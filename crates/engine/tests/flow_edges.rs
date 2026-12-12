@@ -9,7 +9,7 @@
 //!   is the label's own index and execution resumes at label+1).
 //! - GOTO with a missing label: `GotoCommand::process` returns `None`
 //!   (a plain no-op — playback continues, no message).
-//! - `REPEAT : 0` — the C#-faithful count-0 quirk: the body still runs
+//! - `REPEAT : 0` — the spec-faithful count-0 quirk: the body still runs
 //!   EXACTLY ONCE (`RepeatState::iterate` threshold is `0 - 1 == -1`,
 //!   so the first ENDOREPEAT already terminates the loop).
 //! - Nested REPEAT, EXIT LOOP inside a REPEAT (incl. the
@@ -458,7 +458,7 @@ Keyboard : B : KeyDown
 /// `REPEAT : 0` does NOT skip the body — verified quirk: `RepeatState`
 /// is pushed with count 0 and the body's commands run once; the first
 /// ENDOREPEAT's `Iterate()` (`iteration 1 > count-1 == -1`) terminates
-/// immediately. Matches the C# `RepeatersStack` push-before-count
+/// immediately. Matches the specified `RepeatersStack` push-before-count
 /// semantics documented in `repeat_edges.rs`.
 #[test]
 fn repeat_zero_count_runs_body_once() {

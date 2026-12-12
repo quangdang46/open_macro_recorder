@@ -1,6 +1,6 @@
-// EditRasForm — port of src-reference/MacroRecorder/MacroRecorder/EditRasForm.cs.
+// EditRasForm — implementation of the specification.
 // RAS/VPN/dial-up connection picker; `ras-values` is filled by Rust from the
-// RAS entries file (sorted, editable combo in WinForms).
+// RAS entries file (sorted, editable combo in the desktop UI).
 
 import { DialogKeyScope, EditDialogBase, EditableCombo, ComboPopup } from "../edit_dialog_base.slint";
 
@@ -47,7 +47,7 @@ export component EditRasForm inherits EditDialogBase {
     }
 
     // Dropdown overlay — declared last so it paints above sibling
-    // controls (a WinForms ComboBox dropdown is a top-level window).
+    // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if conn-combo.open && conn-combo.values.length > 0 : ComboPopup {
         x: 15px;
         y: 139px;

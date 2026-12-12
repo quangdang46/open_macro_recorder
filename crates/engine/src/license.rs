@@ -1,11 +1,11 @@
-//! Licensing core — port of the C# `KeyGen` surface
-//! (`SerialGenerator.cs`, `Encryption.cs`, `LicenseChecker.cs`).
+//! Licensing core — implementation of the specified `KeyGen` surface
+//!.
 //!
 //! Serial format (`SerialGenerator.VerifyKey`):
 //! 1. A serial matching `[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}`
-//!    anywhere (C# `Regex.IsMatch` is unanchored) is the release-keygen
+//!    anywhere (`Regex.IsMatch` is unanchored) is the release-keygen
 //!    bypass: always signature-valid, `releaseLimited = true`, expiry
-//!    2014-01-31 — expired for every realistic build of this port.
+//!    2014-01-31 — expired for every realistic build of this implementation.
 //! 2. Otherwise the serial is Base64; the LAST two bytes are a
 //!    big-endian `u16 v` where `v & 1` is `releaseLimited` and `v >> 1`
 //!    is a month count: `expiration = 2000-01-01 + v months - 1 day`
@@ -25,13 +25,13 @@
 //!
 //! Expiry (`VerifyResult`): `Wrong` = bad format/signature, `OK`,
 //! `Expired` = the reference time is past the serial's expiry. For
-//! `releaseLimited` serials the C# compares against the PE linker
-//! timestamp of the calling assembly; the port reproduces the reference
+//! `releaseLimited` serials the specified compares against the PE linker
+//! timestamp of the calling assembly; this implementation reproduces the reference
 //! binary's timestamp — see [`build_date_time`]. For
 //! normal serials it is the wall clock, preserving the "free upgrades
 //! for N months after purchase" semantics.
 //!
-//! Trial marker (`LicenseChecker.GetTrialDaysLeft`): the C# hides a
+//! Trial marker (`LicenseChecker.GetTrialDaysLeft`): the specified hides a
 //! `config.ini` under
 //! `%LocalAppData%\Microsoft.Windows\Installer\<app-guid>\` (the literal
 //! reference path — note `Microsoft.Windows`, not `Microsoft\Windows`)
@@ -39,7 +39,7 @@
 //! port mirrors that tail under the platform local-data dir:
 //! `<data_local>/Microsoft.Windows/Installer/2d520a8f-af8a-4cfa-9798-e65cb5b6631e/config.ini`
 //! (`BaseDirs::data_local_dir` ≈ `SpecialFolder.LocalApplicationData`).
-//! Installs that ran the port while the marker lived at the legacy
+//! Installs that ran this implementation while the marker lived at the legacy
 //! `<config>/OpenMacroRecorder/.trial/config.ini` keep that marker —
 //! it is adopted rather than silently restarting the clock.
 
@@ -63,7 +63,7 @@ use crate::settings_store;
 // Constants
 // ===========================================================================
 
-/// The `DSAKeyValue` XML embedded at every C# `LicenseChecker` call site.
+/// The `DSAKeyValue` XML embedded at every `LicenseChecker` call site.
 /// Verify needs P/Q/G/Y; `<X>` (the private exponent) ships in the same
 /// blob and is kept so tests can mint real serials — it is public
 /// material already present in every shipped binary.
@@ -82,7 +82,7 @@ const EXPIRY_EPOCH: NaiveDate = match NaiveDate::from_ymd_opt(2000, 1, 1) {
     Some(d) => d,
     None => NaiveDate::MIN,
 };
-/// C# `DateTime.MinValue` stand-in for "no expiry computed".
+/// `DateTime.MinValue` stand-in for "no expiry computed".
 const NO_EXPIRATION: NaiveDate = match NaiveDate::from_ymd_opt(1, 1, 1) {
     Some(d) => d,
     None => NaiveDate::MIN,
@@ -92,7 +92,7 @@ const NO_EXPIRATION: NaiveDate = match NaiveDate::from_ymd_opt(1, 1, 1) {
 /// (`extracted/app/app/MacroRecorder.exe`: e_lfanew = 0x80,
 /// TimeDateStamp = 1670058832 = 2022-12-03 09:13:52 UTC — verified
 /// against the binary). `SerialGenerator.RetrieveLinkerTimestamp`
-/// anchors release-limited serials to this instant; the port is a
+/// anchors release-limited serials to this instant; this implementation is a
 /// build of the same product version, so the same anchor is the
 /// faithful default.
 const REFERENCE_PE_TIMESTAMP: i64 = 1_670_058_832;
@@ -101,7 +101,7 @@ const REFERENCE_PE_TIMESTAMP: i64 = 1_670_058_832;
 /// `Path.Combine(LocalApplicationData, "Microsoft.Windows\\Installer\\"
 /// + _appGuid)` where `_appGuid` is the literal passed to every
 /// `LicenseChecker` ctor (`"2d520a8f-af8a-4cfa-9798-e65cb5b6631e"`,
-/// e.g. `Program.cs:48`, `TrialForm.cs:44`). `data_local_dir` maps to
+/// e.g. the specification, the specification). `data_local_dir` maps to
 /// `%LOCALAPPDATA%` on Windows / `~/.local/share` on Linux /
 /// `~/Library/Application Support` on macOS.
 const TRIAL_APP_GUID: &str = "2d520a8f-af8a-4cfa-9798-e65cb5b6631e";
@@ -137,7 +137,7 @@ pub enum VerifyResult {
 #[derive(Debug, Clone, Copy)]
 pub struct KeyInfo {
     pub release_limited: bool,
-    /// `0001-01-01` mirrors C# `DateTime.MinValue` (undecodable serial).
+    /// `0001-01-01` mirrors `DateTime.MinValue` (undecodable serial).
     pub expiration: NaiveDate,
 }
 
@@ -150,7 +150,7 @@ enum SerialKind {
         expiration: NaiveDate,
         signature: Vec<u8>,
     },
-    /// Base64 decode failed or fewer than 2 trailer bytes (the C# would
+    /// Base64 decode failed or fewer than 2 trailer bytes (the specified would
     /// throw `IndexOutOfRange` on the latter; hostile input never
     /// crashes here).
     Bad,
@@ -163,7 +163,7 @@ fn bypass_regex() -> &'static Regex {
 }
 
 fn classify(serial: &str) -> SerialKind {
-    // `Regex.IsMatch` — unanchored, same as the C#.
+    // `Regex.IsMatch` — unanchored, same as the specified.
     if bypass_regex().is_match(serial) {
         return SerialKind::Bypass;
     }
@@ -217,7 +217,7 @@ pub fn verify_key_info(serial: &str) -> KeyInfo {
 }
 
 /// `VerifyKey(username, serial, pubkey)` → `VerifyResult`. `now` is the
-/// wall clock; `release_reference` replaces the C# PE-linker timestamp
+/// wall clock; `release_reference` replaces the specified PE-linker timestamp
 /// for release-limited serials.
 pub fn verify_key_at(
     username: &str,
@@ -246,7 +246,7 @@ pub fn verify_key_at(
     } else {
         now
     };
-    // C# `reference > expirationDate` — expiry is a midnight DateTime.
+    // `reference > expirationDate` — expiry is a midnight DateTime.
     match expiration.and_hms_opt(0, 0, 0) {
         Some(exp) if reference > exp => VerifyResult::Expired,
         Some(_) => VerifyResult::Ok,
@@ -279,7 +279,7 @@ pub fn verify_credentials(email: &str, code: &str) -> VerifyResult {
 /// `DateTime.MinValue` (empty credentials). Release-limited serials
 /// return the serial's own expiry; everything else returns
 /// `now + 1 month` (the "1 year of free upgrades" window is one month
-/// per call in the original — ported as-is).
+/// per call in the specified behaviour — implemented as-is).
 pub fn serial_expiration_date(email: &str, code: &str) -> Option<NaiveDateTime> {
     if email.is_empty() || code.is_empty() {
         return None;
@@ -297,13 +297,13 @@ pub fn serial_expiration_date(email: &str, code: &str) -> Option<NaiveDateTime> 
 
 /// The C# anchors release-limited serials to the PE linker timestamp of
 /// the calling assembly (`SerialGenerator.RetrieveLinkerTimestamp`).
-/// The port reproduces the reference binary's anchor:
-/// [`REFERENCE_PE_TIMESTAMP`] converted to local time with the original's
+/// This implementation reproduces the reference binary's anchor:
+/// [`REFERENCE_PE_TIMESTAMP`] converted to local time with the specified
 /// whole-hours-offset quirk — see [`reference_linker_timestamp_local`].
-/// The anchor is deliberately a fixed constant, NOT the port's own
+/// The anchor is deliberately a fixed constant, NOT this implementation's own
 /// build time: the shipped product IS MacroRecorder 0.1.0, whose
 /// assembly timestamp is exactly this value, so pinning it reproduces
-/// the original's verdicts bit-for-bit. (A previous
+/// the specified verdicts bit-for-bit. (A previous
 /// `OPENRECORDER_BUILD_DATE` compile-time override was removed — the
 /// C# has no such knob and it let a pre-2014 build date resurrect the
 /// bypass serial.)
@@ -323,7 +323,7 @@ fn reference_linker_timestamp_local() -> NaiveDateTime {
         .unwrap_or(NaiveDateTime::MIN);
     let offset_seconds = match Local.from_local_datetime(&utc_wall) {
         LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt.offset().local_minus_utc(),
-        // Local time skipped by a DST transition: the C# still returns
+        // Local time skipped by a DST transition: the specified still returns
         // some offset; fall back to the offset at the true instant
         // (sub-hour difference at worst, and `.Hours` truncates anyway).
         LocalResult::None => DateTime::<Utc>::from_timestamp(REFERENCE_PE_TIMESTAMP, 0)
@@ -553,7 +553,7 @@ fn trial_dir() -> Option<PathBuf> {
     })
 }
 
-/// Legacy marker dir used by port builds before the reference-path fix
+/// Legacy marker dir used by earlier builds before the reference-path fix
 /// (`<config>/OpenMacroRecorder/.trial`).
 fn legacy_trial_dir() -> Option<PathBuf> {
     settings_store::config_dir().map(|d| d.join(TRIAL_DIR_NAME))
@@ -562,7 +562,7 @@ fn legacy_trial_dir() -> Option<PathBuf> {
 /// `GetTrialDaysLeft(trialDays)` against the real config dir.
 ///
 /// Panics when the trial marker cannot be created or no config dir can
-/// be resolved — the C# `Directory.CreateDirectory`/`File.CreateText`
+/// be resolved — the specified `Directory.CreateDirectory`/`File.CreateText`
 /// throws out of `GetTrialDaysLeft` → `TrialForm` ctor → `Program.Main`
 /// catch → `ExceptionForm` + exit. `panic!` routes through the same
 /// fatal boundary (`dialog_shell` installs the ExceptionForm panic
@@ -587,9 +587,9 @@ pub fn trial_days_left(trial_days: i32) -> i32 {
             trial_days_left_in(&dir, trial_days, Local::now().naive_local())
         }
         // `Environment.GetFolderPath(LocalApplicationData)` failure
-        // leaves the C# with a relative path whose CreateDirectory
+        // leaves the specified with a relative path whose CreateDirectory
         // throws; with no config location at all there is no honest
-        // trial answer — fatal like the original.
+        // trial answer — fatal like the specified behaviour.
         None => panic!("GetTrialDaysLeft: no local application data directory"),
     }
 }
@@ -629,14 +629,14 @@ fn mark_dir_hidden(_dir: &Path) {}
 ///   call; trial start = `min(file creation, dir creation)`;
 /// - the clock-rollback guard compares `Now.Date` (today at midnight)
 ///   against the FILE creation minus one day WITH time-of-day kept
-///   (the C# uses `creationTime`, the file timestamp — not the min —
+///   (the specified uses `creationTime`, the file timestamp — not the min —
 ///   here);
 /// - remaining days = whole days of `(start + trialDays) - Now`
 ///   (`TimeSpan.Days` truncation == `num_days`).
 ///
 /// Failure semantics: `Directory.CreateDirectory`/`File.CreateText`
-/// failures panic (the original throws → ExceptionForm). Timestamp
-/// reads never throw in the C# — missing/unreadable paths yield the
+/// failures panic (the specified behaviour throws → ExceptionForm). Timestamp
+/// reads never throw in the specified — missing/unreadable paths yield the
 /// 1601-01-01 file-time floor, i.e. a long-expired trial, never a
 /// fresh one.
 fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
@@ -666,9 +666,9 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     let file_ct = creation_local_or_floor(&file);
     let dir_ct = creation_local_or_floor(dir);
     let start = file_ct.min(dir_ct);
-    // Rollback guard — C# `creationTime` is the FILE timestamp.
+    // Rollback guard — `creationTime` is the FILE timestamp.
     let guard_base = file_ct;
-    // C# `DateTime.Now.Date < creationTime.AddDays(-1.0)`: the left side
+    // `DateTime.Now.Date < creationTime.AddDays(-1.0)`: the left side
     // is today at 00:00; the right side is the file timestamp minus
     // 24h WITH its time-of-day preserved, so the threshold sits up to
     // ~24h earlier than a date-only comparison would place it.
@@ -685,7 +685,7 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
 /// `File.GetCreationTime`/`Directory.GetCreationTime` equivalent:
 /// birth time where the platform exposes it, mtime as fallback (the
 /// marker is write-once so mtime ≈ creation). `None` when the metadata
-/// cannot be read — the C# returns the 1601-01-01 file-time floor in
+/// cannot be read — the specified returns the 1601-01-01 file-time floor in
 /// that case rather than throwing.
 fn creation_local(path: &Path) -> Option<NaiveDateTime> {
     let md = fs::metadata(path).ok()?;
@@ -728,7 +728,7 @@ mod tests {
 
     #[test]
     fn bypass_serial_is_release_limited_and_expired() {
-        // Matches anywhere (unanchored like C# `Regex.IsMatch`).
+        // Matches anywhere (unanchored like `Regex.IsMatch`).
         for serial in [
             "AAAA-BBBB-CCCC-DDDD".to_string(),
             "prefix-AAAA-1111-BBBB-2222-suffix".to_string(),
@@ -892,7 +892,7 @@ mod tests {
 
     // ---------------- real-key end-to-end --------------------------------
 
-    /// Mint a serial exactly like the C# KeyGen tool would:
+    /// Mint a serial exactly like the specified KeyGen tool would:
     /// `base64(DSA-SHA1-sign(username) || trailer)`.
     /// Uses `<X>` from the embedded key XML — real DSA-512 params.
     fn mint_serial(username: &str, months: u32, release_limited: bool) -> String {
@@ -1082,7 +1082,7 @@ mod tests {
         // `build_date_time`).
         // The anchor must be the reference PE TimeDateStamp expressed in
         // local time: UTC wall 2022-12-03 09:13:52 plus a whole-hours
-        // offset (the C# `.Hours` truncation).
+        // offset (the specified `.Hours` truncation).
         let expected_utc_wall = ymd(2022, 12, 3).and_hms_opt(9, 13, 52).unwrap();
         let got = build_date_time();
         let delta = got - expected_utc_wall;

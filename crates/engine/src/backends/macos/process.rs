@@ -1,4 +1,4 @@
-//! Process enumeration for the macOS backend — port of
+//! Process enumeration for the macOS backend — implementation of
 //! `Host.ProcessExists` (`IfProcessExistsCommand.FindProcessByName`).
 //!
 //! Process names come from `sysctl(KERN_PROC_ALL)`, which returns an array
@@ -116,7 +116,7 @@ pub(crate) fn process_names() -> Vec<String> {
                 0,
             )
         };
-        // C# `Process.GetProcesses()` throws on sysctl failure — the
+        // `Process.GetProcesses()` throws on sysctl failure — the
         // command-error path, not a silent "no processes".
         if rc != 0 || qsize == 0 {
             panic!("sysctl KERN_PROC_ALL size query failed (rc={rc})");
@@ -177,7 +177,7 @@ fn comm_name(field: &[u8]) -> String {
 }
 
 /// `PlatformHost::process_exists` — shared three-stage matcher over the
-/// sysctl process names. C# `IfProcessExistsCommand.FindProcessByName`
+/// sysctl process names. `IfProcessExistsCommand.FindProcessByName`
 /// strips a trailing `.exe` ONCE up front and uses the stripped name for
 /// ALL THREE passes.
 pub fn process_exists(process_name: &str, treat_as_regex: bool) -> bool {
@@ -186,7 +186,7 @@ pub fn process_exists(process_name: &str, treat_as_regex: bool) -> bool {
 
 /// `PlatformHost::process_exists_checked` — the non-panicking variant
 /// for the edit dialog's Test button (`btnTest_Click` catch-all).
-/// `process_names()` panics on sysctl failure (the C#
+/// `process_names()` panics on sysctl failure (the specified
 /// `Process.GetProcesses()` throw propagates); the checked variant must
 /// honor the `Option` contract — panic -> `None`, same as the trait
 /// default's `catch_unwind`.

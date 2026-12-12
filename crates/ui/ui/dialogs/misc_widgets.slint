@@ -1,4 +1,4 @@
-// Misc-batch WinForms look-alike primitives that edit_dialog_base.slint
+// Misc-batch the desktop UI look-alike primitives that edit_dialog_base.slint
 // does not provide: NumericUpDown (WinSpinInt) and LinkLabel (WinLink).
 // Owned by the misc dialog batch.
 
@@ -35,12 +35,12 @@ export component WinSpinInt inherits Rectangle {
         }
     }
 
-    // C# `UpDownBase.OnMouseWheel` (referencesource): while the
+    // `UpDownBase.OnMouseWheel` (referencesource): while the
     // NumericUpDown has focus, wheel deltas accumulate and every whole
     // `MouseWheelScrollLines`(=3)-scaled band calls UpButton/DownButton
     // once — i.e. ±3·Increment(1) per 120-unit notch with partial-notch
     // remainder carry-over, suppressed under Shift/Alt (or any mouse
-    // button down — no Slint equivalent, residual). WinForms routes the
+    // button down — no Slint equivalent, residual). the desktop UI routes the
     // wheel to the FOCUSED control, so this rejects unless the field
     // has focus and the event falls through (e.g. to a parent
     // Flickable). winit reports one notch as 60px of `delta-y`
@@ -80,7 +80,7 @@ export component WinSpinInt inherits Rectangle {
                 // Each band is one UpButton/DownButton = ±Increment(1);
                 // `changed value` clamps to [min-value, max-value].
                 root.value = root.value + scroll-bands;
-                // C# `_wheelDelta -= (int)(scrollBands * 120/lines)` =
+                // `_wheelDelta -= (int)(scrollBands * 120/lines)` =
                 // scrollBands * 20px for lines=3.
                 root.wheel-delta -= scroll-bands * 20px;
             }
@@ -88,7 +88,7 @@ export component WinSpinInt inherits Rectangle {
         }
     }
 
-    // WinForms NumericUpDown intercepts Up/Down in its WndProc — the
+    // the desktop UI NumericUpDown intercepts Up/Down in its WndProc — the
     // arrows step the value even while the edit text is being edited.
     // Same FocusScope wrapper as EditableCombo: capture runs before the
     // dialog's DialogKeyScope, `focus-on-tab-navigation: false` keeps
@@ -156,7 +156,7 @@ export component WinSpinInt inherits Rectangle {
                 enabled: root.enabled;
                 clicked => {
                     root.value += 1;
-                    // WinForms focuses the NumericUpDown when its spinner
+                    // the desktop UI focuses the NumericUpDown when its spinner
                     // buttons are clicked — keeps arrows live too.
                     field.focus();
                 }
@@ -198,7 +198,7 @@ export component WinSpinInt inherits Rectangle {
         field.select-all();
     }
 
-    // WinForms draws the dotted focus rectangle around the whole
+    // the desktop UI draws the dotted focus rectangle around the whole
     // NumericUpDown (edit + spinner) when the control is focused.
     fr := WinFocusRect {
         visible: field.has-focus || kb-scope.has-focus;
@@ -222,7 +222,7 @@ export component WinCheckBox inherits Rectangle {
         width: 13px;
         height: 13px;
         background: #ffffff;
-        // WinForms checkbox glyph: ~#7a7a7a border.
+        // the desktop UI checkbox glyph: ~#7a7a7a border.
         border-width: 1px;
         border-color: root.enabled ? #7a7a7a : #a0a0a0;
 
@@ -237,7 +237,7 @@ export component WinCheckBox inherits Rectangle {
         }
     }
 
-    // WinForms keyboard focus: Space toggles like a click, Tab stops here,
+    // the desktop UI keyboard focus: Space toggles like a click, Tab stops here,
     // and the dotted focus rectangle shows while focused.
     kb-scope := WinKeyScope {
         width: 100%;
@@ -285,7 +285,7 @@ export component WinCheckBox inherits Rectangle {
     /// `Control.HasFocus` — true while this check box owns keyboard focus.
     out property <bool> has-focus: kb-scope.has-focus;
 
-    /// `Control.Focus()` — moves WinForms keyboard focus to this check box.
+    /// `Control.Focus()` — moves the desktop UI keyboard focus to this check box.
     /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
     public function focus-control() {
         kb-scope.focus();
@@ -303,7 +303,7 @@ export component WinRadioML inherits Rectangle {
     in property <bool> checked: false;
     in property <bool> enabled: true;
     in property <string> text: "";
-    /// WinForms treats a radio GROUP as one tab stop that lands on the
+    /// the desktop UI treats a radio GROUP as one tab stop that lands on the
     /// checked radio. Bind this to the same expression as `checked` so
     /// exactly one radio per group stays in the Tab order.
     in property <bool> tab-stop: true;
@@ -315,7 +315,7 @@ export component WinRadioML inherits Rectangle {
         width: 13px;
         height: 13px;
         border-radius: 6.5px;
-        // WinForms radio glyph: ~#7a7a7a border.
+        // the desktop UI radio glyph: ~#7a7a7a border.
         border-width: 1px;
         border-color: root.enabled ? #7a7a7a : #a0a0a0;
         background: #ffffff;
@@ -330,7 +330,7 @@ export component WinRadioML inherits Rectangle {
         }
     }
 
-    // WinForms keyboard focus: Space selects like a click, Tab stops here
+    // the desktop UI keyboard focus: Space selects like a click, Tab stops here
     // only when this radio is its group's representative (`tab-stop`),
     // and the dotted focus rectangle shows while focused. Bare arrows move
     // the selection within the focused group (UI-7 F5): `arrow-prev` /
@@ -379,7 +379,7 @@ export component WinRadioML inherits Rectangle {
     /// `Control.HasFocus` — true while this radio button owns keyboard focus.
     out property <bool> has-focus: kb-scope.has-focus;
 
-    /// `Control.Focus()` — moves WinForms keyboard focus to this radio button.
+    /// `Control.Focus()` — moves the desktop UI keyboard focus to this radio button.
     /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
     public function focus-control() {
         kb-scope.focus();
@@ -404,7 +404,7 @@ export component WinLink inherits Rectangle {
     height: 13px;
     background: transparent;
 
-    // WinForms keyboard focus: LinkLabel is a tab stop, Space "clicks" the
+    // the desktop UI keyboard focus: LinkLabel is a tab stop, Space "clicks" the
     // link, and the dotted focus rectangle shows while focused.
     kb-scope := WinKeyScope {
         width: 100%;
@@ -416,7 +416,7 @@ export component WinLink inherits Rectangle {
             width: 100%;
             height: 100%;
             text: root.text;
-            // WinForms LinkLabel defaults: LinkColor = Color.Blue
+            // the desktop UI LinkLabel defaults: LinkColor = Color.Blue
             // (#0000FF), ActiveLinkColor = Color.Red (#FF0000) while the
             // pointer is over it. VisitedLinkColor (#800080) is never
             // reached — these help links don't navigate.
@@ -440,7 +440,7 @@ export component WinLink inherits Rectangle {
         link-ta := TouchArea {
             enabled: root.enabled;
             // No `mouse-cursor`: C# has zero `Cursors.Hand` — the
-            // WinForms LinkLabel shows the default arrow, not a hand.
+            // the desktop UI LinkLabel shows the default arrow, not a hand.
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
                     kb-scope.focus();
@@ -457,7 +457,7 @@ export component WinLink inherits Rectangle {
     /// `Control.HasFocus` — true while this link owns keyboard focus.
     out property <bool> has-focus: kb-scope.has-focus;
 
-    /// `Control.Focus()` — moves WinForms keyboard focus to this link.
+    /// `Control.Focus()` — moves the desktop UI keyboard focus to this link.
     /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
     public function focus-control() {
         kb-scope.focus();
@@ -467,7 +467,7 @@ export component WinLink inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
-// TrackBar approximation (WinForms themed, TickStyle.BottomRight):
+// TrackBar approximation (the desktop UI themed, TickStyle.BottomRight):
 // horizontal groove + raised rectangular thumb + tick marks below.
 // `value` snaps to whole steps like TickFrequency=1.
 // ---------------------------------------------------------------------------
@@ -482,7 +482,7 @@ export component WinTrackBar inherits Rectangle {
     private property <length> groove-h: 5px;
     private property <int> tick-count: Math.round(root.maximum - root.minimum) + 1;
     private property <bool> dragging: false;
-    // C# `TrackBar.OnMouseWheel` accumulates `_cumulativeWheelData`
+    // `TrackBar.OnMouseWheel` accumulates `_cumulativeWheelData`
     // exactly like `UpDownBase` (120 wheel units = 60 slint px per
     // winit LineDelta notch; Shift/Alt/mouse-down suppresses BEFORE
     // the accumulate). Each whole `MouseWheelScrollLines`(=3) band
@@ -496,9 +496,9 @@ export component WinTrackBar inherits Rectangle {
     // thumb/groove grayed but opaque — mirrored by the flat gray thumb
     // face + lighter border below (was a 50% opacity fade).
 
-    // WinForms keyboard focus: TrackBar is a tab stop; arrow keys move the
+    // the desktop UI keyboard focus: TrackBar is a tab stop; arrow keys move the
     // thumb by SmallChange (1), PageUp/PageDown by LargeChange (5 — the
-    // C# trackBar1 never sets LargeChange, so the WinForms default 5
+    // C# trackBar1 never sets LargeChange, so the the desktop UI default 5
     // applies) and Home/End jump to Minimum/Maximum. Space does nothing.
     kb-scope := FocusScope {
         width: 100%;
@@ -573,7 +573,7 @@ export component WinTrackBar inherits Rectangle {
             // No `mouse-cursor`: C# has zero `Cursors.Hand`.
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
-                    // WinForms gives a control focus on mouse-down.
+                    // the desktop UI gives a control focus on mouse-down.
                     kb-scope.focus();
                     root.dragging = true;
                     root.value = value-from-x(self.mouse-x, parent.width - 10px - root.thumb-w);
@@ -583,7 +583,7 @@ export component WinTrackBar inherits Rectangle {
                     root.dragging = false;
                 }
             }
-            // C# `TrackBar.OnMouseWheel`: the wheel reaches the
+            // `TrackBar.OnMouseWheel`: the wheel reaches the
             // FOCUSED trackbar only, so gate on `kb-scope.has-focus`;
             // scrollBands = (int)(3 * wheelDelta/120units) moves Value
             // by that many units (clamped), remainder carries over.
@@ -613,7 +613,7 @@ export component WinTrackBar inherits Rectangle {
     /// `Control.HasFocus` — true while this track bar owns keyboard focus.
     out property <bool> has-focus: kb-scope.has-focus;
 
-    /// `Control.Focus()` — moves WinForms keyboard focus to this track bar.
+    /// `Control.Focus()` — moves the desktop UI keyboard focus to this track bar.
     /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
     public function focus-control() {
         kb-scope.focus();

@@ -1,18 +1,18 @@
-// Left insert palette rail — 1:1 port of the WinForms `_toolPalette`
-// ToolStrip in MainForm.cs (Dock=Left, 60px wide, LayoutStyle=Flow(2),
+// Left insert palette rail — implementation of the the desktop UI `_toolPalette`
+// ToolStrip in the specification (Dock=Left, 60px wide, LayoutStyle=Flow(2),
 // ImageScalingSize 24x24, buttons 57x28 image-only, dropdown carets,
 // ToolStripSeparators, ToolTipText tooltips, Visible = Settings.InsertToolbar).
-// The xplat reference's `_toolPalette` uses `VerticalStackWithOverflow`: rows
+// The reference implementation's `_toolPalette` uses `VerticalStackWithOverflow`: rows
 // that fit stay top-aligned and the rest collapse into a "»" overflow
-// dropdown (`PaletteOverflowPopup`). (The reference original used Table —
-// a hard clip with no affordance — but the Wine reference is the xplat rewrite.)
+// dropdown (`PaletteOverflowPopup`). (The reference behaviour used Table —
+// a hard clip with no affordance — but the Wine reference is the cross-platform design rewrite.)
 //
 // The entry tree is data-driven: `entries` is fed from
 // crates/ui/src/insert_spec.rs (GetViewInsertSpec port) via palette.rs glue.
 // `kind`: 0 = button, 1 = separator, 2 = submenu — matching EntryKind.
 // `menu-height`/`menu-width` are the precomputed dropdown popup size in px
 // (palette.rs: 30px per item + 6px per separator child; width estimated
-// from the longest label — WinForms auto-sizes dropdowns to content).
+// from the longest label — the desktop UI auto-sizes dropdowns to content).
 
 export struct PaletteChild {
     kind: int,      // 0 = item, 1 = separator
@@ -40,7 +40,7 @@ export component PaletteRail inherits Rectangle {
     // (892x698 window = 1476x1172 client) puts the rail/list boundary
     // line at x40 -> a ~41px rail (60 * ~0.68 scale). When the rail is
     // hidden the slot must collapse to 0 so the list Dock=Fill expands
-    // to the left edge like the C# toolStrip2.Visible=false path.
+    // to the left edge like the specified toolStrip2.Visible=false path.
     width: insert-toolbar-visible ? 41px : 0px;
     // height is set by the parent layout (rail fills the window height).
     // ToolStripProfessionalRenderer gradient on a vertical strip runs
@@ -61,17 +61,17 @@ export component PaletteRail inherits Rectangle {
     // separator). Required: palette.rs `rail_content_height()` feeds it.
     in property <length> entries-height;
 
-    // index of the currently open dropdown, -1 = closed (WinForms dropdown state)
+    // index of the currently open dropdown, -1 = closed (the desktop UI dropdown state)
     in-out property <int> open-index: -1;
     // content-space y of the clicked dropdown button (for popup placement)
     in-out property <length> open-y: 0px;
 
-    // ---- VerticalStackWithOverflow (xplat reference `_toolPalette`) ----
+    // ---- VerticalStackWithOverflow (reference implementation `_toolPalette`) ----
     // The reference rail uses ToolStripLayoutStyle.VerticalStackWithOverflow:
     // entries that fit stay top-aligned and the rest collapse into a "»"
     // overflow dropdown pinned at the bottom of the visible strip. The
-    // reference original used Table (hard clip); the Wine reference is the
-    // xplat rewrite, so overflow is the compatibility target.
+    // reference behaviour used Table (hard clip); the Wine reference is the
+    // cross-platform design rewrite, so overflow is the compatibility target.
     // `viewport` = entry-column height (rail height minus the 5px top
     // inset). `item-avail` reserves one row for the overflow button when
     // the column overflows; each row shows only if its bottom edge fits.
@@ -116,14 +116,14 @@ export component PaletteRail inherits Rectangle {
     // Fired whenever `open-index`/`overflow-open` is (re)assigned inside
     // the rail — the parent uses it to reset the keyboard highlight
     // (`palette-hl`/`overflow-hl`) on every mouse open/close, matching
-    // WinForms' no-selection-on-mouse-open rule.
+    // the desktop UI' no-selection-on-mouse-open rule.
     callback popup-state-changed();
     // Fired when a NON-popup rail entry (plain button) is clicked —
-    // WinForms ToolStripManager closes every open dropdown before the
+    // the desktop UI ToolStripManager closes every open dropdown before the
     // item's action runs; the parent owns the other popups' state.
     callback popup-dismiss-request();
 
-    // Clipped entry column — the C# Table-layout ToolStrip shows only
+    // Clipped entry column — the specified Table-layout ToolStrip shows only
     // what fits and clips the rest (no scroll, no overflow chevron).
     // y:5px — the reference's toolStrip2 items are inset ~5px below the
     // strip top (ToolStrip internal top padding / item margin), so the
@@ -137,7 +137,7 @@ export component PaletteRail inherits Rectangle {
         clip: true;
 
         // y:0px required — Slint auto-centers height-set elements lacking
-        // y; the entry column must top-align like the C# Table ToolStrip,
+        // y; the entry column must top-align like the specified Table ToolStrip,
         // not centre when it underfills the rail.
         vbox := VerticalLayout {
             y: 0px;
@@ -170,7 +170,7 @@ export component PaletteRail inherits Rectangle {
                     x: 1px;
                     width: parent.width - 2px;
                     height: 31px;
-                    // WinForms keeps the dropdown owner highlighted while
+                    // the desktop UI keeps the dropdown owner highlighted while
                     // its popup is open (pressed state), not just on hover.
                     property <bool> lit: touch.has-hover || i == root.open-index;
                     background: lit ? #316ac5 : transparent;
@@ -189,7 +189,7 @@ export component PaletteRail inherits Rectangle {
 
                     // Dropdown caret — Wine reference shows a small down-arrow
                     // at the right edge of the button, vertically centred
-                    // (WinForms vertical ToolStripDropDownButton arrow slot).
+                    // (the desktop UI vertical ToolStripDropDownButton arrow slot).
                     if entry.kind == 2 : Text {
                         x: parent.width - 9px;
                         y: (parent.height - 7px) / 2;
@@ -215,7 +215,7 @@ export component PaletteRail inherits Rectangle {
                             if (entry.kind == 2) {
                                 // The rail popup and the "»" overflow
                                 // popup are mutually exclusive
-                                // (WinForms: one ToolStripDropDown at a
+                                // (the desktop UI: one ToolStripDropDown at a
                                 // time) — opening one closes the other.
                                 // Clicking the already-open owner toggles
                                 // its dropdown closed (ToolStripDropDownButton).
@@ -225,7 +225,7 @@ export component PaletteRail inherits Rectangle {
                                 // top, so the row's rail-local y includes it.
                                 root.open-y = palette-row.y + 5px;
                             } else {
-                                // Plain rail button: WinForms
+                                // Plain rail button: the desktop UI
                                 // ToolStripManager closes every open
                                 // dropdown (caret/menu/overflow) before
                                 // the item action runs.
@@ -242,7 +242,7 @@ export component PaletteRail inherits Rectangle {
         // ToolStripOverflowButton — pinned to the bottom slot reserved by
         // `item-avail` when the column overflows. Clicking toggles the
         // overflow dropdown (owned by main_window, like PalettePopup).
-        // Reference pixels (reference_main.png x29-38,y687-697): the WinForms
+        // Reference pixels (reference_main.png x29-38,y687-697): the the desktop UI
         // renderer draws only a small right-pointing chevron at the
         // button's bottom-right — NOT a centred "»" glyph.
         if root.need-overflow : overflow-btn := Rectangle {
@@ -276,7 +276,7 @@ export component PaletteRail inherits Rectangle {
         }
     }
 
-    // Right-edge separator — reference 0.1.0 (screenshots/cmp/reference_main.png)
+    // Right-edge separator — reference 0.1.0 (reference-shots/reference_main.png)
     // measures a 1px neutral-gray (164,164,164) = #a4a4a4 rule at the
     // rail/list boundary for the full list height. (The bluish #828790
     // in the older 2011 website shot is a different theme.)
@@ -293,7 +293,7 @@ export component PaletteRail inherits Rectangle {
     // Rail-item clicks while a popup is open are handled one level up:
     // main_window's below-`col` catcher dismisses on non-interactive
     // chrome, and rail entries stay clickable so a second affordance
-    // switches popups on the same click (WinForms ToolStripManager).
+    // switches popups on the same click (the desktop UI ToolStripManager).
 
     // Popup geometry for the hoisted `PalettePopup` in main_window.slint.
     // The box itself cannot live here: PaletteRail is only 60px wide and
@@ -318,9 +318,9 @@ export component PalettePopup inherits Rectangle {
     in property <PaletteEntry> entry;
     // rail-local y of the popup's top edge (PaletteRail.popup-y).
     in property <length> rail-y;
-    // Keyboard highlight (WinForms ToolStripDropDown selection): child
+    // Keyboard highlight (the desktop UI ToolStripDropDown selection): child
     // row index, -1 = none. Owned by main_window's `popup-nav-*`.
-    // `in-out` because WinForms `ToolStripItem` SELECTS on mouse-enter —
+    // `in-out` because the desktop UI `ToolStripItem` SELECTS on mouse-enter —
     // row hover writes the index back so Enter activates the hovered row.
     in-out property <int> highlight: -1;
 
@@ -333,11 +333,11 @@ export component PalettePopup inherits Rectangle {
     width: entry.menu-width * 1px;
     height: entry.menu-height * 1px;
     // ToolStripDropDownMenu renders on a white surface like every other
-    // WinForms dropdown (context menus use `white` too).
+    // the desktop UI dropdown (context menus use `white` too).
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
-    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
     drop-shadow-color: #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
@@ -353,7 +353,7 @@ export component PalettePopup inherits Rectangle {
             width: 100%;
 
             if child.kind == 1 : Rectangle {
-                // WinForms dropdown separators are inset under the
+                // the desktop UI dropdown separators are inset under the
                 // check/image gutter (~x32 from the popup edge, reference
                 // File-menu pixels), not nearly full-width.
                 x: 32px;
@@ -364,7 +364,7 @@ export component PalettePopup inherits Rectangle {
                 height: 1px;
                 background: #a0a0a0;
             }
-            // Swallow clicks on separators — WinForms does nothing there
+            // Swallow clicks on separators — the desktop UI does nothing there
             // and keeps the dropdown open (same as menu_strip.slint).
             if child.kind == 1 : TouchArea {
                 width: 100%;
@@ -372,7 +372,7 @@ export component PalettePopup inherits Rectangle {
             }
 
             if child.kind != 1 : menu-btn := Rectangle {
-                // WinForms selected-item look (#316ac5 + white text).
+                // the desktop UI selected-item look (#316ac5 + white text).
                 // Hover writes `highlight` on enter, so `has-hover` is
                 // not an OR term — it would keep the hovered row lit
                 // after the selection moved elsewhere (two lit rows).
@@ -386,7 +386,7 @@ export component PalettePopup inherits Rectangle {
                     x: 34px;
                     y: (parent.height - 12px) / 2;
                     text: child.label;
-                    // WinForms dropdown highlight: white on #316ac5.
+                    // the desktop UI dropdown highlight: white on #316ac5.
                     color: menu-btn.lit ? #ffffff : #000000;
                     font-size: 11px;
                     overflow: elide;
@@ -406,7 +406,7 @@ export component PalettePopup inherits Rectangle {
                         root.insert-command(child.action);
                         root.dismiss();
                     }
-                    // WinForms selects the item under the mouse — feed
+                    // the desktop UI selects the item under the mouse — feed
                     // the hovered row into the shared highlight.
                     changed has-hover => {
                         if (menu-touch.has-hover) {
@@ -435,10 +435,10 @@ export component PaletteOverflowPopup inherits Rectangle {
     // 32px caption + 24px menu strip; see main_window.slint).
     in property <length> rail-y;
     in property <length> popup-x: 41px;
-    // Keyboard highlight (WinForms ToolStripDropDown selection): entry
+    // Keyboard highlight (the desktop UI ToolStripDropDown selection): entry
     // row index, -1 = none. Owned by main_window's `popup-nav-*`.
     // `in-out` so row hover selects the item under the pointer like
-    // every other WinForms dropdown (Enter then activates it).
+    // every other the desktop UI dropdown (Enter then activates it).
     in-out property <int> highlight: -1;
 
     callback insert-command(string);
@@ -474,7 +474,7 @@ export component PaletteOverflowPopup inherits Rectangle {
                 height: 1px;
                 background: #a0a0a0;
             }
-            // Swallow clicks on separators — WinForms does nothing there
+            // Swallow clicks on separators — the desktop UI does nothing there
             // and keeps the dropdown open (same as menu_strip.slint).
             if e.kind == 1 : TouchArea {
                 width: 100%;
@@ -482,7 +482,7 @@ export component PaletteOverflowPopup inherits Rectangle {
             }
 
             if e.kind != 1 : menu-btn := Rectangle {
-                // WinForms selected-item look (#316ac5 + white text).
+                // the desktop UI selected-item look (#316ac5 + white text).
                 // Hover writes `highlight` on enter, so `has-hover` is
                 // not an OR term — it would keep the hovered row lit
                 // after the selection moved elsewhere (two lit rows).
@@ -499,7 +499,7 @@ export component PaletteOverflowPopup inherits Rectangle {
                     width: parent.width - 34px - (e.kind == 2 ? 22px : 14px);
                 }
 
-                // Submenu affordance — WinForms dropdowns mark items that
+                // Submenu affordance — the desktop UI dropdowns mark items that
                 // own a dropdown with a right chevron.
                 if e.kind == 2 : Text {
                     x: parent.width - 16px;
@@ -526,7 +526,7 @@ export component PaletteOverflowPopup inherits Rectangle {
                             root.dismiss();
                         }
                     }
-                    // WinForms selects the item under the mouse — feed
+                    // the desktop UI selects the item under the mouse — feed
                     // the hovered row into the shared highlight.
                     changed has-hover => {
                         if (ov-touch.has-hover) {

@@ -3,7 +3,7 @@
 //! module; this file exercises the same public API so the behavior is
 //! covered even when the lib-test target is unavailable).
 //!
-//! C# `FindImageCommand.IsPointWihtinRect` is `pt.X <= rect.Right` where
+//! `FindImageCommand.IsPointWihtinRect` is `pt.X <= rect.Right` where
 //! `Rectangle.Right = X + Width` is the EXCLUSIVE edge — a cursor sitting
 //! exactly on `region.right`/`region.bottom` still counts as inside and
 //! gets parked. `Rect::contains` reproduces that deliberately
@@ -59,7 +59,7 @@ impl PlatformHost for ParkLog {
 #[test]
 fn cursor_on_exclusive_far_edge_parks() {
     // Region (150,10)-(250,60), exclusive bounds: (250,60) is the last
-    // pixel C# `IsPointWihtinRect` treats as inside -> park + restore.
+    // pixel `IsPointWihtinRect` treats as inside -> park + restore.
     let host = ParkLog::new((250, 60));
     capture_with_cursor_park(Rect::new(150, 10, 250, 60), &host).unwrap();
     let events = host.events.lock().unwrap();

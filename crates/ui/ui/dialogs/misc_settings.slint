@@ -1,4 +1,4 @@
-// SettingsForm — port of src-reference/MacroRecorder/MacroRecorder/SettingsForm.cs (499x377 client).
+// SettingsForm — implementation of the specification (499x377 client).
 // TabControl 475x324 @ (12,12) with FOUR tabs in designer add-order:
 //   General (tabPage3), Recording settings (tabPage1),
 //   Playback settings (tabPage2), Keyboard shortcuts (hotkeys) (tabPage4).
@@ -18,10 +18,10 @@ import { DialogWindow } from "../dialog_window.slint";
 component SettingsTabHeader inherits Rectangle {
     in property <string> title: "";
     in property <bool> selected: false;
-    // Set while the TabControl scope has keyboard focus — WinForms draws
+    // Set while the TabControl scope has keyboard focus — the desktop UI draws
     // the focus rectangle around the selected tab header.
     in property <bool> kb-focused: false;
-    // WinForms TabControl SizeMode.Normal: each tab auto-sizes to its
+    // the desktop UI TabControl SizeMode.Normal: each tab auto-sizes to its
     // text plus ~16px of themed padding and the strip does NOT stretch
     // to fill the control width.
     width: label.width + 16px;
@@ -152,7 +152,7 @@ export component SettingsForm inherits DialogWindow {
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // Any focused HotkeyControl: bare Enter stores the chord first,
-        // then OK (WinForms HotkeyControl_KeyDown -> ProcessDialogKey).
+        // then OK (the desktop UI HotkeyControl_KeyDown -> ProcessDialogKey).
         hotkey-focused: hk-pause-play.has-focus || hk-abort-play.has-focus
             || hk-record.has-focus || hk-abort-rec.has-focus
             || hk-step-by-step.has-focus;
@@ -174,7 +174,7 @@ export component SettingsForm inherits DialogWindow {
         width: 75px;
         height: 23px;
         text: "OK";
-        // C# `AcceptButton` — themed default-button border.
+        // `AcceptButton` — themed default-button border.
         default-button: true;
         clicked => { root.ok(); }
     }
@@ -187,7 +187,7 @@ export component SettingsForm inherits DialogWindow {
         clicked => { root.cancel(); }
     }
 
-    // WinForms TabControl is ONE tab stop: once focused, arrow keys move
+    // the desktop UI TabControl is ONE tab stop: once focused, arrow keys move
     // the selected tab (no wraparound). The scope wraps the header strip
     // so Tab lands here once, not once per header.
     tab-scope := FocusScope {
@@ -303,7 +303,7 @@ export component SettingsForm inherits DialogWindow {
         background: #ffffff;
         clip: true;
 
-        // Declaration order = WinForms Tab order: cbEnableMouseRec (TI 0),
+        // Declaration order = the desktop UI Tab order: cbEnableMouseRec (TI 0),
         // cbEnableKeyboardRecording (TI 6), cbSpyMode (TI 7).
         WinCheckBox {
             x: 20px;
@@ -336,7 +336,7 @@ export component SettingsForm inherits DialogWindow {
             title: "Mouse recording";
             enabled: root.enable-mouse-rec;
 
-            // WinForms Tab order inside grpMouse follows each control's
+            // the desktop UI Tab order inside grpMouse follows each control's
             // TabIndex within its OWN container: grpMouse children are
             // rbNoRecMouse (TI 10), rbRecMouse (TI 11), cbInvertedMouse
             // (TI 12), grpAdvanced (TI 13) — the radio pair collapses to
@@ -347,7 +347,7 @@ export component SettingsForm inherits DialogWindow {
 
             // rbNoRecMouse (42,19,~219x30) / rbRecMouse (42,55,~221x30),
             // 2-line captions; record-mouse-moves == rbRecMouse.Checked.
-            // WinForms collapses the pair to one tab stop; keep them
+            // the desktop UI collapses the pair to one tab stop; keep them
             // adjacent in declaration order.
             rb-clicks-only := WinRadioML {
                 x: 42px;
@@ -435,7 +435,7 @@ export component SettingsForm inherits DialogWindow {
         background: #ffffff;
         clip: true;
 
-        // Declaration order = WinForms Tab order: cbHidePlayWnd (TI 11),
+        // Declaration order = the desktop UI Tab order: cbHidePlayWnd (TI 11),
         // cbBlockKeyboard (TI 12), cbPauseOnMouse (TI 13), then groupBox2
         // (TI 14) children cbPlaybackIgnoreTimeouts (TI 5) and trackBar1
         // (TI 6), then groupBox3 (TI 15) child tbNumberOfPlaybacks (TI 8)
@@ -637,7 +637,7 @@ export component SettingsForm inherits DialogWindow {
             vk-code <=> root.hk-abort-rec-vk;
             modifier-flags <=> root.hk-abort-rec-mods;
         }
-        // Declared last to match WinForms TabIndex (hkStepByStep TI 9 tabs
+        // Declared last to match the desktop UI TabIndex (hkStepByStep TI 9 tabs
         // after hkAbortRec TI 5 even though it sits higher on the page).
         Text {
             x: 42px;

@@ -1,6 +1,6 @@
-//! Declarative Insert palette spec — a 1:1 port of
+//! Declarative Insert palette spec — a implementation of
 //! `MainForm.GetViewInsertSpec` / `GetCloneInsertSpec`
-//! (`reference-design/src/MacroRecorder.WinForms/MainForm.cs` ~L386-479).
+//!.
 //!
 //! This is the SINGLE source tree reused by:
 //! - the left palette rail (`ui/palette_rail.slint`),
@@ -17,7 +17,7 @@
 //!   keep the verbatim command string (e.g. `"ENDIF"`, `"PAUSE PLAYBACK"`).
 //!
 //! `icon` is the `main_*` asset base name under `assets/recorder/Icons/`
-//! (no `.png` suffix); `None` maps to the C# default `"icon00"`.
+//! (no `.png` suffix); `None` maps to the specified default `"icon00"`.
 
 /// Palette entry kind, mirroring `PaletteEntry.Label == null` (separator),
 /// `Children == null` (plain button) and dropdown parents.
@@ -38,14 +38,14 @@ pub struct PaletteEntry {
     pub label: Option<&'static str>,
     /// `main_*` icon asset base name; `None` => C# default `icon00`.
     pub icon: Option<&'static str>,
-    /// Tooltip text — rail `Text` surfaced via WinForms `AutoToolTip`
+    /// Tooltip text — rail `Text` surfaced via the desktop UI `AutoToolTip`
     /// (plus explicit `ToolTipText` where the designer set one);
     /// `None` => no tooltip.
     pub tip: Option<&'static str>,
     /// Dispatch key for the insert action (`None` for separators/submenus).
     pub action_id: Option<&'static str>,
     pub children: &'static [PaletteEntry],
-    /// C# designer `Size.Width` of the dropdown's children — WinForms
+    /// C# designer `Size.Width` of the dropdown's children — the desktop UI
     /// auto-sizes `ToolStripDropDownMenu` to the widest item, and the
     /// designer width is the measured content width. 0 => estimate.
     pub popup_w: i32,
@@ -123,7 +123,7 @@ const fn menu_tip(
 
 /// `menu_tip` variant carrying an explicit rail `Text` — only
 /// Pause/Break needs it (`Text = "PAUSE/BREAK"` vs `ToolTipText =
-/// "PAUSE/BREAK commands"`, MainForm.cs:3990-3991).
+/// "PAUSE/BREAK commands"`, the specification).
 const fn menu_tip_rail(
     label: &'static str,
     icon: &'static str,
@@ -574,7 +574,7 @@ pub fn view_insert_spec() -> &'static [PaletteEntry] {
 
 /// `GetCloneInsertSpec()` — Edit > Insert clone / context menu variant.
 ///
-/// Faithfully mirrors the C# iterator, including its lookahead: the
+/// Faithfully mirrors the specified iterator, including its lookahead: the
 /// separator *immediately* after `Image commands` is dropped, but a
 /// hypothetical non-separator there would be kept. `"Run C# code"` and
 /// `"Pause/Break"` are skipped by label.

@@ -1,8 +1,8 @@
-// Hotkey Macro Launcher — 1:1 port of the launcher MainForm.cs
-// (reference-design `MacroLauncher`, a separate exe from the recorder).
+// Hotkey Macro Launcher — implementation of the launcher the specification
+// (the reference design `MacroLauncher`, a separate exe from the recorder).
 //
 // Window: ClientSize 417x262, MinimumSize 423x290 (verbatim — the minimum
-// is larger than the preferred size, exactly like the WinForms designer),
+// is larger than the preferred size, exactly like the the desktop UI designer),
 // title "Hotkey Macro Launcher utility", MS Sans Serif 8.25 (~11px).
 //
 // Layout (designer InitializeComponent):
@@ -30,13 +30,13 @@
 //     single-instance ShowMe path) asks for them.
 //   * "Are you sure?" delete confirm is a Rust-side MessageBox
 //     equivalent; the UI only emits `delete-request`.
-//   * EditHotkeyForm/SettingsForm are separate beads — this window only
+//   * EditHotkeyForm/SettingsForm are separate work items — this window only
 //     emits `edit-requested`/`settings-requested`.
 
 import { DialogWindow } from "dialog_window.slint";
 
 // ToolStripButton lookalike: 16px icon + text, hover/pressed states.
-// (WinForms ToolStripButton renders image-left/text-right on a flat
+// (the desktop UI ToolStripButton renders image-left/text-right on a flat
 // button; exact chrome is approximated — no native owner-draw in Slint.
 // Declared before LauncherWindow: Slint resolves elements in order.)
 component LauncherToolButton inherits Rectangle {
@@ -101,13 +101,13 @@ export component LauncherWindow inherits DialogWindow {
     in property <bool> chrome-dark: false;
     dark-chrome: chrome-dark;
     preferred-width: 417px;
-    // Custom WinForms caption (no-frame): 32px bar + 262px client =
+    // Custom the desktop UI caption (no-frame): 32px bar + 262px client =
     // 294px outer — identical to the old native-chrome outer size the
     // reference measured (417x294).
     preferred-height: 294px;
     // C# MinimumSize is an OUTER 423x290; with the caption inside the
     // window the client floor is ~423x258 -> outer floor 423x290.
-    // Slint clamps preferred UP to min, but WinForms does NOT enforce
+    // Slint clamps preferred UP to min, but the desktop UI does NOT enforce
     // MinimumSize on the initial show — keep min <= preferred so the
     // open size stays faithful; the slack only affects manual resize.
     min-width: 417px;
@@ -119,7 +119,7 @@ export component LauncherWindow inherits DialogWindow {
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     title: "Hotkey Macro Launcher utility";
-    // C# `this.Icon` = launcher MainForm.ico (resx $this.Icon) — NOT the
+    // `this.Icon` = launcher MainForm.ico (resx $this.Icon) — NOT the
     // recorder icon the caption defaults to.
     caption-icon: @image-url("../../../assets/launcher/Icons/app_icon.png");
     // C# MainForm: FormBorderStyle.Sizable (default), MinimizeBox/
@@ -164,19 +164,19 @@ export component LauncherWindow inherits DialogWindow {
     callback key-navigate(int, int);
     // Space toggles the focused item's state-image checkbox.
     callback key-toggle();
-    // Incremental search (WinForms ListView type-ahead): printable chars
+    // Incremental search (the desktop UI ListView type-ahead): printable chars
     // accumulate in the parent and jump-select the matching row.
     // Returns true when the text was consumed (printable); false lets
     // KeyBindings/arrows through.
     callback type-ahead(string) -> bool;
-    // Keyboard nav scrolls the target row into view (WinForms ListView
+    // Keyboard nav scrolls the target row into view (the desktop UI ListView
     // EnsureVisible). Rust sets the row index; the Flickable recentres.
     in-out property <int> scroll-request: -1;
     /// Rows viewport height (listview minus the 21px header) — Rust reads
     /// this for PageUp/PageDown step size.
     out property <length> list-viewport-h: listview.height - 21px;
 
-    /// C# `lstHotKeys` is TabIndex 1 — the first tabbable control, so it
+    /// `lstHotKeys` is TabIndex 1 — the first tabbable control, so it
     /// owns focus whenever the form is shown. Called by the bin after
     /// every show/restore.
     public function focus-list() {
@@ -293,7 +293,7 @@ export component LauncherWindow inherits DialogWindow {
         }
 
         // ------------- lstHotKeys ListView at (0,28), Anchor=All -----------
-        // C# `lstHotKeys` is 417x198 at y28 -> bottom edge client-36,
+        // `lstHotKeys` is 417x198 at y28 -> bottom edge client-36,
         // leaving a 3px gap above the bottom-anchored label1 (client-33).
         // Anchor=All preserves that gap on resize.
         listview := Rectangle {
@@ -303,10 +303,10 @@ export component LauncherWindow inherits DialogWindow {
             background: white;
 
             // ---- metrics (mirror command_list.slint) ----
-            // WinForms ListView item/header metrics are font-driven, not
+            // the desktop UI ListView item/header metrics are font-driven, not
             // designer-set — same values as command_list.slint's measured
             // listCommands (the Wine reference's ~14px pitch is its known
-            // font-metric distortion; see docs/WINE-REFERENCE.md).
+            // font-metric distortion; see docs/internal design notes).
             private property <length> row-h: 17px;
             private property <length> header-h: 21px;
             private property <length> scroll-w: 17px;
@@ -331,7 +331,7 @@ export component LauncherWindow inherits DialogWindow {
                 (-flick.content-y / listview.max-scroll) * listview.thumb-range;
             private property <length> drag-start-y: 0px;
             private property <length> drag-start-scroll: 0px;
-            // lstHotKeys never sets ScrollBars -> WinForms default Both:
+            // lstHotKeys never sets ScrollBars -> the desktop UI default Both:
             // the bar is always rendered, disabled when content fits.
             private property <bool> scroll-enabled: listview.content-h > listview.view-h;
 
@@ -342,7 +342,7 @@ export component LauncherWindow inherits DialogWindow {
                 y: 0px;
                 width: listview.list-w;
                 height: listview.header-h;
-                // Same WinForms ListView header chrome as command_list:
+                // Same the desktop UI ListView header chrome as command_list:
                 // 1px #a4a4a4 top edge, flat white face, #f3f3f3 bottom.
                 Rectangle {
                     y: 0px;
@@ -412,7 +412,7 @@ export component LauncherWindow inherits DialogWindow {
                 content-width: listview.list-w;
                 content-height: listview.content-h;
 
-                // C# `lstHotKeys.DoubleClick` is a control-level event —
+                // `lstHotKeys.DoubleClick` is a control-level event —
                 // double-clicking empty space below the last row still
                 // opens the editor. This area sits BEHIND the rows so
                 // only clicks no row claimed reach it.
@@ -438,10 +438,10 @@ export component LauncherWindow inherits DialogWindow {
                     y: i * listview.row-h;
                     width: listview.list-w;
                     height: listview.row-h;
-                    // FullRowSelect: only the selection paints — WinForms
+                    // FullRowSelect: only the selection paints — the desktop UI
                     // ListView has no hover highlight (HotTracking is a
                     // ListBox property). lstHotKeys never sets
-                    // HideSelection (MacroLauncher MainForm.cs:332-345),
+                    // HideSelection,
                     // so the ListView default TRUE applies: an unfocused
                     // selection is HIDDEN entirely — the row paints like
                     // an unselected one (contrast recorder
@@ -525,10 +525,10 @@ export component LauncherWindow inherits DialogWindow {
                     // Checkbox hit-area: ItemChecked -> IsEnabled setter.
                     // Declared before row-ta so it wins the click.
                     // 16px = the drawn checkbox's right edge (x:3 w:13) —
-                    // WinForms ItemChecked only fires on the state image;
+                    // the desktop UI ItemChecked only fires on the state image;
                     // clicks at x>=16 select the row without toggling.
                     // A state-image click does NOT change SelectedItems
-                    // in WinForms — no selection-changed here (the row
+                    // in the desktop UI — no selection-changed here (the row
                     // still takes focus like any ListView click).
                     check-ta := TouchArea {
                         x: 0px;
@@ -538,7 +538,7 @@ export component LauncherWindow inherits DialogWindow {
                         pointer-event(ev) => {
                             if (ev.kind == PointerEventKind.down
                                 && ev.button == PointerEventButton.right) {
-                                // WinForms ListView right-button-down
+                                // the desktop UI ListView right-button-down
                                 // selects/focuses like a left press but
                                 // never fires ItemChecked — the state
                                 // image is a left-button-only target.
@@ -568,7 +568,7 @@ export component LauncherWindow inherits DialogWindow {
                     }
 
                     row-ta := TouchArea {
-                        // WinForms ListViewItem spans the full row —
+                        // the desktop UI ListViewItem spans the full row —
                         // clicks at x>=16 select without toggling; the
                         // 16..20px gap must not be dead.
                         x: 16px;
@@ -577,7 +577,7 @@ export component LauncherWindow inherits DialogWindow {
                         pointer-event(ev) => {
                             if (ev.kind == PointerEventKind.down
                                 && ev.button == PointerEventButton.right) {
-                                // WinForms ListView default: right-click
+                                // the desktop UI ListView default: right-click
                                 // on an unselected row selects it first
                                 // (Ctrl toggles it into the selection,
                                 // Shift ranges) and focuses the list; an
@@ -586,7 +586,7 @@ export component LauncherWindow inherits DialogWindow {
                                 // command_list.slint). The FocusedItem
                                 // move on an already-selected row has no
                                 // launcher callback — the anchor stays,
-                                // matching the port's no-focus-rect model.
+                                // matching this implementation's no-focus-rect model.
                                 list-fs.focus();
                                 if (!row.selected) {
                                     root.selection-changed(i,
@@ -656,7 +656,7 @@ export component LauncherWindow inherits DialogWindow {
                     height: listview.thumb-h;
                     y: listview.thumb-y + listview.arrow-h;
                     // Reference 0.1.0 uxtheme thumb — lstHotKeys is the same
-                    // WinForms ListView as listCommands, so it gets the
+                    // the desktop UI ListView as listCommands, so it gets the
                     // same chrome as command_list.slint: flat #f3f3f3
                     // fill, #a4a4a4 top edge, square corners (the old
                     // rounded #d4d4d4 + #c5c5c5 border was off-reference).
@@ -822,7 +822,7 @@ export component LauncherWindow inherits DialogWindow {
                 }
             }
 
-            // Keyboard nav scrolls the target row into view (WinForms
+            // Keyboard nav scrolls the target row into view (the desktop UI
             // EnsureVisible). `scroll-req` mirrors the root property so the
             // `changed` handler fires inside this element's id scope.
             private property <int> scroll-req: root.scroll-request;
@@ -832,7 +832,7 @@ export component LauncherWindow inherits DialogWindow {
                 // content-y into [-max-scroll, 0] so a bogus request can't
                 // produce an out-of-range scroll offset.
                 if (scroll-req >= 0 && scroll-req < root.rows.length) {
-                    // WinForms `EnsureVisible` reveals the minimum amount:
+                    // the desktop UI `EnsureVisible` reveals the minimum amount:
                     // only scroll when the row is outside the viewport.
                     let row-top = scroll-req * listview.row-h;
                     let row-bottom = row-top + listview.row-h;
@@ -852,7 +852,7 @@ export component LauncherWindow inherits DialogWindow {
         }
 
         // ---- label1: verbatim designer text, Anchor=Bottom ----------------
-        // C# `label1.Anchor = Bottom` — pinned to the window's bottom edge
+        // `label1.Anchor = Bottom` — pinned to the window's bottom edge
         // (262 - 229 = 33px zone at the default size).
         Text {
             x: 5px;

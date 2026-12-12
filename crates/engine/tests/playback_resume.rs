@@ -4,7 +4,7 @@
 //!    pause-teardown, panic) in the `worker_main` epilogue — `resume()` /
 //!    `start()` must not stall or misread liveness during teardown.
 //! 2. `resume()` calls `block_input(true)` BEFORE clearing `is_paused`,
-//!    matching the C# `ResumePlayback` order.
+//!    matching the specified `ResumePlayback` order.
 //!
 //! Harness: `MockHost` records every host call in order (`calls()` /
 //! `call_names()` / `calls_named()`), so `block_input` ordering and the
@@ -100,7 +100,7 @@ fn send_key_count(host: &MockHost, vk: i32, kind: &str) -> usize {
 // ---------- tests ----------
 
 /// pause -> resume -> pause -> resume in rapid succession: the first
-/// resume lands while the original worker is still alive inside a DELAY
+/// resume lands while the specified behaviour worker is still alive inside a DELAY
 /// (must NOT spawn a second worker — the live worker observes
 /// `is_paused == false` at its next boundary), the second pause lets the
 /// worker exit and the second resume respawns exactly one worker. The
@@ -184,7 +184,7 @@ fn rapid_pause_resume_cycles_do_not_stall_or_double_play() {
     );
 }
 
-/// C# `ResumePlayback` order: `BlockInput(true)` runs BEFORE `_bPause =
+/// `ResumePlayback` order: `BlockInput(true)` runs BEFORE `_bPause =
 /// false` and the worker spawn. Observable proxy in the MockHost log:
 /// resume's `block_input(true)` is recorded synchronously before
 /// `resume()` returns, and it precedes both the first injected key of the

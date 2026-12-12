@@ -1,4 +1,4 @@
-//! WinForms `ToolStripDropDown` keyboard navigation for the three popup
+//! the desktop UI `ToolStripDropDown` keyboard navigation for the three popup
 //! surfaces that are neither the menu strip (`menu_nav`) nor the
 //! right-click context menu (`context_nav`):
 //!
@@ -16,7 +16,7 @@
 //! `kb.key-pressed`) only routes keys and renders the `*-hl` highlight
 //! indices this module computes.
 //!
-//! WinForms semantics implemented:
+//! the desktop UI semantics implemented:
 //! - Up/Down move the highlight skipping disabled rows and separators;
 //!   from "no highlight" Down selects the first selectable row and Up
 //!   the last; no wrap at the ends (clamp).
@@ -76,7 +76,7 @@ pub struct PopupNav<'a> {
     pub rows: &'a [PopupRow],
     pub highlight: i32,
     /// The open `PalettePopup` was reached via the "»" overflow popup —
-    /// Left restores the overflow popup (WinForms parent-dropdown rule).
+    /// Left restores the overflow popup (the desktop UI parent-dropdown rule).
     pub from_overflow: bool,
 }
 
@@ -132,7 +132,7 @@ fn get(rows: &[PopupRow], i: i32) -> Option<&PopupRow> {
 }
 
 /// Up/Down: move the highlight skipping non-selectable rows. From -1,
-/// Down lands on the first selectable row and Up on the last (WinForms
+/// Down lands on the first selectable row and Up on the last (the desktop UI
 /// dropdown behaviour); at the ends the highlight clamps — no wrap.
 fn vertical(rows: &[PopupRow], from: i32, dir: i32) -> i32 {
     // `from` can go stale when the row set shrinks under an open popup
@@ -192,7 +192,7 @@ fn page(rows: &[PopupRow], from: i32, dir: i32) -> i32 {
 }
 
 /// Index of the next selectable row whose `text` starts with `needle`
-/// (already lowercase), searching AFTER `from` and wrapping — WinForms
+/// (already lowercase), searching AFTER `from` and wrapping — the desktop UI
 /// dropdown incremental search cycles. `from` may be -1 (searches from
 /// the top). -1 when none.
 fn type_match(rows: &[PopupRow], needle: &str, from: i32) -> i32 {
@@ -239,7 +239,7 @@ pub fn nav_key(nav: &PopupNav, key: NavKey) -> PopupResult {
             // Enter on a highlighted row does exactly what its click
             // does; no highlight -> nothing (dropdown stays open).
             if let Some(row) = get(rows, nav.highlight) {
-                // WinForms: a disabled ToolStripMenuItem never expands
+                // the desktop UI: a disabled ToolStripMenuItem never expands
                 // its dropdown — `submenu` rows still require selectable.
                 if row.selectable && row.submenu {
                     // Overflow kind-2 row: open its PalettePopup (same
@@ -260,7 +260,7 @@ pub fn nav_key(nav: &PopupNav, key: NavKey) -> PopupResult {
         NavKey::Right => {
             // Only the overflow popup has submenu rows; caret/palette
             // popups are single-level ToolStripDropDowns — Right is a
-            // no-op there (WinForms: no parent/child to move to).
+            // no-op there (the desktop UI: no parent/child to move to).
             if nav.surface == Surface::Overflow {
                 if let Some(row) = get(rows, nav.highlight) {
                     if row.selectable && row.submenu {
@@ -270,7 +270,7 @@ pub fn nav_key(nav: &PopupNav, key: NavKey) -> PopupResult {
             }
         }
         NavKey::Left => {
-            // WinForms: Left closes a dropdown back to its PARENT
+            // the desktop UI: Left closes a dropdown back to its PARENT
             // dropdown. Only a PalettePopup opened from the "»" overflow
             // popup has one; every other surface is top-level -> no-op.
             if nav.surface == Surface::Palette && nav.from_overflow {
@@ -278,7 +278,7 @@ pub fn nav_key(nav: &PopupNav, key: NavKey) -> PopupResult {
             }
         }
         NavKey::Esc => {
-            // WinForms Esc closes the INNERMOST dropdown: a PalettePopup
+            // the desktop UI Esc closes the INNERMOST dropdown: a PalettePopup
             // reached via the "»" overflow popup peels back to the
             // overflow popup (same as Left), it does not drop both.
             if nav.surface == Surface::Palette && nav.from_overflow {
@@ -293,7 +293,7 @@ pub fn nav_key(nav: &PopupNav, key: NavKey) -> PopupResult {
     res
 }
 
-/// Popup/dropdown incremental search (WinForms `ToolStripDropDown`
+/// Popup/dropdown incremental search (the desktop UI `ToolStripDropDown`
 /// type-ahead). `needle` is the caller's accumulated lowercase buffer.
 /// Returns the new highlight — unchanged when nothing matches. A match
 /// only moves the highlight; a submenu row does NOT auto-open (same as
@@ -313,7 +313,7 @@ pub fn type_ahead(nav: &PopupNav, needle: &str) -> i32 {
 // ---- PopupRow builders (generated Slint structs -> pure data) ---------
 
 /// Caret dropdown rows (`DropDownMenu` `MenuRow`s). `enabled == false`
-/// rows are skipped like WinForms disabled `ToolStripMenuItem`s.
+/// rows are skipped like the desktop UI disabled `ToolStripMenuItem`s.
 pub fn caret_rows(items: &ModelRc<MenuRow>) -> Vec<PopupRow> {
     (0..items.row_count())
         .filter_map(|i| items.row_data(i))
@@ -415,7 +415,7 @@ mod tests {
         let rows = caret();
         let res = nav_key(&nav(Surface::Caret, &rows, -1, false), NavKey::Down);
         assert_eq!(res.highlight, 0);
-        // Up from -1 selects the LAST selectable row (WinForms).
+        // Up from -1 selects the LAST selectable row (the desktop UI).
         let res = nav_key(&nav(Surface::Caret, &rows, -1, false), NavKey::Up);
         assert_eq!(res.highlight, 2);
     }
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn esc_on_overflow_opened_palette_restores_parent() {
-        // WinForms Esc closes the INNERMOST dropdown — a PalettePopup
+        // the desktop UI Esc closes the INNERMOST dropdown — a PalettePopup
         // reached via "»" peels back to the overflow popup, same as Left.
         let rows = palette();
         let res = nav_key(&nav(Surface::Palette, &rows, 0, true), NavKey::Esc);
@@ -562,7 +562,7 @@ mod tests {
 
     #[test]
     fn disabled_submenu_row_never_opens() {
-        // WinForms: a disabled ToolStripMenuItem does not expand on
+        // the desktop UI: a disabled ToolStripMenuItem does not expand on
         // Enter/Right even when it carries children — `submenu` rows
         // still require `selectable`.
         let rows = vec![

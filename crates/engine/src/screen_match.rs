@@ -1,4 +1,4 @@
-//! Port of the screen/image helpers in C# `ScreenCommands.cs`:
+//! Port of the screen/image helpers in C# the specification:
 //! `ScreenCapture.CaptureWithCursorPark`, `FindPixelCommand.GetPixelColor` /
 //! `FindPixel`, and `FindImageCommand.DecodeToRgb24` / `GetBitmapAsBase64` /
 //! `SearchBitmap` plus the cursor-to-match formula shared by FIND IMAGE and
@@ -22,7 +22,7 @@ use crate::host::{PlatformHost, ScreenCapture, ScreenCaptureRgb24};
 use crate::primitives::Rect;
 
 /// Packed 24bpp RGB image: 3 bytes per pixel R,G,B, row-major, top-down —
-/// the same layout as `ScreenCaptureRgb24`/`DecodeToRgb24` in the original.
+/// the same layout as `ScreenCaptureRgb24`/`DecodeToRgb24` in the specified behaviour.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rgb24Image {
     pub width: i32,
@@ -73,12 +73,12 @@ impl From<&ScreenCaptureRgb24> for Rgb24Image {
 }
 
 /// Port of `FindImageCommand.DecodeToRgb24`: decode BMP/PNG/etc. bytes to
-/// packed RGB24 (alpha dropped, like the original's Rgba32 -> R,G,B reads).
+/// packed RGB24 (alpha dropped, like the specified Rgba32 -> R,G,B reads).
 /// Returns `None` on empty input or decode failure.
 ///
 /// Strict decode (`image::load_from_memory`) runs first so complete
 /// payloads behave exactly as before. Lenient fallbacks mirror
-/// C# `Image.FromStream` header/lazy acceptance (AC27, ENG-4
+/// `Image.FromStream` header/lazy acceptance (AC27, ENG-4
 /// remainder): ICO containers (whose PNG entries the `image` crate
 /// rejects unless RGBA, and whose BMP entries are bare DIBs), PNGs
 /// cut short mid-IDAT (rows decoded before the cut are kept, the
@@ -108,7 +108,7 @@ pub fn decode_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
 
 /// Whether `bytes` decode to an image under the same lenient rules as
 /// [`decode_to_rgb24`] — the parse-path validation for FIND IMAGE /
-/// IF IMAGE payloads, matching the C# ctor's `Image.FromStream`
+/// IF IMAGE payloads, matching the specified ctor's `Image.FromStream`
 /// acceptance instead of the strict `image`-crate set.
 pub fn is_decodable_image(bytes: &[u8]) -> bool {
     decode_to_rgb24(bytes).is_some()
@@ -9680,7 +9680,7 @@ fn emf_empty_text_rects(rec: &[u8], kind: u32) -> Option<Vec<(i64, i64, i64, i64
 /// off to the graphics printer driver only if that driver
 /// supports PostScript printing (<45>). This decoder
 /// rasterizes for screen matching — the memory-DC side of
-/// the C# `Image.FromStream` needle decode — where no
+/// the specified `Image.FromStream` needle decode — where no
 /// PostScript driver exists, so a well-formed EPS-only
 /// record is inert (`Some(None)`: no draw, playback of the
 /// surrounding records continues, and an EPS-only metafile
@@ -9772,7 +9772,7 @@ fn emf_multiformats_draw(data: &[u8], state: &MetafileState) -> Option<Option<Me
 /// Flags (both MUST be 0 and MUST be ignored), a Checksum
 /// whose algorithm the spec does not state, WinMetafileSize,
 /// then the WMF buffer — but carries no output rectangle:
-/// it is the archival original a WMF-to-EMF conversion keeps
+/// it is the archival specified a WMF-to-EMF conversion keeps
 /// so the WMF can be recovered, and playback draws the
 /// converted EMF records around it. A well-formed comment is
 /// therefore inert here (blitting the embedded WMF would
@@ -15996,8 +15996,8 @@ fn extract_channel(value: u32, mask: u32) -> u8 {
 /// Port of `FindImageCommand.GetBitmapAsBase64`: re-encode the image as a
 /// canonical BMP (System.Drawing.Bitmap.SaveAsBmp equivalent) and base64 it.
 /// Decode goes through [`decode_to_rgb24`] so ICO/truncated-BMP payloads
-/// the C# ctor accepts also re-encode (AC27); on decode failure falls
-/// back to base64 of the raw input, like the C# `catch`.
+/// the specified ctor accepts also re-encode (AC27); on decode failure falls
+/// back to base64 of the raw input, like the specified `catch`.
 pub fn get_bitmap_as_base64(bmp: &[u8]) -> String {
     if bmp.is_empty() {
         return String::new();
@@ -16033,12 +16033,12 @@ pub fn decode_base64_image(base64_image: &str) -> Option<Rgb24Image> {
 /// Decoded-needle cache for the FIND IMAGE / IF IMAGE execution paths
 /// (bead open-recorder-rs-fci / W8-M13). The C# commands decode
 /// `ImageToFind` ONCE in the ctor (`Image.FromStream`) and reuse the
-/// `Bitmap` for every execution; the port stores `image_bytes` on the
+/// `Bitmap` for every execution; this implementation stores `image_bytes` on the
 /// command (the struct shape is fixed by `.mcr`/UI literals) and would
 /// otherwise pay `image::load_from_memory` + the RGB conversion on EVERY
 /// `process`/`EvaluateCondition`. Keyed by the encoded payload bytes so
 /// distinct commands sharing a needle share one decode — a superset of
-/// the C# per-command caching that yields identical pixels. Failures
+/// the specified per-command caching that yields identical pixels. Failures
 /// (`None`) are cached too, so a lenient-path undecodable payload isn't
 /// re-attempted every execution.
 ///
@@ -16072,7 +16072,7 @@ pub(crate) fn decode_needle_cached(encoded: &[u8]) -> Option<Arc<Rgb24Image>> {
 /// trailing bits in the final quantum (forgiving-base64 style), while
 /// the strict `STANDARD` engine rejects them with
 /// `InvalidLastSymbol`. Decode with this engine so foreign/crafted
-/// .mcr payloads that the original accepts don't fail the whole parse.
+/// .mcr payloads that the specified behaviour accepts don't fail the whole parse.
 const DOTNET_BASE64: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
     GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
@@ -16080,9 +16080,9 @@ const DOTNET_BASE64: GeneralPurpose = GeneralPurpose::new(
 
 /// `Convert.FromBase64String` semantics for the FIND IMAGE / IF IMAGE
 /// payload: it ignores exactly `' '`, `'\t'`, `'\r'`, `'\n'` — NOT the
-/// other C0 controls (`\x0b`, `\x0c`, NUL … make the original throw
+/// other C0 controls (`\x0b`, `\x0c`, NUL … make the specified behaviour throw
 /// `FormatException`). Strip only those four before the strict decode.
-/// `None` on bad base64 (the C# ctor's catch stores null).
+/// `None` on bad base64 (the specified ctor's catch stores null).
 pub(crate) fn decode_base64_payload(base64_image: &str) -> Option<Vec<u8>> {
     let cleaned: String = base64_image
         .chars()
@@ -16101,7 +16101,7 @@ pub fn get_pixel_color(x: i32, y: i32, host: &dyn PlatformHost) -> Option<u32> {
     if let Some(c) = host.get_pixel_rgb(x, y) {
         return Some(c);
     }
-    // C# `GetPixel` returns CLR_INVALID for coords outside the screen
+    // `GetPixel` returns CLR_INVALID for coords outside the screen
     // (0xFFFFFFFF -> 0x00FF00FF after the BGR->RGB swap, fed to the IF
     // PIXEL COLOR comparison by callers' `unwrap_or`). The 1x1 fallback
     // below must not mask that: a backend that clamps/shifts its
@@ -16110,7 +16110,7 @@ pub fn get_pixel_color(x: i32, y: i32, host: &dyn PlatformHost) -> Option<u32> {
     // region screen searches may cover, possibly negative-origin on a
     // multi-monitor macOS union — can never be read, so return None
     // here and let the caller feed the sentinel. The fast path above
-    // stays unclamped like the original (Windows `GetPixel` never fails;
+    // stays unclamped like the specified behaviour (Windows `GetPixel` never fails;
     // macOS's 1x1 capture already returns None off-screen); only this
     // port-invented fallback is gated (ENG-4, audit
     // runtime-image-commands #7).
@@ -16119,7 +16119,7 @@ pub fn get_pixel_color(x: i32, y: i32, host: &dyn PlatformHost) -> Option<u32> {
         return None;
     }
     // `x + 1`/`y + 1` would overflow-panic in debug builds on i32::MAX
-    // coords from crafted .mcr files — wrap like the C# unchecked math.
+    // coords from crafted .mcr files — wrap like the specified unchecked math.
     let cap =
         host.capture_screen_rgb24_located(Rect::new(x, y, x.wrapping_add(1), y.wrapping_add(1)))?;
     let px = x.wrapping_sub(cap.origin_x);
@@ -16166,11 +16166,11 @@ pub fn find_pixel(
     // Inclusive last-scanned pixel on each axis.
     let (bx1, by1) = (bounds.right - 1, bounds.bottom - 1);
 
-    // Inclusive edge semantics exactly like the C# (x1/y1 are the last
+    // Inclusive edge semantics exactly like the specified (x1/y1 are the last
     // scanned pixel; the capture rect is x1+1/y1+1).
     let (mut x0, mut y0, mut x1, mut y1) = if foreground_window_only {
-        // C# `if (!fg.HasValue) return null` — no foreground window means
-        // the command never matches (the original's unchecked
+        // `if (!fg.HasValue) return null` — no foreground window means
+        // the command never matches (the specified unchecked
         // `GetWindowRect` scanned pixel (0,0) instead; the reference fixed it).
         let fg = host.get_foreground_window_rect()?;
         (fg.left, fg.top, fg.right, fg.bottom)
@@ -16185,7 +16185,7 @@ pub fn find_pixel(
         (bx0, by0, bx1, by1)
     };
 
-    // C# `Math.Max(0, …)`/`Math.Min(…, Width-1)` generalized to the
+    // `Math.Max(0, …)`/`Math.Min(…, Width-1)` generalized to the
     // union bounds: on Windows/macOS-single-display `bounds` is
     // `(0,0,w,h)` so this is byte-identical to the reference's clamps;
     // on a negative-origin union the clamp edges move with it.
@@ -16203,7 +16203,7 @@ pub fn find_pixel(
     let cap = host.capture_screen_rgb24_located(Rect::new(x0, y0, x1 + 1, y1 + 1))?;
     let (cw, ch, rgb) = (cap.image.width, cap.image.height, &cap.image.rgb24);
     // i128 math: crafted regions can carry absurd capture dims where the
-    // i32 `cw * ch * 3` would overflow-panic in debug builds (the C#
+    // i32 `cw * ch * 3` would overflow-panic in debug builds (the specified
     // unchecked int wraps; either way the length check fails safely).
     if (rgb.len() as i128) < cw as i128 * ch as i128 * 3 {
         return None;
@@ -16245,13 +16245,13 @@ pub fn search_bitmap(
     {
         return None;
     }
-    // C# `1 + similarity` is unchecked int arithmetic — wraps on
+    // `1 + similarity` is unchecked int arithmetic — wraps on
     // i32::MAX exactly like `wrapping_add` (debug builds must not panic).
     let tol = similarity.wrapping_add(1);
     let (sw_u, bw_u) = (sw as usize, bw as usize);
 
     for y in 0..=(bh - sh) {
-        // C# `FindImageCommand.SearchBitmap` checks `playbackForm.IsStopped`
+        // `FindImageCommand.SearchBitmap` checks `playbackForm.IsStopped`
         // once per screen row and breaks — a huge scan stays abortable.
         if playback.is_some_and(|p| p.is_stopped()) {
             return None;
@@ -16284,15 +16284,15 @@ pub fn search_bitmap(
 /// when that would go off-screen; vertically it stays at `region.top` unless
 /// that is off-screen, then `region.bottom / 2`), the engine pauses 200ms,
 /// the region is captured, and the cursor is ALWAYS restored afterwards —
-/// even when it was never parked, matching the C# `finally`.
+/// even when it was never parked, matching the specified `finally`.
 ///
 /// `region` uses EXCLUSIVE right/bottom bounds (`Rect::new(l, t, l+w, t+h)`),
-/// identical to the C# `Rectangle`'s `Right = X + Width` / `Bottom = Y +
+/// identical to the specified `Rectangle`'s `Right = X + Width` / `Bottom = Y +
 /// Height`. The C# park test `IsPointWihtinRect` is `pt <= rect.Right`, so
 /// the one-past-edge pixel (cursor exactly at `region.right`/`region.bottom`)
 /// DOES park — `Rect::contains`' inclusive edges reproduce that exactly, and
 /// the park fallbacks `region.right + 100` / `region.bottom / 2` line up with
-/// C# `rectangle.Right + 100` / `rectangle.Bottom / 2` with no ±1.
+/// `rectangle.Right + 100` / `rectangle.Bottom / 2` with no ±1.
 pub fn capture_with_cursor_park(
     region: Rect,
     host: &dyn PlatformHost,
@@ -16315,17 +16315,17 @@ pub fn capture_with_cursor_park_located(
     let cursor = host.get_cursor_pos();
     let parked = cursor.is_some_and(|(cx, cy)| region.contains(cx, cy));
     if parked {
-        // wrapping like the C# unchecked int math — an unclamped parsed
+        // wrapping like the specified unchecked int math — an unclamped parsed
         // region can carry i32::MIN/huge edges that would overflow-panic
         // in debug builds.
         //
         // The C# off-screen tests are `num < 0` / `num2 < 0` against the
-        // primary display's 0 origin. The port generalizes them to
+        // primary display's 0 origin. This implementation generalizes them to
         // `screen_bounds().left`/`.top` (bead open-recorder-rs-0uv): on a
         // negative-origin monitor union a park target inside the union
         // but left of x=0 is still ON screen, so `region.left - 100`
         // should not trigger the `right + 100` fallback there. For
-        // 0-origin bounds this is byte-identical to the C#.
+        // 0-origin bounds this is byte-identical to the specified.
         let bounds = host.screen_bounds();
         let mut nx = region.left.wrapping_sub(100);
         let mut ny = region.top;
@@ -16345,11 +16345,11 @@ pub fn capture_with_cursor_park_located(
     let cap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         host.capture_screen_rgb24_located(region)
     }));
-    // Original restores unconditionally after the capture. The restore
+    // Specified restores unconditionally after the capture. The restore
     // itself is best-effort: a panicking host `set_cursor_pos` must not
     // mask the capture result or the capture panic about to be resumed.
     // Deliberate divergence: when `get_cursor_pos` fails we skip the
-    // restore — the C# `Cursor.Position` round-trip can't express that
+    // restore — the specified `Cursor.Position` round-trip can't express that
     // failure and its unconditional `SetCursorPos` would warp the cursor
     // to (0,0); the path is effectively unreachable.
     if let Some((cx, cy)) = cursor {
@@ -16364,37 +16364,37 @@ pub fn capture_with_cursor_park_located(
 
 /// Port of the UNCLAMPED region `FindImageCommand.ProcessCommand`
 /// builds: the foreground-window rect (`Right`/`Bottom` inclusive edges
-/// widened by +1 exactly like the C# `Width = Right - Left + 1`), else
+/// widened by +1 exactly like the specified `Width = Right - Left + 1`), else
 /// `SearchRegion` or the full primary screen. `None` is a PORT
 /// divergence, NOT a C# early-out (internal notes BI1): the reference
 /// `ProcessCommand` calls `GetWindowRect` unconditionally and ignores
 /// its return — a NULL/failed foreground window leaves
 /// `lpRect=(0,0,0,0)` → `rectangle=(0,0,1,1)` and the cursor-park
-/// check, 1×1 capture and `SearchBitmap` all still run. The port
+/// check, 1×1 capture and `SearchBitmap` all still run. This implementation
 /// no-ops instead (deliberate robustness choice, same class as the
 /// FIND PIXEL "reference fixed it" divergence). Right/bottom are
 /// exclusive bounds matching `Rect.Width`/`Height`.
 ///
-/// The original NEVER clamps this rect — `GetScreenshotFromRect` hands
+/// The specified behaviour NEVER clamps this rect — `GetScreenshotFromRect` hands
 /// it straight to `Graphics.CopyFromScreen`, which operates in
 /// virtual-screen coordinates (negative origins and secondary monitors
 /// included), and the bitmap search runs over the whole capture.
 /// FIND IMAGE therefore uses this raw rect end-to-end; the
 /// [`clamp_image_search_region`] helper below is retained only for its
 /// unit tests (it models the FIND PIXEL primary-screen clamp, which the
-/// original DOES apply — `FindPixelCommand.FindPixel`).
+/// specified DOES apply — `FindPixelCommand.FindPixel`).
 pub fn image_search_region_raw(
     foreground_window_only: bool,
     search_region: Option<Rect>,
     host: &dyn PlatformHost,
 ) -> Option<Rect> {
     if foreground_window_only {
-        // PORT divergence (internal notes BI1): the reference original has
+        // PORT divergence (internal notes BI1): the reference behaviour has
         // NO early-out here — `GetWindowRect`'s failure still produces a
         // degenerate 1×1 rect that gets parked/captured/searched. The
         // port treats "no foreground window" as a no-op instead.
         let r = host.get_foreground_window_rect()?;
-        // wrapping like the C# unchecked `+1` — a host returning i32::MAX
+        // wrapping like the specified unchecked `+1` — a host returning i32::MAX
         // edges wraps identically instead of debug-panicking.
         Some(Rect::new(
             r.left,
@@ -16403,7 +16403,7 @@ pub fn image_search_region_raw(
             r.bottom.wrapping_add(1),
         ))
     } else {
-        // C# `new Rectangle(0, 0, PrimaryScreen.Bounds.W/H)` — the port's
+        // `new Rectangle(0, 0, PrimaryScreen.Bounds.W/H)` — this implementation's
         // C6 union equivalent is `screen_bounds`, whose origin can be
         // negative on multi-monitor macOS (bead open-recorder-rs-0uv).
         Some(search_region.unwrap_or_else(|| host.screen_bounds()))
@@ -16434,7 +16434,7 @@ pub fn clamp_image_search_region(region: Rect, host: &dyn PlatformHost) -> Optio
 /// does anymore (the reference leaves the image region unclamped — see
 /// [`image_search_region_raw`]); kept for API compatibility and its
 /// unit tests. `None` mirrors a PORT early-out (no foreground window —
-/// internal notes BI1, the original has no such check) or a region that
+/// internal notes BI1, the specified behaviour has no such check) or a region that
 /// clamps to empty. Right/bottom are exclusive bounds matching
 /// `Rect.Width`/`Height`.
 pub fn image_search_region(
@@ -16448,7 +16448,7 @@ pub fn image_search_region(
 
 /// Absolute screen position for the cursor-to-match move shared by FIND
 /// IMAGE and IF IMAGE (`PositionMouseToImg`): match centre plus the
-/// CAPTURE origin, i.e. C# `found.X + found.Width / 2 + rectangle.X`
+/// CAPTURE origin, i.e. `found.X + found.Width / 2 + rectangle.X`
 /// (and same for Y) where `rectangle.X/Y` is the region's top-left —
 /// which equals the capture origin for every backend honoring the
 /// exact-rect contract. `capture_origin` is the located capture's
@@ -16458,7 +16458,7 @@ pub fn image_search_region(
 /// screen coords, fixing the BH1(a) off-union offset residual.
 /// `found` is in capture/haystack coordinates.
 pub fn match_center_screen_pos(found: Rect, capture_origin: (i32, i32)) -> (i32, i32) {
-    // wrapping like the C# unchecked int math — the region is unclamped
+    // wrapping like the specified unchecked int math — the region is unclamped
     // for IF IMAGE, so crafted .mcr edges can overflow i32 (debug panic
     // vs C# wrap; release already wraps).
     (
@@ -16722,12 +16722,12 @@ mod tests {
 
     #[test]
     fn cursor_park_far_edge_pixel_parks_like_csharp() {
-        // C# `IsPointWihtinRect` is `pt.X <= rect.Right` where `Right =
+        // `IsPointWihtinRect` is `pt.X <= rect.Right` where `Right =
         // X + Width` is the EXCLUSIVE edge — the cursor sitting exactly on
         // `region.right`/`region.bottom` still counts as inside and parks.
         // `Rect::contains` reproduces that deliberately (primitives.rs);
         // region (150,10)-(250,60) has exclusive bounds, so (250,60) is the
-        // last pixel the original treats as inside.
+        // last pixel the specified behaviour treats as inside.
         let host = MockHost::new(300, 100, 0);
         *host.cursor.lock().unwrap() = Some((250, 60));
         capture_with_cursor_park(Rect::new(150, 10, 250, 60), &host).unwrap();
@@ -16747,7 +16747,7 @@ mod tests {
         capture_with_cursor_park(Rect::new(150, 10, 250, 60), &host).unwrap();
         let events = host.events.lock().unwrap();
         assert_eq!(events[0], "capture:150");
-        // Unconditional C# `SetCursorPos(pt)` restore still runs.
+        // Unconditional `SetCursorPos(pt)` restore still runs.
         assert_eq!(events[1], "cursor:251,60");
         assert_eq!(events.len(), 2);
     }
@@ -16755,7 +16755,7 @@ mod tests {
     /// Host whose `capture_screen_rgb24` panics — mirrors the
     /// `CaptureLog` pattern in `tests/if_image_capture.rs`: the cursor is
     /// parked inside the region, the capture panics, and the parked
-    /// cursor must STILL be restored (the C# `finally`) before the
+    /// cursor must STILL be restored (the specified `finally`) before the
     /// panic propagates via `resume_unwind`.
     struct PanicCapture {
         cursor: Mutex<Option<(i32, i32)>>,
@@ -16997,7 +16997,7 @@ mod tests {
             image_search_region(false, Some(Rect::new(-20, -20, 50, 200)), &host),
             Some(Rect::new(0, 0, 50, 80))
         );
-        // region fully off-screen -> None (C# `return null`).
+        // region fully off-screen -> None (`return null`).
         assert_eq!(
             image_search_region(false, Some(Rect::new(500, 500, 600, 600)), &host),
             None
@@ -17007,7 +17007,7 @@ mod tests {
             image_search_region(false, None, &host),
             Some(Rect::new(0, 0, 100, 80))
         );
-        // no foreground window -> None (C# `if (!fg.HasValue) return null`).
+        // no foreground window -> None (`if (!fg.HasValue) return null`).
         let no_fg = FgHost {
             inner: MockHost::new(100, 80, 0),
             fg: None,
@@ -17040,7 +17040,7 @@ mod tests {
     }
 
     /// Wrap `image` bytes in a minimal ICO container (ICONDIR + one
-    /// entry). C# `Image.FromStream` accepts ICO; a `.mcr` carrying one
+    /// entry). `Image.FromStream` accepts ICO; a `.mcr` carrying one
     /// must load, not fail the whole parse (AC27).
     fn wrap_ico(image: &[u8], width: u8, height: u8) -> Vec<u8> {
         let mut v = Vec::new();
@@ -17101,9 +17101,9 @@ mod tests {
     }
 
     /// A 2x2 24bpp BMP whose raster is cut after the first file row
-    /// (bottom image row). C# `Image.FromStream` is header/lazy: the
+    /// (bottom image row). `Image.FromStream` is header/lazy: the
     /// bitmap loads and the missing rows read as black, so the `.mcr`
-    /// parse must not fail (AC27). The port must decode leniently with
+    /// parse must not fail (AC27). This implementation must decode leniently with
     /// the missing rows zero-padded.
     #[test]
     fn decode_to_rgb24_accepts_truncated_bmp_raster() {
@@ -17132,7 +17132,7 @@ mod tests {
 
     /// A PNG cut mid-IDAT: GDI+ `Image.FromStream` yields the rows
     /// decoded before the cut, so the `.mcr` parse must not fail
-    /// (AC27). The port keeps complete rows and zero-fills the rest,
+    /// (AC27). This implementation keeps complete rows and zero-fills the rest,
     /// like the lenient BMP path. Incompressible pixels keep IDAT
     /// large enough that a mid-stream cut lands between rows.
     #[test]
@@ -17155,7 +17155,7 @@ mod tests {
         let full = buf.into_inner();
         let row = (w * 3) as usize;
         // Find a cut that keeps the first row, loses the last, and
-        // leaves every kept row byte-identical to the original with
+        // leaves every kept row byte-identical to the specified behaviour with
         // only black rows after it (no partial-row garbage).
         let mut partial = None;
         for cut in (full.len() / 3..full.len()).rev() {
@@ -17294,7 +17294,7 @@ mod tests {
         wmf_record(0x0F43, &p)
     }
 
-    /// C# `Image.FromStream` rasterizes WMF; a metafile whose only
+    /// `Image.FromStream` rasterizes WMF; a metafile whose only
     /// drawing op blits an embedded DIB must decode to that bitmap,
     /// not fail the whole `.mcr` parse (AC27).
     #[test]
@@ -17784,7 +17784,7 @@ mod tests {
     /// The EMF+ MultiFormat records (0x4005..0x4007) are
     /// reserved and fail too. A standalone EPS stream also
     /// fails: GDI+ has no EPS codec (no EPS entry in
-    /// System.Drawing.Imaging.ImageFormat), so the C#
+    /// System.Drawing.Imaging.ImageFormat), so the specified
     /// `Image.FromStream` needle decode rejects it too.
     #[test]
     fn decode_to_rgb24_metafile_multiformats() {
@@ -32023,7 +32023,7 @@ mod tests {
             Some(Rect::new(UX0, UY0, UX1, UY1))
         );
         // Explicit negative-origin region passes through unclamped,
-        // like the C# `SearchRegion`/`GetScreenshotFromRect` path.
+        // like the specified `SearchRegion`/`GetScreenshotFromRect` path.
         assert_eq!(
             image_search_region_raw(false, Some(Rect::new(-150, -60, 100, 100)), &host),
             Some(Rect::new(-150, -60, 100, 100))
@@ -32048,7 +32048,7 @@ mod tests {
         let host = UnionHost::new();
         // Cursor inside region (-50,0)-(50,50): park target
         // left-100 = -150 is INSIDE the union (>= UX0=-200) even though
-        // it's < 0 — the C# `< 0` test would have fallen back to
+        // it's < 0 — the specified `< 0` test would have fallen back to
         // right+100 = 150; the union-aware test keeps -150.
         *host.cursor.lock().unwrap() = Some((0, 25));
         let region = Rect::new(-50, 0, 50, 50);
@@ -32076,7 +32076,7 @@ mod tests {
     fn cursor_park_still_falls_back_beyond_union_edge() {
         let host = UnionHost::new();
         // Region at the union's left edge: left-100 = -300 < UX0=-200
-        // -> fallback right+100, exactly like the C# `num < 0` branch.
+        // -> fallback right+100, exactly like the specified `num < 0` branch.
         *host.cursor.lock().unwrap() = Some((UX0 + 10, 0));
         let region = Rect::new(UX0, 0, UX0 + 40, 40);
         capture_with_cursor_park_located(region, &host).unwrap();

@@ -7,8 +7,8 @@
 //!
 //! Row heights must stay in sync with `palette_rail.slint`:
 //! rail rows are 31px (buttons/submenus) / 6px (separators), popup items
-//! are 30px / 6px (WinForms `ToolStripMenuItem.Size.Height = 30`,
-//! `ToolStripSeparator.Size.Height = 6` — `MainForm.cs` designer).
+//! are 30px / 6px (the desktop UI `ToolStripMenuItem.Size.Height = 30`,
+//! `ToolStripSeparator.Size.Height = 6` — the specification designer).
 
 use crate::insert_spec::{view_insert_spec, EntryKind, PaletteEntry};
 use std::path::PathBuf;
@@ -37,7 +37,7 @@ pub struct PaletteEntryRow {
     pub kind: i32,
     /// Empty for separators.
     pub label: String,
-    /// `main_*` icon asset base name (no `.png`); empty => C# `icon00` default.
+    /// `main_*` icon asset base name (no `.png`); empty => `icon00` default.
     pub icon_name: String,
     /// Verbatim tooltip text; empty => no tooltip.
     pub tip: String,
@@ -46,7 +46,7 @@ pub struct PaletteEntryRow {
     /// Dropdown popup height in px (submenus only; see `menu_height`).
     pub menu_height: i32,
     /// Dropdown popup width in px — estimated from the longest child
-    /// label (WinForms auto-sizes `ToolStripDropDownMenu` to content).
+    /// label (the desktop UI auto-sizes `ToolStripDropDownMenu` to content).
     pub menu_width: i32,
     /// Cumulative y-offset of this row's top edge within the rail column,
     /// in px — assigned by [`palette_rows`] for the `VerticalStackWithOverflow`
@@ -80,7 +80,7 @@ fn entry_kind(e: &PaletteEntry) -> i32 {
 }
 
 fn menu_height(children: &[PaletteEntry]) -> i32 {
-    // +2 for the popup's 1px border top+bottom (border-box): the C#
+    // +2 for the popup's 1px border top+bottom (border-box): the specified
     // dropdown's designer height includes its own frame, and the rail
     // popup must match the menu popup heights (`sub-h` in main_window).
     children
@@ -96,7 +96,7 @@ fn menu_height(children: &[PaletteEntry]) -> i32 {
         + 2
 }
 
-/// Popup width: the C# `ToolStripDropDownMenu` auto-sizes to content and
+/// Popup width: the specified `ToolStripDropDownMenu` auto-sizes to content and
 /// every designer child carries the measured `Size.Width` — carried on
 /// `PaletteEntry::popup_w` verbatim. The char-count estimate remains only
 /// as a fallback for entries without a recorded width.
@@ -190,8 +190,8 @@ pub fn rail_content_height(rows: &[PaletteEntryRow]) -> i32 {
 }
 
 /// Absolute path to a `main_*` icon asset (`assets/recorder/Icons/<name>.png`).
-/// The C# `icon00` fallback has no `main_` asset; callers should substitute
-/// a real asset or leave the image empty like the original does.
+/// The `icon00` fallback has no `main_` asset; callers should substitute
+/// a real asset or leave the image empty like the specified behaviour does.
 pub fn icon_path(icon_name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../assets/recorder/Icons")
@@ -275,7 +275,7 @@ pub fn palette_overflow_slint_entries(cutoff_px: i32) -> Vec<crate::PaletteEntry
         .map(|r| {
             let mut e = row_to_slint(r);
             // The overflow dropdown lists the rail `ToolStripItem`s
-            // themselves — WinForms renders their `Text` (rail string),
+            // themselves — the desktop UI renders their `Text` (rail string),
             // not the cloned menu label: "Insert mouse command", not
             // "Mouse command...". `tip` IS the rail Text except where an
             // explicit ToolTipText overrode it (Pause/Break ->
@@ -288,7 +288,7 @@ pub fn palette_overflow_slint_entries(cutoff_px: i32) -> Vec<crate::PaletteEntry
         .collect()
 }
 
-/// Content height of the overflow dropdown in px (WinForms auto-sizes the
+/// Content height of the overflow dropdown in px (the desktop UI auto-sizes the
 /// `ToolStripDropDownMenu`): hidden entries render at menu-item metrics
 /// (30px items / 6px separators, same as [`PalettePopup`] children) + 2px
 /// border, matching `menu_height`'s border-box convention. The hidden SET is

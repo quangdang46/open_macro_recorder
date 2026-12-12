@@ -1,12 +1,12 @@
-//! Port of `MacroCommandsCollection` (MacroCommandsCollection.cs): the
+//! Port of `MacroCommandsCollection`: the
 //! ordered command list plus the LABEL name -> index map, PLAY MACRO
 //! inlining with `#ext<N>` suffixes and the `ImportedCommandsCounter`
 //! bookkeeping used for `LastCmdPlayed` reporting.
 //!
-//! Deviations from the C#, all in the direction of keeping the index-based
-//! label map consistent (the C# stores `LabelCommand` object references whose
+//! Deviations from the specified, all in the direction of keeping the index-based
+//! label map consistent (the specified stores `LabelCommand` object references whose
 //! `CommandIndex` field is bumped on insert):
-//! - `insert_at` does NOT register a LABEL (faithful — C# `InsertAt` never
+//! - `insert_at` does NOT register a LABEL (faithful — `InsertAt` never
 //!   touches `LabelCommands`), but it does shift existing label indices.
 //! - `remove_at`/`remove_range`/`clear` keep `label_commands` in sync; the
 //!   C# leaves stale entries behind.
@@ -21,14 +21,14 @@ use std::sync::Arc;
 
 use crate::command::SharedCommand;
 
-/// Verbatim port of the C# duplicate-label warning
+/// Verbatim implementation of the specified duplicate-label warning
 /// (`MacroCommandsCollection.Add` -> `Host.ShowMessage`).
 pub const DUP_LABEL_WARNING: &str = "Warning!\nMultiple LABELS with the same name detected in your macro.\nThis may cause incorrect playback when using GOTO commands.";
 
 /// Parses an `.mcr` file into commands — the Rust counterpart of
 /// `MacroCommand.ReadCommandsFromFile` + `PlayMacroCommand.GetCommandsCollection`.
 ///
-/// Implementations must mirror the C# leniency: a missing/unreadable file or
+/// Implementations must mirror the specified leniency: a missing/unreadable file or
 /// unparseable lines yield fewer (or zero) commands, never an error — the
 /// C# returns an empty list for `!File.Exists` and `CreateFromCommandString`
 /// returning null skips the line.
@@ -84,31 +84,31 @@ pub fn playback_collection(commands: Vec<SharedCommand>) -> MacroCommandsCollect
     c
 }
 
-/// Duplicate-LABEL warning sink — replaces C# `Host?.ShowMessage`.
+/// Duplicate-LABEL warning sink — replaces `Host?.ShowMessage`.
 type MessageHandler = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// Ordered store of commands — port of `MacroCommandsCollection : CollectionBase`.
+/// Ordered store of commands — implementation of `MacroCommandsCollection : CollectionBase`.
 ///
 /// `Send + Sync`: commands are `Arc<Mutex<dyn MacroCommand>>` and the
 /// message handler is `Send + Sync`, so the collection can be shared between
-/// the UI thread (editing) and the playback worker like the C# `PlayList`.
+/// the UI thread (editing) and the playback worker like the specified `PlayList`.
 pub struct MacroCommandsCollection {
     commands: Vec<SharedCommand>,
-    /// LABEL name -> command index (C# `LabelCommands`, which maps to the
+    /// LABEL name -> command index (`LabelCommands`, which maps to the
     /// `LabelCommand` object; indices are kept in sync by add/insert/remove).
     label_commands: HashMap<String, usize>,
-    /// C# `ImportedCommandsCounter` — total commands inlined via PLAY MACRO.
+    /// `ImportedCommandsCounter` — total commands inlined via PLAY MACRO.
     imported_commands_counter: usize,
-    /// C# `_nestedPlayMacroCounter` — `#ext<N>` suffix serial number.
+    /// `_nestedPlayMacroCounter` — `#ext<N>` suffix serial number.
     nested_play_macro_counter: usize,
     parser: Option<Arc<dyn MacroFileParser>>,
-    /// Replaces C# `Host?.ShowMessage` for the duplicate-LABEL warning.
+    /// Replaces `Host?.ShowMessage` for the duplicate-LABEL warning.
     /// Wire e.g. `move |msg| playback_host.show_message(msg)`.
     message_handler: Option<MessageHandler>,
-    /// Whether `add` inlines PLAY MACRO children. `true` matches the C#
+    /// Whether `add` inlines PLAY MACRO children. `true` matches the specified
     /// `MacroCommandsCollection` — which only ever exists as the per-play
     /// playback collection built by `PrepareCollectionForPlayback`. The
-    /// document model (C# `listCommands.Items`, one row per command) must
+    /// document model (`listCommands.Items`, one row per command) must
     /// keep PLAY MACRO as a single row, so the app sets this `false`.
     inline_play_macro: bool,
 }
@@ -134,20 +134,20 @@ impl MacroCommandsCollection {
 
     /// Inject the `.mcr` file parser used by PLAY MACRO inlining. Without one
     /// a PLAY MACRO behaves like a missing file (command kept, nothing
-    /// inlined) — matching the C# `File.Exists == false` path.
+    /// inlined) — matching the specified `File.Exists == false` path.
     pub fn set_parser(&mut self, parser: impl MacroFileParser + 'static) {
         self.parser = Some(Arc::new(parser));
     }
 
     /// Document-model mode: `add` keeps PLAY MACRO as a single command —
-    /// the C# `listCommands` ListView never inlines; only the playback
+    /// the specified `listCommands` ListView never inlines; only the playback
     /// collection built per play does. Defaults to `true` (C# collection
     /// semantics); the app document sets `false`.
     pub fn set_inline_play_macro(&mut self, inline: bool) {
         self.inline_play_macro = inline;
     }
 
-    /// C# `new MacroCommandsCollection(playbackForm, cmds)` —
+    /// `new MacroCommandsCollection(playbackForm, cmds)` —
     /// `PrepareCollectionForPlayback` + the `IEnumerable<MacroCommand>`
     /// ctor: a FRESH collection (inlining enabled, own `#ext` counter)
     /// that `Add`s each command, recursively expanding PLAY MACRO files.
@@ -176,9 +176,9 @@ impl MacroCommandsCollection {
         self.add_inner(command, 0, &mut Vec::new());
     }
 
-    /// Recursion depth cap for PLAY MACRO inlining — the C# recurses
+    /// Recursion depth cap for PLAY MACRO inlining — the specified recurses
     /// unboundedly (and would overflow its own stack on a cyclic
-    /// include); the port stops inlining past this depth instead of
+    /// include); this implementation stops inlining past this depth instead of
     /// aborting the process (never-crash policy, see internal notes).
     const PLAY_MACRO_MAX_DEPTH: usize = 100;
 
@@ -202,7 +202,7 @@ impl MacroCommandsCollection {
             .play_macro_path();
 
         if let Some(name) = label_name {
-            // C# `LabelCommands.Add` throws ArgumentException on a duplicate
+            // `LabelCommands.Add` throws ArgumentException on a duplicate
             // key, caught and reported via ShowMessage; the FIRST label wins
             // (the dict entry is not overwritten).
             if self.label_commands.contains_key(&name) {
@@ -223,8 +223,8 @@ impl MacroCommandsCollection {
             && self.commands.len() < Self::PLAY_MACRO_MAX_COMMANDS
         {
             if let Some(path) = play_macro_path {
-                // Cycle guard: the C# recurses unboundedly and overflows
-                // its own stack on a cyclic include; the port keeps the
+                // Cycle guard: the specified recurses unboundedly and overflows
+                // its own stack on a cyclic include; this implementation keeps the
                 // PLAY MACRO command but skips inlining when the target
                 // is already on the import stack (never-crash policy).
                 let key = std::fs::canonicalize(&path)
@@ -255,7 +255,7 @@ impl MacroCommandsCollection {
                     // in this same file bumps the shared counter via its
                     // recursive `Add`, so later siblings get a higher
                     // suffix (and a LABEL/GOTO pair can end up with
-                    // DIFFERENT suffixes — an original quirk we keep).
+                    // DIFFERENT suffixes — an specified quirk we keep).
                     let suffix = format!("#ext{}", self.nested_play_macro_counter);
                     item.lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -268,9 +268,9 @@ impl MacroCommandsCollection {
         }
     }
 
-    /// Port of `InsertAt` minus the C# `CommandIndex` bookkeeping (indices
+    /// Port of `InsertAt` minus the specified `CommandIndex` bookkeeping (indices
     /// live on `CommandContext`, not on commands). LABEL registration is
-    /// intentionally skipped — faithful to the C#.
+    /// intentionally skipped — faithful to the specified.
     pub fn insert_at(&mut self, index: usize, command: SharedCommand) {
         self.commands.insert(index, command);
         for i in self.label_commands.values_mut() {
@@ -281,7 +281,7 @@ impl MacroCommandsCollection {
     }
 
     /// `CollectionBase.RemoveAt` equivalent, keeping the label map in sync
-    /// (the C# leaves stale `LabelCommands` entries — see module docs).
+    /// (the specified leaves stale `LabelCommands` entries — see module docs).
     pub fn remove_at(&mut self, index: usize) {
         self.commands.remove(index);
         self.label_commands.retain(|_, i| {
@@ -315,7 +315,7 @@ impl MacroCommandsCollection {
     }
 
     /// `Clear` equivalent. Also resets the label map and import counters —
-    /// the C# leaves them stale, which only "works" because callers build a
+    /// the specified leaves them stale, which only "works" because callers build a
     /// fresh collection per macro.
     pub fn clear(&mut self) {
         self.commands.clear();
@@ -350,7 +350,7 @@ impl MacroCommandsCollection {
         self.commands.iter().position(|c| Arc::ptr_eq(c, command))
     }
 
-    /// LABEL name -> command index (C# `LabelCommands[name].CommandIndex`).
+    /// LABEL name -> command index (`LabelCommands[name].CommandIndex`).
     pub fn label_commands(&self) -> &HashMap<String, usize> {
         &self.label_commands
     }
@@ -359,12 +359,12 @@ impl MacroCommandsCollection {
         self.label_commands.get(name).copied()
     }
 
-    /// C# `ImportedCommandsCounter`.
+    /// `ImportedCommandsCounter`.
     pub fn imported_commands_counter(&self) -> usize {
         self.imported_commands_counter
     }
 
-    /// C# `lastCmdPlayed = _currCmdNumber - ImportedCommandsCounter`
+    /// `lastCmdPlayed = _currCmdNumber - ImportedCommandsCounter`
     /// (PlaybackEngine.Finish / PlaybackForm) — SIGNED int math that can
     /// go negative inside an inlined PLAY MACRO region; consumers clamp
     /// (`startIdx + lastCmdPlayed - 1`). Matches the engine's isize path.
@@ -389,7 +389,7 @@ impl MacroCommandsCollection {
         self.commands.iter().skip(start).cloned().collect()
     }
 
-    /// `PlayToCursor`: the C# does `commands.Take(end + 1)` where `end` is
+    /// `PlayToCursor`: the specified does `commands.Take(end + 1)` where `end` is
     /// the first selected index (or `Count - 1` when nothing is selected) —
     /// i.e. everything from the start through the cursor INCLUSIVE. Pass
     /// that cursor index here.
@@ -472,7 +472,7 @@ mod tests {
     }
 
     /// Parser returning canned command lists keyed by path (missing path ->
-    /// empty, like C# `File.Exists == false`).
+    /// empty, like `File.Exists == false`).
     struct MapParser {
         files: StdHashMap<String, Vec<SharedCommand>>,
     }
@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn document_mode_keeps_play_macro_single_row() {
-        // C# `listCommands.Items`: the document stores one row per command;
+        // `listCommands.Items`: the document stores one row per command;
         // PLAY MACRO is never expanded in place (only the playback
         // collection inlines).
         let mut c = MacroCommandsCollection::new();
@@ -581,7 +581,7 @@ mod tests {
 
     #[test]
     fn playback_collection_inlines_from_document_commands() {
-        // C# `PrepareCollectionForPlayback` + collection ctor: slicing the
+        // `PrepareCollectionForPlayback` + collection ctor: slicing the
         // document and building a playback collection expands PLAY MACRO
         // children fresh, with #ext suffixes and ImportedCommandsCounter.
         let mut doc = MacroCommandsCollection::new();
@@ -643,8 +643,8 @@ mod tests {
 
     #[test]
     fn cyclic_play_macro_inlining_terminates() {
-        // a.mcr -> b.mcr -> a.mcr: the C# recurses until stack overflow;
-        // the port keeps each PLAY MACRO command but skips re-inlining a
+        // a.mcr -> b.mcr -> a.mcr: the specified recurses until stack overflow;
+        // this implementation keeps each PLAY MACRO command but skips re-inlining a
         // path already on the import stack.
         let mut c = MacroCommandsCollection::new();
         c.set_parser(parser(&[
@@ -670,7 +670,7 @@ mod tests {
         // C# evaluates `"#ext" + _nestedPlayMacroCounter` per item inside
         // the import loop: a nested PLAY MACRO between a LABEL and its
         // GOTO bumps the counter, so the pair ends up with DIFFERENT
-        // suffixes and the jump is broken — an original quirk kept 1:1.
+        // suffixes and the jump is broken — an specified quirk kept 1:1.
         let mut c = MacroCommandsCollection::new();
         c.set_parser(parser(&[
             ("parent.mcr", vec![label("x"), play("child.mcr"), goto("x")]),

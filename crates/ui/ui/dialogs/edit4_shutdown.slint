@@ -1,4 +1,4 @@
-// EditShutdownForm — port of src-reference/MacroRecorder/MacroRecorder/EditShutdownForm.cs.
+// EditShutdownForm — implementation of the specification.
 // SHUTDOWN command: Shutdown / Reboot / Log Off / Lock (DropDownList combo).
 
 import { DialogKeyScope, EditDialogBase, EditableCombo, ComboPopup } from "../edit_dialog_base.slint";
@@ -16,7 +16,7 @@ export component EditShutdownForm inherits EditDialogBase {
     title-text: "Shutdown macro command properties";
 
     // ShutType-1 = combo SelectedIndex (ShutdownType enum order:
-    // Shutdown=1, Reboot=2, LogOff=3, Lock=4 — see Primitives.cs).
+    // Shutdown=1, Reboot=2, LogOff=3, Lock=4 — see the specification).
     in-out property <int> shut-index: 0;
     in-out property <string> shut-text: "";
     in property <[string]> shut-values: ["Shutdown", "Reboot", "Log Off", "Lock"];
@@ -48,7 +48,7 @@ export component EditShutdownForm inherits EditDialogBase {
     }
 
     // Dropdown overlay — declared last so it paints above sibling
-    // controls (a WinForms ComboBox dropdown is a top-level window).
+    // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if shut-combo.open && shut-combo.values.length > 0 : ComboPopup {
         x: 211px;
         y: 149px;

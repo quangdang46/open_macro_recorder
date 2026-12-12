@@ -1,4 +1,4 @@
-// BulkEditTimeoutsForm — port of src-reference/MacroRecorder/MacroRecorder/BulkEditTimeoutsForm.cs
+// BulkEditTimeoutsForm — implementation of the specification
 // (309x268 client). "Bulk Edit Timeouts".
 
 import { DialogKeyScope, DlgButton } from "../edit_dialog_base.slint";
@@ -32,7 +32,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
 
     // label1 at (12,9) — 2-line caption.
     // BulkEditTimeoutsForm sets AcceptButton=btnOk and CancelButton=btnCancel
-    // (BulkEditTimeoutsForm.cs:151,154), so Enter commits and Esc cancels.
+    //, so Enter commits and Esc cancels.
     dlg-keys := DialogKeyScope {
         x: 0px;
         y: 0px;
@@ -109,7 +109,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         width: 75px;
         height: 23px;
         text: "OK";
-        // C# `AcceptButton` — themed default-button border.
+        // `AcceptButton` — themed default-button border.
         default-button: true;
         clicked => { root.ok(); }
     }

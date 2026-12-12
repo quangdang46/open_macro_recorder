@@ -1,6 +1,6 @@
-// ImageOverlayForm — port of src-reference/MacroRecorder/MacroRecorder/ImageOverlayForm.cs: a fullscreen
+// ImageOverlayForm — implementation of the specification: a fullscreen
 // pale-yellow overlay for rubber-band region selection.
-// WinForms uses Form.Opacity=0.3 over BackColor #ffffc0; Rust applies
+// the desktop UI uses Form.Opacity=0.3 over BackColor #ffffc0; Rust applies
 // the same 0.3 as uniform WINDOW alpha (strips::install_window_alpha),
 // so the slint paints the opaque BackColor and lets the OS fade it.
 // On platforms without window alpha the sheet stays opaque (documented).
@@ -16,11 +16,11 @@ export component ImageOverlayForm inherits Window {
     height: root.screen-height;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    // C# `BackColor = Color.FromArgb(255, 255, 192)` — the whole client
+    // `BackColor = Color.FromArgb(255, 255, 192)` — the whole client
     // is pale yellow; Form.Opacity=0.3 (window alpha) fades it over
     // the desktop.
     background: #ffffc0;
-    // C# `Text = "EditFindImageOverlayForm"` (verbatim, sic).
+    // `Text = "EditFindImageOverlayForm"` (verbatim, sic).
     title: "EditFindImageOverlayForm";
 
     callback region-selected(x: float, y: float, w: float, h: float);
@@ -28,7 +28,7 @@ export component ImageOverlayForm inherits Window {
     // C# MouseDown latches `_clickPoint` from the GLOBAL
     // `Control.MousePosition` (not window-relative coords) — Rust
     // re-samples `Host::get_cursor_pos` here so the drag anchor matches
-    // the original even if the window is not at the screen origin.
+    // the specified behaviour even if the window is not at the screen origin.
     callback drag-begin();
 
     // Drag state in window px (MouseArea mouse-x/y are lengths).
@@ -37,7 +37,7 @@ export component ImageOverlayForm inherits Window {
     in-out property <length> drag-cur-x: 0px;
     in-out property <length> drag-cur-y: 0px;
     in-out property <bool> dragging: false;
-    // C# `_currentTopLeft`/`_currentBottomRight` only update in MouseMove
+    // `_currentTopLeft`/`_currentBottomRight` only update in MouseMove
     // while the button is down; a click with no move leaves them (0,0),
     // so SelectedRectangle stays (0,0,0,0) — not a rect at the click.
     in-out property <bool> moved: false;
@@ -59,7 +59,7 @@ export component ImageOverlayForm inherits Window {
         horizontal-alignment: center;
     }
 
-    // Selection rectangle, drawn while dragging (WinForms draws a dashed
+    // Selection rectangle, drawn while dragging (the desktop UI draws a dashed
     // black frame; Slint borders cannot dash — solid noted).
     Rectangle {
         visible: root.dragging;
@@ -85,7 +85,7 @@ export component ImageOverlayForm inherits Window {
                 root.drag-cur-x = self.mouse-x;
                 root.drag-cur-y = self.mouse-y;
                 // Rust overwrites start/cur with GLOBAL cursor coords
-                // (C# `Control.MousePosition`); the mouse-x/y values
+                // (`Control.MousePosition`); the mouse-x/y values
                 // above are only the fallback for hosts without
                 // `get_cursor_pos` (headless/mock).
                 root.drag-begin();

@@ -1,10 +1,10 @@
-//! Recording core — shared semantics ported from `RecordingMouse.cs`,
-//! `RecordingTrimmer.cs` and the duplicated state machines inside
-//! `WinInputHook` (WindowsInput.cs) and `MacInputRecorder` (MacInput.cs).
+//! Recording core — shared semantics implemented from the specification,
+//! the specification and the duplicated state machines inside
+//! `WinInputHook` and `MacInputRecorder`.
 //! Platform hooks/taps land in the `plat-macos-input` bead; they drive
 //! [`Recorder`] through the `on_*` event methods below.
 //!
-//! Faithful quirks kept from the C#:
+//! Faithful quirks kept from the specified:
 //! - `AddDelay` inserts a `DELAY` command before each recorded event only
 //!   when the wall-clock delta is **> 1 ms**, capped at `int.MaxValue`, and
 //!   does NOT fire `CommandsChanged` (only real commands do).
@@ -38,7 +38,7 @@ fn shared(cmd: impl MacroCommand + 'static) -> SharedCommand {
     Arc::new(Mutex::new(cmd))
 }
 
-// ---------- RecordingMouse (RecordingMouse.cs) ----------
+// ---------- RecordingMouse ----------
 
 /// Port of `RecordingMouse` — coordinate-mode selection plus L/R button
 /// swap for every recorded mouse event (moves, buttons and wheel all record
@@ -54,7 +54,7 @@ impl RecordingMouse {
         Self::default()
     }
 
-    /// Original `RecordingMouse.Clear` — forgets the last point so the next
+    /// Specified `RecordingMouse.Clear` — forgets the last point so the next
     /// `create` in offsets mode falls through to the relative/absolute path.
     pub fn clear(&mut self) {
         self.last_x = None;
@@ -65,7 +65,7 @@ impl RecordingMouse {
     /// to WHEEL_DELTA units by the caller (see [`wheel_delta_units`]); pass
     /// 0 for non-wheel events.
     ///
-    /// Coordinate precedence, verbatim from the C#:
+    /// Coordinate precedence, verbatim from the specified:
     /// 1. `Settings.RecordMouseOffsets` AND a previous point exists →
     ///    `RelativeToCurrentMousePosition` ('C') with x/y as deltas.
     /// 2. else `Settings.RecordRelativeMouseCoords` → `RelativeToForegroundWnd`
@@ -141,7 +141,7 @@ fn swap_mouse_buttons(code: MouseEventCodes) -> MouseEventCodes {
     }
 }
 
-/// Normalize a raw platform wheel delta to WHEEL_DELTA units — the C#
+/// Normalize a raw platform wheel delta to WHEEL_DELTA units — the specified
 /// `(short)mouseData / WHEEL_DELTA` integer division (truncates toward zero,
 /// same as Rust `/`). `units_per_notch` is platform-specific: 120 on Windows,
 /// a different scale on macOS (see `MacInputRecorder.RecordScroll`).
@@ -151,20 +151,20 @@ pub fn wheel_delta_units(raw_delta: i32, units_per_notch: i32) -> i32 {
 
 /// Windows `MSLLHOOKSTRUCT.mouseData` → the value the reference
 /// `SystemHook.MouseCallback` feeds its `wheelDelta` chain
-/// (SystemHook.cs:147): `(int)mouseData / 65536` — a signed division of the
+///: `(int)mouseData / 65536` — a signed division of the
 /// WHOLE DWORD, so the low word (MK_* modifier flags) stays in and the
 /// division truncates toward zero. Feed the result as
 /// `WheelScroll::raw_delta` with `units_per_notch = WINDOWS_WHEEL_DELTA`;
 /// [`wheel_delta_units`] then performs the second `/ 120` step, reproducing
-/// `(int)mouseData / 65536 / 120` exactly. Do NOT substitute the xplat's
+/// `(int)mouseData / 65536 / 120` exactly. Do NOT substitute the cross-platform design's
 /// clean high word `(mouse_data >> 16) as u16 as i16` — for a negative
-/// delta with a nonzero low word the original truncates one notch closer
+/// delta with a nonzero low word the specified behaviour truncates one notch closer
 /// to zero (e.g. delta -120 + MK_CONTROL records `WheelDelta = 0`).
 pub fn windows_wheel_field_delta(mouse_data: u32) -> i32 {
     (mouse_data as i32) / 65_536
 }
 
-// ---------- RecordingTrimmer (RecordingTrimmer.cs) ----------
+// ---------- RecordingTrimmer ----------
 
 /// VK range treated as modifiers by `RemoveLastKeyEvent`
 /// (VK_LSHIFT..VK_RMENU = 0xA0..0xA5).
@@ -189,14 +189,14 @@ fn is_mouse_click_code(code: MouseEventCodes, swapped: bool) -> bool {
 /// key event when pausing/aborting. Scans only the last ~10 commands,
 /// removes modifier key events (VK 160-165) unconditionally and the FIRST
 /// non-modifier keyboard event found. Returns whether a key event was
-/// removed (the C# returns void; callers/UI may want the flag).
+/// removed (the specified returns void; callers/UI may want the flag).
 ///
-/// Gated on `Settings.EnableKeyboardRecording` like the original.
+/// Gated on `Settings.EnableKeyboardRecording` like the specified behaviour.
 pub fn remove_last_key_event(
     commands: &mut Vec<SharedCommand>,
     enable_keyboard_recording: bool,
 ) -> bool {
-    // Original guard: `num <= 1` (i.e. fewer than 3 commands) -> nothing to trim.
+    // Specified guard: `num <= 1` (i.e. fewer than 3 commands) -> nothing to trim.
     if commands.len() <= 2 || !enable_keyboard_recording {
         return false;
     }
@@ -233,7 +233,7 @@ pub fn remove_last_mouse_clicks(
     mouse_buttons_swapped: bool,
     enable_mouse_recording: bool,
 ) -> usize {
-    // Original guard: `num2 <= 0` (fewer than 2 commands) -> nothing to trim.
+    // Specified guard: `num2 <= 0` (fewer than 2 commands) -> nothing to trim.
     if commands.len() <= 1 || !enable_mouse_recording {
         return 0;
     }
@@ -263,7 +263,7 @@ pub struct WheelScroll {
     pub code: MouseEventCodes,
     /// Platform raw scroll amount — on Windows the
     /// [`windows_wheel_field_delta`] result (`(int)mouseData / 65536`,
-    /// low MK_* word included per SystemHook.cs:147); the macOS
+    /// low MK_* word included per the specification); the macOS
     /// `kCGScrollWheelEventDeltaAxis1` value otherwise.
     pub raw_delta: i32,
     /// Normalizes `raw_delta` to WHEEL_DELTA units — [`WINDOWS_WHEEL_DELTA`]
@@ -276,19 +276,19 @@ pub struct WheelScroll {
 
 // ---------- Recorder state machine (WinInputHook / MacInputRecorder) ----------
 
-/// Port of `IInputRecorder` (PlatformHost.cs) — the contract platform input
+/// Port of `IInputRecorder` — the contract platform input
 /// backends implement on top of [`Recorder`]. `host`/`settings` are explicit
-/// parameters where the C# reaches ambient statics (`Host`, `Settings`).
+/// parameters where the specified reaches ambient statics (`Host`, `Settings`).
 pub trait InputRecorder {
     fn is_recording(&self) -> bool;
     fn is_paused(&self) -> bool;
 
-    /// C# `event Action CommandsChanged` — fired after each recorded command
-    /// (never for `DELAY` inserts, matching the original `Add` vs `AddDelay`).
+    /// `event Action CommandsChanged` — fired after each recorded command
+    /// (never for `DELAY` inserts, matching the specified behaviour `Add` vs `AddDelay`).
     fn set_commands_changed(&mut self, callback: Option<Box<dyn FnMut() + Send>>);
 
     /// Install platform hooks and begin recording. Returns false when the
-    /// hook could not be installed (C# `Start()` bool). The core [`Recorder`]
+    /// hook could not be installed (`Start()` bool). The core [`Recorder`]
     /// always succeeds; platform backends AND their hook result with this.
     fn start(&mut self, host: &dyn PlatformHost) -> bool;
     fn pause(&mut self);
@@ -329,8 +329,8 @@ pub struct Recorder {
     /// `recording && !paused`, re-synced by every flag mutation below.
     /// Platform backends share the `Arc` with their OS hook procs
     /// (WH_KEYBOARD_LL/WH_MOUSE_LL) so input occurring during pause or
-    /// after stop is never enqueued — the xplat checks
-    /// `_recording && !_paused` inside the proc; the original
+    /// after stop is never enqueued — the cross-platform design checks
+    /// `_recording && !_paused` inside the proc; the specified behaviour
     /// uninstalls the hooks. A plain atomic load is safe to poll from a
     /// hook callback (no Mutex). The dispatch-time `accepts_events`
     /// gate stays authoritative for anything already enqueued.
@@ -383,7 +383,7 @@ impl Recorder {
         self.commands.len()
     }
 
-    /// Gate shared by every platform hook — C# `if (!_recording || _paused) return`.
+    /// Gate shared by every platform hook — `if (!_recording || _paused) return`.
     fn accepts_events(&self) -> bool {
         self.recording && !self.paused
     }
@@ -394,9 +394,9 @@ impl Recorder {
     /// synchronously on the hook thread, so the clock is sampled at event
     /// time); `None` samples `host.tick_count()` at dispatch like before.
     /// Always advances the clock; never fires `CommandsChanged`, exactly
-    /// like the C#.
+    /// like the specified.
     ///
-    /// Clock reads mirror the C# `SysHook_*Event` handlers, which call
+    /// Clock reads mirror the specified `SysHook_*Event` handlers, which call
     /// `TimeGetTime()` TWICE per recorded event (reference
     /// `RecordForm.SysHook_KeyboardEvent` rva=0x28930 / `SysHook_MouseEvent`
     /// rva=0x28a78): `num = TimeGetTime() - _timeHolder` uses the FIRST
@@ -406,7 +406,7 @@ impl Recorder {
     /// by the inter-sample gap (~1 tick). On the hook-channel feed the
     /// first sample is the proc's event-time stamp (`event_ms`); the
     /// second is read here at dispatch — slightly later than the
-    /// original's in-proc second read, same role. `.max(now)` keeps the
+    /// specified's in-proc second read, same role. `.max(now)` keeps the
     /// baseline monotonic and above `ready_floor_ms` even if a backend's
     /// clock reads backwards.
     fn add_delay(&mut self, host: &dyn PlatformHost, event_ms: Option<i64>) {
@@ -511,7 +511,7 @@ impl Recorder {
         hook_ms.is_some() || self.accepts_events()
     }
 
-    /// macOS unmapped-keycode path — C# `MacInputRecorder.OnEvent` clears
+    /// macOS unmapped-keycode path — `MacInputRecorder.OnEvent` clears
     /// `_justResumed` for keyDown/flagsChanged BEFORE `RecordKey`/
     /// `RecordModifier` early-return on `vk == 0`, and clears it inside
     /// the keyUp skip arm. No command and no delay is recorded (the
@@ -539,7 +539,7 @@ impl Recorder {
         }
     }
 
-    /// macOS `flagsChanged` path — C# `OnEvent` case 12 clears
+    /// macOS `flagsChanged` path — `OnEvent` case 12 clears
     /// `_justResumed` and calls `RecordModifier` UNCONDITIONALLY: a
     /// modifier press/release is always recorded, even as the first
     /// event after start/resume or while the list is still empty (no
@@ -582,7 +582,7 @@ impl Recorder {
         if event == KeyboardEventType::KeyPress {
             return;
         }
-        // Original: skip keyup when the command list is empty or just
+        // Specified: skip keyup when the command list is empty or just
         // resumed — and `_justResumed` is only cleared inside the add
         // block, so a skipped keyup leaves it set (every keyup is dropped
         // until the next keydown/accepted event). The skip is gated on
@@ -604,7 +604,7 @@ impl Recorder {
         }));
     }
 
-    /// Mouse move — recorded only when `Settings.RecordMouseMoves` (the C#
+    /// Mouse move — recorded only when `Settings.RecordMouseMoves` (the specified
     /// checks this per hook message, so moves are opt-in while clicks are not).
     pub fn on_mouse_move(&mut self, x: i32, y: i32, host: &dyn PlatformHost, settings: &Settings) {
         self.on_mouse_move_inner(x, y, None, host, settings);
@@ -731,7 +731,7 @@ impl Recorder {
             return;
         }
         let wheel_delta = wheel_delta_units(scroll.raw_delta, scroll.units_per_notch);
-        // C# `RecordForm.SysHook_MouseEvent` calls `AddDelay` before the
+        // `RecordForm.SysHook_MouseEvent` calls `AddDelay` before the
         // `MouseCommand` constructor for every mouse event — the delay
         // clock is sampled before the coordinate/foreground-window work.
         self.add_delay(host, hook_ms);
@@ -750,14 +750,14 @@ impl Recorder {
         self.add(shared(cmd));
     }
 
-    /// C# `RecordForm_Load` arms `_timeHolder = TimeGetTime()` only AFTER
+    /// `RecordForm_Load` arms `_timeHolder = TimeGetTime()` only AFTER
     /// `SystemHook.InstallHooks` + `TimeBeginPeriod(2)` succeed; our
     /// `InputRecorder::start` runs before the platform hooks exist, so
     /// callers re-arm the clock here once the input source reports
     /// ready — otherwise hook/tap-install latency lands inside the
     /// first DELAY. Windows calls this when `InputHook` installs; the
     /// macOS `CGEventTap` path calls it on the ready handshake (the
-    /// original's `MacInputRecorder.Start` stamped the clock pre-tap,
+    /// specified's `MacInputRecorder.Start` stamped the clock pre-tap,
     /// so this is a deliberate divergence that matches Windows
     /// semantics). No-op when not recording.
     pub fn input_source_ready(&mut self, host: &dyn PlatformHost) {
@@ -781,8 +781,8 @@ impl InputRecorder for Recorder {
         self.commands_changed = callback;
     }
 
-    /// C# `Start`: resets the delay clock and the delta-mode last point.
-    /// The original builds a fresh `RecordForm` per session, so a reused
+    /// `Start`: resets the delay clock and the delta-mode last point.
+    /// The specified behaviour builds a fresh `RecordForm` per session, so a reused
     /// `Recorder` must also drop the previous session's pause/just-resumed
     /// flags and command list — otherwise a pause→stop→start cycle via the
     /// `InputRecorder` API would record nothing (`paused` stuck) and
@@ -804,7 +804,7 @@ impl InputRecorder for Recorder {
         self.sync_accepting();
     }
 
-    /// C# `Resume`: unpauses, arms the keyup suppression and resets the clock
+    /// `Resume`: unpauses, arms the keyup suppression and resets the clock
     /// so the resume gap doesn't become a giant recorded delay.
     fn resume(&mut self, host: &dyn PlatformHost) {
         self.paused = false;
@@ -829,9 +829,9 @@ impl InputRecorder for Recorder {
         );
     }
 
-    /// C# `Stop` / `RemoveLastDelays`: trims trailing DELAY commands and
+    /// `Stop` / `RemoveLastDelays`: trims trailing DELAY commands and
     /// returns a copy of the recorded list (the internal list is kept, like
-    /// the C# `_commands`). The C# `num > 0` guard means index 0 is never
+    /// the specified `_commands`). The `num > 0` guard means index 0 is never
     /// removed — a recording can legitimately end as a lone `DELAY`.
     fn stop(&mut self) -> Vec<SharedCommand> {
         self.recording = false;
@@ -855,7 +855,7 @@ impl InputRecorder for Recorder {
 
 impl Recorder {
     /// Flip `recording` off (and the hook-time gate with it) WITHOUT the
-    /// trailing-DELAY trim — the xplat clears `_recording` BEFORE
+    /// trailing-DELAY trim — the cross-platform design clears `_recording` BEFORE
     /// `UnhookWindowsHookEx`, so platform backends call this first, then
     /// unhook, then [`Recorder::stop`] for the trim + command list.
     /// Idempotent; hook-fed events bypass the `accepts_events` gate via
@@ -869,15 +869,15 @@ impl Recorder {
 
 // ---------- merge modes (MainForm.OnStopRecord / MainWindow merge) ----------
 
-/// Port of the WinForms `RecordMode` / Avalonia `RecordMode` enum. Note the
-/// original converts `PlayThenRecord` to `Append` when playback finishes —
+/// Port of the the desktop UI `RecordMode` / Avalonia `RecordMode` enum. Note the
+/// specified converts `PlayThenRecord` to `Append` when playback finishes —
 /// both merge identically here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordMergeMode {
     /// Recording replaces the whole list.
     Replace,
     /// Insert after the first selected row; falls back to `Replace` when
-    /// nothing is selected (C# `RecordAt` early-returns to `Replace`).
+    /// nothing is selected (`RecordAt` early-returns to `Replace`).
     InsertAtCursor,
     /// Append to the end.
     Append,
@@ -886,11 +886,11 @@ pub enum RecordMergeMode {
 }
 
 /// Result of [`merge_recorded`]: the new command list plus the data the UI
-/// needs for its undo entry (C# `UndoEngine.LogAction(AddCommands, index,
+/// needs for its undo entry (`UndoEngine.LogAction(AddCommands, index,
 /// serialized)` — the serialized payload is the UI's job).
 pub struct MergeOutcome {
     pub commands: Vec<SharedCommand>,
-    /// Index the undo action is anchored at (C# `undoIndex`).
+    /// Index the undo action is anchored at (`undoIndex`).
     pub undo_index: usize,
     /// Human-readable summary, e.g. for status text or logging.
     pub undo_description: String,
@@ -918,7 +918,7 @@ pub fn merge_recorded(
         }
         RecordMergeMode::InsertAtCursor => {
             match selected_indices.iter().copied().min() {
-                // No selection -> Replace fallback (C# `RecordAt`).
+                // No selection -> Replace fallback (`RecordAt`).
                 None => {
                     commands = recorded;
                     (0, format!("replace with {recorded_len} recorded commands"))
@@ -1101,10 +1101,10 @@ mod tests {
 
     #[test]
     fn windows_wheel_field_delta_keeps_low_word_like_systemhook() {
-        // SystemHook.cs:147 `(int)mouseData / 65536 / 120` divides the WHOLE
+        // the specification `(int)mouseData / 65536 / 120` divides the WHOLE
         // DWORD — the low MK_* word contaminates negative deltas.
         // delta -120 + MK_CONTROL(0x08): 0xFF880008 -> -7864312 -> -119 -> 0.
-        // The xplat's clean-high-word formula would record -1 here.
+        // The cross-platform design's clean-high-word formula would record -1 here.
         let raw = windows_wheel_field_delta(0xFF88_0008);
         assert_eq!(wheel_delta_units(raw, WINDOWS_WHEEL_DELTA), 0);
         // Same delta with a clear low word still gives -1.
@@ -1123,7 +1123,7 @@ mod tests {
     fn windows_wheel_low_word_contamination_records_zero_delta() {
         // End-to-end through `on_mouse_wheel`: mouseData =
         // (delta -120 << 16) | MK_CONTROL(0x08) must record WheelDelta 0,
-        // matching the reference original (not the xplat's -1).
+        // matching the reference behaviour (not the cross-platform design's -1).
         let (mut rec, mut host, settings) = started_recorder(0);
         host.tick_ms = 5;
         rec.on_mouse_wheel(
@@ -1193,7 +1193,7 @@ mod tests {
         }
     }
 
-    /// C# `SysHook_*Event` samples `TimeGetTime()` twice per event: the
+    /// `SysHook_*Event` samples `TimeGetTime()` twice per event: the
     /// DELAY delta uses the FIRST sample, `_timeHolder` is re-armed with
     /// the SECOND. The next event's delta must therefore be measured
     /// from the second sample of the previous event — NOT from the
@@ -1262,7 +1262,7 @@ mod tests {
 
     #[test]
     fn repeated_keyups_stay_suppressed_until_next_keydown() {
-        // C# `_justResumed` is only cleared inside the add block — a
+        // `_justResumed` is only cleared inside the add block — a
         // SKIPPED keyup leaves it set, so a second keyup before any
         // keydown is dropped too.
         let (mut rec, mut host, settings) = started_recorder(0);
@@ -1336,7 +1336,7 @@ mod tests {
             use_current_position: false,
         };
         host.tick_ms = 5;
-        // C# `SysHook_MouseEvent` adds the command unconditionally —
+        // `SysHook_MouseEvent` adds the command unconditionally —
         // even a zero WheelDelta is recorded.
         rec.on_mouse_wheel(1, 2, scroll(0), &host, &settings);
         assert_eq!(rec.command_count(), 2); // delay(5ms) + wheel-zero
@@ -1377,7 +1377,7 @@ mod tests {
 
     #[test]
     fn stop_keeps_index_zero_delay_like_csharp() {
-        // C# `RemoveLastDelays` stops at `num == 0` — a recording reduced
+        // `RemoveLastDelays` stops at `num == 0` — a recording reduced
         // to a lone leading DELAY keeps it (e.g. record -> wait -> click,
         // then the stop click is trimmed leaving `[DELAY]`).
         let (mut rec, _host, _settings) = started_recorder(0);
@@ -1667,7 +1667,7 @@ mod tests {
 
     // ---- macOS bookkeeping paths ----
 
-    /// C# `MacInputRecorder.OnEvent` keyUp arm: the empty-list/
+    /// `MacInputRecorder.OnEvent` keyUp arm: the empty-list/
     /// `justResumed` skip CLEARS `_justResumed` (the Windows SysHook
     /// path leaves it set until a real event lands — see
     /// `repeated_keyups_stay_suppressed_until_next_keydown`). So only

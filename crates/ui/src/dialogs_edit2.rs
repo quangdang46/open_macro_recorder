@@ -15,7 +15,7 @@
 //! contents reuse [`window_titles_for_dialog`]/[`process_names_for_dialog`]
 //! from `dialogs_edit1`.
 //!
-//! C#-faithful quirks preserved:
+//! spec-faithful quirks preserved:
 //! - Every `SaveCommand` stores the control text VERBATIM (no trim);
 //!   only the emptiness check trims. Exceptions: SET CLIPBOARD stores
 //!   `Text.Trim()`/`PromptText.Trim()` and TYPE DATE stores
@@ -26,12 +26,12 @@
 //! - `EditSetClipForm` assigns `Text`, then `PromptForValue` (whose
 //!   setter CLEARS `Text` when enabling), then `PromptText` — the
 //!   engine accessor reproduces that order, so enabling the prompt
-//!   radio discards typed clipboard text exactly like the C#.
+//!   radio discards typed clipboard text exactly like the specified.
 //! - `EditMoveWndForm` radios map onto the stored (swapped)
 //!   `MoveWindowCommand.state`: Maximize->2, Minimize->1, Normal->0 —
 //!   NOT the file `StateCode`.
 //! - `EditTypeEnvirForm_Load` never writes `VarName` back into the
-//!   combo — the C# dialog always opens with an empty field; mirrored
+//!   combo — the specified dialog always opens with an empty field; mirrored
 //!   by [`TypeEnvirDraft::load`].
 //! - The four window-title dialogs (CLOSE/SWITCH/IF WINDOW EXISTS/IF
 //!   WINDOW IN FOCUS) share one field payload; the process dialog has
@@ -59,7 +59,7 @@
 //!   `GetWindowState` + `GetWndPosition`); [`MoveWndDraft::
 //!   apply_window_probe`] applies the result data-side. The dynamic
 //!   `Get current size from "<45 chars>"` button label is
-//!   [`move_wnd_get_size_text`], rebuilt on `title-picked` (the C#
+//!   [`move_wnd_get_size_text`], rebuilt on `title-picked` (the specified
 //!   `cmbWindows_SelectedIndexChanged`).
 //! - `EditDialogBase`'s `ok`/`cancel`/`test`/`help` callbacks are NOT
 //!   re-exported on the child component handles (Slint `inherits`), same
@@ -94,7 +94,7 @@ use crate::{
     EditTypeTextForm,
 };
 
-// `focus-field` forwarders — every batch-2 dialog's C# `SaveCommand`
+// `focus-field` forwarders — every batch-2 dialog's `SaveCommand`
 // calls `Control.Focus()` on the offending field (MoveWnd's
 // width/height check is the exception and keeps `Message`).
 impl_focus_field!(
@@ -135,7 +135,7 @@ fn arm_prevent_close(hooks: &Edit2DialogHooks) {
 }
 
 /// Report a [`DialogReject`] through the shell-supplied notify hook —
-/// the `MessageBox.Show` of the C# `SaveCommand` validation paths.
+/// the `MessageBox.Show` of the specified `SaveCommand` validation paths.
 pub fn notify_reject(hooks: &EditDialogHooks, reject: &DialogReject) {
     let Some(notify) = &hooks.notify else {
         return;
@@ -162,8 +162,8 @@ pub fn string_model(items: Vec<String>) -> ModelRc<SharedString> {
 }
 
 /// Environment variable names for `EditTypeEnvirForm`'s sorted combo —
-/// the C# `Environment.GetEnvironmentVariables().Keys` +
-/// `ComboBox.Sorted`. Non-UTF8 names are skipped (the C# `string` keys
+/// the specified `Environment.GetEnvironmentVariables().Keys` +
+/// `ComboBox.Sorted`. Non-UTF8 names are skipped (the specified `string` keys
 /// can't be non-Unicode anyway).
 pub fn env_var_names() -> Vec<String> {
     let mut names: Vec<String> = std::env::vars_os()
@@ -183,7 +183,7 @@ fn sort_case_insensitive(items: &mut [String]) {
     });
 }
 
-/// Verbatim `MessageBox.Show` texts (the C# `SaveCommand` error arms).
+/// Verbatim `MessageBox.Show` texts (the specified `SaveCommand` error arms).
 pub const INVALID_PATH_MESSAGE: &str = "Enter a valid path please";
 pub const INVALID_WINDOW_TITLE_MESSAGE: &str = "Enter a window title please";
 pub const INVALID_PROCESS_NAME_MESSAGE: &str = "Enter a process name please";
@@ -201,7 +201,7 @@ pub fn if_test_result_text(ok: bool) -> &'static str {
     }
 }
 
-/// Report a `btnTest_Click` outcome through `hooks.notify` — the C#
+/// Report a `btnTest_Click` outcome through `hooks.notify` — the specified
 /// `MessageBox.Show(result.ToString(), "Testing the IF-command")`
 /// success arm (`Some`) and the `catch` arm's error text (`None`, e.g.
 /// a non-IF command reaching the helper).
@@ -234,7 +234,7 @@ const MOVE_WND_GET_SIZE_DEFAULT: &str = "Get current size from ";
 // NumericUpDown read-back (free-text port)
 // ===========================================================================
 
-/// Parse a NumericUpDown-equivalent field: decimals allowed (the C#
+/// Parse a NumericUpDown-equivalent field: decimals allowed (the specified
 /// `(int)` casts truncate toward zero), unparseable -> `InvalidNumber`.
 /// Uses the shared `decimal.Parse`-style parser — raw `f64::parse`
 /// wrongly accepted `1e3`/`NaN`/`inf` that NumericUpDown rejects.
@@ -282,7 +282,7 @@ fn dialog_state_to_stored(state: i32) -> i32 {
     }
 }
 
-/// `btnGetWndPos_Click` result shape: the C# maps `FormWindowState`
+/// `btnGetWndPos_Click` result shape: the specified maps `FormWindowState`
 /// (0 normal, 1 minimized, 2 maximized — same codes as the stored
 /// `state`) onto the radios; `GetWndPosition` + `LoadTextboxesFromRect`
 /// run ONLY for Normal — maximized/minimized return early and leave
@@ -301,7 +301,7 @@ pub struct MoveWndProbe {
     /// `.slint` `window-state` radio code.
     pub window_state: i32,
     /// Window rect as edges (`Rect.X/Y` are left/top); applied only
-    /// when `window_state` is Normal, like the C# early returns.
+    /// when `window_state` is Normal, like the specified early returns.
     pub rect: Rect,
 }
 
@@ -331,7 +331,7 @@ impl FileOpenDraft {
     }
 
     /// `SaveCommand` — blank path is rejected; parameters trim-empty
-    /// becomes `""` (the C# `null`, identical on disk and to the host).
+    /// becomes `""` (the specified `null`, identical on disk and to the host).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         if !matches!(
             cmd.edit_dialog_fields(),
@@ -369,7 +369,7 @@ impl FileOpenDraft {
     /// `btnTest_Click` "Test launch": `SaveCommand()` then
     /// `ProcessCommand()` — which only calls `host.open_file`. A failed
     /// save leaves the command untouched and the STORED values launch,
-    /// exactly like the C# (the failed `SaveCommand` still refocuses
+    /// exactly like the specified (the failed `SaveCommand` still refocuses
     /// `txPath` through `form`).
     pub fn test_launch(
         &self,
@@ -381,7 +381,7 @@ impl FileOpenDraft {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
             // `SaveCommand`'s `PreventFormClose = true` — the NEXT
-            // close attempt is cancelled once (C# `OnClosing` quirk).
+            // close attempt is cancelled once (`OnClosing` quirk).
             arm_prevent_close(hooks);
             notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
@@ -579,7 +579,7 @@ impl IfFileExistsDraft {
     /// `btnTest_Click`: `SaveCommand()` (validation failures are
     /// reported via `hooks.notify` and leave the command unchanged) then
     /// `EvaluateCondition()` on the effective fields. `None` when the
-    /// command isn't an IF FILE EXISTS. `form` receives the C#
+    /// command isn't an IF FILE EXISTS. `form` receives the specified
     /// `Control.Focus()` of a rejected save.
     pub fn test(
         &self,
@@ -591,7 +591,7 @@ impl IfFileExistsDraft {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
             // `SaveCommand`'s `PreventFormClose = true` — the NEXT
-            // close attempt is cancelled once (C# `OnClosing` quirk).
+            // close attempt is cancelled once (`OnClosing` quirk).
             arm_prevent_close(hooks);
             notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
@@ -623,7 +623,7 @@ impl IfFileExistsDraft {
 // EditIfWindowExistsForm, EditIfWndInFocusForm
 // ===========================================================================
 //
-// All four C# forms are identical in shape (editable caption combo +
+// All four specified forms are identical in shape (editable caption combo +
 // regex checkbox + refresh) and store `Text` verbatim after a trim
 // check; they share the `WindowCaption` field payload. The draft keeps
 // per-command `load`/`apply`/`test` entry points named after each form.
@@ -678,7 +678,7 @@ impl WindowTitleDraft {
     /// `btnTest_Click` for `EditIfWindowExistsForm` — `SaveCommand()`
     /// then `EvaluateCondition()` on the effective fields (see
     /// [`IfFileExistsDraft::test`]). `None` for non-caption commands.
-    /// `form` receives the C# `Control.Focus()` of a rejected save.
+    /// `form` receives the specified `Control.Focus()` of a rejected save.
     pub fn test_if_window_exists(
         &self,
         cmd: &SharedCommand,
@@ -689,7 +689,7 @@ impl WindowTitleDraft {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
             // `SaveCommand`'s `PreventFormClose = true` — the NEXT
-            // close attempt is cancelled once (C# `OnClosing` quirk).
+            // close attempt is cancelled once (`OnClosing` quirk).
             arm_prevent_close(hooks);
             notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
@@ -717,7 +717,7 @@ impl WindowTitleDraft {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
             // `SaveCommand`'s `PreventFormClose = true` — the NEXT
-            // close attempt is cancelled once (C# `OnClosing` quirk).
+            // close attempt is cancelled once (`OnClosing` quirk).
             arm_prevent_close(hooks);
             notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
@@ -809,7 +809,7 @@ impl MoveWndDraft {
     /// [Minimum=0, Maximum=10000], the first bad write aborts the rest,
     /// earlier writes stick, and later fields keep their designer
     /// default (`Value`=0 -> "0"). Mirrored field-by-field below — a
-    /// clamp would invent data the original drops.
+    /// clamp would invent data the specified behaviour drops.
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
         let EditDialogFields::MoveWindow(f) = cmd.edit_dialog_fields()? else {
             return None;
@@ -877,19 +877,19 @@ impl MoveWndDraft {
     }
 
     /// `btnGetWndPos_Click` result application — radio always, rect
-    /// fields only for Normal (the C# `return`s before
+    /// fields only for Normal (the specified `return`s before
     /// `LoadTextboxesFromRect` for Maximize/Minimize).
     pub fn apply_window_probe(&mut self, probe: MoveWndProbe) {
         self.window_state = probe.window_state;
         if probe.window_state != SLINT_STATE_NORMAL {
             return;
         }
-        // C# `LoadTextboxesFromRect` assigns numX, numY, numWidth,
+        // `LoadTextboxesFromRect` assigns numX, numY, numWidth,
         // numHeight in order inside ONE try/catch: NumericUpDown.Value
         // throws when the value is outside [Minimum=0, Maximum=10000]
         // and the exception aborts the remaining writes. Mirror that
         // partial-write-then-abort (a clamp would invent data the
-        // original drops).
+        // specified drops).
         for (slot, value) in [
             (&mut self.x_text, probe.rect.left),
             (&mut self.y_text, probe.rect.top),
@@ -989,14 +989,14 @@ impl IfProcessDraft {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
             // `SaveCommand`'s `PreventFormClose = true` — the NEXT
-            // close attempt is cancelled once (C# `OnClosing` quirk).
+            // close attempt is cancelled once (`OnClosing` quirk).
             arm_prevent_close(hooks);
             notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
         let EditDialogFields::ProcessName(f) = guard.edit_dialog_fields()? else {
             return None;
         };
-        // `btnTest_Click` catch-all: `None` on the C# throw paths
+        // `btnTest_Click` catch-all: `None` on the specified throw paths
         // (empty name, invalid regex) -> "Error. Could not test...".
         IfProcessExistsCommand {
             process_name: f.process_name,
@@ -1335,7 +1335,7 @@ impl TypeEnvirDraft {
 //
 // Each returns `Ok(Some(form))` with the shown component handle once the
 // window is up, `Ok(None)` when the command isn't the matching editable
-// type (the C# `ShowDialog` never opens — the shell treats it as
+// type (the specified `ShowDialog` never opens — the shell treats it as
 // Cancelled). The handle is returned so the shell can attach
 // `on_ok_pressed`/`on_cancel_pressed`/`on_test_pressed`/`on_help_pressed`
 // via `attach_ok_cancel`, reusing the `*Draft::from_form`/`apply`/`commit`/
@@ -1346,7 +1346,7 @@ impl TypeEnvirDraft {
 // process dropdowns, `get-size` (MOVE WINDOW) and `test-launch`
 // (OPEN FILE) — plus the `in`-only list models.
 
-/// Which browse button fired — the C# `OpenFileDialog`/`SaveFileDialog`
+/// Which browse button fired — the specified `OpenFileDialog`/`SaveFileDialog`
 /// selection per field. `CopyFileTo` is the only save-dialog target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowseTarget {
@@ -1385,7 +1385,7 @@ pub struct Edit2DialogHooks {
     /// See [`EditDialogHooks::mark_dirty`] — same `WasChanged`-before-
     /// validation quirk, forwarded through [`Self::as_edit1_hooks`].
     pub mark_dirty: Option<Rc<dyn Fn()>>,
-    /// See [`EditDialogHooks::prevent_form_close`] — the C#
+    /// See [`EditDialogHooks::prevent_form_close`] — the specified
     /// `PreventFormClose` latch armed by a FAILED `SaveCommand` on the
     /// `btnTest`/`btnTestLaunch` path; consumed once by the next close
     /// attempt (wired in `dialog_shell::attach_ok_cancel`).
@@ -1592,8 +1592,8 @@ pub fn open_edit_close_window(
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_close_window_form(&form);
     let titles = window_titles_for_dialog(&**host);
-    // C# `cmbWindows.Text = caption` selects the matching item — mirror
-    // `SelectedIndex` (WinForms text matching ignores case).
+    // `cmbWindows.Text = caption` selects the matching item — mirror
+    // `SelectedIndex` (the desktop UI text matching ignores case).
     let idx = titles
         .iter()
         .position(|t| t.to_lowercase() == draft.window_title_text.to_lowercase())
@@ -1614,7 +1614,7 @@ pub fn open_edit_close_window(
     }
     let _ = hooks;
     crate::dialog_shell::show_centered(&form)?;
-    // `EditCloseWindowForm_Load` sets no `ActiveControl` — WinForms
+    // `EditCloseWindowForm_Load` sets no `ActiveControl` — the desktop UI
     // focuses the first tab stop, `btnOk` (TabIndex 0).
     form.invoke_focus_primary();
     Ok(Some(form))
@@ -1757,7 +1757,7 @@ pub fn open_edit_move_wnd(
     let titles = window_titles_for_dialog(&**host);
     // `EditMoveWndForm_Load`: `cmbWindows.Text = WindowCaption` sets
     // `SelectedIndex` — and fires the `btnGetWndPos` caption rebuild —
-    // ONLY when the caption exactly matches a listed window (WinForms
+    // ONLY when the caption exactly matches a listed window (the desktop UI
     // `ComboBox.Text` matching is case-insensitive). A non-match keeps
     // the designer text.
     let matched = titles
@@ -1945,7 +1945,7 @@ pub fn open_edit_type_date(
 }
 
 /// `TYPE ENVIRONMENT` — `EditTypeEnvirForm`. The sorted env-var combo
-/// is populated once at open (the C# fills it in `Load`; there is no
+/// is populated once at open (the specified fills it in `Load`; there is no
 /// refresh button).
 pub fn open_edit_type_envir(
     cmd: &SharedCommand,
@@ -2676,10 +2676,10 @@ mod tests {
     // -- T4 (audit w4 §4.4 / w3-edit-flow-e2e F1): out-of-range stored
     // numerics ---------------------------------------------------------
     //
-    // C# `NumericUpDown.Value` throws on out-of-range writes; the W8-T4
+    // `NumericUpDown.Value` throws on out-of-range writes; the W8-T4
     // audit pinned the pre-fix clamp behavior, now mirrored: MoveWnd
     // load does partial-write-then-abort (LoadTextboxesFromRect's
-    // try/catch) and IncrClip load refuses the draft (the C# exception
+    // try/catch) and IncrClip load refuses the draft (the specified exception
     // escapes Form.Load -> the dialog fails to open).
 
     #[test]

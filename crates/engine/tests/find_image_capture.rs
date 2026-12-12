@@ -1,10 +1,10 @@
 //! Regression test for the FIND IMAGE empty/off-screen region fix:
-//! C# `FindImageCommand.ProcessCommand` hands the UNCLAMPED region
+//! `FindImageCommand.ProcessCommand` hands the UNCLAMPED region
 //! rectangle to `GetScreenshotFromRect` unconditionally — the cursor-park
 //! check, the possible 200 ms pause, the capture attempt AND the bitmap
-//! search all run on the raw rect (the original's `CopyFromScreen`
+//! search all run on the raw rect (the specified `CopyFromScreen`
 //! operates in virtual-screen coordinates, so secondary-monitor regions
-//! are searchable — w8-multimonitor F1 removed the port's primary-screen
+//! are searchable — w8-multimonitor F1 removed this implementation's primary-screen
 //! clamp). Only a missing foreground window (`ForegroundWindowOnly` with
 //! no fg window) skips the capture entirely.
 //!

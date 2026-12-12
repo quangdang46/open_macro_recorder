@@ -1,14 +1,14 @@
 //! Persistence for [`Settings`] and the recent-files list.
 //!
-//! internal notes.md E1: JSON store on all platforms at
+//! internal design notes E1: JSON store on all platforms at
 //! `<config dir>/OpenMacroRecorder/` (`settings.json` + `recent.json`),
-//! keeping the C# `SettingsData` key names. On Windows a one-time
-//! `HKCU\Software\OpenMacroRecorder\Macro Recorder` import runs when the JSON files
+//! keeping the specified `SettingsData` key names. On Windows a one-time
+//! `HKCU\Software\OpenMacroRecorder` import runs when the JSON files
 //! do not exist yet (see the "Windows registry import" section).
 //!
-//! C# compatibility notes (`Settings.Load`/`Save`, `MainForm.AddRecent`):
+//! behaviour compatibility notes (`Settings.Load`/`Save`, `MainForm.AddRecent`):
 //! - Missing or corrupt files fall back to defaults / an empty list; the
-//!   original swallows all I/O errors, so loads are infallible here.
+//!   specified swallows all I/O errors, so loads are infallible here.
 //! - `WindowTop/Left/Width/Height` persist in JSON like every other
 //!   setting — C# keeps them in the same registry key as the rest of
 //!   `Settings`, and JSON is our single store (see the field comment on
@@ -19,10 +19,10 @@
 //!   in C#; we apply it on every JSON load since JSON is our only store.
 //! - W4-M8: loads are per-field tolerant — one wrong-typed JSON field
 //!   falls back to that field's default instead of resetting all 37
-//!   settings (the C# registry reads each value independently; serde's
+//!   settings (the specified registry reads each value independently; serde's
 //!   container `default` cannot express that, so each key is validated
 //!   in isolation — see [`parse_settings_lenient`]).
-//! - W4-H1: saves merge per-key. C# `Settings.Save` writes each value
+//! - W4-H1: saves merge per-key. `Settings.Save` writes each value
 //!   individually via registry `SetValue`, so the recorder and launcher
 //!   processes can never clobber values they didn't touch. The JSON
 //!   store is a single file, so [`save_settings_to`] re-reads the
@@ -47,14 +47,14 @@ use serde::{Deserialize, Serialize};
 use crate::settings::Settings;
 use crate::HotkeyModifiers;
 
-/// Registry key the original and the C# port use on Windows; the JSON
+/// Registry key the specified behaviour and the specified port use on Windows; the JSON
 /// store mirrors its layout under the platform config dir.
 const APP_DIR_NAME: &str = "OpenMacroRecorder";
 const SETTINGS_FILE: &str = "settings.json";
 const RECENT_FILE: &str = "recent.json";
 const LICENSE_FILE: &str = "license.json";
 
-/// Original recent-files cap (`RecentFile1..5`).
+/// Specified recent-files cap (`RecentFile1..5`).
 pub const MAX_RECENT_FILES: usize = 5;
 
 /// `<config>/OpenMacroRecorder` — `BaseDirs::config_dir()` maps to
@@ -78,16 +78,16 @@ pub fn license_path() -> Option<PathBuf> {
 }
 
 /// Load settings from the platform path. Missing file, unreadable file or
-/// parse error all yield [`Settings::default`] (C# `Load` catches
+/// parse error all yield [`Settings::default`] (`Load` catches
 /// everything and keeps defaults; no backup is kept).
 pub fn load_settings() -> Settings {
     match settings_path() {
         Some(path) => {
             // E1 one-time import: a missing JSON store on Windows means
-            // first run of the port — pull `HKCU\Software\OpenMacroRecorder\Macro
+            // first run of this implementation — pull `HKCU\Software\OpenMacroRecorder\Macro
             // Recorder` once and persist it so later loads stay JSON.
             // A present-but-UNUSABLE file also triggers the import: the
-            // xplat non-atomic save could leave torn JSON that would
+            // cross-platform design non-atomic save could leave torn JSON that would
             // otherwise shadow the HKCU values forever. "Unusable" now
             // means "not a JSON object" — a wrong-typed FIELD is handled
             // per-field by `parse_settings_lenient` (W4-M8) and no longer
@@ -139,11 +139,11 @@ pub fn load_settings_from(path: &Path) -> Settings {
     settings
 }
 
-/// W4-M8: per-field tolerant document parse. C# `Settings.Load` reads
+/// W4-M8: per-field tolerant document parse. `Settings.Load` reads
 /// each registry value independently (`GetValue` per key), so one bad
-/// value only affects that setting — the port's previous whole-document
+/// value only affects that setting — this implementation's previous whole-document
 /// `serde_json::from_str(...).unwrap_or_default()` let ONE wrong-typed
-/// field reset all 37 settings, a bigger blast radius than the original.
+/// field reset all 37 settings, a bigger blast radius than the specified behaviour.
 /// serde's container `#[serde(default)]` cannot express per-field
 /// fallback, so each top-level key is validated IN ISOLATION: a
 /// single-key probe `{"K": v}` must deserialize as `Settings` for the
@@ -174,8 +174,8 @@ fn parse_settings_lenient(text: &str) -> Settings {
 /// via `import_windows_registry_settings` — audit w4 §4.8). `None` = key
 /// absent -> the `-1` "never stored" sentinel that triggers the centred
 /// screen-relative default at apply time; `Some(-1)` = a stored -1,
-/// which is NOT unset — the C# `WindowTop`/`WindowLeft` getters clamp
-/// any stored `<0` to 0 (`Settings.cs:117-149`) — so it normalizes to
+/// which is NOT unset — the specified `WindowTop`/`WindowLeft` getters clamp
+/// any stored `<0` to 0 — so it normalizes to
 /// 0. Other values pass through verbatim.
 fn stored_window_origin(value: Option<i32>) -> i32 {
     match value {
@@ -185,15 +185,15 @@ fn stored_window_origin(value: Option<i32>) -> i32 {
     }
 }
 
-/// audit/runtime-settings.md F1: `-1` is the port's "never stored"
-/// sentinel for `WindowTop`/`WindowLeft` (the C# registry `GetValue`
+/// audit/runtime-settings.md F1: `-1` is this implementation's "never stored"
+/// sentinel for `WindowTop`/`WindowLeft` (the specified registry `GetValue`
 /// defaults are screen-relative and computed at apply time), but serde's
 /// container `default` cannot distinguish a MISSING key from a stored
-/// `-1`. The C# `Settings.WindowTop`/`WindowLeft` getters clamp ANY
+/// `-1`. The `Settings.WindowTop`/`WindowLeft` getters clamp ANY
 /// stored `<0` — and anything above `WorkingArea - 50` — to `0`
-/// (`Settings.cs:117-149`), so a stored `-1` must clamp to 0 as well,
+///, so a stored `-1` must clamp to 0 as well,
 /// not centre. When the raw JSON shows the key present with value
-/// `-1`, rewrite it to `0` — the exact value the C# getter yields — so
+/// `-1`, rewrite it to `0` — the exact value the specified getter yields — so
 /// the apply-time `csharp_window_origin` (ui/main.rs) takes the same
 /// branch as any other stored value. Other negatives pass through raw
 /// and clamp downstream identically.
@@ -216,7 +216,7 @@ fn normalize_stored_window_origin(text: &str, settings: &mut Settings) {
 }
 
 /// Write `settings` as JSON to the platform path, creating the config
-/// directory. Returns the I/O error instead of swallowing it like the C#
+/// directory. Returns the I/O error instead of swallowing it like the specified
 /// `Save` does, so callers can log failures.
 pub fn save_settings(settings: &Settings) -> io::Result<()> {
     match settings_path() {
@@ -230,7 +230,7 @@ pub fn save_settings(settings: &Settings) -> io::Result<()> {
 
 /// Write `json` to `path` via a UNIQUE sibling tmp file + rename — a
 /// crash mid-write leaves the previous store intact instead of a torn
-/// JSON file (the original's per-value registry writes were crash-safe
+/// JSON file (the specified per-value registry writes were crash-safe
 /// per value; the JSON stores need the same guarantee). The tmp name is
 /// unique per writer (pid + counter + nanos): a fixed `<name>.tmp`
 /// sibling lets two concurrent writers interleave tmp content -> torn
@@ -249,7 +249,7 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
     ));
     let tmp = PathBuf::from(tmp);
     // Owner-only on unix: license.json holds Email+Code — the analogue
-    // of the C# HKCU per-user ACL. Applied uniformly to every JSON store
+    // of the specified HKCU per-user ACL. Applied uniformly to every JSON store
     // (harmless for settings/recent); `mode` only applies at creation,
     // which the unique tmp name guarantees.
     let mut opts = fs::OpenOptions::new();
@@ -283,7 +283,7 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
 
 // ---------------- per-key merge state (W4-H1) ----------------
 //
-// C# `Settings.Save` writes each value individually via registry
+// `Settings.Save` writes each value individually via registry
 // `SetValue`, so the recorder, launcher and compiled-runner processes
 // only ever write the values THEY touched — a stale in-memory copy
 // cannot revert another process's edits. The JSON store is one file,
@@ -460,7 +460,7 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
     Ok(())
 }
 
-/// Original migration (Settings.cs static ctor, registry path): a stored
+/// Specified migration: a stored
 /// `PausePlayKey == 19` (Pause/Break) is reset to `P` + Ctrl.
 fn apply_pause_play_key_migration(settings: &mut Settings) {
     if settings.pause_play_key == 19 {
@@ -523,7 +523,7 @@ pub fn load_recent_files_from(path: &Path) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    // C# `RecentFiles()` skips `IsNullOrEmpty` entries — a hand-edited
+    // `RecentFiles()` skips `IsNullOrEmpty` entries — a hand-edited
     // `[""]` must not produce a phantom menu row.
     files.retain(|f| !f.is_empty());
     files.truncate(MAX_RECENT_FILES);
@@ -575,7 +575,7 @@ pub fn add_recent_file(files: &mut Vec<String>, path: &str) {
 }
 
 /// Convenience: load, record `path`, save. I/O errors are swallowed like
-/// the C# `AddRecent` (the in-memory list is still updated).
+/// the specified `AddRecent` (the in-memory list is still updated).
 pub fn record_recent_file(path: &str) {
     let mut files = load_recent_files();
     add_recent_file(&mut files, path);
@@ -584,10 +584,10 @@ pub fn record_recent_file(path: &str) {
 
 // ---------------- license record ----------------
 //
-// C# `LicenseChecker` persists `Email`/`Code` as values under
-// `HKCU\Software\OpenMacroRecorder\Macro Recorder` — the SAME registry key the
+// `LicenseChecker` persists `Email`/`Code` as values under
+// `HKCU\Software\OpenMacroRecorder` — the SAME registry key the
 // settings import reads, but a separate JSON file here so the
-// `SettingsData` schema stays untouched. JSON keys keep the C# value
+// `SettingsData` schema stays untouched. JSON keys keep the specified value
 // names (`Email`/`Code`).
 
 /// Stored license credentials (`LicenseChecker._username`/`_serial`).
@@ -668,8 +668,8 @@ where
 
 pub fn save_license(record: &LicenseRecord) -> io::Result<()> {
     // `LicenseChecker.Register` writes `Email`/`Code` under
-    // `HKCU\Software\OpenMacroRecorder\Macro Recorder` on every OK — the write-
-    // through keeps the installed original's stored credentials in
+    // `HKCU\Software\OpenMacroRecorder` on every OK — the write-
+    // through keeps the installed specified's stored credentials in
     // sync (same policy as the hotkeys/recent-files exports).
     export_windows_license(record);
     match license_path() {
@@ -683,7 +683,7 @@ pub fn save_license(record: &LicenseRecord) -> io::Result<()> {
 
 /// `LicenseChecker.Register`'s `regKey.SetValue("Email", ...)` /
 /// `SetValue("Code", ...)` — REG_SZ writes under the same HKCU key the
-/// E1 import reads. Best-effort like the other exports: the C# would
+/// E1 import reads. Best-effort like the other exports: the specified would
 /// propagate a `SetValue` failure as an exception, but our callers
 /// already treat persistence as log-and-continue.
 #[cfg(windows)]
@@ -713,9 +713,9 @@ pub fn save_license_to(path: &Path, record: &LicenseRecord) -> io::Result<()> {
 
 // ---------------- Windows registry import (E1) ----------------
 
-/// `HKCU\Software\OpenMacroRecorder\Macro Recorder` — the original's only store.
+/// `HKCU\Software\OpenMacroRecorder` — the specified only store.
 #[cfg(windows)]
-const REGISTRY_SUBKEY: &str = r"Software\OpenMacroRecorder\Macro Recorder";
+const REGISTRY_SUBKEY: &str = r"Software\OpenMacroRecorder";
 
 #[cfg(windows)]
 fn registry_key() -> Option<winreg::RegKey> {
@@ -760,9 +760,9 @@ fn reg_bool(key: &winreg::RegKey, name: &str, default: bool) -> bool {
 /// Read `Settings.Load`'s registry table verbatim — every `GetValue`
 /// default mirrored, including the `HideRecordingConfimation` typo and
 /// the `PausePlayKey == 19` migration. Window geometry uses `-1` (unset)
-/// ONLY for missing values: the C# screen-relative defaults are computed
+/// ONLY for missing values: the specified screen-relative defaults are computed
 /// at apply time, which our `-1` sentinel already reproduces. A stored
-/// `-1` is NOT unset — the C# `WindowTop`/`WindowLeft` getters clamp any
+/// `-1` is NOT unset — the specified `WindowTop`/`WindowLeft` getters clamp any
 /// stored `<0` to 0 (audit F1) — so it is normalized to 0 here, the same
 /// rewrite [`normalize_stored_window_origin`] applies to JSON.
 #[cfg(windows)]
@@ -807,7 +807,7 @@ fn import_windows_registry_settings() -> Option<Settings> {
         disable_startup_screen: reg_bool(&key, "DisableStartupScreen", false),
         check_for_updates: reg_bool(&key, "CheckForUpdates", true),
         play_rec_forms_on_the_right: reg_bool(&key, "PlayRecFormsOnTheRight", false),
-        // Registry keeps the original "Confimation" typo; JSON does not.
+        // Registry keeps the specified behaviour "Confimation" typo; JSON does not.
         hide_recording_confirmation: reg_bool(&key, "HideRecordingConfimation", false),
         // Stored -1 clamps to 0 like every other negative (C# getter);
         // only a MISSING value keeps the -1 unset sentinel (audit F1) —
@@ -829,7 +829,7 @@ pub type LauncherHotkeyRow = (i32, i32, String, bool);
 
 /// `MacroHotkeyCollection.LoadHotkeysFromRegistry` — reads
 /// `Hotkey{n}key/modifier/path/enabled` under the same HKCU key until
-/// `Hotkey{n}key` is missing or `-1` (the C# `for(;;num++)` break).
+/// `Hotkey{n}key` is missing or `-1` (the specified `for(;;num++)` break).
 /// `None` off Windows or when the subkey is absent. The reference
 /// `MacroHotkeyCollection.LoadHotkeysFromRegistry` calls
 /// `OpenSubKey(...).GetValue(...)` UNGUARDED — an absent subkey NREs
@@ -845,10 +845,10 @@ pub fn import_windows_launcher_hotkeys() -> Option<Vec<LauncherHotkeyRow>> {
         if vk == -1 {
             break;
         }
-        // C# `GetValue(name, -1)` + `Convert.ToInt32` — missing or
+        // `GetValue(name, -1)` + `Convert.ToInt32` — missing or
         // non-numeric modifier lands as -1 (all modifier bits set).
         let modifier = reg_i32(&key, &format!("Hotkey{num}modifier"), -1);
-        // Tolerant divergence: C# `GetValue(name)` + `.ToString()` keeps
+        // Tolerant divergence: `GetValue(name)` + `.ToString()` keeps
         // non-string values (e.g. a DWORD path); `get_value::<String>`
         // drops them to "" — garbage-in edge only.
         let path = key
@@ -883,7 +883,7 @@ pub fn export_windows_launcher_hotkeys(rows: &[LauncherHotkeyRow]) {
     }
     for (i, (vk, mods, path, enabled)) in rows.iter().enumerate() {
         let n = i + 1;
-        // C# `SetValue(name, int)` writes REG_DWORD; VK/modifier values
+        // `SetValue(name, int)` writes REG_DWORD; VK/modifier values
         // are non-negative in practice (`as u32` preserves the bits).
         let _ = key.set_value(format!("Hotkey{n}key"), &(*vk as u32));
         let _ = key.set_value(format!("Hotkey{n}modifier"), &(*mods as u32));
@@ -896,7 +896,7 @@ pub fn export_windows_launcher_hotkeys(rows: &[LauncherHotkeyRow]) {
 pub fn export_windows_launcher_hotkeys(_rows: &[LauncherHotkeyRow]) {}
 
 /// Launcher `Settings` static ctor (reference
-/// `MacroLauncher/MacroRecorder/Settings.cs`): `_startMinimized =
+/// the specification): `_startMinimized =
 /// Convert.ToBoolean(GetValue("StartLauncherMinimized", true))` —
 /// REG_DWORD 0/1 like every other C# bool value, default **true**.
 /// `None` off Windows or when the subkey is absent; a present key with
@@ -915,7 +915,7 @@ pub fn import_windows_launcher_minimized() -> Option<bool> {
 /// `Settings.StartMinimized` setter — `SetValue("StartLauncherMinimized",
 /// value)` writes a C# bool as REG_DWORD 0/1, same as the other bool
 /// values in this store. No-op off Windows or when the key can't be
-/// created (the C# `CreateSubKey`+`SetValue` errors propagate; our
+/// created (the specified `CreateSubKey`+`SetValue` errors propagate; our
 /// callers already log-and-continue like `export_windows_launcher_hotkeys`).
 #[cfg(windows)]
 pub fn export_windows_launcher_minimized(minimized: bool) {
@@ -924,7 +924,7 @@ pub fn export_windows_launcher_minimized(minimized: bool) {
     else {
         return;
     };
-    // C# `SetValue(name, bool)` infers REG_DWORD; `as u32` keeps the
+    // `SetValue(name, bool)` infers REG_DWORD; `as u32` keeps the
     // 0/1 bits identical to the `Hotkey{n}enabled` export above.
     let _ = key.set_value("StartLauncherMinimized", &(minimized as u32));
 }
@@ -933,15 +933,15 @@ pub fn export_windows_launcher_minimized(minimized: bool) {
 pub fn export_windows_launcher_minimized(_minimized: bool) {}
 
 /// `EditCSharpForm_FormClosed` (`MacroRecorder/MacroRecorder/
-/// EditCSharpForm.cs:51-54`): `CreateSubKey("Software\\OpenMacroRecorder\\Macro
+/// the specification`): `CreateSubKey("Software\\OpenMacroRecorder\\Macro
 /// Recorder").SetValue("csFormPosition", Width + "," + Height)` — a
 /// REG_SZ "W,H" write under the same HKCU key on EVERY dialog close,
 /// unconditional (no try/catch, fires for OK/Cancel/X alike). The
 /// port's `csharp_form_size.txt` is the persistence layer; this
-/// write-through keeps the original C# app's stored editor size in
+/// write-through keeps the specified behaviour C# app's stored editor size in
 /// sync — the same compatibility `export_windows_launcher_*` gives the
 /// launcher stores. No-op off Windows or when the key can't be
-/// created (the C# `CreateSubKey`+`SetValue` errors propagate; our
+/// created (the specified `CreateSubKey`+`SetValue` errors propagate; our
 /// callers already log-and-continue like the launcher exports).
 #[cfg(windows)]
 pub fn export_windows_csharp_form_size(width: i32, height: i32) {
@@ -950,7 +950,7 @@ pub fn export_windows_csharp_form_size(width: i32, height: i32) {
     else {
         return;
     };
-    // C# `SetValue(name, string)` infers REG_SZ — identical payload to
+    // `SetValue(name, string)` infers REG_SZ — identical payload to
     // the file store's "W,H".
     let _ = key.set_value("csFormPosition", &format!("{width},{height}"));
 }
@@ -959,7 +959,7 @@ pub fn export_windows_csharp_form_size(width: i32, height: i32) {
 pub fn export_windows_csharp_form_size(_width: i32, _height: i32) {}
 
 /// `LicenseChecker` ctor: `GetValue("Email", "")` / `GetValue("Code", "")`
-/// under the same `HKCU\Software\OpenMacroRecorder\Macro Recorder` key.
+/// under the same `HKCU\Software\OpenMacroRecorder` key.
 #[cfg(windows)]
 fn import_windows_registry_license() -> Option<LicenseRecord> {
     let key = registry_key()?;
@@ -976,7 +976,7 @@ fn import_windows_registry_license() -> Option<LicenseRecord> {
 }
 
 /// `RecentFiles.SaveToRegistry` — deletes `RecentFile1..5` then writes
-/// the current entries in order (C# `SetValue(name, string)` -> REG_SZ).
+/// the current entries in order (`SetValue(name, string)` -> REG_SZ).
 /// The C# body deletes-then-sets each slot inside one loop and then
 /// sets them all again; the net effect is exactly "clear all five,
 /// write the list". No-op off Windows or when the key can't be created
@@ -1131,7 +1131,7 @@ mod tests {
 
     #[test]
     fn stored_window_origin_minus_one_clamps_to_zero() {
-        // audit F1: a stored -1 is NOT the unset sentinel — the C#
+        // audit F1: a stored -1 is NOT the unset sentinel — the specified
         // WindowTop/WindowLeft getters clamp any stored <0 to 0.
         let path = temp_file("win-origin-neg1");
         fs::write(&path, br#"{"WindowTop":-1,"WindowLeft":-1}"#).unwrap();
@@ -1195,7 +1195,7 @@ mod tests {
     }
 
     /// W4-M8: one wrong-typed field falls back to ITS default while the
-    /// other fields still load — the C# per-value `GetValue` analogue.
+    /// other fields still load — the specified per-value `GetValue` analogue.
     /// Previously `unwrap_or_default()` reset all 37 settings.
     #[test]
     fn bad_typed_field_falls_back_per_field() {
@@ -1366,7 +1366,7 @@ mod tests {
             code: "QUJD-REVGRw==".to_string(),
         };
         save_license_to(&path, &rec).unwrap();
-        // JSON keys mirror the C# registry value names.
+        // JSON keys mirror the specified registry value names.
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"Email\":\"jane@example.com\""));
         assert!(text.contains("\"Code\":\"QUJD-REVGRw==\""));

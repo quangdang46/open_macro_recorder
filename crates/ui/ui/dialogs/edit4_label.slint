@@ -1,4 +1,4 @@
-// EditLabelForm — port of src-reference/MacroRecorder/MacroRecorder/EditLabelForm.cs.
+// EditLabelForm — implementation of the specification.
 // LABEL command name editor.
 
 import { DialogKeyScope, EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
@@ -48,7 +48,7 @@ export component EditLabelForm inherits EditDialogBase {
         label-edit.select-all-input();
     }
 
-    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// `SaveCommand` validation rejections call `Control.Focus()`
     /// on the offending field (plain focus, no SelectAll) — `focus-field`
     /// maps the reject key to that control.
     public function focus-field(key: string) {

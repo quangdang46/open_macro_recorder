@@ -15,7 +15,7 @@
 //! optional one-call lifecycle the shell can use instead of wiring the
 //! callbacks itself.
 //!
-//! C#-faithful quirks preserved:
+//! spec-faithful quirks preserved:
 //! - `SaveCommand` trim/store split per form: COMMENT/LABEL/MESSAGE BOX/
 //!   IF MESSAGE store `Text.Trim()`; GOTO/PLAY MACRO/RAS/OPEN URL store
 //!   the control text VERBATIM (only the emptiness check trims); RUN
@@ -26,14 +26,14 @@
 //!   different MessageBox texts; the stored filename is verbatim.
 //! - REPEAT writes all six serialized fields; the mode setters zero
 //!   `RepeatCount` when a dynamic mode is enabled (engine accessor
-//!   reproduces the C# property order). Load maps the three flags onto
-//!   the four radios with the C# radio-group priority
+//!   reproduces the specified property order). Load maps the three flags onto
+//!   the four radios with the specified radio-group priority
 //!   random > clipboard > prompt > number.
 //! - SHUTDOWN stores `SelectedIndex + 1` — combo text edits are ignored
-//!   (the C# `DropDownList` is non-editable; our combo stays editable).
+//!   (the specified `DropDownList` is non-editable; our combo stays editable).
 //! - IF CLIPBOARD's `Contains` flag is derived from the compare-mode
 //!   radio exactly like `rbContains.Checked`; a stored `contains` flag
-//!   that disagrees with `compare_type` is not shown (the C#
+//!   that disagrees with `compare_type` is not shown (the specified
 //!   `*_Load` only reads `CompareType`).
 //! - `btnTest` (`BaseEditIfForm`) runs `SaveCommand()` then
 //!   `EvaluateCondition()`; a failed save leaves the command unchanged
@@ -52,7 +52,7 @@
 //! - `ComboBox.Sorted = true` is approximated by the case-insensitive
 //!   sort used across the dialog modules.
 //! - `EditRasForm_Load` reads `rasphone.pbk` INI sections via
-//!   `RASHelper.GetRASConnectionsFromFile` — ported in [`ras_pbk`]
+//!   `RASHelper.GetRASConnectionsFromFile` — implemented in [`ras_pbk`]
 //!   (Windows `%ProgramData%`/`%APPDATA%` paths exact; macOS/Linux use
 //!   documented config-root approximations; missing file -> empty).
 //! - `EditPlayMacroForm.btnBrowse` opens an `OpenFileDialog` with the
@@ -61,7 +61,7 @@
 //!   `browse` callback returning the picked path (or `None`).
 //! - IF ITERATION's `btnTest` evaluates with an empty repeater stack
 //!   (`RepeatersStack` is empty while editing) — always `False`, or the
-//!   C# `% 0` throw -> "Error. Could not test the IF command." when the
+//!   `% 0` throw -> "Error. Could not test the IF command." when the
 //!   stored `IterationNumber` is 0 with MOD set.
 //! - `DialogSession`/`finish_dialog` are private to `dialogs_edit1`;
 //!   small local copies live here (same as `dialogs_edit2`'s local
@@ -101,7 +101,7 @@ use crate::{
     EditRepeatForm, EditShutdownForm, EditURLForm,
 };
 
-// `focus-field` forwarders — the batch-4 dialogs whose C# `SaveCommand`
+// `focus-field` forwarders — the batch-4 dialogs whose `SaveCommand`
 // calls `Control.Focus()` (IF CUR ITERATION, RAS and SHUTDOWN have no
 // `.Focus()` site and get none).
 impl_focus_field!(
@@ -150,7 +150,7 @@ const REPEAT_UPPER_MAX: i64 = 100;
 const IF_ITER_MIN: i64 = 1;
 const IF_ITER_MAX: i64 = 100_000;
 /// `EditShutdownForm` combo has 4 items; `SelectedIndex` is 0..=3
-/// (or -1 for an empty selection, which stores `ShutType` 0 like the C#).
+/// (or -1 for an empty selection, which stores `ShutType` 0 like the specified).
 const SHUTDOWN_INDEX_MAX: i32 = 3;
 
 /// `ComboBox.Sorted = true` approximation shared with the other dialog
@@ -167,7 +167,7 @@ pub fn sorted_combo_values(mut items: Vec<String>) -> Vec<String> {
 /// `EditGotoForm_Load`/`FindAllLabels`: iterates `listCommands.Items`
 /// and adds EVERY `LabelCommand.LabelName` — labels added via
 /// import/paste/undo-insert appear too (the document has no label map),
-/// and duplicate names produce duplicate combo rows like the C#.
+/// and duplicate names produce duplicate combo rows like the specified.
 pub fn label_values_for_dialog(collection: &MacroCommandsCollection) -> Vec<String> {
     sorted_combo_values(
         collection
@@ -185,7 +185,7 @@ pub fn label_values_for_dialog(collection: &MacroCommandsCollection) -> Vec<Stri
 struct DialogSession {
     finished: bool,
     on_closed: Option<Box<dyn FnOnce(DialogOutcome)>>,
-    /// C# `BaseEditForm.PreventFormClose` — armed by a FAILED
+    /// `BaseEditForm.PreventFormClose` — armed by a FAILED
     /// `SaveCommand` on the `btnTest` path (through
     /// [`EditDialogHooks::prevent_form_close`]); [`finish_dialog`]
     /// consumes it once: the NEXT close of any kind is cancelled.
@@ -195,14 +195,14 @@ struct DialogSession {
 /// Hide the window and report the outcome exactly once (OK after a
 /// successful `SaveCommand`, or Cancel). Local copy of the
 /// `dialogs_edit1` helper, which is private to that module.
-/// Returns `false` when the C# `PreventFormClose` latch cancelled this
+/// Returns `false` when the specified `PreventFormClose` latch cancelled this
 /// close attempt — the window stays open and nothing is reported.
 fn finish_dialog<C: ComponentHandle>(
     weak: &slint::Weak<C>,
     session: &Rc<RefCell<DialogSession>>,
     outcome: DialogOutcome,
 ) -> bool {
-    // C# `OnClosing`: `e.Cancel = PreventFormClose; PreventFormClose =
+    // `OnClosing`: `e.Cancel = PreventFormClose; PreventFormClose =
     // false` — runs for EVERY close attempt (OK, Cancel, X alike).
     if session.borrow().prevent_form_close.replace(false) {
         return false;
@@ -253,7 +253,7 @@ fn hooks_with_prevent_close(
     hooks
 }
 
-/// `btnTest_Click` result box — the C# `MessageBox.Show(ok.ToString(),
+/// `btnTest_Click` result box — the specified `MessageBox.Show(ok.ToString(),
 /// "Testing the IF-command")` collapsed into the single-string notify.
 fn notify_if_result(hooks: &EditDialogHooks, result: Option<bool>) {
     let Some(ok) = result else {
@@ -470,7 +470,7 @@ pub struct IfClipDraft {
 }
 
 /// `compare_mode` radio -> `ClipboardCompareType` (`rbEmpty`/`rbContains`/
-/// `rbGreaterThan` checked in order, else Equals — the C# ternary).
+/// `rbGreaterThan` checked in order, else Equals — the specified ternary).
 fn clip_compare_type(mode: i32) -> ClipboardCompareType {
     match mode {
         1 => ClipboardCompareType::Contains,
@@ -493,7 +493,7 @@ impl IfClipDraft {
         })
     }
 
-    /// `SaveCommand` — `Text == ""` (NO trim in the C#) rejected unless
+    /// `SaveCommand` — `Text == ""` (NO trim in the specified) rejected unless
     /// the EMPTY radio is checked; all four values stored.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::IfClip(_))) {
@@ -524,7 +524,7 @@ impl IfClipDraft {
     /// `hooks.notify`, command keeps old values) then
     /// `EvaluateCondition()` on the effective fields.
     /// `None` when the command isn't an IF CLIPBOARD. `form` receives
-    /// the C# `Control.Focus()` of a rejected save.
+    /// the specified `Control.Focus()` of a rejected save.
     pub fn test(
         &self,
         cmd: &SharedCommand,
@@ -535,7 +535,7 @@ impl IfClipDraft {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
             // `SaveCommand`'s `PreventFormClose = true` — the NEXT
-            // close attempt is cancelled once (C# `OnClosing` quirk).
+            // close attempt is cancelled once (`OnClosing` quirk).
             arm_prevent_form_close(hooks);
             notify_reject_focus(form, hooks, &reject);
         }
@@ -582,7 +582,7 @@ pub struct IfCurIterDraft {
 
 impl IfCurIterDraft {
     /// `EditIfCurIterForm_Load` — `numericUpDown1.Value = IterationNumber`
-    /// clamps to the control range like the C# assignment.
+    /// clamps to the control range like the specified assignment.
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
         let EditDialogFields::IfCurIter(f) = cmd.edit_dialog_fields()? else {
             return None;
@@ -615,7 +615,7 @@ impl IfCurIterDraft {
     }
 
     /// `btnTest_Click` — `RepeatersStack` is empty while editing, so the
-    /// evaluation uses `current_iteration = None` (the C# `Peek()` catch
+    /// evaluation uses `current_iteration = None` (the specified `Peek()` catch
     /// yields `false`). A MOD check with `IterationNumber == 0` throws in
     /// C#; [`IfCurIterCommand::eval_condition`] returns `None` there and
     /// the verbatim error text is reported through `hooks.notify`.
@@ -624,7 +624,7 @@ impl IfCurIterDraft {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
             // `SaveCommand`'s `PreventFormClose = true` — the NEXT
-            // close attempt is cancelled once (C# `OnClosing` quirk).
+            // close attempt is cancelled once (`OnClosing` quirk).
             arm_prevent_form_close(hooks);
             notify_reject(hooks, &reject);
         }
@@ -708,9 +708,9 @@ impl IfMessageDraft {
     }
 
     /// `btnTest_Click` — `EvaluateCondition` is the YES/NO prompt via the
-    /// playback host (`PlayList.Host.ConfirmYesNo` in the C#).
+    /// playback host (`PlayList.Host.ConfirmYesNo` in the specified).
     /// `None` when the command isn't an IF MESSAGE. `form` receives the
-    /// C# `Control.Focus()` of a rejected save.
+    /// `Control.Focus()` of a rejected save.
     pub fn test(
         &self,
         cmd: &SharedCommand,
@@ -721,7 +721,7 @@ impl IfMessageDraft {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
             // `SaveCommand`'s `PreventFormClose = true` — the NEXT
-            // close attempt is cancelled once (C# `OnClosing` quirk).
+            // close attempt is cancelled once (`OnClosing` quirk).
             arm_prevent_form_close(hooks);
             notify_reject_focus(form, hooks, &reject);
         }
@@ -896,7 +896,7 @@ impl PlayMacroDraft {
                 focus: "path",
             });
         }
-        // C# `Trim().Length` counts UTF-16 code units —
+        // `Trim().Length` counts UTF-16 code units —
         // `encode_utf16().count()` matches exactly (a `chars().count()`
         // would under-count non-BMP text).
         if self.path.trim().encode_utf16().count() > PLAY_MACRO_PATH_MAX {
@@ -935,9 +935,9 @@ impl PlayMacroDraft {
 /// Port of `IniHelper.EnumSections` + `RASHelper.GetRASConnectionsFromFile`
 /// — the `EditRasForm_Load` source of `lstRASConnections` entries.
 ///
-/// The C# `EnumSections` is a P/Invoke over `GetPrivateProfileStringW`
+/// The `EnumSections` is a P/Invoke over `GetPrivateProfileStringW`
 /// with NULL app/key: the API writes every INI section name
-/// `\0`-separated with a trailing `\0` into a 64 KiB buffer, and the C#
+/// `\0`-separated with a trailing `\0` into a 64 KiB buffer, and the specified
 /// `Split('\0')` + `RemoveRange(count - 2, 2)` trims the tail. The
 /// observable result is reproduced here directly: section headers
 /// `[name]` in file order.
@@ -953,7 +953,7 @@ impl PlayMacroDraft {
 ///   spelling wins);
 /// - the W API accepts ANSI and Unicode profiles; a UTF-16 BOM selects
 ///   the UTF-16 decode, otherwise the bytes are taken as ANSI/UTF-8.
-/// - a missing/unreadable file yields an empty list (the C# would
+/// - a missing/unreadable file yields an empty list (the specified would
 ///   enumerate the empty default string to nothing).
 mod ras_pbk {
     use std::path::{Path, PathBuf};
@@ -1010,11 +1010,11 @@ mod ras_pbk {
     }
 
     /// The two pbk locations `GetRASConnectionsFromFile` enumerates, in
-    /// the C# order: `SHGetSpecialFolderPath(CSIDL_COMMON_APPDATA)` first,
+    /// the specified order: `SHGetSpecialFolderPath(CSIDL_COMMON_APPDATA)` first,
     /// then `Environment.SpecialFolder.ApplicationData`.
     ///
     /// On Windows these are `%ProgramData%` (CSIDL_COMMON_APPDATA = 35)
-    /// and `%APPDATA%`. The original is Windows-only; the non-Windows
+    /// and `%APPDATA%`. The specified behaviour is Windows-only; the non-Windows
     /// arms are documented approximations using each platform's
     /// roaming/common config roots:
     /// - macOS: `/Library/Application Support` (common) then
@@ -1104,7 +1104,7 @@ pub struct RasDraft {
 
 impl RasDraft {
     /// `EditRasForm_Load` — `ras_values` are the entries the shell
-    /// collected via [`ras_phonebook_connections`] (the C#
+    /// collected via [`ras_phonebook_connections`] (the specified
     /// `RASHelper.GetRASConnectionsFromFile` pbk sections).
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
         let EditDialogFields::Ras(f) = cmd.edit_dialog_fields()? else {
@@ -1161,7 +1161,7 @@ pub struct RepeatDraft {
 }
 
 impl RepeatDraft {
-    /// `EditRepeatForm_Load` — the C# sets `rbPrompt`, `rbClipboard`,
+    /// `EditRepeatForm_Load` — the specified sets `rbPrompt`, `rbClipboard`,
     /// `rbNumber = !prompt && !clipboard`, then `rbRandom`; radio-group
     /// mutual exclusion makes the LAST checked radio win, giving the
     /// priority random > clipboard > prompt > number.
@@ -1188,19 +1188,19 @@ impl RepeatDraft {
 
     /// `SaveCommand` — `(rbNumber && count=="0") || (rbRandom &&
     /// upper=="0")` rejected; all six serialized fields stored (the
-    /// engine accessor reproduces the C# property-write order, so a
+    /// engine accessor reproduces the specified property-write order, so a
     /// dynamic mode zeroes `RepeatCount` exactly like the setters).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Repeat(_))) {
             return Err(DialogReject::WrongCommand);
         }
-        // C# `EditRepeatForm.SaveCommand` rejects on the NumericUpDown's
+        // `EditRepeatForm.SaveCommand` rejects on the NumericUpDown's
         // raw `.Text == "0"` string, so "0.0"/"00" would PASS its
         // validation. Residual: `EditRepeatForm` only exposes the parsed
         // `repeat-count`/`random-upper-limit` ints — the verbatim spin
         // text stays inside `WinSpinInt` and isn't bound to a root
         // property — so this checks the parsed value and also rejects
-        // "0.0"/"00"-style inputs the C# would accept.
+        // "0.0"/"00"-style inputs the specified would accept.
         if (self.repeat_mode == 0 && self.repeat_count == 0)
             || (self.repeat_mode == 3 && self.random_upper_limit == 0)
         {
@@ -1262,7 +1262,7 @@ pub struct ShutdownDraft {
 
 impl ShutdownDraft {
     /// `EditShutdownForm_Load` — `SelectedIndex = ShutType - 1`.
-    /// Out-of-range stored values clamp to -1..=3 (the C# would throw on
+    /// Out-of-range stored values clamp to -1..=3 (the specified would throw on
     /// `SelectedIndex = 4`; documented divergence).
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
         let EditDialogFields::Shutdown(f) = cmd.edit_dialog_fields()? else {
@@ -1274,8 +1274,8 @@ impl ShutdownDraft {
     }
 
     /// `SaveCommand` — `ShutType = SelectedIndex + 1`; an empty selection
-    /// (-1) stores 0 exactly like the C# arithmetic. Combo text edits
-    /// are ignored (the C# `DropDownList` is non-editable).
+    /// (-1) stores 0 exactly like the specified arithmetic. Combo text edits
+    /// are ignored (the specified `DropDownList` is non-editable).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         if !matches!(
             cmd.edit_dialog_fields(),
@@ -1461,8 +1461,8 @@ pub fn open_edit_comment(
 
 // ---- csFormPosition (registry `csFormPosition` = "W,H" outer size) ------
 
-/// C# `EditCSharpForm_Load/FormClosed` persist the outer `Width,Height`
-/// under `HKCU\Software\OpenMacroRecorder\Macro Recorder\csFormPosition`. The
+/// `EditCSharpForm_Load/FormClosed` persist the outer `Width,Height`
+/// under `HKCU\Software\OpenMacroRecorder\csFormPosition`. The
 /// port keeps the same "W,H" payload in the config dir for storage and
 /// writes the same value back to HKCU on save (the registry is
 /// Windows-only; off Windows the export is a no-op).
@@ -1479,7 +1479,7 @@ fn load_csharp_form_size() -> Option<(i32, i32)> {
     // Same shadowing rule as the `settings_store` HKCU imports: a
     // missing OR corrupt file falls back to the one-time registry
     // import (C# reads `csFormPosition` from HKCU on every Load — the
-    // file is only the port's persistence layer).
+    // file is only this implementation's persistence layer).
     if let Some(path) = csharp_form_size_file() {
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Some(size) = parse_csharp_form_size(&text) {
@@ -1491,16 +1491,16 @@ fn load_csharp_form_size() -> Option<(i32, i32)> {
 }
 
 /// `Registry.CurrentUser.CreateSubKey("Software\\OpenMacroRecorder\\Macro
-/// Recorder").GetValue("csFormPosition", ...)` — the C# store itself,
+/// Recorder").GetValue("csFormPosition", ...)` — the specified store itself,
 /// read as the fallback when the JSON-side file is absent/corrupt.
 /// `None` off Windows or when the subkey/value is missing. The value
-/// is a REG_SZ "W,H" (C# `SetValue` writes `Width + "," + Height`).
+/// is a REG_SZ "W,H" (`SetValue` writes `Width + "," + Height`).
 #[cfg(windows)]
 fn registry_csharp_form_size() -> Option<(i32, i32)> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
     };
-    const KEY_PATH: &str = "Software\\OpenMacroRecorder\\Macro Recorder";
+    const KEY_PATH: &str = "Software\\OpenMacroRecorder";
     const VALUE_NAME: &str = "csFormPosition";
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
     let sub_key = wide(KEY_PATH);
@@ -1552,7 +1552,7 @@ fn registry_csharp_form_size() -> Option<(i32, i32)> {
 
 /// Write the "W,H" payload to `path` via the shared tmp+rename helper —
 /// a plain `fs::write` truncate could leave a torn file on crash (the
-/// HKCU fallback masks it, but no store in the port writes non-atomically).
+/// HKCU fallback masks it, but no store in this implementation writes non-atomically).
 fn write_csharp_form_size_file(
     path: &std::path::Path,
     outer_w: i32,
@@ -1891,7 +1891,7 @@ pub fn open_edit_if_clip(
                 if weak.upgrade().is_none() {
                     return slint::CloseRequestResponse::HideWindow;
                 }
-                // C# `OnClosing` `e.Cancel = PreventFormClose` — an armed
+                // `OnClosing` `e.Cancel = PreventFormClose` — an armed
                 // latch keeps the window up for exactly one attempt.
                 if finish_dialog(&weak, &session, DialogOutcome::Cancelled) {
                     slint::CloseRequestResponse::HideWindow
@@ -2005,7 +2005,7 @@ pub fn open_edit_if_cur_iter(
                 if weak.upgrade().is_none() {
                     return slint::CloseRequestResponse::HideWindow;
                 }
-                // C# `OnClosing` `e.Cancel = PreventFormClose` — an armed
+                // `OnClosing` `e.Cancel = PreventFormClose` — an armed
                 // latch keeps the window up for exactly one attempt.
                 if finish_dialog(&weak, &session, DialogOutcome::Cancelled) {
                     slint::CloseRequestResponse::HideWindow
@@ -2122,7 +2122,7 @@ pub fn open_edit_if_message(
                 if weak.upgrade().is_none() {
                     return slint::CloseRequestResponse::HideWindow;
                 }
-                // C# `OnClosing` `e.Cancel = PreventFormClose` — an armed
+                // `OnClosing` `e.Cancel = PreventFormClose` — an armed
                 // latch keeps the window up for exactly one attempt.
                 if finish_dialog(&weak, &session, DialogOutcome::Cancelled) {
                     slint::CloseRequestResponse::HideWindow
@@ -2283,7 +2283,7 @@ pub fn open_edit_message_box(
 }
 
 /// Instantiate, populate and show `EditPlayMacroForm`. `browse` is the
-/// shell's `.mcr` file picker — return the picked path (the C#
+/// shell's `.mcr` file picker — return the picked path (the specified
 /// `OpenFileDialog` filter is `Macro files (*.mcr)|*.mcr|All files
 /// (*.*)|*.*`) or `None` on cancel; the path is written into the form
 /// like `txPath.Text = dialog.FileName`.
@@ -2374,7 +2374,7 @@ pub fn open_edit_play_macro(
 }
 
 /// Instantiate, populate and show `EditRasForm`. `ras_values` are the
-/// connection entries — see [`RasDraft::load`] for the C# source.
+/// connection entries — see [`RasDraft::load`] for the specified source.
 pub fn open_edit_ras(
     cmd: SharedCommand,
     ras_values: Vec<String>,
@@ -2802,7 +2802,7 @@ mod tests {
 
     #[test]
     fn csharp_form_size_parse_trims_and_rejects() {
-        // C# `int.Parse(Substring)` needs exact `int,int`; the port trims
+        // `int.Parse(Substring)` needs exact `int,int`; this implementation trims
         // whitespace (documented tolerant divergence, audit §6.3).
         assert_eq!(parse_csharp_form_size("800,600"), Some((800, 600)));
         assert_eq!(parse_csharp_form_size(" 800 , 600 "), Some((800, 600)));
@@ -2810,7 +2810,7 @@ mod tests {
         assert_eq!(parse_csharp_form_size("a,b"), None);
         assert_eq!(parse_csharp_form_size("800,600,1"), None);
         assert_eq!(parse_csharp_form_size(""), None);
-        // Negative dims parse like C# `int.Parse` would (garbage-in edge).
+        // Negative dims parse like `int.Parse` would (garbage-in edge).
         assert_eq!(parse_csharp_form_size("-1,-1"), Some((-1, -1)));
     }
 
@@ -2891,7 +2891,7 @@ mod tests {
             }));
         }
         let values = label_values_for_dialog(&collection);
-        // C# `FindAllLabels` adds one combo item PER LabelCommand row —
+        // `FindAllLabels` adds one combo item PER LabelCommand row —
         // duplicates survive (ComboBox.Sorted orders, never dedupes).
         assert_eq!(values, vec!["Apple", "Apple", "mango", "zebra"]);
     }
@@ -2967,7 +2967,7 @@ mod tests {
 
         // A rejected save still evaluates the STORED values — use a
         // fresh command so the earlier successful Test didn't persist
-        // `not_equals` (the C# Test button saves like OK does).
+        // `not_equals` (the specified Test button saves like OK does).
         let cmd = shared(IfClipboardCommand {
             compared_text: "hello".into(),
             contains: false,
@@ -3012,10 +3012,10 @@ mod tests {
 
     #[test]
     fn if_cur_iter_lower_bound_clamp_and_ok_writeback() {
-        // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1): the C#
+        // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1): the specified
         // `numericUpDown1.Value = IterationNumber` setter THROWS on
         // stored values outside 1..=100000 and the dialog fails to open;
-        // the port clamps on load and a later OK writes the CLAMPED
+        // this implementation clamps on load and a later OK writes the CLAMPED
         // value back — a silent .mcr rewrite.
         for stored in [0_i64, -5] {
             let cmd = shared(IfCurIterCommand {
@@ -3208,7 +3208,7 @@ mod tests {
         assert_eq!(d.connection_name, "VPN");
         assert_eq!(d.connection_index, -1);
 
-        // Even a blank name commits — the C# SaveCommand has no gate.
+        // Even a blank name commits — the specified SaveCommand has no gate.
         RasDraft {
             connection_name: "  ".into(),
             connection_index: 2,
@@ -3231,7 +3231,7 @@ mod tests {
         // the norm on non-Windows hosts — the list is EMPTY: the combo
         // model is empty, the stored name never matches so
         // `connection_index` stays -1, and `SaveCommand` still stores
-        // the combo text verbatim (no validation in the C# either).
+        // the combo text verbatim (no validation in the specified either).
         // This pins that empty-list behaviour so the green `ras_pbk_*`
         // helper tests can't mask a regression in the wiring.
         assert!(sorted_combo_values(Vec::new()).is_empty());
@@ -3367,8 +3367,8 @@ mod tests {
         // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1):
         // `txtRepeatCount` designer range is 0..=100000 and
         // `txtRandomRepeatNumberUpperLimit` 0..=100 (NumericUpDown
-        // default Maximum). C# `*.Value = <stored>` THROWS on out-of-
-        // range `.mcr` values and the dialog fails to open; the port
+        // default Maximum). `*.Value = <stored>` THROWS on out-of-
+        // range `.mcr` values and the dialog fails to open; this implementation
         // clamps on load and a later OK writes the CLAMPED values back —
         // a silent .mcr rewrite (`apply` itself stores the draft
         // verbatim; the draft is already the clamped control value).
@@ -3391,7 +3391,7 @@ mod tests {
         );
 
         // Random mode: stored upper 500 -> 100 (repeat_count stays 0 —
-        // the mode setter zeroes it like the C#).
+        // the mode setter zeroes it like the specified).
         let mut cmd = RepeatCommand::new();
         cmd.set_random_number_repeats(true);
         cmd.random_repeats_upper_limit = 500;
@@ -3425,7 +3425,7 @@ mod tests {
         let cmd = shared(ShutdownCommand { shut_type: 9 });
         let d = ShutdownDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
         assert_eq!(d.shut_index, SHUTDOWN_INDEX_MAX);
-        // Index -1 stores ShutType 0 like the C# SelectedIndex arithmetic.
+        // Index -1 stores ShutType 0 like the specified SelectedIndex arithmetic.
         ShutdownDraft { shut_index: -1 }.commit(&cmd).unwrap();
         assert!(matches!(
             fields(&cmd),
@@ -3435,10 +3435,10 @@ mod tests {
 
     #[test]
     fn shutdown_clamped_load_writes_back_on_ok() {
-        // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1): the C#
+        // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1): the specified
         // `cmbShutdownType.SelectedIndex = ShutType - 1` THROWS for a
         // stored ShutType outside 0..=4 and the dialog fails to open;
-        // the port clamps to -1..=3 on load and a later OK writes
+        // this implementation clamps to -1..=3 on load and a later OK writes
         // `index + 1` back — a silent .mcr rewrite.
         // Stored 9 -> index clamps to 3 -> OK stores ShutType 4.
         let cmd = shared(ShutdownCommand { shut_type: 9 });
@@ -3491,7 +3491,7 @@ mod tests {
                 "url {bad:?} should be rejected"
             );
         }
-        // Case-sensitive IndexOf like the C#.
+        // Case-sensitive IndexOf like the specified.
         assert_eq!(
             UrlDraft {
                 url: "HTTP://x".into()

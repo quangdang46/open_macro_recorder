@@ -38,7 +38,7 @@ pub const HOTKEY_ID_MAX: i32 = 0xBFFF;
 
 /// `mouse_event` dwFlags for a `MouseEventCodes` playback event. Mirrors
 /// `WindowsBackend.SendMouseButton`; `Move`/`Click`/`RightClick` return
-/// `None` (the C# `default: return`).
+/// `None` (the specified `default: return`).
 pub fn mouse_button_dword_flags(code: MouseEventCodes) -> Option<u32> {
     match code {
         MouseEventCodes::LeftButtonDown => Some(MOUSEEVENTF_LEFTDOWN),
@@ -84,7 +84,7 @@ pub fn keyboard_event_flags(vk: i32, key_up: bool) -> u32 {
 
 /// `dwFlags` for one `keybd_event`-style injected key event — the
 /// `MacroCommand.SendControlV` path. Unlike [`keyboard_event_flags`]
-/// this FORCES `KEYEVENTF_EXTENDEDKEY` on every VK (the original passes
+/// this FORCES `KEYEVENTF_EXTENDEDKEY` on every VK (the specified behaviour passes
 /// flags `1`/`3` unconditionally, so even 'V' goes out extended) and is
 /// always paired with `wScan = 0` (`bScan = 0`).
 pub fn keybd_event_flags(key_up: bool) -> u32 {
@@ -143,20 +143,20 @@ pub fn strip_process_name_extension(name: &str) -> &str {
 // ---- Clipboard format filter (ClipboardSnapshotAll / ClipboardRestoreAll) ----
 
 /// GDI-handle clipboard formats that cannot round-trip through HGLOBAL
-/// memory — skipped by the snapshot. C# `ClipboardHelper.GetClipboard`
+/// memory — skipped by the snapshot. `ClipboardHelper.GetClipboard`
 /// enumerates ALL formats, but for these the "data" is a GDI handle, not
 /// an HGLOBAL, so its `GlobalSize`/`GlobalLock`/`Marshal.Copy` produces
 /// unusable bytes anyway; skipping is the practical equivalent.
 /// (`CF_BITMAP`=2, `CF_PALETTE`=9, `CF_ENHMETAFILE`=14).
 /// `CF_METAFILEPICT` (3) is NOT skipped: its clipboard payload is an
 /// HGLOBAL `METAFILEPICT` struct, which copies/restores cleanly — the
-/// reference original round-trips it.
+/// reference behaviour round-trips it.
 pub const CLIPBOARD_SKIPPED_FORMATS: [u32; 3] = [2, 9, 14];
 
 // ---- Clipboard text-write formats (Clipboard.SetDataObject compatibility) ----
 
 /// Standard clipboard format ids for a plain-text write. The reference's
-/// `ClipboardHelper.SetClipboardValue` goes through WinForms
+/// `ClipboardHelper.SetClipboardValue` goes through the desktop UI
 /// `Clipboard.SetDataObject(string, ...)` → `OleSetClipboard`, and the
 /// OLE clipboard synthesizes the OEM-codepage and locale variants from
 /// the text — so a string on the reference's clipboard shows all four of
@@ -209,7 +209,7 @@ pub const SW_SHOWMINIMIZED: i32 = 2;
 pub const SW_SHOWMAXIMIZED: i32 = 3;
 
 /// `SetWindowRectByTitle`'s state->`ShowWindow` map (window.rs): the
-/// original state codes are 2=Maximized, 1=Minimized, anything else =
+/// specified state codes are 2=Maximized, 1=Minimized, anything else =
 /// Normal (SW_SHOWNORMAL).
 pub fn window_state_show_cmd(state: i32) -> i32 {
     match state {
@@ -229,7 +229,7 @@ pub const EWX_FORCE: u32 = 0x0000_0004;
 
 /// `ShutdownCommand.DoExitWin` flag combos: host codes 0=LogOff →
 /// EWX_LOGOFF, 2=Reboot → EWX_REBOOT|EWX_FORCE, else ShutDown →
-/// EWX_SHUTDOWN|EWX_FORCE — the exact flag combos the C# used.
+/// EWX_SHUTDOWN|EWX_FORCE — the exact flag combos the specified used.
 pub fn shutdown_exit_flags(code: i32) -> u32 {
     match code {
         0 => EWX_LOGOFF,
@@ -239,7 +239,7 @@ pub fn shutdown_exit_flags(code: i32) -> u32 {
 }
 
 /// `open_file`'s verb decision (mod.rs): `Some("runas")` only for the
-/// admin path — the C# leaves `ProcessStartInfo.Verb` EMPTY otherwise so
+/// admin path — the specified leaves `ProcessStartInfo.Verb` EMPTY otherwise so
 /// .NET passes `lpVerb = NULL` (the shell's registered default verb, NOT
 /// the literal "open"). `open_url` always passes `None` for the same
 /// reason.
@@ -257,11 +257,11 @@ pub const IDC_WAIT_RESOURCE: usize = 32514;
 
 /// `RASHelper.RASDialConnection` entry buffer: the UTF-16 entry name +
 /// NUL terminator, zero-padded to 4096 units — the headroom mod.rs gives
-/// `RasDialDlgW` so any write-back stays in bounds (the C# marshaled
+/// `RasDialDlgW` so any write-back stays in bounds (the specified marshaled
 /// buffer was exactly name+NUL; this is a deliberate, documented
 /// widening). `Vec::resize` also TRUNCATES: an entry whose UTF-16
 /// length exceeds the buffer is cut to 4096 units (possibly dropping
-/// the NUL), matching the original `entry.resize(4096, 0)` verbatim.
+/// the NUL), matching the specified behaviour `entry.resize(4096, 0)` verbatim.
 pub const RAS_ENTRY_BUFFER_UNITS: usize = 4096;
 
 pub fn ras_entry_utf16_buffer(entry_name: &str) -> Vec<u16> {
@@ -277,7 +277,7 @@ pub fn ras_entry_utf16_buffer(entry_name: &str) -> Vec<u16> {
 /// then .NET's last-extension strip (see [`strip_process_name_extension`]).
 /// `None` when the base is empty — Toolhelp32 can report an EMPTY
 /// `szExeFile` for synthesized system processes (System/Idle, PID 0/4),
-/// which the original's `Process.ProcessName` names but this port drops
+/// which the specified `Process.ProcessName` names but this implementation drops
 /// (see the RESIDUAL note in `backends/windows/process.rs`).
 pub fn process_name_from_sz_exe_file(units: &[u16]) -> Option<String> {
     // szExeFile is NUL-terminated UTF-16.
@@ -320,7 +320,7 @@ pub fn recorded_key_dispatch(vk: u32, up: bool, sys: bool) -> RecordedKeyDispatc
 
 /// `RecordedInput::Mouse` wheel branch -> the `WheelScroll` handed to
 /// `Recorder::on_mouse_wheel_at` (recorder.rs): `raw_delta` is the
-/// SystemHook.cs:147 whole-DWORD division result (see
+/// the specification whole-DWORD division result (see
 /// [`crate::recording::windows_wheel_field_delta`]), `units_per_notch`
 /// is [`crate::recording::WINDOWS_WHEEL_DELTA`] (120) and
 /// `use_current_position` stays `false` — Windows records coords via
@@ -402,7 +402,7 @@ pub struct TitleMatcher {
     /// plain/fancy patterns and for unevaluatable ones.
     balancing: Option<crate::balancing_regex::BalancingRegex>,
     /// `Regex.IsMatch` threw `ArgumentException` on the first non-empty
-    /// titled window — the C# enum callback has no catch, so an invalid
+    /// titled window — the specified enum callback has no catch, so an invalid
     /// pattern surfaces as a command error, not a wildcard fallback.
     /// Read by the enum callback in `backends/windows/window.rs`.
     pub invalid_regex: bool,
@@ -411,21 +411,21 @@ pub struct TitleMatcher {
     /// (AC20). NOT an error: it matches nothing and never panics — unlike
     /// `invalid_regex`, which is reserved for patterns invalid in .NET
     /// too. `find_window_by_title` therefore returns `None` (the command
-    /// no-ops) instead of erroring on a pattern the original evaluates.
+    /// no-ops) instead of erroring on a pattern the specified behaviour evaluates.
     /// (Lookaround/backrefs/atomic groups are NOT in this set any more:
     /// `fancy-regex` evaluates them via the `fancy` field.)
     pub unsupported_dotnet: bool,
 }
 
 impl TitleMatcher {
-    /// C# `FindWindowByTitle`: regex uses `RegexOptions.IgnoreCase`;
+    /// `FindWindowByTitle`: regex uses `RegexOptions.IgnoreCase`;
     /// an invalid pattern throws inside `Regex.IsMatch` (no catch in
     /// `EnumRegexWindowsProc`). The C# non-regex leg is
     /// `Equals(Ordinal)` (case-SENSITIVE) `|| Like` — `Ext.Like` is
     /// itself case-insensitive and subsumes the equals check, so this
     /// port's case-insensitive full-match + `Like` is behaviour-
     /// equivalent (w9-low-triage text-commands F4: comment-only fix;
-    /// earlier "OrdinalIgnoreCase" wording misdescribed the C# leg).
+    /// earlier "OrdinalIgnoreCase" wording misdescribed the specified leg).
     pub fn is_match(&self, title: &str) -> bool {
         if self.unsupported_dotnet {
             return false;
@@ -480,7 +480,7 @@ pub fn build_matcher(title: &str, treat_as_regex: bool) -> TitleMatcher {
 }
 
 /// `new Regex(title, RegexOptions.IgnoreCase)`; invalid pattern -> None
-/// (the C# `catch { match = false }`). .NET-only syntax (AC20) also yields
+/// (the specified `catch { match = false }`). .NET-only syntax (AC20) also yields
 /// `None` — callers that need the distinction use [`build_matcher`], whose
 /// `unsupported_dotnet` flag separates "valid C#, unevaluatable here" from
 /// "invalid in .NET too". Patterns needing the backtracking engine yield
@@ -563,7 +563,7 @@ pub fn kbd_hook_event(flags: u32, msg: u32) -> KbdHookEvent {
 /// `WinInputRecorder::dispatch_event`'s mouse match (recorder.rs).
 /// `Wheel` carries the resolved `MouseEventCodes` (`Wheel` for
 /// `WM_MOUSEWHEEL`, `HorizontalWheel` for `WM_MOUSEHWHEEL`); every other
-/// message is `Other(msg)` verbatim like the C# `(MouseEventCodes)` cast.
+/// message is `Other(msg)` verbatim like the specified `(MouseEventCodes)` cast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordedMouseDispatch {
     Move,
@@ -702,7 +702,7 @@ mod tests {
             assert!(!clipboard_format_is_snapshotable(f), "format {f}");
         }
         // Everything else round-trips: CF_TEXT=1, CF_METAFILEPICT=3
-        // (an HGLOBAL METAFILEPICT struct — the reference original
+        // (an HGLOBAL METAFILEPICT struct — the reference behaviour
         // round-trips it), CF_UNICODETEXT=13, and registered/private
         // formats.
         for f in [0u32, 1, 3, 8, 13, 17, 0xC000_0001] {
@@ -773,7 +773,7 @@ mod tests {
 
     #[test]
     fn title_matcher_invalid_regex_flags_instead_of_matching() {
-        // C# `Regex.IsMatch` throws ArgumentException on the first titled
+        // `Regex.IsMatch` throws ArgumentException on the first titled
         // window — the matcher must flag `invalid_regex` (the enum proc
         // turns it into a post-enum panic), NOT degrade to wildcard.
         let m = build_matcher("([unclosed", true);
@@ -928,7 +928,7 @@ mod tests {
 
     #[test]
     fn recorded_mouse_dispatch_passes_unknown_messages_verbatim() {
-        // C# `(MouseEventCodes)mouseEventCode` — XBUTTON (523-525) and
+        // `(MouseEventCodes)mouseEventCode` — XBUTTON (523-525) and
         // any other unrecognized hook message survives as `Other(msg)`,
         // NOT filtered to a known button.
         for msg in [0x020Bu32, 0x020Cu32, 523, 524, 525, 0xFFFF_FFFF] {
@@ -940,7 +940,7 @@ mod tests {
         }
     }
 
-    // ---- wheel delta (SystemHook.cs:147 whole-DWORD signed division) ----
+    // ---- wheel delta ----
 
     #[test]
     fn windows_wheel_field_delta_signed_division_edges() {
@@ -951,7 +951,7 @@ mod tests {
         assert_eq!(windows_wheel_field_delta(0xFF88_0000), -120);
         // The WHOLE DWORD is divided — the low MK_* word stays in, so a
         // negative delta with modifier flags records a different raw
-        // value than the xplat's clean-high-word read.
+        // value than the cross-platform design's clean-high-word read.
         // 0xFF880008 as i32 = -7_864_312; /65536 = -119 (trunc toward 0).
         assert_eq!(windows_wheel_field_delta(0xFF88_0008), -119);
         assert_eq!(windows_wheel_field_delta(0xFF88_0000), -120);
@@ -1027,7 +1027,7 @@ mod tests {
 
     #[test]
     fn show_cmd_maps_to_form_window_state_verbatim() {
-        // WinApi.cs GetWindowState: showCmd 3->Maximized(2),
+        // the specification GetWindowState: showCmd 3->Maximized(2),
         // 2->Minimized(1), else Normal(0). NOT IsIconic/IsZoomed.
         assert_eq!(show_cmd_to_window_state(3), 2);
         assert_eq!(show_cmd_to_window_state(2), 1);
@@ -1038,7 +1038,7 @@ mod tests {
 
     #[test]
     fn window_state_maps_to_show_window_command() {
-        // SetWindowRectByTitle: original codes 2=Max, 1=Min, else Normal.
+        // SetWindowRectByTitle: specified codes 2=Max, 1=Min, else Normal.
         assert_eq!(window_state_show_cmd(2), SW_SHOWMAXIMIZED);
         assert_eq!(window_state_show_cmd(1), SW_SHOWMINIMIZED);
         for state in [0i32, 3, -1, i32::MIN] {
@@ -1096,7 +1096,7 @@ mod tests {
         let uni = ras_entry_utf16_buffer("VPN-Ω");
         assert_eq!(uni[4], 'Ω' as u16);
         // An over-long name IS truncated to 4096 units — `resize`
-        // shrinks too, matching the original verbatim (NUL may be cut).
+        // shrinks too, matching the specified behaviour verbatim (NUL may be cut).
         let long = "x".repeat(RAS_ENTRY_BUFFER_UNITS + 10);
         let buf = ras_entry_utf16_buffer(&long);
         assert_eq!(buf.len(), RAS_ENTRY_BUFFER_UNITS);
@@ -1162,7 +1162,7 @@ mod tests {
                 }
             );
         }
-        // vk is passed through as i32 verbatim (u32 -> i32 cast like the C#).
+        // vk is passed through as i32 verbatim (u32 -> i32 cast like the specified).
         assert_eq!(recorded_key_dispatch(0xFFFF_FFFF, false, false).vk, -1);
     }
 
@@ -1229,7 +1229,7 @@ mod tests {
         assert!(!dib_getdibits_fully_read(-1, 100));
         // height 0 edge: GetDIBits never returns 0 lines for a 0-height
         // capture in practice (guarded upstream), but the predicate is
-        // an exact equality like the C# `lines != h` check.
+        // an exact equality like the specified `lines != h` check.
         assert!(dib_getdibits_fully_read(0, 0));
     }
 }

@@ -3,7 +3,7 @@
 //! playback-request outcome produced by [`AppState`] is turned into the
 //! matching Slint dialog here, and dialog results are fed back through
 //! `confirm_dialog`/`cancel_dialog`/`replace_command` exactly like the
-//! C# `ShowDialog` + `DialogResult` flow.
+//! `ShowDialog` + `DialogResult` flow.
 //!
 //! Structure:
 //!
@@ -19,7 +19,7 @@
 //!   `on_closed(DialogOutcome, Option<SharedCommand>)` because those
 //!   commands build fresh instances (no `EditDialogFields` variant) —
 //!   the replacement is applied via `AppState::replace_command` before
-//!   `confirm_dialog`, mirroring the C# `edited != cmd` path.
+//!   `confirm_dialog`, mirroring the specified `edited != cmd` path.
 //! - Batch-2 openers return the form handle without chrome wiring (the
 //!   `edit2_*.slint` forwarders landed with this bead), so
 //!   [`attach_ok_cancel`]/[`attach_if_chrome`] subscribe
@@ -29,14 +29,14 @@
 //! internal notes (all documented, none silent):
 //!
 //! - `MessageBox.Show` is `rfd::MessageDialog` (modal, blocks the UI
-//!   thread like WinForms), except the Question/icon-less prompts
+//!   thread like the desktop UI), except the Question/icon-less prompts
 //!   routed through [`native_message_box`], which calls `MessageBoxW`
 //!   directly on Windows (rfd has no Question or icon-less level —
 //!   UI-10/H13); `OpenFileDialog`/`SaveFileDialog` are
 //!   `rfd::FileDialog`. On a headless Linux without GTK/portal the rfd
 //!   calls degrade to `None`/`false`.
 //! - rfd's Windows backend never sets `FOS_OVERWRITEPROMPT`, so the
-//!   save pickers re-implement WinForms `OverwritePrompt` themselves
+//!   save pickers re-implement the desktop UI `OverwritePrompt` themselves
 //!   (`confirm_save_overwrite`, Windows-only — other rfd backends
 //!   prompt natively).
 //! - Playback `UiRequest::ConfirmYesNo` uses the same rfd Yes/No dialog;
@@ -48,7 +48,7 @@
 //!   query leave the button a no-op.
 //! - `EditRasForm`'s connection list comes from
 //!   `RASHelper.GetRASConnectionsFromFile` — `rasphone.pbk` INI section
-//!   enumeration ported in `dialogs_edit4::ras_pbk` (Windows paths are
+//!   enumeration implemented in `dialogs_edit4::ras_pbk` (Windows paths are
 //!   exact; other platforms use documented config-root approximations).
 //! - `help.check-updates` has no updater backend (`is_new_version_available`
 //!   is stubbed false); the check resolves `Silent`/`LatestVersion`/
@@ -113,10 +113,10 @@ pub struct ShellCtx {
     /// `IPlaybackHost` for the IF MESSAGE test button (rfd Yes/No).
     playback: Arc<dyn PlaybackHost>,
     /// `_bAutoClose` launch flag — gates the `FormClosing` geometry
-    /// write-back in [`close_app`] (C# `MainForm.cs:1103-1112`).
+    /// write-back in [`close_app`].
     pub autoclose: bool,
     /// `IsAutoPlayFileOnStart` armed at startup but not yet fired —
-    /// C# `Program.Main` runs `Replay` from `MainForm_Shown`, i.e.
+    /// `Program.Main` runs `Replay` from `MainForm_Shown`, i.e.
     /// strictly AFTER the trial gate resolves. Set by `run_ui`,
     /// consumed once by [`launch_pending_autoplay`].
     pub pending_autoplay: Rc<Cell<bool>>,
@@ -158,9 +158,9 @@ impl ShellCtx {
     }
 }
 
-/// `MainForm_Shown` autoplay tail (`MainForm.cs` Shown handler +
+/// `MainForm_Shown` autoplay tail (the specification Shown handler +
 /// `Program.Main` ordering): fires `Replay` and hides the main window
-/// exactly once, only after the startup gate has resolved — the C#
+/// exactly once, only after the startup gate has resolved — the specified
 /// `TrialForm.ShowDialog()` precedes `MainForm` creation entirely, so
 /// nothing may play while the trial dialog is up. One-shot: the flag
 /// is consumed even when the collection turned out empty (the caller
@@ -195,7 +195,7 @@ impl PlaybackHost for ShellPlaybackHost {
     fn pause_play_wait_for_user(&mut self) {}
     fn resume_play_wait_for_user(&mut self) {}
     fn show_message(&self, text: &str) {
-        // C# `MessageBoxCommand` -> `TopMostMessageBox(text, form,
+        // `MessageBoxCommand` -> `TopMostMessageBox(text, form,
         // "Message", OK, Information)`.
         message_dialog()
             .set_title("Message")
@@ -204,7 +204,7 @@ impl PlaybackHost for ShellPlaybackHost {
             .show();
     }
     fn confirm_yes_no(&self, text: &str) -> bool {
-        // C# `IfMessageCommand` -> `TopMostMessageBox(text, form,
+        // `IfMessageCommand` -> `TopMostMessageBox(text, form,
         // "Question", YesNo, Question)`.
         native_message_box(
             "Question",
@@ -289,7 +289,7 @@ fn resume_main_hotkeys(ctx: &ShellCtx) {
     ctx.recorder.resume_main_hotkeys_pub();
 }
 
-/// C# `ShowDialog(owner)` disables the owner for the dialog's whole
+/// `ShowDialog(owner)` disables the owner for the dialog's whole
 /// lifetime — while ANY modal sheet is up no menu/toolbar/list action
 /// may run. The Slint dialogs are modeless, so the shell counts them
 /// on `AppState` (`pending_dialog_blocks` is the single dispatch
@@ -316,7 +316,7 @@ fn modal_dialog_close(ctx: &ShellCtx) {
 //
 // The dispatch/list freezes above stop in-process actions while a
 // dialog is up, but the owner window itself could still be focused,
-// moved, minimized or closed — WinForms `ShowDialog(owner)` disables
+// moved, minimized or closed — the desktop UI `ShowDialog(owner)` disables
 // the owner HWND for the dialog's whole lifetime. Windows gets the
 // real thing (`EnableWindow`, the same primitive the WelcomeForm
 // modality already used); the depth counter below is shared by the
@@ -391,7 +391,7 @@ fn owner_disable_acquire(ctx: &ShellCtx) {
 
 /// Counterpart of [`owner_disable_acquire`] — re-enable the owner on
 /// the last release and hand activation back to it (a disabled owner
-/// does not regain focus by itself when the dialog hides; WinForms
+/// does not regain focus by itself when the dialog hides; the desktop UI
 /// reactivates the owner as `ShowDialog` returns). Skipped while the
 /// Welcome sheet owns the disable, and the foreground restore only
 /// fires for a visible, non-minimized owner so the startup Trial
@@ -750,7 +750,7 @@ pub fn welcome_dialog_open() -> bool {
 /// macOS path falls back to a blocking `CFUserNotification` banner that
 /// can wait forever for a response (observed: RECORD-special confirm
 /// froze the whole UI); a real parent makes it a modal `NSAlert`,
-/// matching the C# `MessageBox` semantics.
+/// matching the specified `MessageBox` semantics.
 ///
 /// The parent must be *visible*: the recorder `hide()`s its main
 /// window during recording/playback, and an `NSAlert` sheet attached
@@ -787,7 +787,7 @@ pub fn message_dialog() -> rfd::MessageDialog {
     }
 }
 
-/// C# `MessageBoxIcon` values the port actually passes. rfd's
+/// `MessageBoxIcon` values this implementation actually passes. rfd's
 /// `MessageLevel` has no Question and no icon-less level (UI-10/H13),
 /// so on Windows [`native_message_box`] calls `MessageBoxW` directly
 /// — the same bypass `message_box_command_dialog` already uses for
@@ -802,7 +802,7 @@ pub enum NativeMessageIcon {
     Error,
 }
 
-/// C# `MessageBoxButtons` values routed through [`native_message_box`].
+/// `MessageBoxButtons` values routed through [`native_message_box`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NativeMessageButtons {
     Ok,
@@ -823,7 +823,7 @@ pub enum NativeMessageResult {
 /// `WinUser.h`: `MB_YESNOCANCEL` 0x3, `MB_YESNO` 0x4,
 /// `MB_ICONERROR` 0x10, `MB_ICONQUESTION` 0x20, `MB_ICONWARNING`
 /// 0x30, `MB_ICONINFORMATION` 0x40; `MB_OK`/`MB_DEFBUTTON1` are 0,
-/// matching the C# `MessageBoxDefaultButton.Button1` default).
+/// matching the specified `MessageBoxDefaultButton.Button1` default).
 /// Pure so the mapping is unit-testable off Windows.
 fn windows_message_box_style(icon: NativeMessageIcon, buttons: NativeMessageButtons) -> u32 {
     let icon_bits = match icon {
@@ -857,7 +857,7 @@ fn native_message_result_from_id(id: i32) -> NativeMessageResult {
 /// HWND of the registered dialog parent when it is visible. A hidden
 /// owner (main window hidden during playback) would keep the box
 /// off the taskbar and behind the strip, so the caller falls back
-/// to a NULL owner — still modal to this thread, like the C#
+/// to a NULL owner — still modal to this thread, like the specified
 /// ownerless `MessageBox.Show(text, caption, ...)` overloads.
 #[cfg(windows)]
 fn visible_parent_hwnd() -> Option<isize> {
@@ -886,7 +886,7 @@ fn visible_parent_hwnd() -> Option<isize> {
 /// Blocking `MessageBox.Show(text, title, buttons, icon)` with the
 /// exact C# icon on Windows (see [`NativeMessageIcon`]); rfd
 /// approximation elsewhere. The native modal loop also disables a
-/// visible owner for the box's lifetime, matching WinForms.
+/// visible owner for the box's lifetime, matching the desktop UI.
 pub fn native_message_box(
     title: &str,
     text: &str,
@@ -951,13 +951,13 @@ pub fn native_message_box(
 /// `Extensions.TopMostMessageBox(text, playbackForm, "Message",
 /// MessageBoxButtons.OK, MessageBoxIcon.Information)` →
 /// `MessageBox.Show(text, "Message", OK, Information, DefaultButton0,
-/// MessageBoxOptions.DefaultDesktopOnly)` (Extensions.cs:46-48,
-/// MessageBoxCommand.cs:27). Blocks until dismissed; callers wrap it in
+/// MessageBoxOptions.DefaultDesktopOnly)` (the specification,
+/// the specification). Blocks until dismissed; callers wrap it in
 /// the reply-channel guard.
 ///
 /// On Windows this calls `MessageBoxW` directly so the reference's exact
 /// `dwStyle` survives: `MB_OK | MB_ICONINFORMATION |
-/// MB_DEFAULT_DESKTOP_ONLY` with a NULL owner. WinForms
+/// MB_DEFAULT_DESKTOP_ONLY` with a NULL owner. the desktop UI
 /// `MessageBox.Show` maps `MessageBoxOptions` straight onto the style
 /// flags and keeps `hwndOwner = NULL` once `DefaultDesktopOnly` is set
 /// (dotnet/winforms `MessageBox.ShowCore`), which is exactly
@@ -1124,7 +1124,7 @@ fn center_dialog_retry<T: ComponentHandle + 'static>(
 
 /// `show()` + [`center_dialog`] + fixed-dialog chrome in one call so
 /// every FixedDialog-family opener gets `CenterParent` placement and
-/// the C# non-resizable/no-taskbar chrome without repeating the trio.
+/// the specified non-resizable/no-taskbar chrome without repeating the trio.
 /// (Every C# dialog is a FixedDialog/FixedSingle/FixedToolWindow and
 /// goes through here.)
 pub(crate) fn show_centered<T: ComponentHandle + 'static>(
@@ -1164,7 +1164,7 @@ pub(crate) enum DialogChromePick {
 }
 
 /// `show()` + placement + chrome in one call. `center_screen` selects
-/// C# `FormStartPosition.CenterScreen` (1) over the default
+/// `FormStartPosition.CenterScreen` (1) over the default
 /// `CenterParent` (4); `chrome` picks the taskbar/toolwindow variant —
 /// see [`DialogChromePick`].
 pub(crate) fn show_placed<T: ComponentHandle + 'static>(
@@ -1256,7 +1256,7 @@ fn center_dialog_screen_retry<T: ComponentHandle + 'static>(weak: slint::Weak<T>
 // Native dialogs (rfd)
 // ===========================================================================
 
-/// `MessageBox.Show(text)` — modal info box (the C# default icon/button).
+/// `MessageBox.Show(text)` — modal info box (the specified default icon/button).
 /// `MessageBox.Show(text, title)` — callers that pass an explicit C#
 /// caption (`"Error"` for hotkey conflicts, `"Info"` for Smart-Rec)
 /// use this so the title is verbatim too.
@@ -1286,10 +1286,10 @@ fn notify_request(request: &NotifyRequest) {
     );
 }
 
-/// Yes/No `MessageBox` — `true` on Yes. `title` is the C# caption
+/// Yes/No `MessageBox` — `true` on Yes. `title` is the specified caption
 /// (`"Confirmation"` for the dirty/record prompts, app name elsewhere).
 fn confirm_yes_no_titled(text: &str, title: &str) -> bool {
-    // C# `MessageBoxIcon.Question` (32) at every routed call site.
+    // `MessageBoxIcon.Question` (32) at every routed call site.
     confirm_yes_no_titled_icon(text, title, NativeMessageIcon::Question)
 }
 
@@ -1297,22 +1297,22 @@ fn confirm_yes_no_titled_icon(text: &str, title: &str, icon: NativeMessageIcon) 
     native_message_box(title, text, icon, NativeMessageButtons::YesNo) == NativeMessageResult::Yes
 }
 
-/// The C# `ConfirmDiscard` text (`MainForm.ConfirmDiscard`).
+/// The `ConfirmDiscard` text (`MainForm.ConfirmDiscard`).
 const DISCARD_MESSAGE: &str = "Are you sure? Changes are not saved!";
 
-/// The shared dirty-document Yes/No prompt — C# `OpenFile`/`LoadFile`
-/// guard (`MainForm.cs:1282,1298`): "Are you sure? Changes are not
+/// The shared dirty-document Yes/No prompt — `OpenFile`/`LoadFile`
+/// guard: "Are you sure? Changes are not
 /// saved!", title "Confirmation". `true` = proceed.
 pub fn confirm_discard_open() -> bool {
     confirm_yes_no_titled(DISCARD_MESSAGE, "Confirmation")
 }
 
-/// The C# record-overwrite text (`MainForm.Record`, `MainForm.cs:721`).
+/// The C# record-overwrite text.
 const RECORD_OVERWRITE_MESSAGE: &str =
     "Are you sure? The recording will overwrite your existing macro!";
 
-/// The C# `OverwritePrompt` check shared by every `SaveFileDialog`
-/// site (W3-M4): WinForms `SaveFileDialog` defaults
+/// The `OverwritePrompt` check shared by every `SaveFileDialog`
+/// site (W3-M4): the desktop UI `SaveFileDialog` defaults
 /// `OverwritePrompt = true`, so `GetSaveFileName` shows the OS
 /// `"path" already exists.\r\nDo you want to replace it?` Yes/No under
 /// caption "Confirm Save As" and re-shows the picker on No. rfd 0.17.2's
@@ -1341,7 +1341,7 @@ fn confirm_save_overwrite(path: &Path) -> bool {
 }
 
 fn pick_open_file() -> Option<PathBuf> {
-    // C# `openFileDialog1.Filter` = "Macro files (*.mcr)|*.mcr|All files
+    // `openFileDialog1.Filter` = "Macro files (*.mcr)|*.mcr|All files
     // (*.*)|*.*". The `*` extension maps to the `*.*` pattern on the
     // Windows backend; on macOS `setAllowedFileTypes` has no wildcard
     // entry so non-.mcr files stay greyed (documented platform gap).
@@ -1351,7 +1351,7 @@ fn pick_open_file() -> Option<PathBuf> {
         .pick_file()
 }
 
-/// WinForms `FileDialog` `DefaultExt` compatibility: `ProcessFileNames` calls
+/// the desktop UI `FileDialog` `DefaultExt` compatibility: `ProcessFileNames` calls
 /// `Path.HasExtension(fileName)` on the typed name and appends
 /// `"." + DefaultExt` only when it returns false. In that branch
 /// `GetExtension` is always empty, so the append is unconditional.
@@ -1363,7 +1363,7 @@ fn pick_open_file() -> Option<PathBuf> {
 ///   * `.mcr` -> Rust `None` (would append -> `.mcr.mcr`); .NET TRUE
 ///     (the dot is not the last char) -> NO append.
 ///   * `foo.` -> Rust `Some("")`; .NET false -> append -> `foo..mcr`
-///     (the double-extension quirk is faithful WinForms behavior and
+///     (the double-extension quirk is faithful the desktop UI behavior and
 ///     stays).
 fn dotnet_has_extension(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_else(|| path.as_os_str());
@@ -1379,7 +1379,7 @@ fn pick_save_file() -> Option<PathBuf> {
         let path = rfd::FileDialog::new()
             .add_filter("Macro files", &["mcr"])
             .save_file()?;
-        // C# `saveMacroDialog.DefaultExt = "mcr"` appends the extension when
+        // `saveMacroDialog.DefaultExt = "mcr"` appends the extension when
         // the typed name has none (same emulation as compile_to_exe/.exe).
         // `dotnet_has_extension` mirrors `Path.HasExtension`, including the
         // trailing-dot (`foo.` -> `foo..mcr`) and leading-dot (`.mcr` -> no
@@ -1505,7 +1505,7 @@ fn finish_edit(ctx: &ShellCtx, dialog_id: u64, outcome: DialogOutcome) {
     // Re-enable the owner BEFORE the state ops, same panic-ordering
     // rule as the hotkey resume below.
     owner_disable_release(ctx);
-    // C# `OpenSelectedItemForEditing` re-registers hotkeys after the
+    // `OpenSelectedItemForEditing` re-registers hotkeys after the
     // edit form closes (insert dialogs never suspended them) — the
     // `hotkeys_suspended` flag knows which case this was. Resume
     // BEFORE the state ops: `guard_dialog_action` only shows the
@@ -1637,7 +1637,7 @@ impl_edit2_if_chrome!(
     crate::EditIfProcessForm,
 );
 
-/// C# `BaseEditForm.OnClosing`: `e.Cancel = PreventFormClose;
+/// `BaseEditForm.OnClosing`: `e.Cancel = PreventFormClose;
 /// PreventFormClose = false` — consume the armed latch; `true` means
 /// THIS close attempt is cancelled and the dialog stays open once.
 fn take_prevent_close(cell: &Option<Rc<Cell<bool>>>) -> bool {
@@ -1678,7 +1678,7 @@ fn attach_ok_cancel<C>(
             }
             match commit(&f) {
                 Ok(()) => {
-                    // C# `OnClosing` runs AFTER `SaveCommand`: an armed
+                    // `OnClosing` runs AFTER `SaveCommand`: an armed
                     // latch (failed Test) cancels this successful close once.
                     if take_prevent_close(&prevent_ok) {
                         return;
@@ -1707,7 +1707,7 @@ fn attach_ok_cancel<C>(
     form.on_cancel_cb(move || {
         crate::dialog_shell::guard_dialog_action(|| {
             if let Some(f) = weak.upgrade() {
-                // C# `OnClosing` cancels the close once when armed.
+                // `OnClosing` cancels the close once when armed.
                 if take_prevent_close(&prevent_cancel) {
                     return;
                 }
@@ -1727,7 +1727,7 @@ fn attach_ok_cancel<C>(
         form.window().on_close_requested(move || {
             crate::dialog_shell::guard_dialog_action_close(|| {
                 if weak.upgrade().is_some() {
-                    // C# `OnClosing`: `e.Cancel = PreventFormClose` keeps
+                    // `OnClosing`: `e.Cancel = PreventFormClose` keeps
                     // the window up for exactly one armed attempt.
                     if take_prevent_close(&prevent_x) {
                         return slint::CloseRequestResponse::KeepWindowShown;
@@ -1785,7 +1785,7 @@ fn attach_if_chrome<C>(
 /// dispatched; an unknown/missing command reports through the same
 /// `Cancelled` path the openers use for non-editable commands.
 fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u64) {
-    // C# `OpenSelectedItemForEditing` wraps the edit form in
+    // `OpenSelectedItemForEditing` wraps the edit form in
     // `UnregisterHotKeys()`/`RegisterHotKeys()` — insert dialogs
     // (`AddNewCommandToList`) never suspend them.
     if ctx.state.borrow().pending_dialog_is_edit() {
@@ -2163,10 +2163,10 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
 // ===========================================================================
 
 /// `SettingsForm` — load, OK commits through `save_settings_form`
-/// (hotkey conflicts keep the dialog open with the C# message), then
+/// (hotkey conflicts keep the dialog open with the specified message), then
 /// settings are persisted and pushed into the recorder.
 fn open_settings_dialog(ctx: &ShellCtx) {
-    // C# `settingsToolStripMenuItem_Click` wraps `SettingsForm.ShowDialog`
+    // `settingsToolStripMenuItem_Click` wraps `SettingsForm.ShowDialog`
     // in `UnregisterHotKeys()`/`RegisterHotKeys()` too.
     suspend_main_hotkeys(ctx);
     let form = match SettingsForm::new() {
@@ -2254,7 +2254,7 @@ fn open_settings_dialog(ctx: &ShellCtx) {
         });
     }
     {
-        // C# `SettingsForm_FormClosing` cancels the close whenever
+        // `SettingsForm_FormClosing` cancels the close whenever
         // `DialogResult == None` — the title-bar X and Alt+F4 are dead;
         // only OK/Cancel (which set DialogResult) can dismiss the form.
         form.window().on_close_requested(move || {
@@ -2297,7 +2297,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         }
     };
     form.set_chrome_dark(crate::strips::chrome_dark());
-    // C# `DateTimePicker.Value` defaults to now and the radio defaults
+    // `DateTimePicker.Value` defaults to now and the radio defaults
     // to One time — without this the picker's 2024-01-01 defaults make
     // every OK click schedule a stale date.
     let draft = dialogs_misc::ScheduleDraft::from_spec(
@@ -2331,7 +2331,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                                 );
                             }),
                         );
-                        // Modal close BEFORE hide (C# `ShowDialog` owner
+                        // Modal close BEFORE hide (`ShowDialog` owner
                         // re-enabled when the form closes).
                         modal_dialog_close(&ctx2);
                         let _ = form.hide();
@@ -2387,7 +2387,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         });
     }
     {
-        // C# `dateTimePicker1` validates its text on leave/Enter and
+        // `dateTimePicker1` validates its text on leave/Enter and
         // reverts to the last valid value when it doesn't parse. The
         // picker's `commit-edit` carries the raw buffer here; a good
         // parse writes the five value properties (the picker's own
@@ -2422,8 +2422,8 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
     {
         form.on_open_task_scheduler(move || {
             crate::dialog_shell::guard_dialog_action(|| {
-                // C# `Process.Start("control.exe", "schedtasks")` /
-                // xplat `open -a 'System Settings'` on macOS.
+                // `Process.Start("control.exe", "schedtasks")` /
+                // cross-platform design `open -a 'System Settings'` on macOS.
                 #[cfg(windows)]
                 {
                     let _ = std::process::Command::new("control.exe")
@@ -2436,7 +2436,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                         .arg("x-apple.systempreferences:com.apple.loginitems")
                         .spawn();
                 }
-                // C# `linkLabel1_LinkClicked` only runs
+                // `linkLabel1_LinkClicked` only runs
                 // `Process.Start("control.exe", "schedtasks")` — it does NOT
                 // set DialogResult, so the form stays open.
                 #[cfg(not(any(windows, target_os = "macos")))]
@@ -2457,7 +2457,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
     }
 }
 
-/// `tools.bind-hotkeys` — C# `ShowHotkeyBind`: when the sibling
+/// `tools.bind-hotkeys` — `ShowHotkeyBind`: when the sibling
 /// `openrecorder-launcher` binary exists next to the current exe, spawn
 /// it with `nominimize` and exit (spawn errors are swallowed, exit still
 /// happens); otherwise fall back to the display-only `HotkeyBindDialog`.
@@ -2469,7 +2469,7 @@ fn launch_hotkey_launcher(ctx: &ShellCtx) {
     if let Some(path) = launcher {
         if path.is_file() {
             let _ = std::process::Command::new(&path).arg("nominimize").spawn();
-            // C# `Application.Exit()` runs `MainForm_FormClosing`:
+            // `Application.Exit()` runs `MainForm_FormClosing`:
             // dirty prompt + geometry write-back, same as `file.exit`.
             exit_app(ctx);
             return;
@@ -2478,7 +2478,7 @@ fn launch_hotkey_launcher(ctx: &ShellCtx) {
     open_hotkey_bind_dialog(ctx);
 }
 
-/// `file.compile-exe` — C# `CompileToEXE` (`MainForm.cs:1128`):
+/// `file.compile-exe` — `CompileToEXE`:
 /// SaveFileDialog (DefaultExt `exe`, filter `"EXE files|*.exe"`),
 /// trial-cap reminder when unlicensed (>30 commands), then
 /// `"Build successful"`/`"Build complete"`.
@@ -2492,10 +2492,10 @@ fn compile_to_exe(ctx: &ShellCtx) {
         else {
             return; // Cancel — C# `fileName == ""` returns silently.
         };
-        // `saveFileDialog1.DefaultExt = "exe"` — WinForms appends it when
+        // `saveFileDialog1.DefaultExt = "exe"` — the desktop UI appends it when
         // the typed name has no extension; rfd does not.
         // `dotnet_has_extension` mirrors `Path.HasExtension`: `foo.` gets
-        // `.exe` appended (`foo..exe`, the WinForms quirk) while `.exe`
+        // `.exe` appended (`foo..exe`, the the desktop UI quirk) while `.exe`
         // does NOT (`.exe.exe` would diverge).
         let output = if !dotnet_has_extension(&path) {
             let mut name = path
@@ -2519,13 +2519,13 @@ fn compile_to_exe(ctx: &ShellCtx) {
             eng::CompiledExeSettings::from(state.settings()),
         )
     };
-    // C# `CompileToEXE` constructs a fresh `LicenseChecker` on every
+    // `CompileToEXE` constructs a fresh `LicenseChecker` on every
     // invocation — reload the license state here instead of trusting
     // `state.is_licensed`, the startup snapshot (same fresh-load pattern
     // as `About`/`Register`/`CheckUpdates` below).
     let licensed = crate::licensing::LicenseState::load().is_licensed();
 
-    // C# `num > 30 && verifyResult != OK` — the reminder only shows for
+    // `num > 30 && verifyResult != OK` — the reminder only shows for
     // unlicensed builds over the cap.
     if !licensed && commands.len() > app::TRIAL_COMMAND_LIMIT {
         message_dialog()
@@ -2535,7 +2535,7 @@ fn compile_to_exe(ctx: &ShellCtx) {
     }
 
     let Some(runner) = app::default_runner_template() else {
-        // xplat `CompileMacro.cs`: "Template file extp.etl is missing."
+        // cross-platform design the specification: "Template file extp.etl is missing."
         // under caption "Error" with the Error icon.
         message_dialog()
             .set_title("Error")
@@ -2551,7 +2551,7 @@ fn compile_to_exe(ctx: &ShellCtx) {
                 .set_description("Build successful")
                 .show();
         }
-        // xplat `CompileMacro.cs`: `ex.Message` under "Error"/Error.
+        // cross-platform design the specification: `ex.Message` under "Error"/Error.
         Err(e) => {
             message_dialog()
                 .set_title("Error")
@@ -2562,7 +2562,7 @@ fn compile_to_exe(ctx: &ShellCtx) {
     }
 }
 
-/// `tools.bind-hotkeys` — xplat `HotkeyBindDialog` (display-only grid)
+/// `tools.bind-hotkeys` — cross-platform design `HotkeyBindDialog` (display-only grid)
 /// fed from the persisted launcher hotkey store.
 fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
     let entries: Vec<dialogs_misc::HotkeyBindEntry> = crate::launcher::LauncherStore::load()
@@ -2606,7 +2606,7 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
             })
         });
     }
-    // C# `FormBorderStyle.Sizable` + default boxes -> resizable chrome
+    // `FormBorderStyle.Sizable` + default boxes -> resizable chrome
     // with the full min/max/close caption set.
     {
         let weak = form.as_weak();
@@ -2635,12 +2635,12 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
     center_dialog(&form);
     crate::strips::install_dialog_chrome(&form);
     apply_linux_x11_modality(&form);
-    // C# `HotkeyBindDialog.Show(owner)` is `ShowDialog` — the owner is
+    // `HotkeyBindDialog.Show(owner)` is `ShowDialog` — the owner is
     // disabled while it's up. `modal_dialog_open` runs LAST.
     modal_dialog_open(ctx);
 }
 
-/// `Register()` result -> the C# side effects: `OK` shows the
+/// `Register()` result -> the specified side effects: `OK` shows the
 /// thank-you box then `Application.Exit`; `Wrong` shows "This serial
 /// number is invalid"; `Expired` shows nothing inside `Register` —
 /// `show_expired_prompt` adds the `TrialForm.btnRegister_Click`
@@ -2657,7 +2657,7 @@ fn apply_register_result(
             message_dialog()
                 .set_description(licensing::REGISTER_THANKS_MESSAGE)
                 .show();
-            // C# `LicenseChecker.Register` calls `Application.Exit`,
+            // `LicenseChecker.Register` calls `Application.Exit`,
             // which runs `MainForm_FormClosing` — dirty prompt +
             // geometry write-back — before the app quits.
             exit_app(ctx);
@@ -2683,7 +2683,7 @@ fn apply_register_result(
 }
 
 /// `help.about` — `AboutForm` + `load_about_form` (real license text).
-/// C# `new AboutForm().ShowDialog()` resolves its owner to the ACTIVE
+/// `new AboutForm().ShowDialog()` resolves its owner to the ACTIVE
 /// window (MainForm), so the owner is disabled while it's up — modal
 /// count but NO hotkey suspend (no `UnregisterHotKeys` in `ShowAbout`).
 fn open_about_dialog(ctx: &ShellCtx) {
@@ -2747,7 +2747,7 @@ fn open_register_dialog(ctx: &ShellCtx) {
         let host = ctx.recorder.host().clone();
         form.on_purchase(move || {
             crate::dialog_shell::guard_dialog_action(|| {
-                // C# `btnPurchase_Click` only opens the URL — the dialog
+                // `btnPurchase_Click` only opens the URL — the dialog
                 // stays open.
                 host.open_url(dialogs_misc::TRIAL_PURCHASE_URL);
                 let _ = weak.upgrade();
@@ -2776,7 +2776,7 @@ fn open_register_dialog(ctx: &ShellCtx) {
                     }),
                 ) {
                     Ok(Ok(r)) => r,
-                    // C# `regKey.SetValue`/`File.WriteAllText` throw —
+                    // `regKey.SetValue`/`File.WriteAllText` throw —
                     // the unhandled exception surfaces as the
                     // ExceptionForm, same as a handler panic.
                     Ok(Err(e)) => {
@@ -2805,9 +2805,9 @@ fn open_register_dialog(ctx: &ShellCtx) {
         let ctx3 = ctx.clone();
         form.on_evaluate(move || {
             crate::dialog_shell::guard_dialog_action(|| {
-                // C# `btnEvaluate.DialogResult = OK` closes the form.
+                // `btnEvaluate.DialogResult = OK` closes the form.
                 // Disabled on the Register path (`register_view`
-                // force-disables it, C# `DisableEvaluateBtn()`); the
+                // force-disables it, `DisableEvaluateBtn()`); the
                 // startup gate uses the live view, where Evaluate is
                 // enabled while trial days remain.
                 if let Some(f) = weak.upgrade() {
@@ -2847,8 +2847,8 @@ fn open_register_dialog(ctx: &ShellCtx) {
     }
 }
 
-/// Startup `TrialForm` gate (DOC-2/L1) — the reference original's
-/// `Program.Main` gate, dropped by the xplat reference (H22) and restored
+/// Startup `TrialForm` gate (DOC-2/L1) — the reference behaviour's
+/// `Program.Main` gate, dropped by the reference implementation (H22) and restored
 /// here. Same form as Help > Register (`open_register_dialog`) — the
 /// purchase/register handlers mirror it verbatim — but with the live
 /// ctor view (`LicenseState::trial_view()`: Evaluate enabled while
@@ -2879,7 +2879,7 @@ fn open_startup_trial_gate(ctx: &ShellCtx) {
         let host = ctx.recorder.host().clone();
         form.on_purchase(move || {
             crate::dialog_shell::guard_dialog_action(|| {
-                // C# `btnPurchase_Click` only opens the URL — the dialog
+                // `btnPurchase_Click` only opens the URL — the dialog
                 // stays open.
                 host.open_url(dialogs_misc::TRIAL_PURCHASE_URL);
                 let _ = weak.upgrade();
@@ -2908,7 +2908,7 @@ fn open_startup_trial_gate(ctx: &ShellCtx) {
                     }),
                 ) {
                     Ok(Ok(r)) => r,
-                    // C# `regKey.SetValue`/`File.WriteAllText` throw —
+                    // `regKey.SetValue`/`File.WriteAllText` throw —
                     // the unhandled exception surfaces as the
                     // ExceptionForm, same as a handler panic.
                     Ok(Err(e)) => {
@@ -2937,7 +2937,7 @@ fn open_startup_trial_gate(ctx: &ShellCtx) {
         let ctx3 = ctx.clone();
         form.on_evaluate(move || {
             crate::dialog_shell::guard_dialog_action(|| {
-                // C# `btnEvaluate.DialogResult = OK` closes the form and
+                // `btnEvaluate.DialogResult = OK` closes the form and
                 // `Program.Main` proceeds to `MainForm` — the gate
                 // resolves. Evaluate is only enabled while trial days
                 // remain (`trial_view`).
@@ -2999,7 +2999,7 @@ fn exit_from_startup_gate(ctx: &ShellCtx) {
 pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
     use crate::licensing::{self, LicenseState, UpdateCheck, UpdatePromptChoice};
     let check_for_updates = ctx.state.borrow().settings().check_for_updates;
-    // `Updater` ctor reads `LastUpdateCheck` — never written in the C#,
+    // `Updater` ctor reads `LastUpdateCheck` — never written in the specified,
     // so days-since is always 0 and the <5-day gate only engages when
     // updates are disabled.
     if licensing::update_check_skipped(check_for_updates, 0) {
@@ -3036,7 +3036,7 @@ pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
             if licensing::apply_update_prompt(mapped, state.settings_mut()) {
                 drop(state);
                 // `UpdateProgressForm` is shown while the (stubbed)
-                // download "runs"; the C# then exits the app — the port
+                // download "runs"; the specified then exits the app — this implementation
                 // must not.
                 let form = match UpdateProgressForm::new() {
                     Ok(f) => f,
@@ -3087,7 +3087,7 @@ fn open_check_updates_dialog(ctx: &ShellCtx) {
 /// The `UpdateFailForm` sheet — shown for `UpdateCheck::ExpiredLicense`
 /// and reachable through the licensing stub's fail paths. Choice
 /// handling: Dismiss persists `CheckForUpdates=false`, CheckPricing
-/// opens the purchase URL (dialog stays up 4s like the C#
+/// opens the purchase URL (dialog stays up 4s like the specified
 /// `Thread.Sleep(4000)`), EnterSerial calls `license_register` inline
 /// and discards the result.
 fn open_update_fail_dialog(ctx: &ShellCtx) {
@@ -3106,7 +3106,7 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
     // once-flag makes every close path idempotent.
     let modal_closed = Rc::new(Cell::new(false));
     {
-        // Caption X — C# `Updater` ignores `ShowDialog()`'s result, so
+        // Caption X — `Updater` ignores `ShowDialog()`'s result, so
         // dismissing must not apply `choice` (no CancelButton either).
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
@@ -3179,7 +3179,7 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
                                 modal_dialog_close(&ctx3);
                             }
                             let _ = f.hide();
-                            // C# `btnOK_Click` calls `LicenseChecker.Register(username,
+                            // `btnOK_Click` calls `LicenseChecker.Register(username,
                             // serial)` inline and discards the RESULT — but
                             // `Register`'s own side effects still run (thank-you
                             // + exit on OK, invalid box on Wrong; NO upgrade
@@ -3194,7 +3194,7 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
                                         apply_register_result(&ctx3, result, false);
                                     }
                                     // Same unhandled-exception surface as
-                                    // the C# `SetValue`/`WriteAllText` throw.
+                                    // the specified `SetValue`/`WriteAllText` throw.
                                     Err(e) => {
                                         show_exception_dialog_in_loop(&format!(
                                             "LicenseChecker.Register failed to persist credentials: {e}"
@@ -3242,7 +3242,7 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
 /// `Program.Main` shows `TrialForm`/`WelcomeForm` BEFORE `MainForm` —
 /// the main window stays hidden until the gate resolves.
 fn release_main_window(ctx: &ShellCtx) {
-    // C# `MainForm_Load` -> `RegisterHotKeys`: the main hotkeys only arm
+    // `MainForm_Load` -> `RegisterHotKeys`: the main hotkeys only arm
     // once the startup gate has resolved and MainForm is shown. This is
     // the initial arming (not a dialog resume), so it registers
     // unconditionally — `register_main_hotkeys` dedupes anyway. The
@@ -3254,7 +3254,7 @@ fn release_main_window(ctx: &ShellCtx) {
     ctx.refresh.set(true);
     if let Some(win) = ctx.window.upgrade() {
         let _ = win.window().show();
-        // C# `listCommands` is the default-focused control at startup
+        // `listCommands` is the default-focused control at startup
         // (AL15a) — arrows/Space/type-ahead work before the first click.
         // Same pattern as the launcher's `invoke_focus_list` after show;
         // a Welcome dialog opening right after focuses its own primary
@@ -3263,16 +3263,16 @@ fn release_main_window(ctx: &ShellCtx) {
     }
 }
 
-/// Startup gate — C# `Program.Main` shows `TrialForm` whenever
+/// Startup gate — `Program.Main` shows `TrialForm` whenever
 /// `VerifySerialNumber() != OK` and exits unless the dialog returns
-/// `DialogResult.OK` (runtime-licensing L1, internal notes H22). The xplat
-/// reference dropped the gate; the reference ORIGINAL kept it, and the
-/// original product is the fidelity target, so the gate is restored
+/// `DialogResult.OK` (runtime-licensing L1, internal notes H22). The cross-platform design
+/// reference dropped the gate; the reference specified kept it, and the
+/// specified product is the fidelity target, so the gate is restored
 /// here. Licensed launches skip it entirely; unlicensed launches show
 /// the trial form first and only release the main window when the user
 /// Evaluates (trial days remain) — closing the form exits the app, and
 /// a successful Register exits via the thank-you path
-/// (`apply_register_result`), exactly like the original. The startup
+/// (`apply_register_result`), exactly like the specified behaviour. The startup
 /// update probe stays dropped (internal notes A2 — dead HTTP channel).
 pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
     if crate::licensing::LicenseState::load().is_licensed() {
@@ -3313,11 +3313,11 @@ fn finish_welcome(ctx: &ShellCtx, form: &WelcomeForm) {
 }
 
 /// Welcome screen — shown once at startup while
-/// `Settings.DisableStartupScreen` is false (the C# `MainForm_Shown`
+/// `Settings.DisableStartupScreen` is false (the specified `MainForm_Shown`
 /// welcome branch). `record` starts a Replace recording, `recent-picked`
 /// opens the file, `closed` persists the disable checkbox.
 pub fn maybe_show_welcome(ctx: &ShellCtx) {
-    // C# `MainForm_Shown`: `!DisableStartupScreen && listCommands.Items
+    // `MainForm_Shown`: `!DisableStartupScreen && listCommands.Items
     // .IsListEmpty()` — a `.mcr` loaded at startup suppresses Welcome.
     {
         let state = ctx.state.borrow();
@@ -3337,7 +3337,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
     let draft = dialogs_misc::WelcomeDraft::from_recent_files(&recent);
     dialogs_misc::apply_welcome_draft_to_form(&draft, &form);
 
-    // C# `WelcomeForm_FormClosed` writes `DisableStartupScreen` on EVERY
+    // `WelcomeForm_FormClosed` writes `DisableStartupScreen` on EVERY
     // close path — record, recent-pick and Close alike.
     let commit_disable = |ctx: &ShellCtx, form: &WelcomeForm| {
         let disable = form.get_disable_startup();
@@ -3376,7 +3376,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                     let _ = f.hide();
                 }
                 let path = path.to_string();
-                // C# `MainForm_Shown` routes the pick through `OpenFile`,
+                // `MainForm_Shown` routes the pick through `OpenFile`,
                 // which applies the `WasChanged` "Changes are not saved!"
                 // gate. Reachable only in the dirty+empty corner —
                 // Welcome requires an empty list but `dirty` survives
@@ -3412,7 +3412,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
         });
     }
     {
-        // Window chrome close (X) — C# `FormClosed` fires identically.
+        // Window chrome close (X) — `FormClosed` fires identically.
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
         form.window().on_close_requested(move || {
@@ -3430,7 +3430,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
     let shown = form.show().map(|()| {
         center_dialog(&form);
         crate::strips::install_welcome_dialog_chrome(&form);
-        // No ActiveControl in C# — WinForms focuses TabIndex 0 = btnRecord.
+        // No ActiveControl in C# — the desktop UI focuses TabIndex 0 = btnRecord.
         form.invoke_focus_primary();
     });
     if let Err(e) = shown {
@@ -3590,7 +3590,7 @@ fn component_hwnd<T: ComponentHandle>(form: &T) -> Option<isize> {
 }
 
 /// `EnableWindow` on the owner HWND — the Win32 equivalent of the
-/// C# `ShowDialog` owner-disable. No-op until the HWND is realised.
+/// `ShowDialog` owner-disable. No-op until the HWND is realised.
 #[cfg(windows)]
 fn set_main_window_enabled(ctx: &ShellCtx, enabled: bool) {
     if let Some(hwnd) = main_window_hwnd(ctx) {
@@ -3612,14 +3612,14 @@ fn set_hwnd_enabled(hwnd: isize, enabled: bool) {
 // ===========================================================================
 
 /// Show a [`PromptForm`] configured by `spec`; `on_result` receives the
-/// read-back spec. The form has only an OK button (C# compatibility).
+/// read-back spec. The form has only an OK button (behaviour compatibility).
 /// `respond_on_close`: C# playback callers (`SetClipboardCommand`,
 /// `RepeatCommand.PromptForValue`) ignore `ShowDialog`'s result and read
 /// the control values after ANY close — the worker must never be left
 /// waiting, so those callers reply on window-close too. UI callers keep
 /// the `DialogResult.OK`-only semantics (close discards).
 /// `modal_ctx`: `Some` for menu-initiated prompts (Find / bulk X-Y /
-/// Play-X-times) — C# `PromptForm.ShowDialog(this)` disables the owner,
+/// Play-X-times) — `PromptForm.ShowDialog(this)` disables the owner,
 /// so the shell counts them on `AppState` for the duration. Playback
 /// prompts pass `None`: their owner is the already-hidden PlaybackForm
 /// and `transport_live` already blocks the main window's dispatch.
@@ -3749,7 +3749,7 @@ fn open_find_prompt(ctx: &ShellCtx) {
         move |spec, ok| {
             if ok {
                 let found = ctx.state.borrow_mut().find(&spec.string_result());
-                // C# `Find` calls `listCommands.EnsureVisible` (:1224).
+                // `Find` calls `listCommands.EnsureVisible` (:1224).
                 if let Some(idx) = found {
                     ctx.state.borrow_mut().request_ensure_visible(idx);
                 }
@@ -3877,11 +3877,11 @@ fn open_integer_prompt(ctx: &ShellCtx, prompt: IntegerPrompt) {
     }
 }
 
-/// C# `Program.Main` catch-all: `new ExceptionForm { ExceptionText =
+/// `Program.Main` catch-all: `new ExceptionForm { ExceptionText =
 /// ex.ToString() }.ShowDialog()` — CenterScreen + taskbar entry. Called
 /// from `main` after a panic escapes `run_ui`; runs its own event loop
-/// until the dialog closes (the C# path then exits the process).
-/// Shared builder for the C# `ExceptionForm` path: creates the form,
+/// until the dialog closes (the specified path then exits the process).
+/// Shared builder for the specified `ExceptionForm` path: creates the form,
 /// wires copy-details/close handlers and shows it centered on screen.
 /// The returned handle may be dropped — a shown Slint window stays
 /// alive on its own (same as every other dialog here).
@@ -3935,7 +3935,7 @@ fn build_exception_dialog(text: &str) -> Option<ExceptionForm> {
 
 /// Post-mortem variant for callers OUTSIDE the event loop (the
 /// `catch_unwind` net in `main`): shows `ExceptionForm` and runs a
-/// dedicated event loop until it closes — the C#
+/// dedicated event loop until it closes — the specified
 /// `ExceptionForm.ShowDialog(ex.ToString())` block.
 pub fn show_exception_dialog(text: &str) {
     if build_exception_dialog(text).is_none() {
@@ -4004,8 +4004,8 @@ fn run_ui_action(action: Box<dyn FnOnce() + Send>) {
 
 /// Drain `PlaybackHost` requests with real dialogs where a Slint form
 /// exists: `ConfirmYesNo` -> rfd Yes/No, `PromptString`/`PromptInt` ->
-/// `PromptForm` in string/integer mode (the C# `PlaybackForm.Prompt*`
-/// helpers both show `PromptForm`). `ShowMessage` -> the C#
+/// `PromptForm` in string/integer mode (the specified `PlaybackForm.Prompt*`
+/// helpers both show `PromptForm`). `ShowMessage` -> the specified
 /// `TopMostMessageBox` modal (caption `"Message"`, OK, Information icon,
 /// blocks playback until dismissed), `RunOnUiThread` runs inline (the
 /// drain already runs on the UI thread).
@@ -4035,7 +4035,7 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
             });
         }
         UiRequest::RunOnUiThread(action) => run_ui_action(action),
-        // C# `BeginRecording(Replace)` overwrite prompt reached via the
+        // `BeginRecording(Replace)` overwrite prompt reached via the
         // RECORD hotkey — same Yes/No as the menu path. Re-check the
         // pending slot: `start_record` may already have resolved it
         // inline before this queued request drained.
@@ -4063,7 +4063,7 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
                 }
             }
         }
-        // C# `ReplayCurrent()`: `Skip(SelectedItems[0].Index)` then play
+        // `ReplayCurrent()`: `Skip(SelectedItems[0].Index)` then play
         // that one command (`PlaybackModes.Current`). An empty selection
         // still runs `OnPlaybackBarClosed(0)` -> selects row 0.
         UiRequest::StepPlayback => {
@@ -4074,7 +4074,7 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
             ctx.recorder.play_at_cursor(&sel);
         }
         UiRequest::ConfirmYesNo { text, reply } => {
-            // C# `IfMessageCommand` -> `TopMostMessageBox(text, form,
+            // `IfMessageCommand` -> `TopMostMessageBox(text, form,
             // "Question", YesNo, Question)`.
             guarded_reply_rfd(reply, false, || {
                 native_message_box(
@@ -4263,7 +4263,7 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
     }));
     if let Err(payload) = result {
         // Recovery itself must not panic — a second fault would mask
-        // the original payload. `cancel_dialog` drops any pending
+        // the specified behaviour payload. `cancel_dialog` drops any pending
         // edit/insert through the real Cancel path; `cancel_record_start`
         // clears a latched record-overwrite confirm whose prompt never
         // answered; `resume_main_hotkeys` re-arms mains dropped by ANY
@@ -4326,8 +4326,8 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             ctx.refresh.set(true);
         }
         MenuOutcome::ConfirmDiscard(payload) => {
-            // C# `ConfirmDiscard` -> "Are you sure? Changes are not
-            // saved!" Yes/No; Yes re-dispatches the original action.
+            // `ConfirmDiscard` -> "Are you sure? Changes are not
+            // saved!" Yes/No; Yes re-dispatches the specified behaviour action.
             if confirm_discard_open() {
                 let next = ctx.state.borrow_mut().menu_action_confirmed(&payload);
                 handle_menu_outcome(ctx, next, &payload);
@@ -4347,9 +4347,9 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                     FileOutcome::Loaded { .. } => post_dialog(ctx),
                     FileOutcome::NotFound => ctx.refresh.set(true),
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
-                        // C# `ReadCommandsFromFile`/`File.ReadLines`
+                        // `ReadCommandsFromFile`/`File.ReadLines`
                         // throws out of `LoadFile` -> unhandled-exception
-                        // dialog. The port can't reproduce the .NET crash
+                        // dialog. This implementation can't reproduce the .NET crash
                         // box; an error dialog is the closest surface.
                         eprintln!("openrecorder: cannot load {}: {e}", path.display());
                         message_dialog()
@@ -4363,7 +4363,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
         }
         MenuOutcome::FileOpenFailed { path, error } => {
             // Same surface as the PickOpenFile read/parse failure —
-            // C# `LoadFile` would crash with an unhandled exception.
+            // `LoadFile` would crash with an unhandled exception.
             eprintln!("openrecorder: cannot load {path}: {error}");
             message_dialog()
                 .set_level(rfd::MessageLevel::Error)
@@ -4379,12 +4379,12 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                     eprintln!("openrecorder: picked path {path:?} is not valid UTF-8");
                     return;
                 };
-                // C# `SaveAS` tail — rewrites `Text` (drops the license
+                // `SaveAS` tail — rewrites `Text` (drops the license
                 // suffix) before `SaveFile` writes the bytes.
                 match ctx.state.borrow_mut().save_as_file(name) {
                     Ok(()) => post_dialog(ctx),
                     // Reference `SaveFile` catch -> `MessageBox.Show(ex.Message,
-                    // "Error")`; the original crashes (no try/catch). Surface
+                    // "Error")`; the specified behaviour crashes (no try/catch). Surface
                     // the io error instead of only logging it.
                     Err(e) => {
                         eprintln!("openrecorder: cannot save {}: {e}", path.display());
@@ -4432,7 +4432,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             dispatch_play(ctx, &request);
             sync_transport_live(ctx);
         }
-        // Same path as `UiRequest::StepPlayback` — C# `ReplayCurrent`
+        // Same path as `UiRequest::StepPlayback` — `ReplayCurrent`
         // uses `SelectedItems[0]`; `play_at_cursor` takes the first
         // (lowest) selected index and plays that one command.
         MenuOutcome::PlayStep => {
@@ -4446,7 +4446,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
         }
         MenuOutcome::ConfirmRecordOverwrite(mode) => {
             // C# "recording will overwrite your existing macro!" —
-            // Yes -> `begin_record_confirmed`, No -> stay idle (the C#
+            // Yes -> `begin_record_confirmed`, No -> stay idle (the specified
             // returns before `_commands.Clear()`, so a No keeps the doc).
             if confirm_yes_no_titled(RECORD_OVERWRITE_MESSAGE, "Confirmation") {
                 let next = ctx.state.borrow_mut().begin_record_confirmed(mode);
@@ -4484,7 +4484,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
     }
 }
 
-/// C# `MainForm_FormClosing` (`MainForm.cs:1076-1116`): a dirty document
+/// `MainForm_FormClosing`: a dirty document
 /// gets `"Changes are not saved! Would you like to save your changes?"`
 /// (title `"Confirm"`, YesNoCancel, Question icon, default Yes).
 /// Yes -> `Save()` then close anyway; No -> close without saving;
@@ -4495,7 +4495,7 @@ pub fn confirm_app_close(ctx: &ShellCtx) -> bool {
     if !ctx.state.borrow().dirty() {
         return true;
     }
-    // C# `MessageBoxIcon.Question` (32) + `MessageBoxDefaultButton`
+    // `MessageBoxIcon.Question` (32) + `MessageBoxDefaultButton`
     // `.Button1` (Yes) — exact on Windows via `MessageBoxW`
     // (`MB_DEFBUTTON1` is 0); off Windows rfd has neither a Question
     // level nor a default-button API (macOS NSAlert's first button =
@@ -4516,9 +4516,9 @@ pub fn confirm_app_close(ctx: &ShellCtx) -> bool {
     }
 }
 
-/// C# `Save()` inside `FormClosing`: named file writes directly;
+/// `Save()` inside `FormClosing`: named file writes directly;
 /// Untitled + non-empty raises SaveAs (a cancelled picker still lets
-/// the close proceed — the C# Yes branch has already been consumed);
+/// the close proceed — the specified Yes branch has already been consumed);
 /// Untitled + empty is a no-op.
 fn save_for_close(ctx: &ShellCtx) {
     let (named, empty) = {
@@ -4529,7 +4529,7 @@ fn save_for_close(ctx: &ShellCtx) {
         )
     };
     if let Some(path) = named {
-        // C# `SaveFile` has no try/catch — an IO error is an unhandled
+        // `SaveFile` has no try/catch — an IO error is an unhandled
         // FormClosing exception (process death, H1 class). Surface the
         // same "Error" dialog the manual save path uses instead of
         // silently losing the write.
@@ -4542,7 +4542,7 @@ fn save_for_close(ctx: &ShellCtx) {
                 .show();
         }
     } else if !empty {
-        // Untitled `Save()` routes through C# `SaveAS` — the picked
+        // Untitled `Save()` routes through `SaveAS` — the picked
         // path rewrites `Text`, dropping the license suffix.
         if let Some(path) = pick_save_file() {
             let Some(name) = path.to_str() else {
@@ -4561,15 +4561,15 @@ fn save_for_close(ctx: &ShellCtx) {
     }
 }
 
-/// C# `Settings.WindowTop`/`WindowLeft` getter clamps any stored `<0`
-/// to 0 — but the port encodes "never stored" as a `-1` sentinel that
+/// `Settings.WindowTop`/`WindowLeft` getter clamps any stored `<0`
+/// to 0 — but this implementation encodes "never stored" as a `-1` sentinel that
 /// is omitted on save (`settings_to_json_map` drops `Window* == -1`),
 /// so a real window position of exactly `-1` would be dropped and
 /// reload centred instead of clamping to 0 (internal notes W9 residual).
-/// Rewrite exactly `-1` to `0` at save time — the exact value the C#
+/// Rewrite exactly `-1` to `0` at save time — the exact value the specified
 /// getter yields for it — so the position round-trips. Every other
 /// value (including other negatives) passes through raw and clamps at
-/// apply time (`csharp_window_origin`) like the C# getter.
+/// apply time (`csharp_window_origin`) like the specified getter.
 fn clamp_saved_window_origin(value: i32) -> i32 {
     if value == -1 {
         0
@@ -4578,9 +4578,9 @@ fn clamp_saved_window_origin(value: i32) -> i32 {
     }
 }
 
-/// `MainForm_FormClosing` tail (`MainForm.cs:1103-1112`): `StartMaximized`
+/// `MainForm_FormClosing` tail: `StartMaximized`
 /// reflects `WindowState == Maximized`; otherwise `Top`/`Left`/`Width`/
-/// `Height` are written back. C# stores them in the registry — the port
+/// `Height` are written back. C# stores them in the registry — this implementation
 /// persists through the JSON settings store like every other setting.
 /// `component_maximized` is the Slint-side `window-maximized` flag —
 /// `window.is_maximized()` is unreliable on borderless NSWindows, so
@@ -4593,7 +4593,7 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window, component_ma
     let sf = window.scale_factor();
     let pos = window.position();
     let size = window.size();
-    // C# `FormClosing`: `StartMaximized` reflects `WindowState ==
+    // `FormClosing`: `StartMaximized` reflects `WindowState ==
     // Maximized`; the Top/Left/Width/Height write-back only happens in
     // the else branch. With native chrome `is_maximized()` is the real
     // OS state and `position()`/`size()` are outer-origin/client-size —
@@ -4621,12 +4621,12 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window, component_ma
 }
 
 /// Programmatic exit (`file.exit`, register-`Ok`, hotkey-launcher
-/// hand-off, startup-gate close): C# `Application.Exit()` runs
+/// hand-off, startup-gate close): `Application.Exit()` runs
 /// `MainForm_FormClosing`, so route through [`close_app`] whenever the
 /// main window is alive. The dead-weak fallback applies the same
 /// pending-dialog gate as `close_app` — without it a quit could kill a
 /// pending edit dialog and serialize its uncommitted insert row, which
-/// the C# modal owner-disable made unreachable (AD12).
+/// the specified modal owner-disable made unreachable (AD12).
 fn exit_app(ctx: &ShellCtx) {
     match ctx.window.upgrade() {
         Some(w) => {
@@ -4695,7 +4695,7 @@ fn dispatch_play(ctx: &ShellCtx, request: &PlayRequest) {
     // recorder's copy in step before playback reads it.
     sync_settings(ctx);
     if request.commands.is_empty() {
-        // C# `Replay()` still opens the PlaybackForm on an empty
+        // `Replay()` still opens the PlaybackForm on an empty
         // `cmdCollection`: the strip flashes "Stopped." and only
         // autoclose modes (Current / HidePlayWnd / autoplay) close it
         // immediately — the finish tail runs on strip Close.
@@ -4715,7 +4715,7 @@ fn dispatch_play(ctx: &ShellCtx, request: &PlayRequest) {
     }
     // Whole list -> Play All (PlayThenRecord rides the same request with
     // its flag set -> `PlayMode::PlayAllThenRecord`, which chains into
-    // Append recording on finish like C# `AutoCloseAfterPlayback`).
+    // Append recording on finish like `AutoCloseAfterPlayback`).
     if coll.len() == request.commands.len()
         && coll.iter().zip(&request.commands).all(|(a, b)| same(a, b))
     {
@@ -4759,9 +4759,9 @@ fn dispatch_play(ctx: &ShellCtx, request: &PlayRequest) {
 }
 
 /// `MenuOutcome::Record` — start the input recorder; a pending
-/// overwrite confirm gets the C# Yes/No dialog.
+/// overwrite confirm gets the specified Yes/No dialog.
 fn start_record(ctx: &ShellCtx, mode: eng::RecordMergeMode) {
-    // C# `recordAtCursorinsert` anchors `RecordAt` at
+    // `recordAtCursorinsert` anchors `RecordAt` at
     // `SelectedItems[0].Index` at click time; the merge adds +1 itself.
     let at_index = if mode == eng::RecordMergeMode::InsertAtCursor {
         ctx.state.borrow().selection().iter().min().copied()
@@ -4787,7 +4787,7 @@ fn start_record(ctx: &ShellCtx, mode: eng::RecordMergeMode) {
 
 /// `VistaSecurity.IsAdmin()` — Windows checks the elevated token. Other
 /// platforms return `false` so the "Restart as administrator" item stays
-/// visible (the original is Windows-only; the port keeps the item as a
+/// visible (the specified behaviour is Windows-only; this implementation keeps the item as a
 /// best-effort `osascript`/`pkexec` relaunch there).
 #[cfg(windows)]
 pub fn platform_is_admin() -> bool {
@@ -4806,7 +4806,7 @@ pub fn platform_is_admin() -> bool {
 /// `VistaSecurity.RestartElevated(arguments, exitOriginal: true)` —
 /// relaunch the binary elevated, then exit this instance like
 /// `Environment.Exit(0)` (no `FormClosing`, no dirty prompt, no geometry
-/// save — matching the original exactly).
+/// save — matching the specified behaviour exactly).
 fn restart_elevated(arguments: Option<&str>) {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
@@ -4818,7 +4818,7 @@ fn restart_elevated(arguments: Option<&str>) {
     #[cfg(windows)]
     {
         let args = arguments.unwrap_or("");
-        // C# `ProcessStartInfo.Arguments` hands the string to
+        // `ProcessStartInfo.Arguments` hands the string to
         // `CreateProcess` verbatim; the PowerShell relay wraps both
         // paths in single quotes, where a literal `'` must be doubled
         // (`''`) or the quote terminates the string early and the
@@ -4889,7 +4889,7 @@ fn restart_as_admin(ctx: &ShellCtx) {
 // ===========================================================================
 
 /// `tools.schedule` frequency -> the store's `Frequency` strings
-/// (`Every` is the Hourly interval choice, like xplat `SchedulerDialog`).
+/// (`Every` is the Hourly interval choice, like cross-platform design `SchedulerDialog`).
 fn scheduler_frequency(f: dialogs_misc::ScheduleFrequency) -> app::scheduler::Frequency {
     use app::scheduler::Frequency as F;
     match f {
@@ -4952,7 +4952,7 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
                 )
                 .show();
         }
-        // Audit M1: the C# crashes btnOK_Click here (no try/catch around
+        // Audit M1: the specified crashes btnOK_Click here (no try/catch around
         // File.WriteAllText); we surface the failure instead of silently
         // reporting success. `register` early-returns on `Failed`
         // WITHOUT upserting/saving scheduled.json — matching the reference's
@@ -5005,7 +5005,7 @@ pub fn on_playback_finished(
     // fingerprint can't see it; force the rebuild (zau fast path).
     ctx.rows_stale.set(true);
     ctx.refresh.set(true);
-    // C# `frmPlay_PlaybackFinished` selects the last-played row and calls
+    // `frmPlay_PlaybackFinished` selects the last-played row and calls
     // `listCommands.EnsureVisible` (:627). PlayThenRecord never reaches
     // here — `PlayMode::PlayAllThenRecord` chains into recording inside
     // `finish_playback` and returns before latching a result.
@@ -5013,7 +5013,7 @@ pub fn on_playback_finished(
         ctx.state.borrow_mut().request_ensure_visible(idx);
     }
 
-    // `frmPlay_PlaybackFinished` tail (`MainForm.cs:596-638`). `autoplay`
+    // `frmPlay_PlaybackFinished` tail. `autoplay`
     // is the one-shot `_bAutoPlayAlreadyLaunched` (consumed by the caller
     // on the first finish), `autoclose` is `_bAutoClose`.
     if autoplay && autoclose {
@@ -5072,7 +5072,7 @@ pub fn install_panic_hook() {
 }
 
 /// `ex.ToString()` analogue: panic payload + location, matching the
-/// multi-line detail the C# ExceptionForm displays. The location comes
+/// multi-line detail the specified ExceptionForm displays. The location comes
 /// from the hook installed by [`install_panic_hook`] (the unwind
 /// payload itself has none).
 pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
@@ -5097,7 +5097,7 @@ mod tests {
     use super::*;
 
     /// DOC-10 / internal notes W9 residual: a real window position of
-    /// exactly -1 must clamp to 0 like the C# getter (not be dropped as
+    /// exactly -1 must clamp to 0 like the specified getter (not be dropped as
     /// the unset sentinel); every other value passes through raw.
     #[test]
     fn clamp_saved_window_origin_minus_one_is_zero() {
@@ -5154,7 +5154,7 @@ mod tests {
 
     /// `dotnet_has_extension` mirrors `Path.HasExtension`: any '.' in the
     /// last component that is NOT the final character counts — including a
-    /// leading dot (`.mcr` HAS an extension; WinForms does not append
+    /// leading dot (`.mcr` HAS an extension; the desktop UI does not append
     /// `.mcr` -> no `.mcr.mcr`).
     #[test]
     fn dotnet_has_extension_leading_dot_counts() {
@@ -5165,7 +5165,7 @@ mod tests {
     }
 
     /// A trailing-dot name has NO extension per .NET (the scan hits the
-    /// final '.' first and bails) — WinForms appends, producing the
+    /// final '.' first and bails) — the desktop UI appends, producing the
     /// documented `foo..mcr` double-extension.
     #[test]
     fn dotnet_has_extension_trailing_dot_does_not() {

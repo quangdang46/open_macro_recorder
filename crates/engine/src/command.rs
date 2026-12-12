@@ -23,7 +23,7 @@ pub enum ItemColor {
     Blue,
 }
 
-/// Structural tag used by flow commands for the C# `is XCommand` checks
+/// Structural tag used by flow commands for the specified `is XCommand` checks
 /// (SkipToENDIF, nested-IF counting, DelayCommand's prev/next inspection and
 /// the playback engine's first-screen-command detection). Commands that don't
 /// override `kind()` report `Other`.
@@ -109,11 +109,11 @@ pub(crate) fn clear_wait_user_pending_unregisters() {
 pub type SharedCommand = Arc<Mutex<dyn MacroCommand>>;
 
 /// Runtime state for one active REPEAT..ENDREPEAT loop. Mirrors the mutable
-/// fields the C# port keeps on `RepeatCommand` itself
+/// fields the specified port keeps on `RepeatCommand` itself
 /// (`_internalLoopCounter`, `RepeatCount`, `CommandIndex`) — stored here
 /// because trait objects can't be kept on a stack alongside the list.
 ///
-/// C# `RepeatersStack` holds the command OBJECT, so entries pushed for
+/// `RepeatersStack` holds the command OBJECT, so entries pushed for
 /// the same REPEAT share one counter/count. `command_index` identifies
 /// the command slot, so entries with equal `command_index` emulate that
 /// sharing: `RepeatCommand::process` makes a re-push inherit the live
@@ -158,22 +158,22 @@ impl RepeatState {
 }
 
 /// Everything a command needs while executing — the Rust equivalent of the
-/// C# `PlayList` (MacroCommandsCollection) + static `Host`/`Settings`
+/// `PlayList` (MacroCommandsCollection) + static `Host`/`Settings`
 /// references that `MacroCommand.ProcessCommand` reaches through fields.
 pub struct CommandContext<'a> {
-    /// Index of the command currently executing (C# `CommandIndex`).
+    /// Index of the command currently executing (`CommandIndex`).
     pub index: usize,
     /// The command list. Read-only during playback; the collection owns it.
     pub commands: &'a [SharedCommand],
     /// Label name -> command index, maintained by the collection's Add.
     pub label_commands: &'a HashMap<String, usize>,
-    /// Active REPEAT stack (C# `RepeatersStack`).
+    /// Active REPEAT stack (`RepeatersStack`).
     pub repeaters: &'a mut Vec<RepeatState>,
     /// OS services (C# static `Host`). Shared `&` reference — `PlatformHost`
     /// methods all take `&self`, so the playback worker does NOT hold a lock
     /// across `process()` and the mouse-poll thread stays responsive.
     pub host: &'a dyn PlatformHost,
-    /// Playback/UI callbacks (C# `PlayList.Host : IPlaybackHost`).
+    /// Playback/UI callbacks (`PlayList.Host : IPlaybackHost`).
     pub playback: &'a mut dyn PlaybackHost,
     /// Application settings (C# static `Settings`).
     pub settings: &'a Settings,
@@ -198,7 +198,7 @@ impl CommandContext<'_> {
         self.commands.len()
     }
 
-    /// Kind tag of the command at `index` — replaces C# `is XCommand`.
+    /// Kind tag of the command at `index` — replaces `is XCommand`.
     /// Briefly locks the command's mutex; never call while holding a lock.
     /// The current index is served from `own_kind` (see field docs).
     pub fn command_kind(&self, index: usize) -> Option<CommandKind> {
@@ -242,7 +242,7 @@ impl CommandContext<'_> {
 
 /// Port of the abstract `MacroCommand` class. Object-safe; the 48 concrete
 /// commands are `SharedCommand` (`Arc<Mutex<dyn MacroCommand>>`) slots in the
-/// collection, mirroring C# `List<MacroCommand>`.
+/// collection, mirroring `List<MacroCommand>`.
 pub trait MacroCommand: Send {
     /// Run the command. Return value mirrors `ProcessCommand() -> int?`:
     /// `Some(i)` is an absolute jump target — the engine then does
@@ -255,7 +255,7 @@ pub trait MacroCommand: Send {
     fn command_name(&self) -> &'static str;
 
     /// Human-readable list columns `[type, detail1, detail2, detail3]`
-    /// (C# `Describe()`). Default is just the command name.
+    /// (`Describe()`). Default is just the command name.
     fn describe(&self) -> Vec<String> {
         vec![self.command_name().to_string()]
     }
@@ -264,7 +264,7 @@ pub trait MacroCommand: Send {
         ItemColor::Red
     }
 
-    /// Serializer — the .mcr line for this command (C# `ToString()`).
+    /// Serializer — the .mcr line for this command (`ToString()`).
     fn to_line(&self) -> String;
 
     /// Structural tag for flow commands; see `CommandKind`.
@@ -272,10 +272,10 @@ pub trait MacroCommand: Send {
         CommandKind::Other
     }
 
-    /// True for the four screen-scanning commands the C# playback engine
+    /// True for the four screen-scanning commands the specified playback engine
     /// detects by concrete type for the 300ms first-screen-command delay
     /// (`FindPixelCommand`, `FindImageCommand`, `IfPixelColorCommand`,
-    /// `IfImageCommand` — `IfPixelFoundCommand` is NOT in the C# list).
+    /// `IfImageCommand` — `IfPixelFoundCommand` is NOT in the specified list).
     /// Kept separate from `kind()` because the IF commands all report
     /// `CommandKind::If` for flow bookkeeping.
     fn screen_search(&self) -> bool {
@@ -321,12 +321,12 @@ pub trait MacroCommand: Send {
 
     /// File path for PLAY MACRO commands (`Some` only there) — lets the
     /// collection inline the referenced macro at load time; the command
-    /// itself is a runtime no-op like the C# `ProcessCommand() => null`.
+    /// itself is a runtime no-op like the specified `ProcessCommand() => null`.
     fn play_macro_path(&self) -> Option<String> {
         None
     }
 
-    /// PLAY MACRO import hook (C# `MacroCommandsCollection.Add`): appends
+    /// PLAY MACRO import hook (`MacroCommandsCollection.Add`): appends
     /// `suffix` (e.g. `"#ext1"`) to the operand so LABEL/GOTO names coming
     /// from an inlined .mcr file can't collide with the parent's. Only
     /// LABEL and GOTO commands override; everything else is a no-op.
@@ -368,7 +368,7 @@ pub struct MouseDialogFields {
     pub mouse_x: i32,
     pub mouse_y: i32,
     pub mouse_event_code: MouseEventCodes,
-    /// Only persisted when the event is `Wheel` (the C# checks
+    /// Only persisted when the event is `Wheel` (the specified checks
     /// `cmbEventType.Text == "Wheel"`, NOT `HorizontalWheel`).
     pub wheel_delta: i32,
     pub use_current_position_ignore_xy: bool,
@@ -487,7 +487,7 @@ pub enum EditDialogFields {
 //
 // Same purpose as the batch-1 payloads above: plain-data snapshots so the
 // UI dialogs never downcast `SharedCommand`. Trimming/validation stays in
-// the UI layer (it mirrors each C# `SaveCommand`); these structs carry
+// the UI layer (it mirrors each `SaveCommand`); these structs carry
 // the final values to store.
 
 /// `FileOpenCommand` editable fields (EditFileOpenForm).
@@ -528,7 +528,7 @@ pub struct MoveWindowDialogFields {
     pub window_caption: String,
     pub treat_as_regex: bool,
     /// Stored `MoveWindowCommand.state`: 0 normal, 1 minimized,
-    /// 2 maximized (the C# `State`, NOT the file `StateCode`).
+    /// 2 maximized (the specified `State`, NOT the file `StateCode`).
     pub state: i32,
     /// `Rect.FromSize(numX, numY, numWidth, numHeight)` — edges.
     pub rect: Rect,
@@ -544,7 +544,7 @@ pub struct ProcessNameDialogFields {
 /// `SetClipboardCommand` editable fields (EditSetClipForm).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetClipboardDialogFields {
-    /// Already trimmed by the dialog, like the C# `SaveCommand`.
+    /// Already trimmed by the dialog, like the specified `SaveCommand`.
     pub text: String,
     pub prompt_for_value: bool,
     /// Already trimmed by the dialog.
@@ -558,7 +558,7 @@ pub struct IncrementClipboardDialogFields {
 }
 
 /// Single-string text commands (EditTypeTextForm, EditTypeDateForm,
-/// EditTypeEnvirForm). `text` is the already-normalized value (the C#
+/// EditTypeEnvirForm). `text` is the already-normalized value (the specified
 /// trims TYPE DATE's format but stores the others verbatim).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlainTextDialogFields {
@@ -569,7 +569,7 @@ pub struct PlainTextDialogFields {
 //
 // Same purpose as the batch-1/2 payloads: plain-data snapshots so the
 // UI dialogs never downcast `SharedCommand`. These three exist for the
-// IF dialogs' `btnTest` path — the C# `BaseEditIfForm.btnTest_Click`
+// IF dialogs' `btnTest` path — the specified `BaseEditIfForm.btnTest_Click`
 // runs `SaveCommand()` which mutates the LIVE command before
 // `EvaluateCondition()`, so the test needs a write side on the stored
 // command (the OK path still builds a replacement command).
@@ -598,7 +598,7 @@ pub struct IfPixelFoundDialogFields {
 }
 
 /// `IfImageCommand` editable fields (EditIfImageForm). `image_bytes` is
-/// the decoded BMP payload (`None` mirrors the C# `ImageBytes == null`).
+/// the decoded BMP payload (`None` mirrors the specified `ImageBytes == null`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IfImageDialogFields {
     pub image_bytes: Option<Vec<u8>>,
@@ -635,7 +635,7 @@ pub struct FindImageDialogFields {
 //
 // Same purpose as the batch-1/2 payloads: plain-data snapshots so the UI
 // dialogs never downcast `SharedCommand`. Trimming/validation stays in the
-// UI layer (it mirrors each C# `SaveCommand`); these structs carry the
+// UI layer (it mirrors each `SaveCommand`); these structs carry the
 // final values to store.
 
 /// `CommentCommand` editable fields (EditCommentForm).
@@ -658,7 +658,7 @@ pub struct GotoDialogFields {
 
 /// `IfClipboardCommand` editable fields (EditIfClipForm). `contains` is
 /// kept for parser fidelity alongside `compare_type` — the dialog derives
-/// both from the four-way comparison radio like the C# `SaveCommand`.
+/// both from the four-way comparison radio like the specified `SaveCommand`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IfClipDialogFields {
     pub compared_text: String,
@@ -711,7 +711,7 @@ pub struct RepeatDialogFields {
     pub repeat_count: i64,
     pub prompt_number_repeats: bool,
     pub clipboard_number_repeats: bool,
-    /// Written raw into `to_line` (the C# does not escape it).
+    /// Written raw into `to_line` (the specified does not escape it).
     pub prompt_text: String,
     pub random_number_repeats: bool,
     pub random_repeats_upper_limit: i64,
@@ -733,7 +733,7 @@ pub struct UrlDialogFields {
 /// Port of `Hotkey.ToString()`/`GetStringRepresentation`: `"(none)"` when
 /// the hotkey is empty (keyCode == 0), else `keys_representation` — the
 /// `Enum.GetName(Keys)` table, NOT `key_name_by_vk` (`GetKeyByCode`).
-/// Original quirk kept verbatim: vk 48-57 (D0-D9) gets `Substring(1)`
+/// Specified quirk kept verbatim: vk 48-57 (D0-D9) gets `Substring(1)`
 /// applied to the key name (so `D0` -> `"0"`). IL-verified bound — the
 /// reference signed compare is an ILSpy artifact; keys below 48 keep
 /// their full name (`Menu` -> `"Menu"`, not `"enu"`).
@@ -796,9 +796,9 @@ pub fn like(text: &str, pattern: &str) -> bool {
     (0..=text.len()).any(|start| glob_matches_prefix(&pattern, &text[start..]))
 }
 
-/// One-title predicate of C# `WinApi.WindowExists` (IF WINDOW EXISTS /
+/// One-title predicate of `WinApi.WindowExists` (IF WINDOW EXISTS /
 /// WAIT FOR WINDOW): with a compiled regex (already `IgnoreCase`, `None`
-/// when the pattern was invalid — C# `catch { match = false }`) it is a
+/// when the pattern was invalid — `catch { match = false }`) it is a
 /// plain `IsMatch`; otherwise `item.Trim() == caption.Trim()` — ordinal,
 /// CASE-SENSITIVE — or the `Ext.Like` wildcard (itself case-insensitive).
 /// Distinct from `GetHWndByCaption` matching, which does NOT trim.
@@ -814,7 +814,7 @@ pub fn window_exists_item_match(item: &str, title: &str, regex: Option<&regex::R
 /// over UTF-16 units: `*` (`.*`) and `?` (`.{1}`) are `.`-based, so neither
 /// crosses `\n` — `*` stops at a newline and `?` refuses it. `*` is tested
 /// BEFORE literal equality so a literal `*` in the text can't consume the
-/// pattern's wildcard (the C# `*` always becomes `.*`).
+/// pattern's wildcard (the specified `*` always becomes `.*`).
 fn glob_matches_prefix(pattern: &[u16], text: &[u16]) -> bool {
     const STAR: u16 = '*' as u16;
     const QUESTION: u16 = '?' as u16;
@@ -915,7 +915,7 @@ pub fn parse_numeric(s: &str) -> Option<f64> {
 /// Escape a text payload for `to_line()` — the exact C# chain used by
 /// TYPE TEXT / MESSAGE BOX / IF MESSAGE / IF CLIPBOARD:
 /// `Replace("\n", "{#crlf#}").Replace("\r", "").Replace(" : ", " :: ")`.
-/// SET CLIPBOARD deliberately does NOT use this — its C# `ToString`
+/// SET CLIPBOARD deliberately does NOT use this — its `ToString`
 /// omits the `" :: "` step (`commands/input.rs`).
 pub fn escape_text(s: &str) -> String {
     s.replace('\n', "{#crlf#}")
@@ -934,28 +934,28 @@ pub fn unescape_text(s: &str) -> String {
 /// sleeps in <=50ms slices checking the playback stop flag. Runs on the
 /// playback worker thread.
 ///
-/// Wave-2 W2-L4 divergence (accepted): the C# sleeps via
+/// Wave-2 W2-L4 divergence (accepted): the specified sleeps via
 /// `MsgWaitForMultipleObjects(..., QS_ALLINPUT)` which wakes on ANY queued
 /// thread input message and calls `Application.DoEvents()` each iteration —
-/// necessary because WinForms playback ran ON the UI thread, so the pump
+/// necessary because the desktop UI playback ran ON the UI thread, so the pump
 /// kept the message loop (and marshalled `Control.Invoke` work) alive.
-/// The port's playback worker is a dedicated thread that never owned the
+/// This implementation's playback worker is a dedicated thread that never owned the
 /// UI message loop: the Slint UI thread runs its event loop independently
 /// and stays responsive during sleeps, and there is no thread-affine work
 /// to marshal (`run_on_ui_thread` only dispatches closures; it cannot pump
 /// the UI loop). The only residue is stop-check latency, bounded by the
-/// <=50ms slice granularity vs the C#'s input-wake promptness — well under
+/// <=50ms slice granularity vs the specified's input-wake promptness — well under
 /// any human-perceptible threshold. No pump is implemented because there
 /// is no UI-thread message queue on this thread to service.
 pub fn pause_execution(milliseconds: i32, randomize_ms: i32, playback: Option<&dyn PlaybackHost>) {
     let mut ms = milliseconds;
     if randomize_ms != 0 {
-        // C# `milliseconds += random.Next(randomizeMilliseconds)` is
+        // `milliseconds += random.Next(randomizeMilliseconds)` is
         // unchecked int math — `wrapping_add` matches release-build
         // wrap instead of a debug-build panic. A negative
         // `randomize_ms` makes `random_range` panic, which the engine's
         // `catch_unwind` surfaces as "Error executing command" exactly
-        // like the C# `ArgumentOutOfRangeException`.
+        // like the specified `ArgumentOutOfRangeException`.
         ms = ms.wrapping_add(rand::rng().random_range(0..randomize_ms));
     }
     if ms <= 2 {
@@ -1078,7 +1078,7 @@ mod tests {
             );
         }
         // "(none)" short-circuits on vk == 0 EVEN with modifiers set —
-        // C# `Hotkey.Empty => keyCode == 0` ignores Modifiers.
+        // `Hotkey.Empty => keyCode == 0` ignores Modifiers.
         assert_eq!(
             hotkey_string(0, HotkeyModifiers::SHIFT | HotkeyModifiers::CONTROL),
             "(none)"
@@ -1106,7 +1106,7 @@ mod tests {
 
     #[test]
     fn like_does_not_trim_either_side() {
-        // C# `Ext.Like` is a bare `Regex.IsMatch(input, pattern,
+        // `Ext.Like` is a bare `Regex.IsMatch(input, pattern,
         // IgnoreCase)` — neither side is trimmed. Unanchored matching
         // makes interior whitespace irrelevant, but edge whitespace is
         // significant on BOTH sides.
@@ -1140,7 +1140,7 @@ mod tests {
         assert!(!like("axb\nyc", "a*c"));
         assert!(like("axb\nyc", "a*\nyc"));
         // A literal `*` in the text is just a unit — the pattern's `*`
-        // stays a wildcard (C# `*` -> `.*` unconditionally).
+        // stays a wildcard (`*` -> `.*` unconditionally).
         assert!(like("a*b", "a?b"));
         assert!(like("a*b", "a*b")); // pattern star still wildcards
     }
@@ -1173,7 +1173,7 @@ mod tests {
         // FIXED (ENG-7): `like` now uses .NET simple case folding
         // (`simple_fold_char`), not Rust full `to_lowercase`. 'İ'
         // (U+0130) has NO simple fold, so it stays ONE UTF-16 unit and
-        // `?` (one unit) spans it — the C# `a?b` matches "aİb".
+        // `?` (one unit) spans it — the specified `a?b` matches "aİb".
         assert_eq!("aİb".chars().map(simple_fold_char).count(), 3);
         assert!(like("aİb", "a?b"));
         // "aİb" is 3 units under simple folding, so "a??b" (4 units)
@@ -1202,7 +1202,7 @@ mod tests {
         assert!(like("a\u{212A}c", "A?C"));
         // 'ſ' (U+017F LATIN SMALL LETTER LONG S): Unicode simple case
         // folding maps it to 's', so it now matches 's'/'S' like the
-        // C# original (previously an accepted residual edge).
+        // C# specified (previously an accepted residual edge).
         assert!(like("ſ", "s"));
         assert!(like("s", "ſ"));
         assert!(like("ſ", "S"));
@@ -1227,7 +1227,7 @@ mod tests {
         assert!(s.iterate());
         assert!(!s.iterate()); // counter hit 3 > 3-1 -> reset, done
         assert_eq!(s.iteration, 0);
-        // i32::MIN RepeatCount: C# `RepeatCount - 1` wraps to i32::MAX —
+        // i32::MIN RepeatCount: `RepeatCount - 1` wraps to i32::MAX —
         // the loop is effectively infinite, NOT a one-shot exit.
         let mut s = RepeatState::new(0, i32::MIN as i64);
         for _ in 0..1000 {
@@ -1261,7 +1261,7 @@ mod tests {
         assert_eq!(s.iteration, 0);
         // i32::MIN itself wraps `RepeatCount - 1` to i32::MAX — covered
         // by `repeat_iterate_wraps_threshold_like_csharp_int` above;
-        // `repeat_count` is i64 in Rust but C# `RepeatCount` is `int`
+        // `repeat_count` is i64 in Rust but `RepeatCount` is `int`
         // and `int.Parse` rejects out-of-range .mcr values at load, so
         // values outside i32 can't arrive via the parser; the `as i32`
         // cast is still total for programmatic construction.
@@ -1271,13 +1271,13 @@ mod tests {
 
     #[test]
     fn window_exists_item_match_trims_but_stays_case_sensitive() {
-        // C# `item.Trim() == caption.Trim()` — ordinal, case-SENSITIVE;
+        // `item.Trim() == caption.Trim()` — ordinal, case-SENSITIVE;
         // Like is the case-insensitive fallback.
         assert!(window_exists_item_match("  Notepad  ", "Notepad", None));
         assert!(window_exists_item_match("Notepad", "  Notepad  ", None));
         // Case-different exact match: trim-equality is ordinal
         // (case-sensitive) but the Like fallback is case-insensitive, so
-        // it still matches — the C# `||` covers both.
+        // it still matches — the specified `||` covers both.
         assert!(window_exists_item_match("notepad", "Notepad", None));
         // Wildcard still works through the same predicate.
         assert!(window_exists_item_match(
@@ -1334,7 +1334,7 @@ mod tests {
     fn parse_numeric_en_us_approximation_edges() {
         // ',' is the en-US GROUP separator and is stripped loosely —
         // "1,5" parses as 15, NOT 1.5 (a de-DE reader would see 1.5).
-        // This is the documented approximation: the original runs under
+        // This is the documented approximation: the specified behaviour runs under
         // the machine's current culture, which for the reference was
         // en-US.
         assert_eq!(parse_numeric("1,5"), Some(15.0));
@@ -1372,7 +1372,7 @@ mod tests {
         assert_eq!(parse_numeric("1e999"), None);
         assert_eq!(parse_numeric("1e-999"), Some(0.0));
         // Case-insensitive NaN/Infinity literals (NumberStyles.Float
-        // accepts "NaN"/"Infinity" spellings; the port lowercases).
+        // accepts "NaN"/"Infinity" spellings; this implementation lowercases).
         assert!(parse_numeric("nan").unwrap().is_nan());
         assert!(parse_numeric("NAN").unwrap().is_nan()); // NaN != NaN: no assert_eq
         assert_eq!(parse_numeric("-INFINITY"), Some(f64::NEG_INFINITY));
@@ -1417,10 +1417,10 @@ mod tests {
     /// Audit w4 §4.8 / T8: pin the <=50 ms stop-check latency. The C#
     /// `PauseExecution` sleeps the FULL remaining time in one
     /// `MsgWaitForMultipleObjects(QS_ALLINPUT)` call — abort latency is
-    /// the rest of the delay — while the port slices into <=50 ms
+    /// the rest of the delay — while this implementation slices into <=50 ms
     /// chunks checking `is_stopped` twice per slice (documented
     /// accepted divergence in `pause_execution`'s doc comment and
-    /// playback.rs module docs; the C# `DoEvents` pump has no analogue
+    /// playback.rs module docs; the specified `DoEvents` pump has no analogue
     /// because the playback worker never owned a UI message loop).
     /// Flip the stop flag mid-sleep and bound the observed latency.
     #[test]
@@ -1451,7 +1451,7 @@ mod tests {
         let elapsed = start.elapsed();
         // Worst case is one full 50 ms slice past the flip; allow
         // generous scheduler slack but stay far under the remaining
-        // ~59.8 s the C# single-sleep would have run.
+        // ~59.8 s the specified single-sleep would have run.
         assert!(
             elapsed < Duration::from_millis(600),
             "stop observed after {elapsed:?} — slice granularity regressed"

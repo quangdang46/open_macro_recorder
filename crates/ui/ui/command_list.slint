@@ -1,4 +1,4 @@
-// Command list — 1:1 port of the `listCommands` ListView in MainForm.cs
+// Command list — implementation of the `listCommands` ListView in the specification
 // (View.Details, FullRowSelect, GridLines, MultiSelect, SmallImageList 16x16,
 // AllowDrop, Margin 4,5,4,5).
 //
@@ -10,7 +10,7 @@
 //   * 21px header row with "Command" + 3 unnamed columns (always visible in
 //     View.Details; reference: border y95, face y96-114, border y115)
 //   * per-row icon (16x16), name in `color`, detail columns in
-//     `detail-color` (same color as `color` — WinForms subitems inherit
+//     `detail-color` (same color as `color` — the desktop UI subitems inherit
 //     the item ForeColor; see command_list.rs)
 //   * `indent` * 16px left offset on column 0 only — C#
 //     `ListViewItem.IndentCount` units are small-image widths and
@@ -22,18 +22,18 @@
 //     shift)` and the parent recomputes `selected` flags + `current-index`.
 //     (Slint can't iterate a model to recompute multi-select itself.)
 //
-// Keyboard (FocusScope, like the WinForms listCommands_KeyPress):
+// Keyboard (FocusScope, like the the desktop UI listCommands_KeyPress):
 //   Enter -> activate(current-index)   (EditSelected — gated on
 //     has-selection like C# SelectedItems, not the focused row)
 //   Backspace -> delete-request        (DeleteSelected)
-//   Delete is intentionally NOT bound — WinForms KeyPress never sees it.
+//   Delete is intentionally NOT bound — the desktop UI KeyPress never sees it.
 //
-// .mcr file drop is NOT ported: the original only sets AllowDrop on the
+// .mcr file drop is NOT implemented: the specified behaviour only sets AllowDrop on the
 // ListView for its internal ItemDrag — there is no form-level file drop
 // anywhere in the reference source.
 //
 // Right-click (PointerEventButton.right on pointer-down, matching the
-// WinForms ContextMenuStrip which opens on right-button down) focuses the
+// the desktop UI ContextMenuStrip which opens on right-button down) focuses the
 // list and reports `context-menu-request(x, y)` in LIST-LOCAL coordinates
 // (origin = top-left of the list client area, below the header). The
 // parent (MainWindow) turns that into body coords and shows the
@@ -76,24 +76,24 @@ export component CommandList inherits Rectangle {
     in property <[CommandRow]> rows;
 
     /// Index of the row that receives Enter/keyboard actions — the last
-    /// clicked row (WinForms focused item). Rust may overwrite it.
+    /// clicked row (the desktop UI focused item). Rust may overwrite it.
     in-out property <int> current-index: -1;
-    /// C# `listCommands_KeyPress` gates Enter/Backspace on
+    /// `listCommands_KeyPress` gates Enter/Backspace on
     /// `SelectedItems.Count != 0`, NOT on a focused row — Select All
     /// leaves `current-index` at -1 yet Enter must still edit
     /// `SelectedItems[0]`. Rust owns the selection, so it pushes this.
     in property <bool> has-selection: false;
-    /// WinForms `EnsureVisible`: Rust sets this to a row index after
+    /// the desktop UI `EnsureVisible`: Rust sets this to a row index after
     /// keyboard nav / type-ahead / Find / post-playback selection / bulk
     /// insert; the component scrolls it into view then resets to -1.
     in-out property <int> scroll-request: -1;
     /// While a MenuStrip menu is open or in keyboard menu mode, the
     /// list's Enter/Backspace/Escape bindings stand down so the menu's
     /// own key handling (MainWindow `kb` FocusScope) sees the keys —
-    /// WinForms menus are modal-ish while open.
+    /// the desktop UI menus are modal-ish while open.
     in property <bool> menu-modal: false;
     /// Whether the list's FocusScope currently owns keyboard focus —
-    /// WinForms opens `lstContextMenu` on Shift+F10/Menu only for the
+    /// the desktop UI opens `lstContextMenu` on Shift+F10/Menu only for the
     /// focused control, so MainWindow gates the keyboard trigger on this.
     out property <bool> focused: fs.has-focus;
 
@@ -102,7 +102,7 @@ export component CommandList inherits Rectangle {
     callback selection-changed(int, bool, bool);
     // FocusedItem moved WITHOUT a selection change — a plain/right
     // click on an already-selected row. `selection-changed` never
-    // fires there, but C# `FocusedItem` still follows the click, so
+    // fires there, but `FocusedItem` still follows the click, so
     // Rust must track it for insert-at-cursor / arrow nav / shift
     // anchors.
     callback focus-changed(int);
@@ -125,7 +125,7 @@ export component CommandList inherits Rectangle {
     // list-local px (see header comment for the coordinate space).
     callback context-menu-request(length, length);
     // Keyboard open (Shift+F10 / Menu key) — same coordinates, but the
-    // parent seeds the first-item highlight like WinForms
+    // parent seeds the first-item highlight like the desktop UI
     // ContextMenuStrip keyboard invocation.
     callback context-menu-keyboard-request(length, length);
     // Escape — the parent dismisses an open context menu with it.
@@ -146,12 +146,12 @@ export component CommandList inherits Rectangle {
     // the list has focus. Returns true when consumed so named keys
     // (arrows/Enter/Space arrive as PUA/control text) fall through.
     callback type-ahead(string) -> bool;
-    // Any pointer press inside the list client area — WinForms
+    // Any pointer press inside the list client area — the desktop UI
     // ToolStripManager ends keyboard menu mode on a click outside the
     // menu strip, so the parent clears `menu-kb` here.
     callback pointer-down();
 
-    // ---- metrics (keep in sync with command_list.rs / MainForm.cs) ------
+    // ---- metrics ------
     private property <length> row-h: 17px;      // WinForms item height (16px image + 1px gridline, measured)
     private property <length> header-h: 21px;   // ColumnHeader height (reference 0.1.0: border y95, face y96-114, border y115)
     private property <length> scroll-w: 17px;   // SystemInformation.VerticalScrollBarWidth
@@ -203,7 +203,7 @@ export component CommandList inherits Rectangle {
     private property <int> press-row: -1;
     // Escape (or pointer cancel) aborted an in-progress drag — the next
     // release is swallowed and further moves must NOT re-arm the drag
-    // (WinForms DoDragDrop: Esc cancels, there is no re-drag mid-gesture).
+    // (the desktop UI DoDragDrop: Esc cancels, there is no re-drag mid-gesture).
     private property <bool> drag-cancelled: false;
 
     // Pointer input for the whole ListView client area is owned by the
@@ -291,7 +291,7 @@ export component CommandList inherits Rectangle {
             width: root.list-w;
             height: root.row-h;
             // FullRowSelect: highlight spans the whole client width.
-            // WinForms ListView has no hover highlight (HotTracking is a
+            // the desktop UI ListView has no hover highlight (HotTracking is a
             // ListBox property) — only the selection paints.
             // HideSelection=false: focused -> the reference's selection
             // blue #3e89f3 (Wine-rendered Highlight) + white text;
@@ -338,7 +338,7 @@ export component CommandList inherits Rectangle {
                 overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
             }
 
-            // Columns 1-3: describe()[1..3] — NOT indented (WinForms
+            // Columns 1-3: describe()[1..3] — NOT indented (the desktop UI
             // IndentCount moves only column 0).
             Text {
                 x: root.col-w + 4px;
@@ -369,7 +369,7 @@ export component CommandList inherits Rectangle {
             }
         }
 
-        // EnsureVisible (WinForms scrolls the MINIMUM amount, unlike the
+        // EnsureVisible (the desktop UI scrolls the MINIMUM amount, unlike the
         // launcher's centre-on-row). `scroll-req` mirrors the root
         // property so `changed` fires in this element's id scope.
         private property <int> scroll-req: root.scroll-request;
@@ -417,12 +417,12 @@ export component CommandList inherits Rectangle {
 
     // ------------------- persistent pointer layer -----------------------
     // ONE TouchArea owns every pointer gesture in the ListView client
-    // area — rows AND the empty space below the last row (the C#
+    // area — rows AND the empty space below the last row (the specified
     // ContextMenuStrip covers the whole ListView). It MUST live outside
     // the virtualized `for`: row instances are spliced once they scroll
     // past the overscan, and a pressed row TouchArea would be destroyed
     // mid-drag — auto-scroll then killed the gesture before `drag-drop`
-    // (WinForms DoDragDrop has no such limit). All gesture state already
+    // (the desktop UI DoDragDrop has no such limit). All gesture state already
     // lives on `root`; the row under the pointer is recomputed from
     // content-space y exactly like `context-menu-at`, so nothing depends
     // on a row instance surviving. Covers only the client area: starts
@@ -448,7 +448,7 @@ export component CommandList inherits Rectangle {
                                  root.rows.length - 1), 0)
                         : -1;
                     if (i >= 0) {
-                        // WinForms ListView applies selection on
+                        // the desktop UI ListView applies selection on
                         // mouse-DOWN, before ItemDrag: Ctrl toggles,
                         // Shift ranges, a plain press on an unselected
                         // row collapses to it, and a plain press on an
@@ -457,7 +457,7 @@ export component CommandList inherits Rectangle {
                         root.press-changed-selection =
                             ev.modifiers.control || ev.modifiers.shift
                             || !root.rows[i].selected;
-                        // WinForms ListView takes focus on ANY
+                        // the desktop UI ListView takes focus on ANY
                         // button-down, not just selection-changing ones.
                         fs.focus();
                         if (root.press-changed-selection) {
@@ -466,7 +466,7 @@ export component CommandList inherits Rectangle {
                                                    ev.modifiers.shift);
                         }
                         // Potential drag start — ItemDrag fires after the
-                        // OS drag threshold; we use 4px like WinForms.
+                        // OS drag threshold; we use 4px like the desktop UI.
                         root.press-x = list-ta.mouse-x;
                         root.press-y = list-ta.mouse-y;
                         root.drag-started = false;
@@ -475,7 +475,7 @@ export component CommandList inherits Rectangle {
                         root.press-row = i;
                     } else {
                         // Clicking empty client area focuses the ListView
-                        // (WinForms gives it focus on any left-button
+                        // (the desktop UI gives it focus on any left-button
                         // down) and — like WM_LBUTTONDOWN outside any
                         // item — collapses the selection UNLESS
                         // Ctrl/Shift is held. `selection-changed(-1)` is
@@ -488,7 +488,7 @@ export component CommandList inherits Rectangle {
                         root.press-row = -1;
                     }
                 } else if (ev.button == PointerEventButton.right) {
-                    // WinForms ListView default: right-click on an
+                    // the desktop UI ListView default: right-click on an
                     // unselected row selects it first (Ctrl toggles it
                     // into the selection, Shift ranges); an
                     // already-selected row keeps the multi-selection.
@@ -519,7 +519,7 @@ export component CommandList inherits Rectangle {
                        && ev.button == PointerEventButton.left
                        && root.press-row >= 0) {
                 if (!root.drag-started && !root.drag-cancelled) {
-                    // WinForms drag threshold = SM_CXDRAG/SM_CYDRAG
+                    // the desktop UI drag threshold = SM_CXDRAG/SM_CYDRAG
                     // (~4px per axis, leave the drag rect in ANY
                     // direction), not a Euclidean radius.
                     let dx = list-ta.mouse-x - root.press-x;
@@ -588,7 +588,7 @@ export component CommandList inherits Rectangle {
                        && ev.button == PointerEventButton.left
                        && root.press-row >= 0) {
                 if (root.drag-started) {
-                    // WinForms DragDrop only fires when the drop lands on
+                    // the desktop UI DragDrop only fires when the drop lands on
                     // the ListView. list-ta keeps pointer capture, so `up`
                     // arrives even over other chrome — check list-local
                     // coords. The header is a separate HWND in C# —
@@ -599,7 +599,7 @@ export component CommandList inherits Rectangle {
                         && ly >= root.header-h && ly <= root.height) {
                         root.drag-drop(root.drop-row, root.drop-after);
                         // A completed drag-drop is still a click on the
-                        // list — WinForms focuses it.
+                        // list — the desktop UI focuses it.
                         fs.focus();
                     }
                     root.drag-started = false;
@@ -652,7 +652,7 @@ export component CommandList inherits Rectangle {
     }
 
     // Continuous edge auto-scroll while a row drag is held within 24px
-    // of a viewport edge — WinForms DoDragDrop keeps scrolling on a
+    // of a viewport edge — the desktop UI DoDragDrop keeps scrolling on a
     // timer even when the pointer is perfectly still (the move handler
     // above only fires on pointer motion). `drag-mx`/`drag-my` hold the
     // last pointer position (list-ta-local) because a Timer can't read
@@ -693,7 +693,7 @@ export component CommandList inherits Rectangle {
     }
 
     // --------------------- vertical scrollbar ---------------------------
-    // WinForms ListView ScrollBars defaults to Both and listCommands never
+    // the desktop UI ListView ScrollBars defaults to Both and listCommands never
     // overrides it — the bar is ALWAYS rendered, disabled (grayed, inert)
     // when the content fits, exactly like the themed control.
     private property <bool> scroll-enabled: root.content-h > root.view-h;
@@ -892,7 +892,7 @@ export component CommandList inherits Rectangle {
         }
 
         // ---- ListView keyboard navigation -------------------------------
-        // WinForms Details view: Up/Down/PageUp/PageDown/Home/End move the
+        // the desktop UI Details view: Up/Down/PageUp/PageDown/Home/End move the
         // focused item; plain = collapse selection to it, Ctrl = move
         // focus only, Shift = extend the range from the anchor. Key codes:
         // 0=Up 1=Down 2=PageUp 3=PageDown 4=Home 5=End; mods 1=Ctrl 2=Shift
@@ -907,7 +907,7 @@ export component CommandList inherits Rectangle {
         KeyBinding { keys: @keys(End); enabled: nav-on; activated => { root.navigate-request(5, 0, root.page-rows, root.top-row); } }
         // C# Ctrl+UpArrow/Ctrl+DownArrow are NOT ListView navigation: the
         // Edit-menu accelerators "Move up/down" (ShortcutKeys=Control+Up/
-        // Down, MainForm.cs:3105,3111) resolve in ProcessCmdKey before the
+        // Down, the specification,3111) resolve in ProcessCmdKey before the
         // focused ListView sees the key, so they reorder the selection.
         // Leaving them unbound here lets the keys bubble to the root kb
         // scope (main_window.slint edit.move-up/down), same as Delete.
@@ -943,7 +943,7 @@ export component CommandList inherits Rectangle {
         KeyBinding { keys: @keys(Shift+Space); enabled: nav-on; activated => { root.space-request(2); } }
         KeyBinding { keys: @keys(Control+Shift+Space); enabled: nav-on; activated => { root.space-request(3); } }
 
-        // Type-ahead (WinForms ListView incremental search): Rust
+        // Type-ahead (the desktop UI ListView incremental search): Rust
         // accepts only ASCII-graphic text, so named keys fall through
         // to the KeyBindings above/below.
         key-pressed(event) => {
@@ -955,7 +955,7 @@ export component CommandList inherits Rectangle {
         }
     }
 
-    /// C# `listCommands` is the default-focused control at startup —
+    /// `listCommands` is the default-focused control at startup —
     /// arrows/Space/type-ahead work before the first click (AL15a).
     /// Called by the shell after the main window's first show (same
     /// pattern as the launcher's `focus-list`); a Welcome dialog
@@ -970,7 +970,7 @@ export component CommandList inherits Rectangle {
     /// this list and a TouchArea can't pass the press through, so the
     /// catcher replays the list-local point here after dismissing the
     /// popups. Runs the same select-under-cursor + context-menu-report
-    /// path as the row/empty TouchAreas (WinForms right-down opens the
+    /// path as the row/empty TouchAreas (the desktop UI right-down opens the
     /// ContextMenuStrip and selects an unselected row first).
     /// `x`/`y` are list-local coords (origin = top-left of this
     /// component, header included — same space `context-menu-request`
@@ -1008,7 +1008,7 @@ export component CommandList inherits Rectangle {
     }
 
     /// Opens the context menu at the focused (`current-index`) row — the
-    /// keyboard path (Shift+F10 / Menu key). WinForms shows the strip
+    /// keyboard path (Shift+F10 / Menu key). the desktop UI shows the strip
     /// near the focused item; anchor at the row's vertical centre. With
     /// no focused row, fall back to just under the header.
     public function context-menu-at-current() {

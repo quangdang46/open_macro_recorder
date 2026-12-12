@@ -1,4 +1,4 @@
-// EditKeyboardForm — port of EditKeyboardForm.cs.
+// EditKeyboardForm — implementation of the specification.
 // "This command send keystrokes to the currently active window" (sic).
 //
 // cmbEventType DropDownList (DropDownStyle=2): KeyUp / KeyDown / KeyPress.
@@ -104,7 +104,7 @@ export component EditKeyboardForm inherits EditDialogBase {
     }
 
     // Dropdown overlays — declared last so they paint above sibling
-    // controls (a WinForms ComboBox dropdown is a top-level window).
+    // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if event-combo.open && event-combo.values.length > 0 : ComboPopup {
         x: 194px;
         y: 149px;

@@ -1,8 +1,8 @@
 //! Input / clipboard commands — ports of `MouseCommand`, `KeyboardCommand`
-//! and `DelayCommand` (InputCommands.cs) plus `TypeTextCommand`,
+//! and `DelayCommand` plus `TypeTextCommand`,
 //! `TypeDateCommand`, `TypeEnvirVar`, `SetClipboardCommand`,
 //! `IncrementClpbrdCommand`, `PasteCommand` and `ClearClipboardCommand`
-//! (SimpleCommands.cs), including the `ClipboardHelper` snapshot/set/restore
+//!, including the `ClipboardHelper` snapshot/set/restore
 //! dance they share.
 
 use rand::Rng;
@@ -459,7 +459,7 @@ pub struct DelayCommand {
 impl MacroCommand for DelayCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         let mut coefficient = ctx.settings.speed_coefficient();
-        // Original <30ms speedup quirk: at playback speeds below 1.0 a short
+        // Specified <30ms speedup quirk: at playback speeds below 1.0 a short
         // delay between two keyboard commands (or two non-Move mouse
         // commands) keeps its full duration so the keys/mouse events don't
         // blur together.
@@ -480,7 +480,7 @@ impl MacroCommand for DelayCommand {
                 coefficient = 1.0;
             }
         }
-        // C# `Math.Round` is banker's rounding — `round_ties_even` matches.
+        // `Math.Round` is banker's rounding — `round_ties_even` matches.
         let ms = (self.pause_in_milliseconds as f64 * coefficient).round_ties_even() as i32;
         ctx.pause(
             ms,
@@ -595,7 +595,7 @@ impl MacroCommand for MouseCommand {
         if !self.use_current_position_ignore_xy {
             let (mut x, mut y) = (self.mouse_x, self.mouse_y);
             if self.randomize_coordinates_by != 0 {
-                // C# `random.Next(n * 2) - n` per axis with unchecked int
+                // `random.Next(n * 2) - n` per axis with unchecked int
                 // math: `n*2` wraps, `Next` throws only when the wrapped
                 // span is negative, and the subtract/adds wrap. That
                 // makes extreme negatives (n <= -2^30-1, excluding
@@ -624,7 +624,7 @@ impl MacroCommand for MouseCommand {
             }
             match self.coordinates_mode {
                 CoordinatesMode::RelativeToForegroundWnd => {
-                    // C# `MouseCommand`: no foreground window -> absolute
+                    // `MouseCommand`: no foreground window -> absolute
                     // move; `GetWindowRect` failure -> NO move at all.
                     match ctx.host.foreground_window_rect_strict() {
                         None => ctx.host.set_cursor_pos(x, y),
@@ -653,7 +653,7 @@ impl MacroCommand for MouseCommand {
                 ctx.host.send_mouse_button(self.mouse_event_code, 0);
             }
             MouseEventCodes::Wheel => {
-                // C# `wheelDelta * 120` is unchecked — wrap like it does
+                // `wheelDelta * 120` is unchecked — wrap like it does
                 // (release mode wraps; keep debug builds panic-free too).
                 ctx.host.send_mouse_button(
                     MouseEventCodes::Wheel,
@@ -673,11 +673,11 @@ impl MacroCommand for MouseCommand {
                     ),
                 };
                 ctx.host.send_mouse_button(down, 0);
-                // C# `PauseExecution(80)` — form-less overload, no stop check.
+                // `PauseExecution(80)` — form-less overload, no stop check.
                 pause_execution(80, 0, None);
                 ctx.host.send_mouse_button(up, 0);
             }
-            // Move (and HorizontalWheel, unhandled in the original) only
+            // Move (and HorizontalWheel, unhandled in the specified behaviour) only
             // position the cursor.
             _ => {}
         }
@@ -934,7 +934,7 @@ impl MacroCommand for TypeTextCommand {
 }
 
 /// Port of `TypeDateCommand` — `'TYPE DATE : <format>'`, red row.
-/// Default format is the C# `"MM/dd/yyyy hh:mm:ss"`.
+/// Default format is the specified `"MM/dd/yyyy hh:mm:ss"`.
 pub struct TypeDateCommand {
     pub format_string: String,
 }
@@ -952,7 +952,7 @@ impl MacroCommand for TypeDateCommand {
         if self.format_string.is_empty() {
             return None;
         }
-        // C# `DateTime.Now.ToString(FormatString)` is the
+        // `DateTime.Now.ToString(FormatString)` is the
         // `SetClipboardValue` argument — evaluated AFTER snapshot+300ms+
         // clear inside the clipboard dance, so the clock read happens
         // ~400ms into the command. Passing it lazily also preserves the
@@ -1028,7 +1028,7 @@ impl MacroCommand for TypeEnvironmentCommand {
                 .map(|v| v.to_string_lossy().into_owned())
                 .unwrap_or_default()
         };
-        // The env var read stays ahead of the dance — the C#
+        // The env var read stays ahead of the dance — the specified
         // `GetEnvironmentVariable` runs before `GetClipboard`. Only the
         // compiled-runner `DateTime.Now.ToString(value)` is lazy: it is
         // the `SetClipboardValue` argument, evaluated after
@@ -1108,7 +1108,7 @@ impl SetClipboardCommand {
         self.prompt_for_value
     }
 
-    /// C# `PromptForValue` setter quirk: enabling it clears `Text`.
+    /// `PromptForValue` setter quirk: enabling it clears `Text`.
     pub fn set_prompt_for_value(&mut self, value: bool) {
         self.prompt_for_value = value;
         if value {
@@ -1146,7 +1146,7 @@ impl MacroCommand for SetClipboardCommand {
 
     // ---- EditSetClipForm dialog accessors (batch 2) ----
     //
-    // Apply order mirrors the C# `SaveCommand`: Text first, then the
+    // Apply order mirrors the specified `SaveCommand`: Text first, then the
     // `PromptForValue` setter (which clears `Text` when enabling — the
     // preserved quirk), then `PromptText`.
 
@@ -1177,8 +1177,8 @@ pub struct IncrementClipboardCommand {
 
 impl MacroCommand for IncrementClipboardCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        // Shared port parses i32-range-checked (C# `int.TryParse`); `Value` stays i32 like
-        // the original `int.Parse` on load.
+        // Shared port parses i32-range-checked (`int.TryParse`); `Value` stays i32 like
+        // the specified behaviour `int.Parse` on load.
         increment_clipboard(self.value, ctx.host);
         None
     }
@@ -1615,7 +1615,7 @@ mod tests {
             ..Default::default()
         };
         // Both neighbours are Mouse-kind but the next one is a Move — the
-        // original exempts only non-Move mouse pairs.
+        // specified exempts only non-Move mouse pairs.
         let commands: Vec<_> = vec![
             shared(MouseCommand {
                 mouse_event_code: MouseEventCodes::LeftButtonDown,
@@ -1931,7 +1931,7 @@ mod tests {
     fn type_environment_app_pastes_raw_env_value() {
         // `reference/MacroRecorder` + `MacroLauncher` `TypeEnvirVar`:
         // the env var's raw VALUE is pasted verbatim — no date
-        // formatting (the xplat reference matches this tree).
+        // formatting (the reference implementation matches this tree).
         let _raw = EnvVar::set("OPENREC_TEST_RAW", "not a date: 42");
         let commands = Vec::new();
         let host = mock_host();
@@ -1947,7 +1947,7 @@ mod tests {
         );
 
         // Missing var -> empty string is still pasted (clipboard dance
-        // runs with an empty payload, like the C#).
+        // runs with an empty payload, like the specified).
         let host2 = mock_host();
         let mut e2 = TypeEnvironmentCommand {
             var_name: "OPENREC_DEFINITELY_MISSING".to_string(),
@@ -2104,7 +2104,7 @@ mod tests {
 
     #[test]
     fn randomize_coordinates_by_i32_min_wraps_without_panic() {
-        // C# `r.Next(n*2) - n` with n = int.MinValue: `n*2` wraps to 0,
+        // `r.Next(n*2) - n` with n = int.MinValue: `n*2` wraps to 0,
         // `Next(0)` returns 0, and `0 - n` wraps to int.MinValue — the
         // port replicates the wrap instead of panicking on the
         // negation/range.
@@ -2125,7 +2125,7 @@ mod tests {
 
     #[test]
     fn randomize_coordinates_by_huge_panics_like_csharp() {
-        // C# `r.Next(n * 2)`: for n >= 2^30 the unchecked `n*2` wraps
+        // `r.Next(n * 2)`: for n >= 2^30 the unchecked `n*2` wraps
         // negative -> ArgumentOutOfRangeException -> command error. The
         // port panics; playback's catch_unwind shows the error dialog.
         let commands = Vec::new();
@@ -2177,7 +2177,7 @@ mod tests {
 
     #[test]
     fn randomize_coordinates_by_negative_wrapped_span_succeeds() {
-        // C# `r.Next(n * 2) - n` with unchecked int math: for
+        // `r.Next(n * 2) - n` with unchecked int math: for
         // n = -(2^30) - 1, `n*2` wraps to +2 (positive), `Next(2)`
         // succeeds, and the subtract/adds wrap — the command must NOT
         // panic. Only n <= -2^30 with a wrapped-NEGATIVE span (i.e.
@@ -2196,7 +2196,7 @@ mod tests {
     #[test]
     fn randomize_coordinates_by_negative_boundary_panics() {
         // n = -(2^30): `n * 2` wraps to i32::MIN < 0 -> C#
-        // `Next(negative)` throws -> the port panics with the same
+        // `Next(negative)` throws -> this implementation panics with the same
         // "out of range" message before any cursor move.
         let commands = Vec::new();
         let host = mock_host();

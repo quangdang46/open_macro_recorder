@@ -2,21 +2,21 @@
 //! side. The crypto, serial parsing, expiry math and trial-marker
 //! filesystem live in `openrecorder_engine::license` (headless,
 //! unit-tested); this module adapts them to app state and the
-//! licensing-driven seams of `MainForm.cs` / `TrialForm.cs` /
-//! `Updater.cs` / `AboutForm.cs` / `UpdateFailForm.cs`.
+//! licensing-driven seams of the specification / the specification /
+//! the specification / the specification / the specification.
 //!
 //! Persistence: C# stores `Email`/`Code` under
-//! `HKCU\Software\OpenMacroRecorder\Macro Recorder`; the port keeps them in
+//! `HKCU\Software\OpenMacroRecorder`; this implementation keeps them in
 //! `<config>/OpenMacroRecorder/license.json` (see
 //! `engine::settings_store`) — same accepted JSON-store substitution
-//! as every other HKCU value (internal notes.md H9).
+//! as every other HKCU value (internal design notes H9).
 //!
-//! Title nuance (C# `MainForm`): `_titleSuffix` is appended to `Text`
+//! Title nuance (`MainForm`): `_titleSuffix` is appended to `Text`
 //! **once** during `Load` (`Text += _titleSuffix`); every later
 //! `UpdateTitle()` writes `_titleBase` *without* the suffix, so the
-//! suffix only survives on the initial title. The port reproduces this
+//! suffix only survives on the initial title. This implementation reproduces this
 //! via `title_license_suffix` (`edit_flow.rs`), which is set at load
-//! and cleared on New/Open/SaveAs — matching the C# once-only
+//! and cleared on New/Open/SaveAs — matching the specified once-only
 //! behaviour rather than rendering it permanently.
 //!
 //! TrialForm register feedback: `btnRegister_Click` reacts to the
@@ -26,9 +26,9 @@
 //! shows the "Serial expired" upgrade Yes/No prompt (Yes -> upgrade
 //! URL). See [`RegisterFeedback`] / [`trial_register_feedback`].
 //!
-//! Updater: `is_new_version_available` stays `false` — the original's
+//! Updater: `is_new_version_available` stays `false` — the specified
 //! plaintext-HTTP `getversion.ashx` channel is dead and was already
-//! dropped (internal notes.md A2). The license-driven branches
+//! dropped (internal design notes A2). The license-driven branches
 //! (`ExpiredLicense` UpdateFailForm, serial-expired trial caption) are
 //! now reachable with a real stored serial.
 //!
@@ -50,7 +50,7 @@ use crate::dialogs_misc::{
 // ===========================================================================
 
 /// `LicenseChecker` as app state: the stored `Email`/`Code` pair.
-/// Verification runs on demand (the C# constructs a fresh
+/// Verification runs on demand (the specified constructs a fresh
 /// `LicenseChecker` — re-reading the registry — at every call site, so
 /// on-demand verify is the faithful shape).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -105,7 +105,7 @@ impl LicenseState {
         title_suffix_for(self.registered_user())
     }
 
-    /// C# `UpdateTitle` base (`_titleBase`) — the title *without* the
+    /// `UpdateTitle` base (`_titleBase`) — the title *without* the
     /// license suffix. `file_path == None` + untouched -> `"Macro Recorder"`;
     /// `None` + touched -> `"OpenMacroRecorder - Untitled"`; a path ->
     /// `"OpenMacroRecorder - {path}"`.
@@ -154,11 +154,11 @@ impl LicenseState {
     }
 
     /// `LicenseChecker.Register(user, serial)`: trims the inputs,
-    /// verifies, and on `OK` persists `Email`/`Code` (the C# then shows
+    /// verifies, and on `OK` persists `Email`/`Code` (the specified then shows
     /// the thank-you MessageBox and exits — the caller performs those
     /// UI steps via [`RegisterFeedback`]).
     ///
-    /// Returns `Err` when the credential write fails — the C#
+    /// Returns `Err` when the credential write fails — the specified
     /// `regKey.SetValue`/`File.WriteAllText` throw propagates out of the
     /// click handler as an unhandled exception, so the caller surfaces
     /// it instead of reporting `Ok` for a registration that was never
@@ -166,7 +166,7 @@ impl LicenseState {
     pub fn register(&self, username: &str, serial: &str) -> std::io::Result<LicenseVerify> {
         let username = username.trim();
         let serial = serial.trim();
-        // C# `VerifySerialNumber(user, serial)` rejects empty credentials
+        // `VerifySerialNumber(user, serial)` rejects empty credentials
         // before the bypass regex can match the serial alone.
         match eng::verify_credentials(username, serial) {
             eng::VerifyResult::Ok => {
@@ -195,7 +195,7 @@ impl LicenseState {
             return false;
         }
         match eng::serial_expiration_date(&self.email, &self.code) {
-            // C# `DateTime.MinValue < DateTime.Now` is true; unreachable
+            // `DateTime.MinValue < DateTime.Now` is true; unreachable
             // for an OK serial but mirrored anyway.
             Some(exp) => exp < chrono::Local::now().naive_local(),
             None => true,
@@ -205,8 +205,8 @@ impl LicenseState {
     /// Plain `new TrialForm()` ctor view — real trial days + expired
     /// states (`trial_view` ports the ctor branch logic).
     ///
-    /// C# `TrialForm` ctor calls `GetTrialDaysLeft(40)` only in the
-    /// non-`Expired` branches (`TrialForm.cs:47-63`): a stored serial
+    /// `TrialForm` ctor calls `GetTrialDaysLeft(40)` only in the
+    /// non-`Expired` branches: a stored serial
     /// that verifies `Expired` never touches the trial marker, so an
     /// expired serial must not create `.trial/config.ini` on first
     /// run. `days_left` is unused on that branch, so a placeholder 0
@@ -259,15 +259,15 @@ pub const TRIAL_SERIAL_EXPIRED_TITLE: &str = "Serial expired";
 // ===========================================================================
 
 /// `Updater.IsNewVersionAvailable` under the stub: **no network calls are
-/// made at all** (internal notes.md A2), so this is always `false` — the same
-/// outcome as the C# `catch { return false; }` WebClient failure path.
+/// made at all** (internal design notes A2), so this is always `false` — the same
+/// outcome as the specified `catch { return false; }` WebClient failure path.
 pub fn is_new_version_available() -> bool {
     false
 }
 
 /// `Updater.UpdateApplication` early-out: skipped entirely when
 /// `Settings.CheckForUpdates == false` AND the last check was < 5 days ago
-/// (`(DateTime.Now - _lastUpdateCheck).Days < 5`). Note the C# condition —
+/// (`(DateTime.Now - _lastUpdateCheck).Days < 5`). Note the specified condition —
 /// a manual "Check for updates..." sets `CheckForUpdates = true` first, so
 /// it always proceeds.
 pub fn update_check_skipped(check_for_updates: bool, days_since_last_check: i64) -> bool {
@@ -348,7 +348,7 @@ pub enum UpdatePromptChoice {
 /// `UpdateProgressForm`.
 ///
 /// Stub note: the download/launch/exit is **not** performed — there is no
-/// network and no installer (internal notes.md A2). The shell shows the
+/// network and no installer (internal design notes A2). The shell shows the
 /// progress dialog for compatibility ([`crate::dialogs_misc::apply_update_progress_status`]
 /// with `UPDATE_PROGRESS_DEFAULT_STATUS`) and closes it; it must NOT exit
 /// the app.
@@ -496,7 +496,7 @@ mod tests {
 
     #[test]
     fn probe_is_always_unavailable() {
-        // No network calls at all (internal notes.md A2).
+        // No network calls at all (internal design notes A2).
         assert!(!is_new_version_available());
     }
 

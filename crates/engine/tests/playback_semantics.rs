@@ -438,7 +438,7 @@ ENDREPEAT
 }
 
 /// GOTO to a missing label is a no-op — execution continues at the next
-/// command (the C# `LabelCommands.Count != 0` + try/catch path).
+/// command (the specified `LabelCommands.Count != 0` + try/catch path).
 #[test]
 fn goto_missing_label_is_noop() {
     let f = fixture(
@@ -889,7 +889,7 @@ fn abort_hotkey_stops_infinite_loop() {
 
 /// BREAKPOINT stops playback mid-list — subsequent commands never run.
 /// The UI `PlaybackHost::stop_playback` contract is to stop the engine
-/// (the C# `StopPlayback` reaches `PlaybackEngine.Stop`); the Rig wires
+/// (the specified `StopPlayback` reaches `PlaybackEngine.Stop`); the Rig wires
 /// that via `set_on_stop_playback`.
 #[test]
 fn breakpoint_stops_playback() {
@@ -1116,7 +1116,7 @@ fn constructed_commands_run() {
     );
 }
 
-/// EXIT LOOP outside any REPEAT, with a later ENDOREPEAT: C# `RepeatersStack.
+/// EXIT LOOP outside any REPEAT, with a later ENDOREPEAT: `RepeatersStack.
 /// Pop()` throws InvalidOperationException -> engine catch -> ShowMessage and
 /// the jump is lost (playback continues linearly). Regression test for the
 /// verify-playback audit D2 — Rust previously popped silently and still

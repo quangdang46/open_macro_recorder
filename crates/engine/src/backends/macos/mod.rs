@@ -4,7 +4,7 @@
 //! hotkey manager (`input.rs` — the `global-hotkey` crate was dropped,
 //! see internal notes H17).
 //!
-//! Port of `MacOSBackend.cs` / `MacInput.cs`. All input injection goes
+//! Port of the specification / the specification. All input injection goes
 //! through `CGEventPost` on the HID event tap and is therefore safe to
 //! call from the playback worker thread — unlike enigo, which SIGTRAPs
 //! off the main thread (docs/spike-input-screen.md B1). No UI-thread
@@ -63,8 +63,8 @@ fn tick_ms() -> i64 {
         .as_millis() as i64
 }
 
-/// One registered global hotkey — port of `MacHotkeyManager.Hotkey`
-/// (`MacInput.cs:15-20`). The callback is shared so the event-tap thread
+/// One registered global hotkey — implementation of `MacHotkeyManager.Hotkey`
+///. The callback is shared so the event-tap thread
 /// can invoke it while `try_register_hotkey`/`unregister_*` mutate the
 /// list from the UI thread.
 struct HotkeyEntry {
@@ -73,11 +73,11 @@ struct HotkeyEntry {
     callback: Arc<Mutex<Box<dyn FnMut() + Send>>>,
 }
 
-/// macOS `PlatformHost` (port of `MacOSBackend.Register`).
+/// macOS `PlatformHost` (implementation of `MacOSBackend.Register`).
 ///
 /// `PlatformHost` methods all take `&self` and the engine shares the host
 /// via `Arc` between the playback worker and the mouse-poll thread, so the
-/// mutable pieces live behind `Mutex`/atomics (the C# `Host` bag is a
+/// mutable pieces live behind `Mutex`/atomics (the specified `Host` bag is a
 /// static delegate set with no locks).
 pub struct MacosHost {
     /// Tick count of the last event WE injected (pause-on-mouse poller).
@@ -86,7 +86,7 @@ pub struct MacosHost {
     /// registration (`MacHotkeyManager._tap`).
     hotkey_tap: Mutex<Option<input::InputTap>>,
     /// Serializes the hotkey tap's check+spawn AND `unregister_hotkeys`'
-    /// clear+take+re-ensure phases — the C# `MacHotkeyManager` holds
+    /// clear+take+re-ensure phases — the specified `MacHotkeyManager` holds
     /// `_lock` across `TryRegister`/`UnregisterAll`, so concurrent
     /// registrations can't spawn duplicate taps or race a tap teardown.
     /// NEVER held across `InputTap::drop`'s `join()`: a hotkey callback
@@ -99,7 +99,7 @@ pub struct MacosHost {
     /// mutex) and must neither fire nor swallow events; the replacement
     /// tap owns the chords. Shared with the tap callbacks.
     hotkey_tap_gen: Arc<AtomicU64>,
-    /// Registered hotkeys, in registration order — C# `List<Hotkey>`;
+    /// Registered hotkeys, in registration order — `List<Hotkey>`;
     /// first match wins on keyDown.
     hotkeys: Arc<Mutex<Vec<HotkeyEntry>>>,
 }
@@ -151,7 +151,7 @@ impl MacosHost {
         (x1 > 0 && y1 > 0).then_some((x1, y1))
     }
 
-    /// C# `Screen.PrimaryScreen.Bounds` — the main display's own
+    /// `Screen.PrimaryScreen.Bounds` — the main display's own
     /// width/height, NOT the monitor union (window centering and strip
     /// placement must match the primary-only semantics).
     fn primary_display_size(&self) -> (i32, i32) {
@@ -165,7 +165,7 @@ impl MacosHost {
     }
 
     /// `MacHotkeyManager.EnsureTap` — create the active keyDown tap once.
-    /// On failure the C# clears `_hotkeys` and reports false.
+    /// On failure the specified clears `_hotkeys` and reports false.
     ///
     /// The caller MUST hold `hotkey_tap_init` — both call sites
     /// (`try_register_hotkey`, `unregister_hotkeys` phase 2) hold it
@@ -242,7 +242,7 @@ impl MacosHost {
         let Some(callback) = callback else {
             return false;
         };
-        // C# `try { matched.Callback?.Invoke(); } catch { }`. Recover a
+        // `try { matched.Callback?.Invoke(); } catch { }`. Recover a
         // poisoned guard so a panicking callback can't permanently
         // swallow this hotkey (the event tap keeps returning `true`).
         let mut cb = callback.lock().unwrap_or_else(|e| e.into_inner());
@@ -274,7 +274,7 @@ impl PlatformHost for MacosHost {
         input::post_mouse_button(code, delta);
     }
 
-    /// C# `MouseButtonsSwapped = false` on macOS.
+    /// `MouseButtonsSwapped = false` on macOS.
     fn mouse_buttons_swapped(&self) -> bool {
         false
     }
@@ -298,8 +298,8 @@ impl PlatformHost for MacosHost {
     /// Win32 `RegisterHotKey` error 1409 — first-wins, so a later
     /// caller (e.g. a WAIT FOR USER abort chord) cannot steal a live
     /// registration while its owner's bookkeeping still claims it
-    /// armed. The C# `MacHotkeyManager.TryRegister` had last-wins
-    /// RemoveAll+Add replace semantics; the port deliberately diverges
+    /// armed. The `MacHotkeyManager.TryRegister` had last-wins
+    /// RemoveAll+Add replace semantics; this implementation deliberately diverges
     /// here because every caller already implements the 1409 contract
     /// (`rearm_playback_chord` unregisters stale tracked chords first,
     /// `commands_wait`/`register_entry_at`/`register_hotkey_inner` all
@@ -314,7 +314,7 @@ impl PlatformHost for MacosHost {
         on_press: Box<dyn FnMut() + Send>,
     ) -> bool {
         // Hold `hotkey_tap_init` across the WHOLE check+ensure+push —
-        // C# `TryRegister` holds `_lock` for the same span, and it is
+        // `TryRegister` holds `_lock` for the same span, and it is
         // what makes the "hotkeys non-empty => live tap" invariant
         // atomic against `unregister_hotkeys`' two phases (a push can
         // never slip between its take and its post-join re-ensure
@@ -436,7 +436,7 @@ impl PlatformHost for MacosHost {
     // ---- clipboard (text) ----
 
     fn clipboard_get_text(&self) -> Option<String> {
-        // C# `ClipboardGet` shells out to `pbpaste` and returns "" on
+        // `ClipboardGet` shells out to `pbpaste` and returns "" on
         // ANY failure — an unreadable pasteboard snapshots as empty
         // text (so `Restore` then CLEARS the clipboard), never null.
         // `None` is reserved for hosts that genuinely can't read back.
@@ -450,7 +450,7 @@ impl PlatformHost for MacosHost {
 
     /// `Clipboard.SetDataObject` attempt: `false` only when the pasteboard
     /// write itself failed (arboard `Err`) — the engine retries those
-    /// 20×150 ms like WinForms' `OleSetClipboard` loop. macOS has no
+    /// 20×150 ms like the desktop UI' `OleSetClipboard` loop. macOS has no
     /// `GetOpenClipboardWindow` contention gate, so
     /// `clipboard_wait_for_free` keeps the `true` default.
     fn clipboard_try_set_text(&self, text: &str) -> bool {
@@ -459,12 +459,12 @@ impl PlatformHost for MacosHost {
             .is_ok()
     }
 
-    /// C# `ClipboardClear = () => ClipboardSet("")`.
+    /// `ClipboardClear = () => ClipboardSet("")`.
     fn clipboard_clear(&self) {
         self.clipboard_set_text("");
     }
     // clipboard_snapshot_formats / restore stay `None` — text-only, like
-    // the C# backend (pbcopy/pbpaste can't round-trip arbitrary types).
+    // the specified backend (pbcopy/pbpaste can't round-trip arbitrary types).
 
     // ---- screen ----
 
@@ -510,11 +510,11 @@ impl PlatformHost for MacosHost {
     }
 
     /// Capture `rect` (global points, exclusive right/bottom) to RGB24 —
-    /// a port of xplat `MacOSBackend.CaptureRegion`: one
+    /// a implementation of cross-platform design `MacOSBackend.CaptureRegion`: one
     /// `CGWindowListCreateImage` call with `kCGWindowListOptionOnScreenOnly`
     /// over the global rect, drawn into an RGBA bitmap context.
     ///
-    /// Divergence: the C# clamps to the MAIN display bounds; the port
+    /// Divergence: the specified clamps to the MAIN display bounds; this implementation
     /// clamps to the union of all active monitors instead (the internal notes
     /// C6 improvement — `CGWindowListCreateImage` handles multi-monitor
     /// rects natively).
@@ -523,7 +523,7 @@ impl PlatformHost for MacosHost {
     /// requests nominal (point) resolution instead of the Retina native
     /// backing, and the draw below targets a point-sized context anyway,
     /// so `width`/`height` always equal the clamped point rect. This
-    /// deliberately diverges from the xplat C# backend, which returns
+    /// deliberately diverges from the cross-platform design C# backend, which returns
     /// raw native pixels and is mis-scaled on Retina displays.
     /// Inverted rects yield `None` (checked before AND after the
     /// monitor-union clamp below), and the clamp bounds the allocation
@@ -631,10 +631,10 @@ impl PlatformHost for MacosHost {
         })
     }
 
-    /// 1x1 region capture -> 0xRRGGBB (C# `GetPixelRgb`).
+    /// 1x1 region capture -> 0xRRGGBB (`GetPixelRgb`).
     fn get_pixel_rgb(&self, x: i32, y: i32) -> Option<u32> {
         // `x + 1`/`y + 1` overflow-panics in debug builds on i32::MAX
-        // coords from crafted .mcr files — wrap like the C# unchecked math.
+        // coords from crafted .mcr files — wrap like the specified unchecked math.
         let cap =
             self.capture_screen_rgb24(Rect::new(x, y, x.wrapping_add(1), y.wrapping_add(1)))?;
         let b = cap.rgb24;
@@ -647,20 +647,20 @@ impl PlatformHost for MacosHost {
     // ---- windows (`CGWindowListCopyWindowInfo` via `window_list`) ----
 
     fn foreground_window_title(&self) -> Option<String> {
-        // C# `GetFrontWindow()?.Name` — layer-0 named, z-order first.
+        // `GetFrontWindow()?.Name` — layer-0 named, z-order first.
         window_list::front_window().map(|w| w.name)
     }
 
-    /// C# `IsForegroundWindowSpecial`: no front window, or the front
+    /// `IsForegroundWindowSpecial`: no front window, or the front
     /// window belongs to this process. The Windows reference compares the
     /// foreground HWND against the record strip's own `this.Handle`
-    /// (`RecordForm.cs:179,285`); macOS has no per-window HWND, so the
+    ///; macOS has no per-window HWND, so the
     /// analogue is `kCGWindowOwnerPID == our pid` — process identity,
     /// NOT the `kCGWindowOwnerName`≈exe-stem string match this used to
     /// do (a renamed binary or localized app name broke it, and any
     /// same-named foreign process could spoof it — w2 6.3 / bead
     /// `open-recorder-rs-qa3`). Residual: like the old check this still
-    /// treats ANY own-process window as special where the C# counts
+    /// treats ANY own-process window as special where the specified counts
     /// only the strip HWND — narrowing to the strip's
     /// `kCGWindowNumber` needs UI↔engine plumbing that doesn't exist.
     fn is_foreground_window_special(&self) -> bool {
@@ -676,7 +676,7 @@ impl PlatformHost for MacosHost {
 
     fn foreground_window_rect_strict(&self) -> Option<Option<Rect>> {
         // `GetFrontWindowBounds` can't fail once a front window exists —
-        // a missing bounds dict yields the all-zero rect like the C#
+        // a missing bounds dict yields the all-zero rect like the specified
         // `WindowInfo` defaults.
         window_list::front_window().map(|w| Some(w.bounds_rect()))
     }
@@ -716,7 +716,7 @@ impl PlatformHost for MacosHost {
                 // Win32 `SwitchToWindow` runs `SW_RESTORE` when the
                 // target `IsIconic` — a Dock-minimized window must be
                 // deminiaturized before app activation can surface it
-                // (W4-M3). Maximize is left alone, like the original.
+                // (W4-M3). Maximize is left alone, like the specified behaviour.
                 deminiaturize_window(&w);
                 activate_app(&w.owner);
             }
@@ -724,12 +724,12 @@ impl PlatformHost for MacosHost {
     }
 
     /// Port of MacOSBackend.SetWindowRect — activates the owning app
-    /// even when `rect` is `None` (the C# checks `rect.HasValue` only
-    /// after `ActivateApp`). `state` carries the swapped C# `State`
+    /// even when `rect` is `None` (the specified checks `rect.HasValue` only
+    /// after `ActivateApp`). `state` carries the swapped `State`
     /// codes the engine passes: 2=maximized, 1=minimized, anything else
     /// = normal — applied via `AXMinimized`/`AXFullScreen` like Win32
     /// `ShowWindow(SW_SHOWMAXIMIZED/SW_SHOWMINIMIZED/SW_SHOWNORMAL)`
-    /// (W4-M2; the xplat reference ignored it). The rect leg runs after
+    /// (W4-M2; the reference implementation ignored it). The rect leg runs after
     /// the state transition whenever `rect` is `Some`, matching the
     /// Windows backend's ShowWindow-then-SetWindowPos order (the engine
     /// only passes `Some` for state 0, but the backend honours the
@@ -771,15 +771,15 @@ impl PlatformHost for MacosHost {
     // ---- processes ----
 
     /// `IfProcessExistsCommand.FindProcessByName` — libproc enumeration +
-    /// the shared three-stage matcher (the xplat C# registers
+    /// the shared three-stage matcher (the cross-platform design C# registers
     /// `Host.ProcessExists` for all OSes in `PlatformHost.Register`, so
     /// macOS gets the same coverage; the engine-level command is
-    /// cross-platform so the port implements it for real).
+    /// cross-platform so this implementation implements it for real).
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
         process::process_exists(name, treat_as_regex)
     }
 
-    /// `btnTest_Click` variant — `None` on the C# throw paths.
+    /// `btnTest_Click` variant — `None` on the specified throw paths.
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
         process::process_exists_checked(name, treat_as_regex)
     }
@@ -791,7 +791,7 @@ impl PlatformHost for MacosHost {
 
     // ---- misc ----
 
-    /// C# `IsWaitCursor = () => false`.
+    /// `IsWaitCursor = () => false`.
     fn is_wait_cursor(&self) -> bool {
         false
     }
@@ -800,17 +800,17 @@ impl PlatformHost for MacosHost {
         run_tool("/usr/bin/open", &[url]);
     }
 
-    /// C# `OpenFile`: `open <file> <args>` (`run_as_admin` ignored). The
+    /// `OpenFile`: `open <file> <args>` (`run_as_admin` ignored). The
     /// C# concatenated args into a shell string; .NET splits it quote-aware.
     fn open_file(&self, path: &str, arguments: &str, _run_as_admin: bool) {
         let mut cmd = Command::new("/usr/bin/open");
         cmd.arg(path);
-        // xplat `OpenFile` -> `Run("/usr/bin/open", Quote(file) + " " + args)`
+        // cross-platform design `OpenFile` -> `Run("/usr/bin/open", Quote(file) + " " + args)`
         // -> `ProcessStartInfo.Arguments`: .NET on Unix splits the string
         // itself, honouring double quotes — `split_whitespace` would break
         // arguments containing spaces.
         cmd.args(crate::backends::split_arguments(arguments));
-        // xplat `Run` does `WaitForExit(5000)` — a bare `spawn()` drop
+        // cross-platform design `Run` does `WaitForExit(5000)` — a bare `spawn()` drop
         // leaves `open` unreaped (zombie) and skips the bounded wait.
         let _ = output_with_timeout(cmd, Duration::from_secs(5));
     }
@@ -825,7 +825,7 @@ impl PlatformHost for MacosHost {
         apple_script(&format!("tell application \"System Events\" to {event}"));
     }
 
-    /// C# `LockWorkStation` -> CGSession -suspend.
+    /// `LockWorkStation` -> CGSession -suspend.
     fn lock_workstation(&self) {
         run_tool(
             "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession",
@@ -833,7 +833,7 @@ impl PlatformHost for MacosHost {
         );
     }
 
-    /// C# `ConnectVpn` -> `scutil --nc start <name>`.
+    /// `ConnectVpn` -> `scutil --nc start <name>`.
     fn connect_vpn(&self, name: &str) {
         run_tool("/usr/sbin/scutil", &["--nc", "start", name]);
     }
@@ -861,16 +861,16 @@ impl PlatformHost for MacosHost {
 
 // ----------------------------------------------------------- windows -----
 
-/// xplat `WindowTitleExists`/`FindWindow` shared matcher: regex is
-/// `RegexOptions.IgnoreCase` (invalid pattern -> no match, the C#
+/// cross-platform design `WindowTitleExists`/`FindWindow` shared matcher: regex is
+/// `RegexOptions.IgnoreCase` (invalid pattern -> no match, the specified
 /// `catch {}`), otherwise `Equals(OrdinalIgnoreCase) || Like` — no
 /// `Trim()` on either side (unlike the Windows `WindowExists` path).
 fn window_title_matches(title: &str, candidate: &str, treat_as_regex: bool) -> bool {
     if treat_as_regex {
         // .NET-only syntax (AC20) is valid C# but unevaluatable here:
-        // no match (the C# `catch {}` equivalent), never a panic. Named
+        // no match (the specified `catch {}` equivalent), never a panic. Named
         // groups translate and match exactly; invalid-in-both patterns
-        // also yield no match on this backend, like the C# catch.
+        // also yield no match on this backend, like the specified catch.
         return match crate::dotnet_regex::compile_user_regex(title, true) {
             crate::dotnet_regex::UserRegex::Ready(re) => re.is_match(candidate),
             crate::dotnet_regex::UserRegex::Fancy(re) => {
@@ -884,7 +884,7 @@ fn window_title_matches(title: &str, candidate: &str, treat_as_regex: bool) -> b
 }
 
 /// Port of `MacOSBackend.FindWindow` — first window (any layer, like
-/// the C# `GetOnscreenWindows` scan) whose name equals
+/// the specified `GetOnscreenWindows` scan) whose name equals
 /// (case-insensitive), wildcard-`like`s, or regex-matches `title`.
 /// Uses [`window_list::all_windows`] so minimized (Dock-icon) windows
 /// match too — the Windows `EnumDesktopWindows` + `IsWindowVisible`
@@ -912,7 +912,7 @@ fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
 /// `WinApi.GetWindowState` on macOS — System Events exposes
 /// `AXMinimized`/`AXFullScreen`, mapped onto the stored
 /// `MoveWindowCommand.state` codes (1 minimized, 2 maximized).
-/// Any query failure reports Normal (0), the C# `switch` default.
+/// Any query failure reports Normal (0), the specified `switch` default.
 fn window_ax_state(w: &window_list::WindowEntry) -> i32 {
     if w.owner.is_empty() || w.name.is_empty() {
         return 0;
@@ -955,13 +955,13 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Bounded spawn+wait — the C# `AppleScript` helper does
+/// Bounded spawn+wait — the specified `AppleScript` helper does
 /// `p?.WaitForExit(3000)`, so the caller blocks until the script exits
 /// or the 3 s deadline kills it. The wait is load-bearing, not just
 /// hygiene: `activate_app` must COMPLETE before a dependent
 /// keystroke/position script spawns or the action can fire before the
 /// app is frontmost (wrong-window close, flaky MOVE WINDOW). A wedged
-/// `osascript` stalls the caller at most 3 s — same as the original.
+/// `osascript` stalls the caller at most 3 s — same as the specified behaviour.
 fn apple_script(script: &str) {
     let mut cmd = Command::new("/usr/bin/osascript");
     cmd.arg("-e").arg(script);
@@ -997,7 +997,7 @@ fn deminiaturize_window(w: &window_list::WindowEntry) {
 }
 
 /// The `ShowWindow`-equivalent AppleScript for MOVE WINDOW (W4-M2).
-/// `state` uses the swapped C# `State` codes the engine passes:
+/// `state` uses the swapped `State` codes the engine passes:
 /// 2=maximized, 1=minimized, anything else = normal/restore — mirroring
 /// the Windows backend's `SW_SHOWMAXIMIZED`/`SW_SHOWMINIMIZED`/
 /// `SW_SHOWNORMAL` mapping. macOS has no classic maximize, so
@@ -1030,7 +1030,7 @@ fn window_state_script(owner: &str, name: &str, state: i32) -> String {
     )
 }
 
-/// C# `Run` waits `WaitForExit(5000)` — same bounded-wait contract.
+/// `Run` waits `WaitForExit(5000)` — same bounded-wait contract.
 fn run_tool(exe: &str, args: &[&str]) {
     let mut cmd = Command::new(exe);
     cmd.args(args);
@@ -1039,7 +1039,7 @@ fn run_tool(exe: &str, args: &[&str]) {
 
 /// `output()` with a hard timeout — used where stdout is actually
 /// needed (`window_ax_state`). A process that hasn't exited by the
-/// deadline is killed and `None` is returned (the C# callers treat a
+/// deadline is killed and `None` is returned (the specified callers treat a
 /// failed query as "no match"/default anyway).
 fn output_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
     let mut child = cmd.spawn().ok()?;
@@ -1341,11 +1341,11 @@ mod tests {
 
     #[test]
     fn window_title_regex_is_case_insensitive() {
-        // xplat `RegexOptions.IgnoreCase` — a lowercase pattern must match
+        // cross-platform design `RegexOptions.IgnoreCase` — a lowercase pattern must match
         // an uppercase title (the pre-fix port used a case-sensitive regex).
         assert!(window_title_matches("note.*", "My NOTEpad", true));
         assert!(!window_title_matches("note.*", "Other", true));
-        // Invalid regex -> no match (C# `catch {}`).
+        // Invalid regex -> no match (`catch {}`).
         assert!(!window_title_matches("([", "anything", true));
     }
 

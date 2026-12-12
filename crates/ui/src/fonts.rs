@@ -1,6 +1,6 @@
 //! Runtime font registration for faces that ship with Windows but not
 //! macOS. `main_window.slint` requests "Segoe UI" for the RECORD/PLAY
-//! toolbar labels (designer Font overrides in `MainForm.cs`); without a
+//! toolbar labels; without a
 //! registered face the text falls back to an arbitrary system font.
 //!
 //! We probe well-known font dirs — including Wine prefixes and bundled
@@ -104,7 +104,7 @@ fn real_ms_sans_serif_present() -> bool {
 }
 
 /// Register `tahoma*.ttf` faces under the family name "Microsoft Sans
-/// Serif". WinForms dialogs and the command list request MS Sans Serif;
+/// Serif". the desktop UI dialogs and the command list request MS Sans Serif;
 /// macOS has no such face so Slint was falling back to an unrelated
 /// system font. Wine substitutes MS Sans Serif with Tahoma (matching
 /// metrics), so presenting Tahoma under the requested family name makes

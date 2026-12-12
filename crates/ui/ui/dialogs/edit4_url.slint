@@ -1,4 +1,4 @@
-// EditURLForm — port of src-reference/MacroRecorder/MacroRecorder/EditURLForm.cs.
+// EditURLForm — implementation of the specification.
 // URL command: web address + "Test launch" button.
 
 import { DialogKeyScope, EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
@@ -59,7 +59,7 @@ export component EditURLForm inherits EditDialogBase {
 
     callback test-launch();
 
-    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// `SaveCommand` validation rejections call `Control.Focus()`
     /// on the offending field (plain focus, no SelectAll) — `focus-field`
     /// maps the reject key to that control.
     public function focus-field(key: string) {

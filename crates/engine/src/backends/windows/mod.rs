@@ -1,6 +1,6 @@
 //! Windows backend for `PlatformHost` (+ `InputRecorder` via [`WinInputRecorder`]).
 //!
-//! Port of `WindowsBackend.cs` / `WindowsInput.cs`:
+//! Port of the specification / the specification:
 //! - input injection: `SendInput` `INPUT` structs (`input.rs`)
 //! - global hotkeys: `RegisterHotKey` on a dedicated message-pump thread
 //! - recording hooks: WH_KEYBOARD_LL + WH_MOUSE_LL -> [`Recorder`]
@@ -62,7 +62,7 @@ impl WindowsHost {
         // systems, so stay on the manifest's actual level.
         static DPI_ONCE: std::sync::Once = std::sync::Once::new();
         DPI_ONCE.call_once(|| {
-            // SAFETY: plain Win32 call; failure is ignored like the C#
+            // SAFETY: plain Win32 call; failure is ignored like the specified
             // manifest path which simply wouldn't apply.
             unsafe {
                 let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
@@ -75,7 +75,7 @@ impl WindowsHost {
     }
 
     /// Extra surface (not in `PlatformHost`): type `text` as UTF-16
-    /// `KEYEVENTF_UNICODE` key events. The C# original always pasted via
+    /// `KEYEVENTF_UNICODE` key events. The C# specified always pasted via
     /// clipboard; exposed for future direct-text needs.
     pub fn send_text(&self, text: &str) {
         // Stamp BEFORE SendInput: a pause-on-mouse poll observing the
@@ -107,7 +107,7 @@ fn tick_count() -> i64 {
 
 /// `Marshal.GetHINSTANCE(Assembly.GetExecutingAssembly().GetModules()[0])`
 /// — the main module's HMODULE via `GetModuleHandleW(NULL)`. Used as the
-/// `hMod` argument to `SetWindowsHookExW` (`SystemHook.cs:167`).
+/// `hMod` argument to `SetWindowsHookExW`.
 fn exe_module_handle() -> isize {
     // SAFETY: NULL module name = the process's own executable module.
     unsafe { GetModuleHandleW(PCWSTR::null()) }
@@ -133,7 +133,7 @@ fn time_end_period(ms: u32) {
 // `Win32::Globalization`/`Win32::System::LibraryLoader` features are not
 // enabled in Cargo.toml, so the ANSI conversion and the lazy rasdlg.dll
 // resolution below go through plain extern declarations (kernel32 is
-// always linked; rasdlg.dll is resolved at runtime like the C#
+// always linked; rasdlg.dll is resolved at runtime like the specified
 // P/Invoke, which also loads it lazily).
 
 #[link(name = "kernel32")]
@@ -154,7 +154,7 @@ extern "system" {
     fn LoadLibraryW(lpfilename: PCWSTR) -> isize;
     /// `GetModuleHandleW` — NULL name returns the executable's own
     /// HMODULE (the `Marshal.GetHINSTANCE(main module)` equivalent used
-    /// as `hMod` for `SetWindowsHookExW` in SystemHook.cs).
+    /// as `hMod` for `SetWindowsHookExW` in the specification).
     fn GetModuleHandleW(lpmodulename: PCWSTR) -> isize;
     /// `GetProcAddress` takes an ANSI (LPSTR) procedure name.
     fn GetProcAddress(hmodule: isize, lpprocname: *const u8) -> *mut c_void;
@@ -171,7 +171,7 @@ const CP_OEMCP: u32 = 1;
 /// NUL-terminated single-byte-codepage bytes of `text`, via two-call
 /// `WideCharToMultiByte` (size query, then convert). `None` on API
 /// failure — callers treat that as "no rendering in that codepage",
-/// matching the C# paths that simply had no fallback. Used for CF_TEXT
+/// matching the specified paths that simply had no fallback. Used for CF_TEXT
 /// (CP_ACP via [`ansi_c_string`]) and CF_OEMTEXT (CP_OEMCP via
 /// [`oem_c_string`]) clipboard data; the VPN path no longer uses ANSI
 /// conversion (RasDialDlgW takes UTF-16 directly).
@@ -250,7 +250,7 @@ fn is_wait_cursor() -> bool {
 /// the DEFAULT verb, matching .NET `Process.Start` with an unset
 /// `ProcessStartInfo.Verb` (the CLR passes NULL to `ShellExecuteEx`,
 /// NOT the literal `"open"`). `Some("runas")` is the only explicit verb
-/// the original ever sets (`FileOpenCommand` admin path).
+/// the specified behaviour ever sets (`FileOpenCommand` admin path).
 /// Returns the `HINSTANCE`/error code (`<= 32` is `SE_ERR_*`).
 fn shell_execute(verb: Option<&str>, file: &str, params: Option<&str>, dir: Option<&str>) -> isize {
     let verb = verb.map(HSTRING::from);
@@ -352,7 +352,7 @@ impl PlatformHost for WindowsHost {
         clipboard::clipboard_set_text(text);
     }
     /// `ClipboardHelper.SetClipboardValue`'s `GetOpenClipboardWindow`
-    /// gate (`ClipboardHelper.cs:111-121`) — `false` = stayed contended
+    /// gate — `false` = stayed contended
     /// past ~1 s, a terminal give-up with no write and no retry.
     fn clipboard_wait_for_free(&self) -> bool {
         clipboard::wait_for_clipboard_free()
@@ -372,7 +372,7 @@ impl PlatformHost for WindowsHost {
     fn clipboard_restore_formats(&self, snapshot: Box<dyn std::any::Any + Send>) {
         match snapshot.downcast::<clipboard::ClipboardSnapshot>() {
             Ok(list) => clipboard::clipboard_restore_formats(*list),
-            // Foreign snapshot payload — the C# `is not List<ClipFormat>`
+            // Foreign snapshot payload — the specified `is not List<ClipFormat>`
             // guard equivalent: silently ignore.
             Err(_) => {}
         }
@@ -380,7 +380,7 @@ impl PlatformHost for WindowsHost {
 
     // ---- screen ----
 
-    /// Primary-monitor width (`SM_CXSCREEN`) — C# compatibility; see `screen.rs`.
+    /// Primary-monitor width (`SM_CXSCREEN`) — behaviour compatibility; see `screen.rs`.
     fn screen_width(&self) -> i32 {
         screen::screen_width()
     }
@@ -399,10 +399,10 @@ impl PlatformHost for WindowsHost {
     fn foreground_window_rect_strict(&self) -> Option<Option<Rect>> {
         screen::foreground_window_rect_strict()
     }
-    /// C# compatibility: desktop / taskbar (`Shell_TrayWnd`) / the record-strip
-    /// HWND (reference `RecordForm.cs` compares `this.Handle`, NOT
-    /// `Process.Id` like the xplat). No `SHQueryUserNotificationState`
-    /// fullscreen check — the C# never had one (see `window.rs` docs).
+    /// behaviour compatibility: desktop / taskbar (`Shell_TrayWnd`) / the record-strip
+    /// HWND (reference the specification compares `this.Handle`, NOT
+    /// `Process.Id` like the cross-platform design). No `SHQueryUserNotificationState`
+    /// fullscreen check — the specified never had one (see `window.rs` docs).
     fn is_foreground_window_special(&self) -> bool {
         window::is_foreground_window_special()
     }
@@ -444,7 +444,7 @@ impl PlatformHost for WindowsHost {
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
         process::process_exists(name, treat_as_regex)
     }
-    /// `btnTest_Click` variant — `None` on the C# throw paths.
+    /// `btnTest_Click` variant — `None` on the specified throw paths.
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
         process::process_exists_checked(name, treat_as_regex)
     }
@@ -496,13 +496,13 @@ impl PlatformHost for WindowsHost {
     /// (AdjustTokenPrivileges) then `ExitWindowsEx(flg, 0xFFFFFFFF)`.
     /// Host codes from `commands/misc.rs`: 0=LogOff → EWX_LOGOFF(0),
     /// 2=Reboot → EWX_REBOOT|EWX_FORCE(6), else ShutDown →
-    /// EWX_SHUTDOWN|EWX_FORCE(5) — the exact flag combos the C# used.
+    /// EWX_SHUTDOWN|EWX_FORCE(5) — the exact flag combos the specified used.
     fn shutdown_system(&self, code: i32) {
         // Host codes 0=LogOff / 2=Reboot / else ShutDown -> the exact
-        // EWX_* flag combos the C# used (mapping in windows_pure).
+        // EWX_* flag combos the specified used (mapping in windows_pure).
         let flags = EXIT_WINDOWS_FLAGS(pure::shutdown_exit_flags(code));
         enable_shutdown_privilege();
-        // SAFETY: plain Win32 call; dwReason uint.MaxValue like the C#.
+        // SAFETY: plain Win32 call; dwReason uint.MaxValue like the specified.
         let _ = unsafe { ExitWindowsEx(flags, SHUTDOWN_REASON(u32::MAX)) };
     }
     /// `LockWorkStation()`.
@@ -516,7 +516,7 @@ impl PlatformHost for WindowsHost {
     fn tick_count(&self) -> i64 {
         tick_count()
     }
-    /// winmm `timeBeginPeriod`/`timeEndPeriod` (Original
+    /// winmm `timeBeginPeriod`/`timeEndPeriod` (Specified
     /// `WinApi.TimeBeginPeriod(2)` during record/playback).
     fn time_begin_period(&self, ms: u32) {
         time_begin_period(ms);
@@ -525,7 +525,7 @@ impl PlatformHost for WindowsHost {
         time_end_period(ms);
     }
     /// Win32 `BlockInput` — requires the process to have UI access;
-    /// returns the API result like the C# `Native.BlockInput(b)`.
+    /// returns the API result like the specified `Native.BlockInput(b)`.
     fn block_input(&self, block: bool) -> bool {
         // SAFETY: plain Win32 call.
         unsafe { BlockInput(block) }.is_ok()
@@ -534,9 +534,9 @@ impl PlatformHost for WindowsHost {
         self.last_injected_ms.load(Ordering::Relaxed)
     }
     /// `RASHelper.RASDialConnection` — the interactive `RasDialDlgW`
-    /// dial dialog from rasdlg.dll (the C# P/Invoked `RasDialDlg` with
+    /// dial dialog from rasdlg.dll (the specified P/Invoked `RasDialDlg` with
     /// `CharSet.Auto` = Unicode marshaling; it did not spawn
-    /// `rasdial.exe`). A P/Invoke load failure THROWS in the original
+    /// `rasdial.exe`). A P/Invoke load failure THROWS in the specified behaviour
     /// (`DllNotFoundException`/`EntryPointNotFoundException`) -> engine
     /// error; the panic here surfaces the same way through playback's
     /// `catch_unwind` -> "Error executing command".
@@ -585,7 +585,7 @@ fn enable_shutdown_privilege() {
     }
 }
 
-// ---- rasdlg.dll FFI (RASHelper.cs) ------------------------------------
+// ---- rasdlg.dll FFI ------------------------------------
 
 /// `RASDIALDLG` — rasdlg.h layout. The C# declared it `Pack = 4`, which
 /// matches the real header's packing (also what the `windows` crate's
@@ -605,7 +605,7 @@ struct RasDialDlgInfo {
 }
 
 /// `RasDialDlgW(lpszPhonebook, lpszEntry, lpszPhoneNumber, lpInfo)` —
-/// BOOL return. The C# `RASHelper.RASDialDlg` P/Invoke declares
+/// BOOL return. The `RASHelper.RASDialDlg` P/Invoke declares
 /// `[DllImport("Rasdlg.dll", CharSet = CharSet.Auto)]`; `CharSet.Auto`
 /// marshals strings as UTF-16 on Windows, so the CLR resolves the
 /// `RasDialDlgW` entry point — NOT `RasDialDlgA`. (rasdlg.dll exports
@@ -623,8 +623,8 @@ type RasDialDlgWFn =
 /// `RAS_DlgNT_Dial(NULL phonebook, entry, NULL phone number)`:
 /// `RasDialDlgW(NULL, entryUtf16, NULL, &info)` with `info.dwSize =
 /// sizeof(RASDIALDLG)` and all other fields zero. rasdlg.dll is loaded
-/// at runtime (LoadLibrary/GetProcAddress) exactly like the C# P/Invoke's
-/// lazy binding; a missing DLL or export is an `Err` — the C# P/Invoke
+/// at runtime (LoadLibrary/GetProcAddress) exactly like the specified P/Invoke's
+/// lazy binding; a missing DLL or export is an `Err` — the specified P/Invoke
 /// throws `DllNotFoundException`/`EntryPointNotFoundException` there, so
 /// the command must fail, not silently no-op.
 fn ras_dial_connection(entry_name: &str) -> Result<(), String> {
@@ -655,7 +655,7 @@ fn ras_dial_connection(entry_name: &str) -> Result<(), String> {
     // lpszEntry = UTF-16 entry name + NUL, zero-padded to 4096 units —
     // buffer construction lives in windows_pure (unit-tested
     // off-Windows). The API contract marks lpszEntry IN-only, but the
-    // original's marshaled buffer was exactly name+NUL — 4 KiB of
+    // specified's marshaled buffer was exactly name+NUL — 4 KiB of
     // UTF-16 headroom keeps any write-back in bounds at zero cost.
     let entry = pure::ras_entry_utf16_buffer(entry_name);
 

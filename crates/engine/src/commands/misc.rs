@@ -1,9 +1,9 @@
 //! Misc / window / system / file / screen commands — ports of
 //! `MessageBoxCommand`, `URLCommand`, `FileOpenCommand`, `DeleteFileCommand`,
 //! `CopyFileCommand`, `ShutdownCommand`, `RASCommand`, `CloseWindowCommand`,
-//! `SwitchToWindowCommand`, `MoveWindowCommand` (SimpleCommands.cs) and
+//! `SwitchToWindowCommand`, `MoveWindowCommand` and
 //! `RunCSharpCommand`, `FindPixelCommand`, `FindImageCommand`
-//! (ScreenCommands.cs).
+//!.
 //!
 //! Screen scanning delegates to `crate::screen_match` (the FindPixel /
 //! FindImage helper ports shared with the IF commands in `commands_if`).
@@ -42,10 +42,10 @@ pub struct MessageBoxCommand {
 
 impl MacroCommand for MessageBoxCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        // C# `TopMostMessageBox` is modal on the playback thread —
+        // `TopMostMessageBox` is modal on the playback thread —
         // playback halts until the user clicks OK.
         //
-        // W2-L3 resolved: the C# call is
+        // W2-L3 resolved: the specified call is
         // `MessageBox.Show(text, "Message", MessageBoxButtons.OK,
         // MessageBoxIcon.Information, DefaultButton0,
         // MessageBoxOptions.DefaultDesktopOnly)`. The UI layer's
@@ -90,7 +90,7 @@ pub struct UrlCommand {
 
 impl MacroCommand for UrlCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        // C# `Process.Start(URL)` throws on launch failure -> engine
+        // `Process.Start(URL)` throws on launch failure -> engine
         // error; `open_url_checked` surfaces the shell's failure code.
         if let Err(e) = ctx.host.open_url_checked(&self.url) {
             panic!("{e}");
@@ -133,7 +133,7 @@ pub struct FileOpenCommand {
 
 impl MacroCommand for FileOpenCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        // C# `try { Host.OpenFile?.Invoke(...) } catch { }` — a throwing
+        // `try { Host.OpenFile?.Invoke(...) } catch { }` — a throwing
         // backend is swallowed silently and the command still counts as
         // executed (returns null; no "Error executing command" message).
         let host = ctx.host;
@@ -183,8 +183,8 @@ impl MacroCommand for FileOpenCommand {
     }
 }
 
-/// `DeleteFileCommand` — deletes only existing files. C# `File.Delete`
-/// throws on failure (read-only/IO) which kills playback; the port
+/// `DeleteFileCommand` — deletes only existing files. `File.Delete`
+/// throws on failure (read-only/IO) which kills playback; this implementation
 /// panics into the H1 catch-all so the error surfaces as the
 /// "Error executing command" message instead of dying silently.
 pub struct DeleteFileCommand {
@@ -275,10 +275,10 @@ impl MacroCommand for CopyFileCommand {
 }
 
 /// `ShutdownCommand` — the file stores the `ShutdownType` discriminant
-/// (1=ShutDown 2=Reboot 3=LogOff 4=Lock); the host receives the original
+/// (1=ShutDown 2=Reboot 3=LogOff 4=Lock); the host receives the specified behaviour
 /// `ShutdownSystem` codes (1=shutdown 2=reboot 0=logout). `shut_type` is a
-/// raw `i32` like the C# `(ShutdownType)int.Parse(...)` cast: out-of-range
-/// values parse fine and are inert at playback (the C# `switch` has no
+/// raw `i32` like the specified `(ShutdownType)int.Parse(...)` cast: out-of-range
+/// values parse fine and are inert at playback (the specified `switch` has no
 /// default arm).
 pub struct ShutdownCommand {
     pub shut_type: i32,
@@ -308,7 +308,7 @@ impl MacroCommand for ShutdownCommand {
         "SHUTDOWN"
     }
     fn describe(&self) -> Vec<String> {
-        // C# `ShutType.ToString()`: enum name for 1-4, the number otherwise.
+        // `ShutType.ToString()`: enum name for 1-4, the number otherwise.
         let name = match self.shut_type {
             x if x == ShutdownType::ShutDown as i32 => "ShutDown".to_string(),
             x if x == ShutdownType::Reboot as i32 => "Reboot".to_string(),
@@ -480,14 +480,14 @@ pub struct MoveWindowCommand {
     pub window_caption: String,
     pub treat_as_regex: bool,
     /// Stored state — the swapped value handed to the host
-    /// (C# `State` field).
+    /// (`State` field).
     pub state: i32,
     /// File rect `L : T : W : H` decoded to edges.
     pub rect: Rect,
 }
 
 impl MoveWindowCommand {
-    /// File-format state code (C# `StateCode` getter): maps the stored
+    /// File-format state code (`StateCode` getter): maps the stored
     /// swapped `state` back to 0/1/2.
     pub fn state_code(&self) -> i32 {
         match self.state {
@@ -497,7 +497,7 @@ impl MoveWindowCommand {
         }
     }
 
-    /// File-format state code setter (C# `StateCode` setter): stores the
+    /// File-format state code setter (`StateCode` setter): stores the
     /// swapped value.
     pub fn set_state_code(&mut self, code: i32) {
         self.state = match code {
@@ -510,7 +510,7 @@ impl MoveWindowCommand {
 
 impl MacroCommand for MoveWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        // Original: ShowWindow(state) always; the rect is applied
+        // Specified: ShowWindow(state) always; the rect is applied
         // (ResizeWindowByCaption) only when State == Normal (0).
         let rect = if self.state == 0 {
             Some(self.rect)
@@ -652,7 +652,7 @@ impl MacroCommand for FindPixelCommand {
 }
 
 /// `FindImageCommand` — payload is base64-encoded image bytes (BMP on
-/// disk). `image_bytes: None` mirrors the C# `ImageBytes == null` path.
+/// disk). `image_bytes: None` mirrors the specified `ImageBytes == null` path.
 #[derive(Default)]
 pub struct FindImageCommand {
     pub image_bytes: Option<Vec<u8>>,
@@ -685,7 +685,7 @@ impl FindImageCommand {
         }
     }
 
-    /// Parse-path variant: C# `FindImageCommand(string)` has **no**
+    /// Parse-path variant: `FindImageCommand(string)` has **no**
     /// try/catch — `Convert.FromBase64String` and `Image.FromStream` throw,
     /// aborting the whole `.mcr` load. Surface that as `Err`.
     pub fn try_from_base64(base64_image: &str) -> Result<Self, String> {
@@ -694,7 +694,7 @@ impl FindImageCommand {
         }
         let bytes = crate::screen_match::decode_base64_payload(base64_image)
             .ok_or_else(|| format!("invalid base64 image `{base64_image:.32}…`"))?;
-        // Validation matches the C# ctor's `Image.FromStream`
+        // Validation matches the specified ctor's `Image.FromStream`
         // acceptance (lenient: ICO, truncated BMP) — not the strict
         // `image`-crate set (ENG-4 remainder, AC27).
         if !is_decodable_image(&bytes) {
@@ -711,12 +711,12 @@ impl MacroCommand for FindImageCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         let bytes = self.image_bytes.as_deref()?;
         // C# checks `ImageToFind == null` FIRST and returns before any
-        // capture (`FindImageCommand.cs:55-58`): decode the needle before
+        // capture: decode the needle before
         // the region/cursor-park/capture below, so an undecodable
         // payload (only reachable via the lenient UI-draft path — the
         // parse path rejects it in `try_from_base64`) no-ops with no
         // side-effects (w8-screen-image finding #6, ENG-4).
-        // Cached needle decode (bead open-recorder-rs-fci): the C# ctor
+        // Cached needle decode (bead open-recorder-rs-fci): the specified ctor
         // decodes `ImageToFind` once; `decode_needle_cached` keys the
         // RGB24 decode by payload bytes.
         let small = decode_needle_cached(bytes)?;
@@ -731,7 +731,7 @@ impl MacroCommand for FindImageCommand {
         // clamp made secondary-monitor searches unmatchable and diverged
         // from the unclamped `IF IMAGE` path). `image_search_region_raw`'s
         // `None` is the PORT's deliberate no-foreground-window early-out
-        // (internal notes BI1) — the reference original has no such check;
+        // (internal notes BI1) — the reference behaviour has no such check;
         // a failed `GetWindowRect` still yields a 1×1 capture+search.
         let region =
             image_search_region_raw(self.foreground_window_only, self.search_region, ctx.host)?;
@@ -757,7 +757,7 @@ impl MacroCommand for FindImageCommand {
         vec!["FIND IMAGE".to_string()]
     }
     fn to_line(&self) -> String {
-        // C# `GetBitmapAsBase64` re-encodes ImageBytes to a canonical BMP;
+        // `GetBitmapAsBase64` re-encodes ImageBytes to a canonical BMP;
         // `get_bitmap_as_base64` does the same via the `image` crate.
         let b64 = self
             .image_bytes
@@ -806,13 +806,13 @@ impl MacroCommand for FindImageCommand {
     }
 }
 
-/// `RunCSharpCommand` — per docs/internal notes.md (A1) the command parses,
+/// `RunCSharpCommand` — per docs/internal design notes (A1) the command parses,
 /// serializes and edits 1:1. At playback it now EXECUTES the payload when
 /// a .NET SDK is present (`crate::csharp_runner`: throwaway project
 /// built + run via a `dotnet` subprocess, compile errors reported as
-/// `"Line N: msg"` through `ShowMessage` like the original); without a
+/// `"Line N: msg"` through `ShowMessage` like the specified behaviour); without a
 /// usable `dotnet` it surfaces an error through `ShowMessage` — the same
-/// channel the original uses for compile failures — instead of executing.
+/// channel the specified behaviour uses for compile failures — instead of executing.
 pub struct RunCSharpCommand {
     pub csharp_code: String,
 }
@@ -820,7 +820,7 @@ pub struct RunCSharpCommand {
 /// Verbatim default template from `RunCSharpCommand()`'s C# constructor.
 pub const DEFAULT_CSHARP_CODE: &str = "public class Program\r\n{\r\n\tpublic static void Main()\r\n\t{\r\n\t\tSystem.Windows.Forms.MessageBox.Show(\"test\");\r\n\t}\r\n}";
 
-/// Message shown at playback — styled like the original's
+/// Message shown at playback — styled like the specified
 /// `"Line N: msg"` compile-error report.
 pub const RUN_CSHARP_UNSUPPORTED_MESSAGE: &str =
     "Line 1: RUN CSHARP execution is not supported in this build";
@@ -837,13 +837,13 @@ impl MacroCommand for RunCSharpCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         // `RUN CSHARP` executes via a `dotnet` subprocess when an SDK is
         // present (internal notes A1); every failure mode reports through
-        // `ShowMessage` — the original's own compile-failure channel —
+        // `ShowMessage` — the specified own compile-failure channel —
         // and playback continues at the next command.
         use crate::csharp_runner::RunCSharpOutcome;
         match crate::csharp_runner::run_csharp(&self.csharp_code, &|| ctx.playback.is_stopped()) {
             RunCSharpOutcome::Executed | RunCSharpOutcome::Stopped => None,
             RunCSharpOutcome::CompileError(msg) | RunCSharpOutcome::Error(msg) => {
-                // C# `MessageBox.Show(text)` — single-arg overload, app caption.
+                // `MessageBox.Show(text)` — single-arg overload, app caption.
                 ctx.playback.show_message_captioned(&msg, "Macro Recorder");
                 None
             }
@@ -895,9 +895,9 @@ impl MacroCommand for RunCSharpCommand {
 // ---------- .mcr parsing (mcr::CommandParser) ----------
 
 /// `CreateFromCommandString` coverage for this module's keywords — the
-/// `fields[0]` half of the C# `switch (array[0])`. Field access mirrors the
-/// C# `array[n]` indexing: a missing field is a parse error (the C# throw),
-/// while optional trailing fields use `fields.get(n)` like the C#
+/// `fields[0]` half of the specified `switch (array[0])`. Field access mirrors the
+/// `array[n]` indexing: a missing field is a parse error (the specified throw),
+/// while optional trailing fields use `fields.get(n)` like the specified
 /// `array.Length > n` guards.
 pub struct MiscCommandParser;
 
@@ -931,7 +931,7 @@ pub(crate) fn parse_uint(s: &str) -> Result<u32, String> {
 }
 
 /// `array[n] == "1"` flag read — missing or non-"1" is false, matching the
-/// C# `try { x = array[n] == "1" } catch { }` pattern used for optional
+/// `try { x = array[n] == "1" } catch { }` pattern used for optional
 /// flags.
 pub(crate) fn flag_field(fields: &[&str], i: usize) -> bool {
     fields.get(i).is_some_and(|s| *s == "1")
@@ -1026,7 +1026,7 @@ impl CommandParser for MiscCommandParser {
             "FIND PIXEL" => {
                 // File field order `T : L : B : R` -> Rect(left, top,
                 // right, bottom); the rect is only read when fields[4..7]
-                // exist (C# `array.Length > 4` guard).
+                // exist (`array.Length > 4` guard).
                 let rect = if fields.len() > 4 {
                     Rect::new(
                         parse_int(field(&fields, 5)?)?,
@@ -1039,7 +1039,7 @@ impl CommandParser for MiscCommandParser {
                 };
                 mcr::shared_command(FindPixelCommand {
                     color: parse_uint(field(&fields, 1)?)?,
-                    // C# `ForegroundWindowOnly = array[2] == "1"` is
+                    // `ForegroundWindowOnly = array[2] == "1"` is
                     // unguarded — a missing field is a parse error.
                     foreground_window_only: field(&fields, 2)? == "1",
                     search_in_rect: fields.get(3).is_some_and(|s| *s == "1"),
@@ -1651,7 +1651,7 @@ mod tests {
 
     #[test]
     fn find_image_parse_accepts_ico_and_truncated_bmp() {
-        // ENG-4 remainder (AC27): the parse path validates with the C#
+        // ENG-4 remainder (AC27): the parse path validates with the specified
         // `Image.FromStream` acceptance set, not the strict image-crate
         // set — an ICO payload and a header-valid/truncated-raster BMP
         // must load instead of failing the whole `.mcr` parse, while

@@ -1,9 +1,9 @@
-//! `.mcr` file watcher — C# `InitFileSystemWatcher`
-//! (`MainForm.cs:464-482`).
+//! `.mcr` file watcher — `InitFileSystemWatcher`
+//!.
 //!
 //! - Armed by `LoadFile(insert: false)` and `SaveAS`/`SaveFile` — i.e.
 //!   only for a real on-disk path; "Untitled" never arms it, and `New`
-//!   deliberately does NOT disarm (the C# watcher keeps pointing at the
+//!   deliberately does NOT disarm (the specified watcher keeps pointing at the
 //!   last real file, so its prompt can still fire afterwards).
 //! - `Changed` events queue a reload prompt; the shell tick drains the
 //!   queue and shows `"The macro was changed by another program.
@@ -12,7 +12,7 @@
 //!   `"Untitled"`, which `File.Exists` rejects, so the reload silently
 //!   no-ops while the prompt still appeared.
 //! - C# sets `EnableRaisingEvents = false` around the `SaveFile` write;
-//!   the port mirrors that with two mechanisms:
+//!   this implementation mirrors that with two mechanisms:
 //!   [`FileWatch::begin_self_write`] sets a `writing` flag for the
 //!   duration of the write (events in flight are dropped, like FSW
 //!   events raised while events are disabled) and records the exact
@@ -84,7 +84,7 @@ pub struct FileWatch {
 
 /// notify watcher body — extracted so `watch` can wrap it in
 /// `catch_unwind` (the callback may run on FSEvents' C-callback
-/// thread). Mirrors C# `MainForm.InitFileSystemWatcher` subscribing
+/// thread). Mirrors `MainForm.InitFileSystemWatcher` subscribing
 /// ONLY `Changed`: Created/Deleted/Renamed produce no prompt, so an
 /// atomic delete+recreate or rename-over is silently missed there
 /// too. Within Modify, FSW `Changed` covers data/size/timestamp
@@ -135,7 +135,7 @@ fn notify_cb(
         if is_self_write {
             continue;
         }
-        // C# `FileSystemWatcher.Changed` raises one modal
+        // `FileSystemWatcher.Changed` raises one modal
         // per event with NO debounce — queue every event.
         pending.lock().unwrap_or_else(|e| e.into_inner()).push(p);
     }

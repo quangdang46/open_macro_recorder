@@ -44,8 +44,8 @@ use openrecorder_ui::dialogs_edit3::IF_TEST_TITLE;
 
 #[test]
 fn if_file_exists_bare_wildcard_returns_none_not_panic() {
-    // `Path.GetDirectoryName("*.txt")` is "" (not null), so the original's
-    // `Directory.GetFiles("")` throws ArgumentException; the port panics in
+    // `Path.GetDirectoryName("*.txt")` is "" (not null), so the specified
+    // `Directory.GetFiles("")` throws ArgumentException; this implementation panics in
     // `evaluate` and `eval_condition_checked` must catch it -> None.
     let cmd = IfFileExistsCommand {
         filename: "*.txt".to_string(),
@@ -114,7 +114,7 @@ fn if_process_exists_checked_returns_host_result() {
 
 /// Host whose `process_exists` panics — the default
 /// `process_exists_checked` wraps it in `catch_unwind` -> `None`,
-/// matching `FindProcessByName` throwing in the C#.
+/// matching `FindProcessByName` throwing in the specified.
 struct PanicProcessHost;
 
 impl PlatformHost for PanicProcessHost {
@@ -154,7 +154,7 @@ fn if_window_in_focus_invalid_regex_returns_none() {
 #[test]
 fn if_window_in_focus_no_title_is_some_false() {
     // No foreground title -> early `Some(false)`; the invalid regex is
-    // never constructed, matching the C# ordering.
+    // never constructed, matching the specified ordering.
     let host = MockHost::new();
     let cmd = IfWindowInFocusCommand {
         window_name: "(".to_string(),
@@ -203,7 +203,7 @@ fn notify_if_test_false_shows_false_titled_result() {
 #[test]
 fn notify_if_test_none_shows_catch_arm_error() {
     // `None` is what `attach_if_chrome` feeds after `catch_unwind`
-    // swallows a panic — must surface the C# catch-arm text, untitled.
+    // swallows a panic — must surface the specified catch-arm text, untitled.
     let (hooks, seen) = hooks_capturing();
     notify_if_test(&hooks, None);
     let reqs = seen.borrow();

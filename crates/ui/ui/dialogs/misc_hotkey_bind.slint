@@ -1,8 +1,8 @@
 // HotkeyBindDialog — port invention (520x400, no counterpart in the
-// reference original: its Tools > "Bind macros to hotkeys..." item
-// launches MacroLauncher.exe — MainForm.cs:247). Matches the xplat
-// port's `HotkeyBindDialog` (MiscDialogs.cs — a file that exists only
-// in reference-design, not in the reference sources). Grid listing macro
+// reference behaviour: its Tools > "Bind macros to hotkeys..." item
+// launches MacroLauncher.exe — the specification). Matches the cross-platform design
+// port's `HotkeyBindDialog` (the specification — a file that exists only
+// in the reference design, not in the specification). Grid listing macro
 // file / hotkey / modifiers rows fed by Rust + Close button.
 
 import { DialogKeyScope, DlgButton } from "../edit_dialog_base.slint";
@@ -28,8 +28,8 @@ export component HotkeyBindDialog inherits DialogWindow {
     min-height: 150px;
     default-font-size: 11px;
     // HotkeyBindDialog sets `Font = new Font("Arial", 8.25f)` in the
-    // xplat reference (MiscDialogs.cs — port-only file, absent from the
-    // reference original) — a port-invented dialog, but match its
+    // reference implementation (the specification — port-only file, absent from the
+    // reference behaviour) — a port-invented dialog, but match its
     // declared face rather than the stock default.
     default-font-family: "Arial";
     background: #f0f0f0;
@@ -143,7 +143,7 @@ export component HotkeyBindDialog inherits DialogWindow {
         }
     }
 
-    // btnClose bottom-right (anchored BR in WinForms).
+    // btnClose bottom-right (anchored BR in the desktop UI).
     DlgButton {
         x: parent.width - 87px;
         y: parent.height - 38px;

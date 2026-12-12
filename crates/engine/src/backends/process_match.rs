@@ -1,4 +1,4 @@
-//! Shared `Host.ProcessExists` name matching — port of
+//! Shared `Host.ProcessExists` name matching — implementation of
 //! `IfProcessExistsCommand.FindProcessByName`: strip ONE trailing ".exe"
 //! (case-insensitive), exact process-name match first
 //! (case-insensitive), then a scan of all process names with a
@@ -22,7 +22,7 @@ use crate::primitives::{culture_ends_with, utf16_units_prefix_len};
 /// case-insensitive (no char lowercases INTO `.exe`'s ASCII letters, so
 /// the lowered copy is only used for the boolean). The strip itself is
 /// the blind `Substring(0, Length - 4)` — the last FOUR UTF-16 units of
-/// the ORIGINAL name, not the matched span (an ignorable inside the
+/// the specified name, not the matched span (an ignorable inside the
 /// suffix survives the cut, e.g. `"ab\u{AD}.exe"` -> `"ab\u{AD}"`).
 fn strip_exe_suffix(name: &str) -> Cow<'_, str> {
     if culture_ends_with(&name.to_lowercase(), ".exe") {
@@ -35,9 +35,9 @@ fn strip_exe_suffix(name: &str) -> Cow<'_, str> {
 }
 
 /// `Host.ProcessExists` core: exact match on the stripped name first, then
-/// `Regex(stripped)` (case-sensitive, like the C# `new Regex(name)` — no
+/// `Regex(stripped)` (case-sensitive, like the specified `new Regex(name)` — no
 /// `RegexOptions`) or `Like(stripped)` over every process name.
-/// C# `IfProcessExistsCommand.FindProcessByName` /
+/// `IfProcessExistsCommand.FindProcessByName` /
 /// `WindowsBackend.ProcessExists` strip a trailing `.exe` ONCE up front
 /// (`ToLower().EndsWith(".exe")`, OrdinalIgnoreCase-equivalent) and use
 /// the STRIPPED name for ALL THREE passes — `foo.exe` is the literal
@@ -61,15 +61,15 @@ pub(crate) fn process_name_matches(
         return true;
     }
     if treat_as_regex {
-        // C# `new Regex(stripped)` — case-sensitive, unanchored `IsMatch`.
+        // `new Regex(stripped)` — case-sensitive, unanchored `IsMatch`.
         // An invalid pattern throws ArgumentException on the playback
-        // thread; Rust's convention for "the original crashes" is panic!
+        // thread; Rust's convention for "the specified behaviour crashes" is panic!
         // -> the engine's catch_unwind shows "Error executing command
         // ..." and continues (see `dotnet_format_exception`, the
         // IF ITERATION `% 0` panic).
         // EXCEPTION (AC20): a pattern using .NET-only syntax
         // (conditionals, balancing groups, `\G`) is VALID C# — the
-        // original evaluates it — so
+        // specified evaluates it — so
         // panicking would take the TRUE branch for a condition that was
         // never evaluated. Those patterns report no match instead, with a
         // log line; only patterns invalid in .NET too keep the panic.
@@ -93,9 +93,9 @@ pub(crate) fn process_name_matches(
 }
 
 /// `btnTest_Click`-facing variant of [`process_name_matches`]: `None`
-/// where the C# `FindProcessByName` throws — an invalid regex pattern
+/// where the specified `FindProcessByName` throws — an invalid regex pattern
 /// (`new Regex` ArgumentException, reached only after the exact-match
-/// pass fails, like the original ordering). An empty stripped name is
+/// pass fails, like the specified behaviour ordering). An empty stripped name is
 /// NOT an error: `GetProcessesByName("")` returns an empty array and
 /// the full-scan fallback matches every process. The edit dialog maps
 /// `None` to "Error. Could not test the IF command." —
@@ -114,7 +114,7 @@ pub(crate) fn process_name_matches_checked(
         // .NET-only syntax (AC20) mirrors `process_name_matches`: valid
         // C#, unevaluatable here — `Some(false)`, never a panic, so the
         // dialog's Test button agrees with playback's false branch.
-        // Invalid-in-both patterns stay `None` (the C# ctor throw).
+        // Invalid-in-both patterns stay `None` (the specified ctor throw).
         return match compile_user_regex(stripped.as_ref(), false) {
             UserRegex::Ready(re) => Some(names.iter().any(|n| re.is_match(n))),
             UserRegex::Fancy(re) => Some(names.iter().any(|n| fancy_is_match(&re, n))),
@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn regex_is_case_sensitive_like_csharp() {
-        // C# `new Regex(name)` has no IgnoreCase: "Notep." must NOT match
+        // `new Regex(name)` has no IgnoreCase: "Notep." must NOT match
         // "notepad" but "notep." must.
         assert!(!process_name_matches(&names(), "Notep.", true));
         assert!(process_name_matches(&names(), "notep.", true));
@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn invalid_regex_panics_like_csharp_argument_exception() {
-        // C# `new Regex(name)` throws ArgumentException — fatal on the
+        // `new Regex(name)` throws ArgumentException — fatal on the
         // playback thread. Rust panics into the engine's catch_unwind.
         assert!(std::panic::catch_unwind(|| {
             process_name_matches(&names(), "([", true);
@@ -289,7 +289,7 @@ mod tests {
     fn checked_invalid_regex_returns_none() {
         assert_eq!(process_name_matches_checked(&names(), "([", true), None);
         // An exact-match hit still wins BEFORE the regex is compiled —
-        // C# `FindProcessByName` ordering: a live process literally named
+        // `FindProcessByName` ordering: a live process literally named
         // "weird(" reports Some(true) even though it is an invalid regex.
         let weird = vec!["weird(".to_string()];
         assert_eq!(

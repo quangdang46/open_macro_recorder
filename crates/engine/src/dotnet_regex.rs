@@ -1,6 +1,6 @@
 //! .NET regex syntax vs the `regex` crate (internal notes AC20 / DOC-4).
 //!
-//! The original evaluates user patterns with .NET `Regex`, whose syntax is
+//! The specified behaviour evaluates user patterns with .NET `Regex`, whose syntax is
 //! a superset of the Rust `regex` crate's: lookahead/lookbehind
 //! (`(?=…)`, `(?!…)`, `(?<=…)`, `(?<!…)`), backreferences (`\1`, `\k<name>`),
 //! conditionals (`(?(…)…|…)`), balancing groups (`(?<a-b>…)`), atomic groups
@@ -115,7 +115,7 @@ pub enum TranslatedPattern {
     /// backreferences, atomic groups and/or conditionals, which only the
     /// backtracking engine evaluates.
     Fancy(String),
-    /// The original pattern, untranslated: it contains a balancing
+    /// The specified behaviour pattern, untranslated: it contains a balancing
     /// group, a lookaround condition whose assertion captures,
     /// character-class subtraction, an explicitly numbered group
     /// definition, or a multi-digit digit escape, so the whole
@@ -142,7 +142,7 @@ pub enum UserRegex {
     /// no-match; do not panic.
     UnsupportedDotNet(&'static str),
     /// Invalid in .NET too — compilation failed on the translated pattern.
-    /// The original error message is kept for the panic message.
+    /// The specified behaviour error message is kept for the panic message.
     Invalid(String),
 }
 
@@ -1277,7 +1277,7 @@ pub fn fancy_is_match(re: &fancy_regex::Regex, text: &str) -> bool {
 
 /// Compile a user-supplied .NET pattern the way the IF commands do:
 /// translate .NET-only spellings first, then build (case-insensitively when
-/// asked, matching the C# `RegexOptions.IgnoreCase` call sites). Patterns
+/// asked, matching the specified `RegexOptions.IgnoreCase` call sites). Patterns
 /// using lookaround/backrefs/atomic groups/conditionals are built with
 /// `fancy-regex`.
 pub fn compile_user_regex(pattern: &str, case_insensitive: bool) -> UserRegex {

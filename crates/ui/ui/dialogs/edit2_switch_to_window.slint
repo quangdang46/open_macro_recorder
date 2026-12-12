@@ -1,4 +1,4 @@
-// EditSwitchToWindowForm — port of EditSwitchToWindowForm.cs.
+// EditSwitchToWindowForm — implementation of the specification.
 // Switch to Window: window-title editable dropdown, wildcard NOTE, regex cb.
 import { DialogKeyScope, EditDialogBase, DlgButton, DlgCheckBox, EditableCombo, ComboPopup } from "../edit_dialog_base.slint";
 
@@ -16,12 +16,12 @@ export component EditSwitchToWindowForm inherits EditDialogBase {
     title-text: "Switch to a window with a specified title";
 
     in property <[string]> window-titles: [];
-    // C# `Items.Clear()` on refresh -> SelectedIndex = -1; the
+    // `Items.Clear()` on refresh -> SelectedIndex = -1; the
     // editable combo's Text persists (CB_RESETCONTENT keeps edit text).
     changed window-titles => { windows-combo.current-index = -1; }
     in-out property <string> window-title-text;
     /// Mirrors `cmbWindows.SelectedIndex` — set by Rust to the item index
-    /// on a case-insensitive caption match (C# `ComboBox.Text` selects
+    /// on a case-insensitive caption match (`ComboBox.Text` selects
     /// the matching item), else -1.
     in-out property <int> window-title-index: -1;
     in-out property <bool> treat-as-regex: false;
@@ -85,7 +85,7 @@ export component EditSwitchToWindowForm inherits EditDialogBase {
     }
 
     // Dropdown overlay — declared last so it paints above sibling
-    // controls (a WinForms ComboBox dropdown is a top-level window).
+    // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if windows-combo.open && windows-combo.values.length > 0 : ComboPopup {
         x: 87px;
         y: 142px;
@@ -105,7 +105,7 @@ export component EditSwitchToWindowForm inherits EditDialogBase {
         root.focus-ok-button();
     }
 
-    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// `SaveCommand` validation rejections call `Control.Focus()`
     /// on the offending field (plain focus, no SelectAll) — `focus-field`
     /// maps the reject key to that control.
     public function focus-field(key: string) {

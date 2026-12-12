@@ -1,7 +1,7 @@
 //! Glue for the batch-3 edit dialogs — FIND PIXEL, FIND IMAGE,
 //! IF PIXEL COLOR EQUALS, IF PIXEL FOUND, IF IMAGE — ports of
-//! `EditFindPixelForm.cs`, `EditFindImageForm.cs`, `EditIfPixelForm.cs`,
-//! `EditIfPixelFoundForm.cs`, `EditIfImageForm.cs` plus the shared
+//! the specification, the specification, the specification,
+//! the specification, the specification plus the shared
 //! `SelectorUtils` capture flows (`ColorPickerForm`, `ImageOverlayForm`).
 //!
 //! Structure mirrors `launcher_dialogs.rs`: plain-Rust draft structs that
@@ -11,7 +11,7 @@
 //! shell feeds `command.lock().to_line()`), and `build_*` constructors
 //! returning a fresh [`SharedCommand`] for `AppState::replace_command`.
 //!
-//! C#-faithful quirks preserved:
+//! spec-faithful quirks preserved:
 //! - On-disk colour is DECIMAL `0xRRGGBB` (`to_line` writes `{}`); the
 //!   dialog text/swatch are HEX `"X6"` (`tbRGBColor`, `Color.ToString`).
 //! - FIND PIXEL / IF PIXEL FOUND rect file order is `T : L : B : R`
@@ -21,10 +21,10 @@
 //! - `btnTest` (`BaseEditIfForm`) runs `SaveCommand()` then
 //!   `EvaluateCondition()` — see [`eval_condition`] methods appended to
 //!   `commands_if.rs`; `relative_coordinates` is ignored there exactly
-//!   like the C#.
+//!   like the specified.
 //! - ImageOverlayForm "cancel" (Escape) still reports a 0x0 rect — the
-//!   C# `SelectedRectangle` stays `(0,0,0,0)`; pixel-rect captures write
-//!   the zeros into the fields and image captures yield `None` (the C#
+//!   `SelectedRectangle` stays `(0,0,0,0)`; pixel-rect captures write
+//!   the zeros into the fields and image captures yield `None` (the specified
 //!   null bitmap -> "No image specified" on OK).
 //!
 //! internal notes:
@@ -43,13 +43,13 @@
 //!   them to `ok-pressed`/`cancel-pressed`/`test-pressed`/`help-pressed`
 //!   and the `open_edit_*` wrappers below wire them (same pattern as
 //!   `dialogs_edit1`/`dialogs_edit4`).
-//! - F2 / ColorPickerForm sampling uses `get_pixel_rgb` only (the C#
+//! - F2 / ColorPickerForm sampling uses `get_pixel_rgb` only (the specified
 //!   `WinApi.GetPixelUintColor` path — no 1x1-capture fallback that
 //!   `screen_match::get_pixel_color` adds for playback).
 //! - ImageOverlayForm drag coords are GLOBAL-cursor polled
-//!   (`Host::get_cursor_pos` + `overlay_drag_poll`) to match the C#
+//!   (`Host::get_cursor_pos` + `overlay_drag_poll`) to match the specified
 //!   `Cursor.Position` reads — see `overlay_cursor_logical` and
-//!   docs/internal notes.md BD59 for the residual off-window `up` gap.
+//!   docs/internal design notes BD59 for the residual off-window `up` gap.
 
 use std::cell::{Cell, RefCell};
 use std::io::Cursor;
@@ -158,7 +158,7 @@ pub fn swatch_color(color: u32) -> slint::Color {
 
 /// `tbRGBColor_TextChanged`: the swatch only updates when the text is
 /// exactly 6 chars AND parses as hex; failures keep the old colour.
-/// Returns `None` when the C# handler would leave the swatch untouched.
+/// Returns `None` when the specified handler would leave the swatch untouched.
 pub fn rgb_swatch(text: &str) -> Option<slint::Color> {
     if text.len() != 6 {
         return None;
@@ -209,7 +209,7 @@ pub struct CursorPixel {
 /// `WinApi.GetCursorPos` + `WinApi.GetPixelUintColor` +
 /// `Ext.SwitchColorFormatBGRRGB`: `Host.GetPixelRgb` returns `0xRRGGBB`
 /// and the double swap is the identity, so the raw `get_pixel_rgb` value
-/// is used verbatim (unsupported -> 0, like the C# null delegate).
+/// is used verbatim (unsupported -> 0, like the specified null delegate).
 /// Returns `None` only when the cursor position itself is unavailable.
 pub fn sample_cursor_pixel(host: &dyn PlatformHost) -> Option<CursorPixel> {
     let (x, y) = host.get_cursor_pos()?;
@@ -234,7 +234,7 @@ pub fn color_picker_poll(form: &ColorPickerForm, host: &dyn PlatformHost) {
 
 /// `ColorPickerForm_KeyUp` (VK113 = F2): re-sample, refresh the labels,
 /// latch `X`/`Y`/`RgbColor` (`last-x`/`last-y`/`last-rgb`) and return the
-/// pick. The shell closes the picker window on `Some`, like C# `Close()`.
+/// pick. The shell closes the picker window on `Some`, like `Close()`.
 pub fn color_picker_confirm(
     form: &ColorPickerForm,
     host: &dyn PlatformHost,
@@ -253,7 +253,7 @@ pub fn color_picker_confirm(
 // ImageOverlayForm region select + SelectorUtils captures
 // ---------------------------------------------------------------------------
 
-/// Size the overlay window to the host screen — the C# form is
+/// Size the overlay window to the host screen — the specified form is
 /// `WindowState=Maximized` on the primary display.
 pub fn overlay_set_screen(form: &ImageOverlayForm, host: &dyn PlatformHost) {
     // C# maximizes on the PRIMARY display (`Screen.PrimaryScreen`),
@@ -293,7 +293,7 @@ fn overlay_logical_to_engine(v: f32, scale_factor: f32) -> i32 {
 
 /// See the Windows variant — non-Windows logical units already ARE the
 /// engine's integer coordinate space, so round (not truncate) to match
-/// the C# integer cursor positions.
+/// the specified integer cursor positions.
 #[cfg(not(windows))]
 fn overlay_logical_to_engine(v: f32, _scale_factor: f32) -> i32 {
     v.round() as i32
@@ -301,7 +301,7 @@ fn overlay_logical_to_engine(v: f32, _scale_factor: f32) -> i32 {
 
 /// `region-selected(x, y, w, h)` floats (window px == screen px, overlay
 /// anchored at the origin) -> engine `Rect` edges. The .slint already
-/// normalizes drag direction with min/abs like the C# MouseMove logic.
+/// normalizes drag direction with min/abs like the specified MouseMove logic.
 /// `scale_factor` is the overlay window's DPI scale (see
 /// [`overlay_screen_logical`]).
 pub fn overlay_rect(x: f32, y: f32, w: f32, h: f32, scale_factor: f32) -> Rect {
@@ -314,7 +314,7 @@ pub fn overlay_rect(x: f32, y: f32, w: f32, h: f32, scale_factor: f32) -> Rect {
 }
 
 /// `SelectorUtils.CaptureImage`: overlay rect -> cursor-parked capture ->
-/// BMP bytes for `ImageBytes`. `None` mirrors the C# null bitmap — empty
+/// BMP bytes for `ImageBytes`. `None` mirrors the specified null bitmap — empty
 /// selection (width/height <= 0) or a failed capture.
 pub fn capture_image_bytes(host: &dyn PlatformHost, region: Rect) -> Option<Vec<u8>> {
     if region.width() <= 0 || region.height() <= 0 {
@@ -345,7 +345,7 @@ pub fn preview_from_bytes(bytes: &[u8]) -> Option<slint::Image> {
 }
 
 /// Wrap packed RGB24 pixels in a Slint image for the `preview-image`
-/// property. Returns `None` on degenerate/short buffers (the C#
+/// property. Returns `None` on degenerate/short buffers (the specified
 /// `BytesToBitmap` catch -> null path).
 pub fn preview_from_rgb24(img: &Rgb24Image) -> Option<slint::Image> {
     let (w, h) = (img.width, img.height);
@@ -415,7 +415,7 @@ impl PixelSearchDraft {
         )
     }
 
-    /// `SaveCommand` rect write — unconditional like the C# (the
+    /// `SaveCommand` rect write — unconditional like the specified (the
     /// `RectangleToSearchIn` is written even when `cbRectangle` is off).
     /// File order is `T:L:B:R`; `Rect` stores edges.
     pub fn rect(&self) -> Rect {
@@ -464,7 +464,7 @@ impl PixelSearchDraft {
     }
 
     /// `SaveCommand` for `IfPixelFoundCommand` through the command
-    /// mutex — the `btnTest` path mutates the LIVE command like the C#
+    /// mutex — the `btnTest` path mutates the LIVE command like the specified
     /// `BaseEditIfForm.btnTest_Click` -> `SaveCommand()` does (a
     /// rejected save leaves the stored values untouched). `WrongCommand`
     /// for anything but an IF PIXEL FOUND.
@@ -491,10 +491,10 @@ impl PixelSearchDraft {
     /// `btnTest_Click` for `EditIfPixelFoundForm` — `SaveCommand()`
     /// writes the draft onto the stored command, then
     /// `EvaluateCondition()` runs on the effective fields; a rejected
-    /// save still evaluates the OLD stored values (the C# keeps the
+    /// save still evaluates the OLD stored values (the specified keeps the
     /// form open and `btnTest_Click` proceeds). `None` when the command
     /// isn't an IF PIXEL FOUND (or the mutex is poisoned). `form`
-    /// receives the C# `Control.Focus()` of a rejected save. A panicking
+    /// receives the specified `Control.Focus()` of a rejected save. A panicking
     /// evaluation propagates to the caller's `catch_unwind`.
     pub fn test_if_pixel_found(
         &self,
@@ -506,7 +506,7 @@ impl PixelSearchDraft {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply_if_pixel_found(&mut *guard) {
             // `SaveCommand`'s `PreventFormClose = true` — the NEXT
-            // close attempt is cancelled once (C# `OnClosing` quirk).
+            // close attempt is cancelled once (`OnClosing` quirk).
             arm_prevent_form_close(hooks);
             notify_reject_focus(form, hooks, &reject);
         }
@@ -525,7 +525,7 @@ impl PixelSearchDraft {
     }
 
     /// Fresh command for `replace_command` (edit dialogs can't mutate the
-    /// trait-object slot, so OK builds a replacement like the C#
+    /// trait-object slot, so OK builds a replacement like the specified
     /// `edited != cmd` path).
     pub fn build_find_pixel(&self) -> Result<FindPixelCommand, &'static str> {
         let mut cmd = FindPixelCommand {
@@ -588,7 +588,7 @@ impl PixelSearchDraft {
         self.sync_find_pixel_swatch(form);
     }
 
-    /// `picColor.BackColor` — set unconditionally on load like the C#.
+    /// `picColor.BackColor` — set unconditionally on load like the specified.
     pub fn sync_find_pixel_swatch(&self, form: &EditFindPixelForm) {
         if let Ok(color) = self.color() {
             form.set_swatch_color(swatch_color(color));
@@ -708,7 +708,7 @@ impl IfPixelColorDraft {
 
     /// The `EditDialogFields::IfPixelColor` payload — shared by
     /// [`Self::apply_to`] (concrete OK-path build) and [`Self::apply`]
-    /// (trait-object `btnTest` path). Colour gate first like the C#
+    /// (trait-object `btnTest` path). Colour gate first like the specified
     /// (`X`/`Y`/flags are only written when the colour parses).
     fn dialog_fields(&self) -> Result<IfPixelColorDialogFields, &'static str> {
         Ok(IfPixelColorDialogFields {
@@ -720,7 +720,7 @@ impl IfPixelColorDraft {
         })
     }
 
-    /// `SaveCommand` — colour gate first like the C# (X/Y/flags are only
+    /// `SaveCommand` — colour gate first like the specified (X/Y/flags are only
     /// written when the colour parses).
     pub fn apply_to(&self, cmd: &mut IfPixelColorCommand) -> Result<(), &'static str> {
         let f = self.dialog_fields()?;
@@ -733,7 +733,7 @@ impl IfPixelColorDraft {
     }
 
     /// `SaveCommand` through the command mutex — the `btnTest` path
-    /// mutates the LIVE command like the C#
+    /// mutates the LIVE command like the specified
     /// `BaseEditIfForm.btnTest_Click` -> `SaveCommand()` does (a
     /// rejected save leaves the stored values untouched).
     /// `WrongCommand` for anything but an IF PIXEL COLOR EQUALS.
@@ -770,9 +770,9 @@ impl IfPixelColorDraft {
     /// `btnTest_Click` — `SaveCommand()` writes the draft onto the
     /// stored command, then `EvaluateCondition()` runs on the effective
     /// fields; a rejected save still evaluates the OLD stored values
-    /// (the C# keeps the form open and `btnTest_Click` proceeds).
+    /// (the specified keeps the form open and `btnTest_Click` proceeds).
     /// `None` when the command isn't an IF PIXEL COLOR EQUALS (or the
-    /// mutex is poisoned). `form` receives the C# `Control.Focus()` of a
+    /// mutex is poisoned). `form` receives the specified `Control.Focus()` of a
     /// rejected save. A panicking evaluation propagates to the caller's
     /// `catch_unwind`.
     pub fn test(
@@ -785,7 +785,7 @@ impl IfPixelColorDraft {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
             // `SaveCommand`'s `PreventFormClose = true` — the NEXT
-            // close attempt is cancelled once (C# `OnClosing` quirk).
+            // close attempt is cancelled once (`OnClosing` quirk).
             arm_prevent_form_close(hooks);
             notify_reject_focus(form, hooks, &reject);
         }
@@ -935,7 +935,7 @@ impl ImageRegionFields {
             p[2].parse().ok()?,
             p[3].parse().ok()?,
         );
-        // C# `new Rectangle(l, t, l + w, t + h)` — unchecked int math;
+        // `new Rectangle(l, t, l + w, t + h)` — unchecked int math;
         // `wrapping_add` keeps hostile `L;T;W;H` text from panicking.
         Some(Rect::new(l, t, l.wrapping_add(w), t.wrapping_add(h)))
     }
@@ -948,7 +948,7 @@ impl ImageRegionFields {
 }
 
 /// `SelectorUtils.BytesToBitmap` gate shared by both image `SaveCommand`s:
-/// the C# checks `picImage.Image == null`, which is null when `ImageBytes`
+/// the specified checks `picImage.Image == null`, which is null when `ImageBytes`
 /// is missing OR undecodable.
 pub fn image_bytes_usable(bytes: &Option<Vec<u8>>) -> bool {
     bytes
@@ -991,7 +991,7 @@ impl FindImageDraft {
         }
     }
 
-    /// `SaveCommand` — "No image specified" gate first like the C#.
+    /// `SaveCommand` — "No image specified" gate first like the specified.
     pub fn apply_to(&self, cmd: &mut FindImageCommand) -> Result<(), &'static str> {
         if !image_bytes_usable(&self.image_bytes) {
             return Err(NO_IMAGE_MESSAGE);
@@ -1140,7 +1140,7 @@ impl IfImageDraft {
     /// The `EditDialogFields::IfImage` payload — shared by
     /// [`Self::apply_to`] (concrete OK-path build) and [`Self::apply`]
     /// (trait-object `btnTest` path). "No image specified" gate first
-    /// like the C#.
+    /// like the specified.
     fn dialog_fields(&self) -> Result<IfImageDialogFields, &'static str> {
         if !image_bytes_usable(&self.image_bytes) {
             return Err(NO_IMAGE_MESSAGE);
@@ -1158,7 +1158,7 @@ impl IfImageDraft {
         })
     }
 
-    /// `SaveCommand` — "No image specified" gate first like the C#.
+    /// `SaveCommand` — "No image specified" gate first like the specified.
     pub fn apply_to(&self, cmd: &mut IfImageCommand) -> Result<(), &'static str> {
         let f = self.dialog_fields()?;
         cmd.image_bytes = f.image_bytes;
@@ -1170,7 +1170,7 @@ impl IfImageDraft {
     }
 
     /// `SaveCommand` through the command mutex — the `btnTest` path
-    /// mutates the LIVE command like the C#
+    /// mutates the LIVE command like the specified
     /// `BaseEditIfForm.btnTest_Click` -> `SaveCommand()` does (a
     /// rejected save leaves the stored values untouched).
     /// `WrongCommand` for anything but an IF IMAGE.
@@ -1212,7 +1212,7 @@ impl IfImageDraft {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
             // `SaveCommand`'s `PreventFormClose = true` — the NEXT
-            // close attempt is cancelled once (C# `OnClosing` quirk).
+            // close attempt is cancelled once (`OnClosing` quirk).
             arm_prevent_form_close(hooks);
             notify_reject_focus(form, hooks, &reject);
         }
@@ -1321,7 +1321,7 @@ pub fn if_image_draft_from_line(line: &str) -> Option<IfImageDraft> {
 // Each returns `Ok(())` once the window is shown; completion is reported
 // through `on_closed(DialogOutcome, Option<SharedCommand>)` exactly once.
 // `Confirmed` carries the freshly built command — the OK path still
-// replaces the slot via `AppState::replace_command` (the C#
+// replaces the slot via `AppState::replace_command` (the specified
 // `edited != cmd` path). The three IF commands DO have
 // `EditDialogFields` variants, but only so `btnTest`'s `SaveCommand()`
 // can mutate the live command before `EvaluateCondition()` — see the
@@ -1329,9 +1329,9 @@ pub fn if_image_draft_from_line(line: &str) -> Option<IfImageDraft> {
 // parse as the expected type reports `Cancelled` without showing (same
 // contract as the other `open_edit_*`).
 //
-// Capture flows reuse the C# `SelectorUtils` shapes: `pick-color` opens
+// Capture flows reuse the specified `SelectorUtils` shapes: `pick-color` opens
 // `ColorPickerForm` (F2 latches the pick), `capture-rect`/`capture-image`
-// open `ImageOverlayForm` (Escape reports `Rect::EMPTY`, the C#
+// open `ImageOverlayForm` (Escape reports `Rect::EMPTY`, the specified
 // `SelectedRectangle` staying `(0,0,0,0)`).
 
 /// Stored once-per-dialog close callback — see the `on_closed` contract
@@ -1341,7 +1341,7 @@ type ClosedHook = Option<Box<dyn FnOnce(DialogOutcome, Option<SharedCommand>)>>;
 struct DialogSession {
     finished: bool,
     on_closed: ClosedHook,
-    /// C# `BaseEditForm.PreventFormClose` — armed by a FAILED
+    /// `BaseEditForm.PreventFormClose` — armed by a FAILED
     /// `SaveCommand` on the `btnTest` path (through
     /// [`EditDialogHooks::prevent_form_close`]); [`finish_dialog`]
     /// consumes it once: the NEXT close of any kind is cancelled.
@@ -1350,7 +1350,7 @@ struct DialogSession {
 
 /// Hide the window and report the outcome exactly once. Local copy of
 /// the `dialogs_edit1`/`dialogs_edit4` helper, private to those modules.
-/// Returns `false` when the C# `PreventFormClose` latch cancelled this
+/// Returns `false` when the specified `PreventFormClose` latch cancelled this
 /// close attempt — the window stays open and nothing is reported.
 fn finish_dialog<C: ComponentHandle>(
     weak: &slint::Weak<C>,
@@ -1358,7 +1358,7 @@ fn finish_dialog<C: ComponentHandle>(
     outcome: DialogOutcome,
     replacement: Option<SharedCommand>,
 ) -> bool {
-    // C# `OnClosing`: `e.Cancel = PreventFormClose; PreventFormClose =
+    // `OnClosing`: `e.Cancel = PreventFormClose; PreventFormClose =
     // false` — runs for EVERY close attempt (OK, Cancel, X alike).
     if session.borrow().prevent_form_close.replace(false) {
         return false;
@@ -1425,7 +1425,7 @@ fn notify_request(hooks: &EditDialogHooks, request: NotifyRequest) {
     }
 }
 
-/// `btnTest_Click` result box — the C# `MessageBox.Show(ok.ToString(),
+/// `btnTest_Click` result box — the specified `MessageBox.Show(ok.ToString(),
 /// "Testing the IF-command")` collapsed into the single-string notify.
 fn notify_test_result(hooks: &EditDialogHooks, ok: bool) {
     notify_request(
@@ -1478,7 +1478,7 @@ fn load_pixel_search(cmd: &SharedCommand, prefix: &str) -> Option<PixelSearchDra
 
 /// `SelectorUtils.PickColor` — ColorPickerForm poll/confirm loop.
 /// `on_pick` fires once with the F2-confirmed cursor pixel; the window
-/// is hidden afterwards (the C# `Close()` on F2).
+/// is hidden afterwards (the specified `Close()` on F2).
 fn open_color_picker(
     host: &Arc<dyn PlatformHost>,
     set_main_hidden: Option<Rc<dyn Fn(bool)>>,
@@ -1515,7 +1515,7 @@ fn open_color_picker(
     // UNCONDITIONALLY — the auto-properties stay 0 when F2 never
     // confirmed, so every close path writes the pick back. `on_pick`
     // therefore also fires with the all-zero default on `closed`,
-    // replicating the C# cancel-clobbers-fields bug.
+    // replicating the specified cancel-clobbers-fields bug.
     let on_pick = Rc::new(on_pick);
     {
         let weak = picker.as_weak();
@@ -1601,7 +1601,7 @@ fn open_color_picker(
                 }
                 // No F2 confirm — X/Y/RgbColor are still their 0 defaults,
                 // so the caller writes "000000"/black (and "0"/"0" coords
-                // on EditIfPixelForm) exactly like the C#.
+                // on EditIfPixelForm) exactly like the specified.
                 on_pick(CursorPixel {
                     x: 0,
                     y: 0,
@@ -1671,11 +1671,11 @@ fn open_color_picker(
 
 /// How long [`finish_overlay_selection`] waits after hiding the overlay
 /// before running the capture — lets the window-server hide land so the
-/// screenshot can't see the overlay (the C# `Application.DoEvents` pump
+/// screenshot can't see the overlay (the specified `Application.DoEvents` pump
 /// that follows `ShowDialog`'s return).
 const OVERLAY_SETTLE: Duration = Duration::from_millis(100);
 
-/// Deferred tail of an overlay selection. C# `ImageOverlayForm.MouseUp`
+/// Deferred tail of an overlay selection. `ImageOverlayForm.MouseUp`
 /// calls `Close()` and `ShowDialog` only returns once the window is
 /// gone; `SelectorUtils.CaptureImage`/`CaptureRectangle` then
 /// screenshots with the parent still hidden and re-shows it
@@ -1691,7 +1691,7 @@ fn finish_overlay_selection(
     slint::Timer::single_shot(OVERLAY_SETTLE, move || {
         crate::dialog_shell::guard_dialog_action(|| {
             // `on_region` runs the capture while the parents are still
-            // hidden — that IS the C# order (`ShowDialog` returns, the
+            // hidden — that IS the specified order (`ShowDialog` returns, the
             // screenshot runs, THEN `parent.Show()`), so it can't be
             // reordered. Guard it instead: a panic must still restore
             // the hidden flags or `dialog_main_hidden` latches with
@@ -1745,7 +1745,7 @@ fn overlay_pin_to_origin_retry(weak: slint::Weak<ImageOverlayForm>, attempt: u8)
 }
 
 /// Global-cursor polling cadence for the overlay drag — approximates
-/// the C# `MouseMove` event stream (which fires per cursor move, far
+/// the specified `MouseMove` event stream (which fires per cursor move, far
 /// faster than this) closely enough that the rubber-band tracks the
 /// pointer smoothly while it is over the overlay.
 const OVERLAY_DRAG_POLL: Duration = Duration::from_millis(10);
@@ -1776,7 +1776,7 @@ fn overlay_cursor_logical(
     }
 }
 
-/// C# `MouseDown`: `_clickPoint = Control.MousePosition` — the drag
+/// `MouseDown`: `_clickPoint = Control.MousePosition` — the drag
 /// anchor is the GLOBAL cursor pos, not the window-relative event
 /// coords. Returns false when the cursor is unavailable (caller keeps
 /// the Slint fallback).
@@ -1793,14 +1793,14 @@ fn overlay_apply_drag_anchor(form: &ImageOverlayForm, host: &dyn PlatformHost) -
     }
 }
 
-/// Deferred drag-corner poll — the port of C# `MouseMove`'s
-/// `Cursor.Position` reads. WinForms keeps delivering move/up to the
+/// Deferred drag-corner poll — the implementation of `MouseMove`'s
+/// `Cursor.Position` reads. the desktop UI keeps delivering move/up to the
 /// form after the press (implicit mouse capture) and `Cursor.Position`
 /// is GLOBAL, so the selection can extend past the maximized primary
 /// overlay onto secondary displays; Slint `TouchArea` coords are
 /// window-relative and stop at the window edge. Polling the global
-/// cursor while `dragging` reproduces the C# coordinates — the rubber
-/// band clips at the window edge like the C# `Graphics` drawing does,
+/// cursor while `dragging` reproduces the specified coordinates — the rubber
+/// band clips at the window edge like the specified `Graphics` drawing does,
 /// but `region-selected` reports the full global rect.
 ///
 /// Lifetime: the chain re-arms ONLY while a drag is live on a visible
@@ -1852,7 +1852,7 @@ fn overlay_drag_poll(
 
 /// `SelectorUtils.CaptureRectangle`/`CaptureImage` — ImageOverlayForm
 /// fullscreen region select. `on_region` fires once with the drag rect;
-/// Escape reports `Rect::EMPTY` exactly like the C# `SelectedRectangle`
+/// Escape reports `Rect::EMPTY` exactly like the specified `SelectedRectangle`
 /// staying `(0,0,0,0)`.
 fn open_region_overlay(
     host: &Arc<dyn PlatformHost>,
@@ -1897,7 +1897,7 @@ fn open_region_overlay(
                     .map(|f| f.window().scale_factor())
                     .unwrap_or(1.0);
                 let rect = overlay_rect(x, y, w, h, sf);
-                // C# `MouseUp` -> `Close()`: the overlay is gone BEFORE
+                // `MouseUp` -> `Close()`: the overlay is gone BEFORE
                 // `ShowDialog` returns and the capture runs — hide first so
                 // the screenshot can't see it, then defer the capture tail.
                 if let Some(f) = weak.upgrade() {
@@ -1914,7 +1914,7 @@ fn open_region_overlay(
     }
     // Last cursor sample (engine px) shared by `drag-begin` and the
     // drag poll — `None` means "no sample yet", so the first poll after
-    // MouseDown always registers a move like the C# MouseMove stream.
+    // MouseDown always registers a move like the specified MouseMove stream.
     let last_cursor: Rc<Cell<Option<(i32, i32)>>> = Rc::new(Cell::new(None));
     // Single-chain guard for `overlay_drag_poll` — see its doc comment.
     let drag_poll_running: Rc<Cell<bool>> = Rc::new(Cell::new(false));
@@ -1926,7 +1926,7 @@ fn open_region_overlay(
         overlay.on_drag_begin(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
-                    // C# `MouseDown` latches the GLOBAL `MousePosition`
+                    // `MouseDown` latches the GLOBAL `MousePosition`
                     // as `_clickPoint`; seed the poll's last-sample with
                     // the same read so a stationary press stays "unmoved".
                     last.set(host.get_cursor_pos());
@@ -1997,13 +1997,13 @@ fn open_region_overlay(
     // pre-show `scale_factor()` can still be the 1.0 default, which
     // would mis-size the overlay at >100% DPI on Windows.
     overlay_set_screen(&overlay, &**host);
-    // C# `WindowState=Maximized` — pin the window to the origin so
+    // `WindowState=Maximized` — pin the window to the origin so
     // window-relative mouse coords equal screen coords.
     overlay_pin_to_origin(&overlay);
-    // C# `ImageOverlayForm` is `ShowDialog` — modal raise while keeping
+    // `ImageOverlayForm` is `ShowDialog` — modal raise while keeping
     // its borderless fullscreen look and taskbar entry.
     crate::strips::install_raised_dialog_chrome(&overlay);
-    // C# `Opacity = 0.3` — uniform window alpha so the desktop shows
+    // `Opacity = 0.3` — uniform window alpha so the desktop shows
     // through (slint paints the opaque #ffffc0 BackColor).
     crate::strips::install_window_alpha(&overlay, 0.3);
     Ok(())
@@ -2231,7 +2231,7 @@ pub fn open_edit_if_pixel_found(
                 // `btnTest_Click`: `SaveCommand()` writes the draft onto the
                 // LIVE command, then `EvaluateCondition()` runs on the
                 // effective fields — a rejected save still evaluates the
-                // stored (old) values, exactly like the C#.
+                // stored (old) values, exactly like the specified.
                 notify_test_eval(
                     &hooks,
                     || {
@@ -2346,7 +2346,7 @@ pub fn open_edit_if_pixel_found(
                 if weak.upgrade().is_none() {
                     return slint::CloseRequestResponse::HideWindow;
                 }
-                // C# `OnClosing` `e.Cancel = PreventFormClose` — an armed
+                // `OnClosing` `e.Cancel = PreventFormClose` — an armed
                 // latch keeps the window up for exactly one attempt.
                 if finish_dialog(&weak, &session, DialogOutcome::Cancelled, None) {
                     slint::CloseRequestResponse::HideWindow
@@ -2436,7 +2436,7 @@ pub fn open_edit_if_pixel(
                 // `btnTest_Click`: `SaveCommand()` writes the draft onto the
                 // LIVE command, then `EvaluateCondition()` runs on the
                 // effective fields — a rejected save still evaluates the
-                // stored (old) values, exactly like the C#.
+                // stored (old) values, exactly like the specified.
                 notify_test_eval(
                     &hooks,
                     || IfPixelColorDraft::from_form(&f).test(&cmd, &*host, &hooks, &f),
@@ -2515,7 +2515,7 @@ pub fn open_edit_if_pixel(
                 if weak.upgrade().is_none() {
                     return slint::CloseRequestResponse::HideWindow;
                 }
-                // C# `OnClosing` `e.Cancel = PreventFormClose` — an armed
+                // `OnClosing` `e.Cancel = PreventFormClose` — an armed
                 // latch keeps the window up for exactly one attempt.
                 if finish_dialog(&weak, &session, DialogOutcome::Cancelled, None) {
                     slint::CloseRequestResponse::HideWindow
@@ -2676,7 +2676,7 @@ pub fn open_edit_find_image(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
-    // `EditFindImageForm_Load` sets no ActiveControl — WinForms focuses
+    // `EditFindImageForm_Load` sets no ActiveControl — the desktop UI focuses
     // btnOk (first tab stop / AcceptButton).
     form.invoke_focus_primary();
     Ok(())
@@ -2761,7 +2761,7 @@ pub fn open_edit_if_image(
                 // `btnTest_Click`: `SaveCommand()` writes the draft onto the
                 // LIVE command, then `EvaluateCondition()` runs on the
                 // effective fields — a rejected save still evaluates the
-                // stored (old) values, exactly like the C#.
+                // stored (old) values, exactly like the specified.
                 notify_test_eval(
                     &hooks,
                     || {
@@ -2861,7 +2861,7 @@ pub fn open_edit_if_image(
                 if weak.upgrade().is_none() {
                     return slint::CloseRequestResponse::HideWindow;
                 }
-                // C# `OnClosing` `e.Cancel = PreventFormClose` — an armed
+                // `OnClosing` `e.Cancel = PreventFormClose` — an armed
                 // latch keeps the window up for exactly one attempt.
                 if finish_dialog(&weak, &session, DialogOutcome::Cancelled, None) {
                     slint::CloseRequestResponse::HideWindow
@@ -3037,9 +3037,9 @@ mod tests {
 
     #[test]
     fn pixel_search_out_of_range_load_verbatim_ok_clamps() {
-        // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1): the C#
+        // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1): the specified
         // `NumericUpDown.Value = <stored>` setter THROWS on out-of-range
-        // `.mcr` rect values and the dialog fails to open; the port keeps
+        // `.mcr` rect values and the dialog fails to open; this implementation keeps
         // the raw text on load and silently clamps on OK write-back.
         // Rect file/edge order: Rect::new(left, top, right, bottom).
         let cmd = FindPixelCommand {
@@ -3182,8 +3182,8 @@ mod tests {
     #[test]
     fn if_pixel_color_xy_clamp_pm_10000_on_apply() {
         // T4 clamp sweep: `tbX`/`tbY` designer range is -10000..=10000.
-        // C# `numericUpDown.Value = <stored>` throws on out-of-range
-        // `.mcr` coords (dialog fails to open); the port stores the raw
+        // `numericUpDown.Value = <stored>` throws on out-of-range
+        // `.mcr` coords (dialog fails to open); this implementation stores the raw
         // text on load and clamps silently on OK (`dialog_fields`).
         let cmd = IfPixelColorCommand {
             relative_coordinates: false,
@@ -3230,7 +3230,7 @@ mod tests {
         // T9 / audit w4 §4.8: `if_pixel_color_draft_from_line` accepts an
         // `R` prefix on EITHER coordinate and ORs the flags, but the
         // engine parser honours `R` on X ONLY — C#
-        // `MacroCommand.cs:449-462` checks `xs.StartsWith("R")` and then
+        // the specification checks `xs.StartsWith("R")` and then
         // blindly `Substring(1)`s BOTH fields (`command_parsers.rs::
         // pixel_xy`). Divergent inputs:
         //
@@ -3330,7 +3330,7 @@ mod tests {
     fn image_region_and_similarity_clamp_on_apply() {
         // T4 clamp sweep: the `L;T;W;H` NumericUpDowns share the
         // 0..=10000 designer range and `numSimilarity` is 0..=100.
-        // C# throws on out-of-range stored values at Load; the port
+        // C# throws on out-of-range stored values at Load; this implementation
         // keeps verbatim text and clamps on OK (`rect()`/`updown_value`).
         let region = ImageRegionFields {
             left_text: "-10".into(),
@@ -3669,13 +3669,13 @@ mod tests {
             search_region: None,
         };
         assert!(nf.eval_condition(&host));
-        // no image -> C# `EvaluateCondition` captures first, then
+        // no image -> `EvaluateCondition` captures first, then
         // dereferences `ImageToFind` unconditionally: NRE ->
         // `btnTest_Click` catch -> "Error. Could not test the IF
-        // command." The port can't NRE, so `eval_condition` performs
+        // command." This implementation can't NRE, so `eval_condition` performs
         // the same capture side-effects and returns `not_found` like
         // the playback `evaluate` path (documented robustness
-        // deviation — xplat returns NOTFound before capturing).
+        // deviation — cross-platform design returns NOTFound before capturing).
         let none_img = IfImageCommand {
             image_bytes: None,
             position_mouse_to_img: false,

@@ -1,9 +1,9 @@
-// LauncherSettingsForm — port of the launcher's SettingsForm.cs
-// (reference-design `MacroLauncher.WinForms`, designer layout preserved):
+// LauncherSettingsForm — implementation of the launcher's the specification
+// (the reference design `MacroLauncher.the desktop UI`, designer layout preserved):
 // FixedDialog ClientSize 306x270, Form.Text "Settings",
 // StartPosition=CenterParent, no min/max box.
 //
-// Layout (designer InitializeComponent, WinForms client coords 1:1):
+// Layout (designer InitializeComponent, the desktop UI client coords 1:1):
 //   cbAutoStart      "Auto start Macro Launcher with Windows" @12,35  (TabIndex 0)
 //   cbStartMinimized "Start minimized"                        @12,70  (TabIndex 1)
 //   cbHidePlayWnd    "Hide the blue \"Playing\" box"           @12,104 (TabIndex 2)
@@ -14,14 +14,14 @@
 //
 // SettingsForm_Load reads Settings.AutoStart / StartMinimized /
 // AbortPlayKey(+Mod) / HidePlayWnd; btnOk_Click writes them all back.
-// AbortPlayKey/Mod + HidePlayWnd are shared engine settings (the C# port
+// AbortPlayKey/Mod + HidePlayWnd are shared engine settings (the specified port
 // delegates to MacroRecorder.Settings); AutoStart + StartMinimized are
 // launcher-only. Persistence lives in `crate::launcher_dialogs`.
 //
 // internal notes:
 //   * DialogKeyScope maps Enter -> `ok()` / Esc -> `cancel()`; the Enter
 //     commit is gated by `enter-commits` so a FOCUSED button activates
-//     itself (WinForms focused-button semantics) — Enter on Cancel
+//     itself (the desktop UI focused-button semantics) — Enter on Cancel
 //     cancels instead of wrongly committing the settings.
 //   * The launcher HotkeyControl maps only Ctrl/Alt/Shift ->
 
@@ -43,7 +43,7 @@ export component LauncherSettingsForm inherits DialogWindow {
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Settings";
-    // C# `$this.Icon` — the launcher form's dedicated 16px icon
+    // `$this.Icon` — the launcher form's dedicated 16px icon
     // (EditHotkeyForm/SettingsForm share it), not the app icon.
     caption-icon: @image-url("../../../../assets/launcher/Icons/form_icon.png");
 
@@ -68,7 +68,7 @@ export component LauncherSettingsForm inherits DialogWindow {
         height: parent.height;
         // hkControl focused: bare Enter stores the chord first, then OK.
         hotkey-focused: hk.has-focus;
-        // WinForms activates the FOCUSED button on Enter: while OK or
+        // the desktop UI activates the FOCUSED button on Enter: while OK or
         // Cancel holds focus, Enter must reach the button's own handler
         // (WinKeyScope `enter-activates`) instead of committing ok() —
         // Enter on Cancel cancels. Checkboxes/labels/hotkey keep the
@@ -123,7 +123,7 @@ export component LauncherSettingsForm inherits DialogWindow {
         y: 235px;
         width: 75px;
         text: "OK";
-        // C# `AcceptButton` — themed default-button border.
+        // `AcceptButton` — themed default-button border.
         default-button: true;
         clicked => { root.ok(); }
     }
@@ -138,7 +138,7 @@ export component LauncherSettingsForm inherits DialogWindow {
     }
     } // dlg-keys
 
-    /// WinForms focuses the first tabbable control on open —
+    /// the desktop UI focuses the first tabbable control on open —
     /// `cbAutoStart` (TabIndex 0).
     public function focus-primary() {
         dlg-keys.field-focus-claimed = true;

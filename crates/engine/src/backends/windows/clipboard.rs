@@ -1,4 +1,4 @@
-//! Clipboard for the Windows backend — port of `WindowsBackend`'s
+//! Clipboard for the Windows backend — implementation of `WindowsBackend`'s
 //! `ClipboardGet`/`ClipboardSet`/`ClipboardClear`/`ClipboardSnapshotAll`/
 //! `ClipboardRestoreAll` (the full text-format family .NET's
 //! `Clipboard.SetDataObject(string)` publishes — CF_UNICODETEXT,
@@ -23,14 +23,14 @@ use crate::backends::windows_pure::{
     CLIPBOARD_TEXT_FORMATS,
 };
 
-/// `GMEM_MOVEABLE | GMEM_DDESHARE` — 0x2002, the flags the C#
+/// `GMEM_MOVEABLE | GMEM_DDESHARE` — 0x2002, the flags the specified
 /// `GlobalAlloc(8194)` used for clipboard payloads (not ZEROINIT).
 const GMEM_FLAGS: u32 = 0x2002;
 // GDI-handle clipboard formats skipped by the snapshot live in
 // `windows_pure::CLIPBOARD_SKIPPED_FORMATS` (CF_BITMAP=2, CF_PALETTE=9,
 // CF_ENHMETAFILE=14) — see `clipboard_format_is_snapshotable`.
 
-/// `OpenClipboardSafe` — retry for ~100 ms like the C# (another process may
+/// `OpenClipboardSafe` — retry for ~100 ms like the specified (another process may
 /// hold the clipboard briefly).
 fn open_clipboard() -> bool {
     for _ in 0..10 {
@@ -73,7 +73,7 @@ pub fn clipboard_get_text() -> Option<String> {
         // HGLOBAL size so a non-NUL-terminated CF_UNICODETEXT can't read
         // past the allocation (compatibility guard; well-formed data always has
         // the terminator inside `GlobalSize`). No artificial cap — the
-        // original marshals the full buffer.
+        // specified marshals the full buffer.
         let max_units = unsafe { GlobalSize(hglobal) } / 2;
         let mut len = 0usize;
         // SAFETY: `len < max_units` keeps the read inside the GlobalLock'ed
@@ -96,7 +96,7 @@ pub fn clipboard_get_text() -> Option<String> {
 
 /// `ClipboardHelper.SetClipboardValue`'s contention gate — poll
 /// `GetOpenClipboardWindow()` and give up after ~1 s (21 × 50 ms)
-/// like the C# `while (open) { Sleep(50); num++; if (num > 20) return; }`
+/// like the specified `while (open) { Sleep(50); num++; if (num > 20) return; }`
 /// — which returns WITHOUT writing. That loop checks the window, sleeps,
 /// then re-checks — up to 21 checks and 21 sleeps (~1050 ms) — so this
 /// is a check-then-sleep loop, not a bounded `for _ in 0..20`. Returns
@@ -200,10 +200,10 @@ unsafe fn publish_text_formats(text: &str) -> bool {
         // Build every payload first, then emit in the canonical
         // `CLIPBOARD_TEXT_FORMATS` order (the list the unit tests pin
         // down). The codepage conversions can fail independently — a
-        // `None` simply skips that format, like the C#'s silent
+        // `None` simply skips that format, like the specified's silent
         // marshaling gaps. Per-format `SetClipboardData` results are
-        // ignored on both sides (the original's `SetClipboard` and
-        // WinForms' OLE publish swallow them too).
+        // ignored on both sides (the specified `SetClipboard` and
+        // the desktop UI' OLE publish swallow them too).
         let mut units: Vec<u16> = text.encode_utf16().collect();
         units.push(0); // NUL terminator
         let wide_bytes = std::slice::from_raw_parts(units.as_ptr() as *const u8, units.len() * 2);
@@ -229,7 +229,7 @@ unsafe fn publish_text_formats(text: &str) -> bool {
 
 /// `ClipboardSet` — the plain single-shot write used by the snapshot
 /// restore path and other non-`SetClipboardValue` callers. Port of
-/// `ClipboardHelper.SetClipboard` (`ClipboardHelper.cs:24-43`): open
+/// `ClipboardHelper.SetClipboard`: open
 /// once (the `open_clipboard` ~100 ms retry is the documented Open-
 /// ClipboardSafe divergence, w8 F3), EmptyClipboard, publish the text
 /// family, close. NO `GetOpenClipboardWindow` gate and NO write retry —
@@ -238,7 +238,7 @@ pub fn clipboard_set_text(text: &str) {
     if !open_clipboard() {
         return;
     }
-    // SAFETY: clipboard is open for the whole block; the C# ignores
+    // SAFETY: clipboard is open for the whole block; the specified ignores
     // EmptyClipboard's result here too.
     unsafe {
         let _ = publish_text_formats(text);
@@ -253,8 +253,8 @@ pub fn clipboard_set_text(text: &str) {
 /// SINGLE `OpenClipboard` attempt, not `open_clipboard`'s inner retry.
 /// `false` = the write could not be issued (open failed, or
 /// `EmptyClipboard` failed — both are `OleSetClipboard` error returns
-/// WinForms retries); `true` = published (per-format results are
-/// unobservable, like the original).
+/// the desktop UI retries); `true` = published (per-format results are
+/// unobservable, like the specified behaviour).
 pub fn clipboard_try_set_text(text: &str) -> bool {
     // SAFETY: plain user32 call; failure just means "retry later".
     if unsafe { OpenClipboard(None) }.is_err() {
@@ -278,7 +278,7 @@ pub fn clipboard_clear() {
 }
 
 /// One clipboard format payload — `(format, raw bytes)` pairs, the Rust
-/// equivalent of the C# `List<ClipFormat>`.
+/// equivalent of the specified `List<ClipFormat>`.
 pub type ClipboardSnapshot = Vec<(u32, Vec<u8>)>;
 
 /// `ClipboardSnapshotAll` — enumerate every clipboard format, skipping the
@@ -310,7 +310,7 @@ pub fn clipboard_snapshot_formats() -> ClipboardSnapshot {
                 continue;
             }
             let size = GlobalSize(hglobal);
-            // C# `ClipboardSnapshotAll` skips `size > int.MaxValue`.
+            // `ClipboardSnapshotAll` skips `size > int.MaxValue`.
             if size <= i32::MAX as usize {
                 let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
                 list.push((format, bytes));

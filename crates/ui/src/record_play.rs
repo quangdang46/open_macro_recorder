@@ -3,9 +3,9 @@
 //! list ([`MacroCommandsCollection`]), the settings store and the strip
 //! state types in [`crate::strips`].
 //!
-//! This is the Rust port of the record/play half of
-//! `reference-design/src/MacroRecorder.App/MainWindow.axaml.cs` (which mirrors
-//! the original `MainForm.cs`):
+//! This is the Rust implementation of the record/play half of
+//! the specification (which mirrors
+//! the specified behaviour the specification):
 //!
 //! - `RegisterMainHotkeys` / `OnRecordHotkey` / `ToggleRecordingPause` /
 //!   `RegisterRecordingHotkeys` — the record-key toggle, the abort-rec
@@ -23,14 +23,14 @@
 //! ## Threading
 //!
 //! [`PlaybackEngine`] is `Send + Sync` (all state lives in `Arc<Shared>`),
-//! so — unlike the C# dedicated playback thread — it is owned directly by
+//! so — unlike the specified dedicated playback thread — it is owned directly by
 //! [`RecorderApp`] behind a `Mutex<Option<Arc<PlaybackEngine>>>`. Its event
 //! handlers fire on the engine's worker thread; they update
 //! [`PlaybackStripState`] / [`RecordStripState`] (plain data behind
 //! `Mutex`) and then invoke the `state_listener` so the Slint side can
 //! refresh. Hotkey callbacks fire on the host's input thread and call the
 //! same [`Inner`] methods — every mutation is mutex/atomic-guarded, which
-//! replaces the C#'s `Dispatcher.UIThread.Post` marshalling. Operations
+//! replaces the specified's `Dispatcher.UIThread.Post` marshalling. Operations
 //! that genuinely need the UI thread (dialogs, `run_on_ui_thread`) go
 //! through [`UiRequest`] and are drained by [`RecorderApp::take_ui_requests`].
 //!
@@ -42,7 +42,7 @@
 //!   [`RecorderApp::last_record_merge`].
 //! - `HotkeyBindings.RegisterAll()` (macro-hotkey restore after playback)
 //!   belongs to the launcher bead; `host.unregister_hotkeys()` clears ALL
-//!   host hotkeys exactly like the C# `Host.UnregisterHotkeys`, so the
+//!   host hotkeys exactly like the specified `Host.UnregisterHotkeys`, so the
 //!   launcher must re-register on the next `state_listener` tick.
 //! - The `.mcr` file watcher (`InitFileSystemWatcher`) lives in
 //!   `file_watch.rs` / `AppState::sync_file_watch`.
@@ -79,13 +79,13 @@ use crate::strips::{PlaybackStripState, RecordStripState, StripEnv};
 /// Requests the playback host needs the UI layer to service. Drained via
 /// [`RecorderApp::take_ui_requests`]; blocking requests carry an
 /// `mpsc::Sender` the UI answers after showing its dialog (the worker
-/// thread blocks on `recv`, exactly like the C# modal dialog).
+/// thread blocks on `recv`, exactly like the specified modal dialog).
 pub enum UiRequest {
     /// `IPlaybackHost.ShowMessage` / `Host.ShowMessage`.
     ShowMessage(String),
     /// `MessageBox.Show(text, caption)` variant — explicit C# caption.
     ShowMessageTitled { text: String, title: String },
-    /// `IPlaybackHost.ShowMessageBlocking` — the C# `MESSAGE BOX`
+    /// `IPlaybackHost.ShowMessageBlocking` — the specified `MESSAGE BOX`
     /// command's modal `TopMostMessageBox`; the worker blocks on `reply`
     /// until the dialog is dismissed.
     ShowMessageModal {
@@ -130,7 +130,7 @@ pub enum UiRequest {
 
 // ---------- public enums ----------
 
-/// Port of the xplat `PlayMode` (MainWindow.axaml.cs). `XTimes` is not a
+/// Port of the cross-platform design `PlayMode`. `XTimes` is not a
 /// mode — it is `All` with an explicit `NumberOfPlaybacks`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayMode {
@@ -160,17 +160,17 @@ pub enum RecordStartOutcome {
 }
 
 /// What [`RecorderApp::last_record_merge`] reports — the undo payload the
-/// C# `UndoEngine.LogAction` would have stored.
+/// `UndoEngine.LogAction` would have stored.
 #[derive(Debug, Clone)]
 pub struct RecordMergeInfo {
     pub undo_index: usize,
     pub undo_description: String,
     pub recorded_count: usize,
     /// The merge mode the recording ran under — the document state
-    /// needs it to preserve/remap selection like C# `BulkAddCommands`
+    /// needs it to preserve/remap selection like `BulkAddCommands`
     /// (only Replace wipes `ListViewItem`s).
     pub mode: RecordMergeMode,
-    /// Serialized recorded commands — the C# `LogAction` payload
+    /// Serialized recorded commands — the specified `LogAction` payload
     /// (`item.ToString() + "\n"` per command), adopted by the document
     /// state for undo/redo.
     pub undo_payload: String,
@@ -191,7 +191,7 @@ pub struct PlaybackResult {
     /// `_playbackStartIndex` — first index of the played slice.
     pub start_index: usize,
     pub mode: PlayMode,
-    /// C# `AutoCloseAfterPlayback` for `Current` mode — the strip closes.
+    /// `AutoCloseAfterPlayback` for `Current` mode — the strip closes.
     pub close_playback_strip: bool,
 }
 
@@ -201,7 +201,7 @@ fn lock<'a, T>(mutex: &'a Mutex<T>) -> MutexGuard<'a, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Which tail-trim the C# stop path applies after unhooking — both
+/// Which tail-trim the specified stop path applies after unhooking — both
 /// `RecordForm` stop paths trim something (`_hkAbort_Pressed` removes the
 /// trailing key event, `tbtnStop_MouseUp` removes trailing mouse clicks).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,8 +224,8 @@ enum HotkeyAction {
     AbortRecording,
 }
 
-/// `IPlaybackHost` for the engine — port of the Avalonia `PlaybackHost`
-/// delegate bag (PlaybackHost.cs) wired in `WireHost()`. Holds only a
+/// `IPlaybackHost` for the engine — implementation of the Avalonia `PlaybackHost`
+/// delegate bag wired in `WireHost()`. Holds only a
 /// `Weak<Inner>` so host -> callback -> Inner -> host is not a cycle.
 struct AppPlaybackHost {
     inner: Weak<Inner>,
@@ -276,7 +276,7 @@ impl PlaybackHost for AppPlaybackHost {
 
     /// `PauseWaitRequested`: unregister the playback abort/pause chords +
     /// `_playbackWindow?.WaitForUser(true)` — status "Waiting for user...",
-    /// pause button disabled. C# `PausePlayWaitForUser` drops only
+    /// pause button disabled. `PausePlayWaitForUser` drops only
     /// `_hkAbort`/`_hkPause`; the main-window hotkeys stay armed.
     fn pause_play_wait_for_user(&mut self) {
         if let Some(inner) = self.upgrade() {
@@ -323,7 +323,7 @@ impl PlaybackHost for AppPlaybackHost {
     }
 
     /// `TopMostMessageBox` — modal OK; the worker blocks on `recv` like
-    /// the C# playback thread blocks inside `MessageBox.Show`.
+    /// the specified playback thread blocks inside `MessageBox.Show`.
     fn show_message_blocking(&self, text: &str) {
         let (tx, rx) = mpsc::channel();
         self.push(UiRequest::ShowMessageModal {
@@ -334,7 +334,7 @@ impl PlaybackHost for AppPlaybackHost {
     }
 
     /// `ConfirmRequested` — modal Yes/No; `false` when the UI never answers
-    /// (disconnected channel), like the C# `?? false`.
+    /// (disconnected channel), like the specified `?? false`.
     fn confirm_yes_no(&self, text: &str) -> bool {
         let (tx, rx) = mpsc::channel();
         self.push(UiRequest::ConfirmYesNo {
@@ -373,7 +373,7 @@ impl PlaybackHost for AppPlaybackHost {
 
 /// All state shared between the [`RecorderApp`] handle, the engine worker
 /// thread, the mouse-poll thread and the host's hotkey/input threads.
-/// Mirrors the `MainWindow` fields the C# record/play paths touch.
+/// Mirrors the `MainWindow` fields the specified record/play paths touch.
 pub(crate) struct Inner {
     host: Arc<dyn PlatformHost>,
     /// `Weak` self-reference for hotkey callbacks (same pattern as the
@@ -398,7 +398,7 @@ pub(crate) struct Inner {
     use_platform_tap: bool,
     playback_state: Mutex<PlaybackStripState>,
     record_state: Mutex<RecordStripState>,
-    /// C# `StatusBarText` (initial "Ready").
+    /// `StatusBarText` (initial "Ready").
     status: Mutex<String>,
     ui_requests: Mutex<Vec<UiRequest>>,
     /// Serializes the record-start critical section — C# is
@@ -429,7 +429,7 @@ pub(crate) struct Inner {
     playback_start_index: Mutex<usize>,
     /// `_playsBeforePlayback` — restored on `PlaybackFinished`.
     plays_before_playback: Mutex<Option<i32>>,
-    /// C# `IsVisible` — the main window hides during record/play.
+    /// `IsVisible` — the main window hides during record/play.
     main_window_visible: AtomicBool,
     /// `WinApi.HideMacroRecorder` — makes the main window transparent +
     /// click-through while a capture picker (SelectorUtils, mouse F3)
@@ -447,9 +447,9 @@ pub(crate) struct Inner {
     /// `Environment.GetCommandLineArgs().Length > 1` — true when ANY
     /// command-line argument was passed (`/sched`, `/c`, `/a`, a file).
     /// Combined with the live `Settings.AutoCloseShellOpen` read in
-    /// `finish_playback` (C# `StopPlayback` evaluates both at stop time).
+    /// `finish_playback` (`StopPlayback` evaluates both at stop time).
     launched_with_args: AtomicBool,
-    /// The strip's Close button was clicked — the C# `FormClosed` disposes
+    /// The strip's Close button was clicked — the specified `FormClosed` disposes
     /// the form, so it must stay hidden even though the `Finished` event
     /// re-asserts `PlaybackStripState::visible`. Reset by `start_playback`.
     playback_strip_dismissed: AtomicBool,
@@ -479,10 +479,10 @@ pub(crate) struct Inner {
     playback_result_generation: AtomicU64,
     /// Last hotkey-registration failure (`RegisterHotkeyWarn`).
     hotkey_warning: Mutex<Option<String>>,
-    /// C# `Hotkey.Registered` flags — one entry per armed action. A
+    /// `Hotkey.Registered` flags — one entry per armed action. A
     /// second `RegisterHotKeys` pass skips armed hotkeys, and a chord
     /// already held (by us or another app) fails `RegisterHotKey`, so
-    /// duplicate chords resolve first-wins like the original.
+    /// duplicate chords resolve first-wins like the specified behaviour.
     armed_hotkeys: Mutex<Vec<(HotkeyAction, i32, HotkeyModifiers)>>,
     /// Modal-dialog suspend DEPTH for the main hotkeys — C#
     /// `UnregisterHotKeys()`/`RegisterHotKeys()` pairs around
@@ -492,7 +492,7 @@ pub(crate) struct Inner {
     /// modal closes. [`Inner::register_main_hotkeys`] refuses while
     /// depth > 0, so the unconditional re-arms on the
     /// playback/recording finish paths can't resurrect the chords
-    /// mid-dialog (the C# owner is disabled for the whole `ShowDialog`).
+    /// mid-dialog (the specified owner is disabled for the whole `ShowDialog`).
     main_hotkey_suspend: AtomicU64,
     /// Invoked after every state mutation — the Slint glue hooks this to a
     /// timer/`invoke_from_event_loop` refresh. Replaces `Dispatcher.Post`.
@@ -556,7 +556,7 @@ impl Inner {
     /// Record-start vetoed by live playback (UI-8): surface it instead
     /// of failing silently. C# cannot reach this state (`Replay`
     /// unregisters all main hotkeys), so there is no reference text — but
-    /// the port CAN reach it (queued `UiRequest`s, a stale overwrite
+    /// this implementation CAN reach it (queued `UiRequest`s, a stale overwrite
     /// confirmation, menu clicks while the stopped strip is open), and
     /// a silent no-op there reads as a broken RECORD button. Same
     /// status + titled-dialog pairing as the tap-failure path in
@@ -617,12 +617,12 @@ impl Inner {
 
     /// Port of `RegisterHotkey`/`RegisterHotkeyWarn`: register without
     /// unregistering first; a failed `try_register_hotkey` is recorded
-    /// in `hotkey_warning` (the C# shows a message box).
+    /// in `hotkey_warning` (the specified shows a message box).
     fn register_hotkey(&self, vk: i32, mods: HotkeyModifiers, name: &str, action: HotkeyAction) {
         self.register_hotkey_inner(vk, mods, name, action, true);
     }
 
-    /// `warn_on_fail` mirrors C# `MainForm.RegisterHotKeys` (warns for
+    /// `warn_on_fail` mirrors `MainForm.RegisterHotKeys` (warns for
     /// PLAY/RECORD/STEP) vs `RecordForm_Load` (silent `_hkAbort`/`_hkPause`).
     fn register_hotkey_inner(
         &self,
@@ -632,14 +632,14 @@ impl Inner {
         action: HotkeyAction,
         warn_on_fail: bool,
     ) {
-        // C# `MainForm.RegisterHotKeys` skips `KeyCode == 0` outright —
+        // `MainForm.RegisterHotKeys` skips `KeyCode == 0` outright —
         // an empty hotkey is "not bound", not a registration failure. A
         // negative VK is NOT skipped: it reaches `RegisterHotKey`, fails,
         // and warns like any other unregistrable chord.
         if vk == 0 {
             return;
         }
-        // C# `if (!_hkX.Registered ...)`: an already-armed hotkey is
+        // `if (!_hkX.Registered ...)`: an already-armed hotkey is
         // never re-registered (callers `UnregisterHotKeys` first when
         // settings change).
         if lock(&self.armed_hotkeys)
@@ -648,7 +648,7 @@ impl Inner {
         {
             return;
         }
-        // No unregister-first: C# `GetCanRegister` probes `Register()`
+        // No unregister-first: `GetCanRegister` probes `Register()`
         // then `Unregister()`s; a chord already held makes Win32
         // `RegisterHotKey` fail -> warning + skip (first-wins on
         // duplicate chords).
@@ -663,7 +663,7 @@ impl Inner {
             }),
         );
         if !ok {
-            // C# `MainForm.cs:828-850` warns only for the three main
+            // C# the specification warns only for the three main
             // hotkeys (PLAY/RECORD/STEP PLAYBACK); recording/playback
             // hotkey failures are silent.
             if warn_on_fail
@@ -676,7 +676,7 @@ impl Inner {
                     "Warning: Failed to register {name} hotkey. Might be taken by another app.\nPlease consider assigning a different key in 'Settings'."
                 );
                 *lock(&self.hotkey_warning) = Some(warning.clone());
-                // C# `MessageBox.Show(text)` single-arg -> empty caption,
+                // `MessageBox.Show(text)` single-arg -> empty caption,
                 // no icon (rfd has no icon-less level; Info is closest).
                 lock(&self.ui_requests).push(UiRequest::ShowMessageTitled {
                     text: warning,
@@ -736,7 +736,7 @@ impl Inner {
         match action {
             HotkeyAction::PlayAll => self.play_hotkey(),
             HotkeyAction::RecordToggle => self.record_hotkey(),
-            // C# `_hkStepByStepPlay_Pressed` -> `ReplayCurrent()` plays
+            // `_hkStepByStepPlay_Pressed` -> `ReplayCurrent()` plays
             // `listCommands.SelectedItems[0]` — the selection lives in
             // AppState, so route through the UI request queue.
             HotkeyAction::StepPlayback => {
@@ -896,7 +896,7 @@ impl Inner {
         let _ = self.with_recorder(|rec| rec.on_key_event(vk, event, &*host, &settings));
     }
 
-    /// macOS tap feed — `Recorder::on_key_event_macos` (the C#
+    /// macOS tap feed — `Recorder::on_key_event_macos` (the specified
     /// `MacInputRecorder` keyup-skip clears `_justResumed`).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn record_key_event_macos(&self, vk: i32, event: KeyboardEventType) {
@@ -990,7 +990,7 @@ impl Inner {
     pub(crate) fn feed_recorded_event(&self, ev: RecordedInputEvent) {
         match ev {
             RecordedInputEvent::Key { vk, down } => {
-                // C# `MacInputRecorder` clears `_justResumed` even on
+                // `MacInputRecorder` clears `_justResumed` even on
                 // a skipped keyup — only the Windows SysHook path keeps
                 // it set, so route through the macOS variant.
                 self.record_key_event_macos(
@@ -1003,7 +1003,7 @@ impl Inner {
                 );
             }
             RecordedInputEvent::Modifier { vk, down } => {
-                // C# `OnEvent` case 12 (`flagsChanged`) records
+                // `OnEvent` case 12 (`flagsChanged`) records
                 // modifiers UNCONDITIONALLY — no empty-list/just-resumed
                 // keyup skip.
                 let settings = self.settings();
@@ -1024,7 +1024,7 @@ impl Inner {
                 self.record_mouse_button(x, y, button.event_code(down))
             }
             RecordedInputEvent::Scroll { delta_y, delta_x } => {
-                // C# `RecordScroll`: `round(delta / 3)` notches with
+                // `RecordScroll`: `round(delta / 3)` notches with
                 // `UseCurrentPositionIgnoreXY`. The shared
                 // `wheel_delta_units` truncates, so pre-round to a whole
                 // number of notches — a multiple of `units_per_notch`
@@ -1109,7 +1109,7 @@ impl Inner {
     /// `Recorder::on_*` translation as `WinInputRecorder::dispatch_event`,
     /// but feeding this session's `Recorder` instead of the backend's own.
     /// Runs on the hook dispatcher thread. `event_ms` is the hook proc's
-    /// own tick — DELAYs measure event-to-event time like the C#
+    /// own tick — DELAYs measure event-to-event time like the specified
     /// synchronous hook callbacks, not drain time.
     #[cfg(windows)]
     pub(crate) fn feed_windows_input(&self, ev: RecordedInput, event_ms: i64) {
@@ -1154,7 +1154,7 @@ impl Inner {
                     self.record_mouse_button_hook(x, y, MouseEventCodes::MiddleButtonUp, event_ms)
                 }
                 WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                    // `SystemHook.cs:147` `(int)mouseData / 65536` — whole-DWORD
+                    // the specification `(int)mouseData / 65536` — whole-DWORD
                     // signed division keeps the low MK_* word, so buttons
                     // pressed during the wheel poll contaminate the delta.
                     // C# records the command even when the delta is zero.
@@ -1188,7 +1188,7 @@ impl Inner {
 
     /// Flush the platform input tap so every event accepted before the
     /// recorder's gate closed has been fed — the drain-before-trim half
-    /// of the C# synchronous-hook ordering (LL-hook callbacks record on
+    /// of the specified synchronous-hook ordering (LL-hook callbacks record on
     /// the hook thread, so the pause/stop hotkey handler already sees
     /// the triggering event as the command-list tail). No-op where the
     /// tap delivers synchronously (macOS CGEventTap) or is absent.
@@ -1273,7 +1273,7 @@ impl Inner {
                 } else {
                     (mode, at_index)
                 };
-            // Original Record(): the overwrite prompt applies to Replace only.
+            // Specified Record(): the overwrite prompt applies to Replace only.
             if mode == RecordMergeMode::Replace
                 && at_index.is_none()
                 && !self.settings().hide_recording_confirmation
@@ -1362,7 +1362,7 @@ impl Inner {
         at_index: Option<usize>,
     ) -> RecordStartOutcome {
         let mut recorder = Recorder::new();
-        // `CommandsChanged` — the C# `RefreshRecording` live-count hook;
+        // `CommandsChanged` — the specified `RefreshRecording` live-count hook;
         // here it just wakes the UI (the grid refreshes on stop anyway).
         let weak = self.weak();
         recorder.set_commands_changed(Some(Box::new(move || {
@@ -1381,7 +1381,7 @@ impl Inner {
 
         // Windows: clone the session Recorder's hook-time gate flag BEFORE
         // moving it into the slot — `InputHook`'s procs poll it to drop
-        // paused/stopped input (xplat `_recording && !_paused` compatibility).
+        // paused/stopped input (cross-platform design `_recording && !_paused` compatibility).
         // The Recorder keeps it in sync on every pause/resume/stop, so no
         // further plumbing is needed.
         #[cfg(windows)]
@@ -1392,10 +1392,10 @@ impl Inner {
         *lock(&self.pending_record_at) = at_index;
         lock(&self.record_state).paused = false;
 
-        // Original `RecordForm_Load` order: `UnregisterHotKeys()` (ALL
+        // Specified `RecordForm_Load` order: `UnregisterHotKeys()` (ALL
         // main hotkeys) -> `SystemHook.InstallHooks` ->
         // `WinApi.TimeBeginPeriod(2)` -> `_timeHolder = TimeGetTime()`
-        // (RecordForm.cs:270-273). Unregistering first also closes the
+        //. Unregistering first also closes the
         // window where a RECORD/PLAY chord could fire against a
         // half-installed session.
         let s = self.settings();
@@ -1414,7 +1414,7 @@ impl Inner {
         // `note_input_source_ready` samples at 2 ms resolution.
         self.host.time_begin_period(2);
 
-        // Original RecordForm_Load: `_hkAbort` registers BEFORE `_hkPause`
+        // Specified RecordForm_Load: `_hkAbort` registers BEFORE `_hkPause`
         // on RecordKey — a chord collision keeps the ABORT hotkey and
         // drops pause, the inverse of keeping the idle RECORD binding.
         // Re-arming RecordToggle after abort also restores the pause
@@ -1428,7 +1428,7 @@ impl Inner {
         // chords BEFORE `start_input_tap` keeps the hotkey tap older
         // than the recorder tap, so the recorder sees the hotkey's
         // keyDown/keyUp and records them — `RemoveLastKeyEvent` then
-        // trims its own triggering events like the C# synchronous
+        // trims its own triggering events like the specified synchronous
         // hooks. With the tap created second it would swallow the
         // keyDown first and the trim would delete an unrelated command.
         self.register_recording_hotkeys();
@@ -1442,7 +1442,7 @@ impl Inner {
 
         // Install the platform input tap (CGEventTap on macOS, LL hooks on
         // Windows) that feeds the recorder. A refusal rolls the session
-        // back, like the C# `WinInputHook.Start` returning false.
+        // back, like the specified `WinInputHook.Start` returning false.
         if self.use_platform_tap {
             #[cfg(windows)]
             let tap_result = record_tap::start_input_tap(self.weak(), accepting);
@@ -1462,7 +1462,7 @@ impl Inner {
                     // Restore the idle hotkey set the unregister above
                     // removed (the session never started).
                     self.register_main_hotkeys();
-                    // `status` (C# `StatusBarText`) has no production
+                    // `status` (`StatusBarText`) has no production
                     // consumer yet, so a bare `set_status` would leave
                     // the failure invisible — queue the same
                     // `UiRequest` channel the hotkey-registration
@@ -1481,14 +1481,14 @@ impl Inner {
             }
         }
 
-        // C# `MainForm.Record` runs `listCommands.Items.Clear()` BEFORE
+        // `MainForm.Record` runs `listCommands.Items.Clear()` BEFORE
         // the RecordForm is shown on the Replace path — the grid is
         // empty for the whole session. The menu/confirm paths already
         // re-sync the document up front; this covers the hotkey and
         // no-confirm paths so `Inner.collection` isn't stale mid-record.
         // With no mid-record `LoadFile` the finish merge appends into an
         // empty collection, so clearing here IS the "replace" — the
-        // finish path never clears (C# `BulkAddCommands` appends at
+        // finish path never clears (`BulkAddCommands` appends at
         // `Items.Count`; see `finish_recording_trimmed_inner`, W9-N1).
         // This runs AFTER the tap install: a tap
         // failure must leave the recorder-side collection untouched —
@@ -1524,7 +1524,7 @@ impl Inner {
         // and a UI-thread stop/pause could otherwise interleave into a
         // double trim or a torn-down mid-setup session.
         let _lifecycle = lock(&self.record_lifecycle);
-        // C# `UninstallHooks` detaches the managed handlers BEFORE
+        // `UninstallHooks` detaches the managed handlers BEFORE
         // unhooking, so input during teardown is dropped, not recorded.
         // Close the `accepting` gate first — procs stop enqueueing —
         // while already-queued events still drain through the trusted
@@ -1534,7 +1534,7 @@ impl Inner {
             rec.mark_stopped();
         }
         // Stop the platform tap FIRST so no more events arrive while the
-        // session drains/merges (C# `WinInputHook.Stop` unhooks before the
+        // session drains/merges (`WinInputHook.Stop` unhooks before the
         // trim). `InputHook::drop` joins the pump BEFORE signalling the
         // dispatcher, so the dispatcher drains every event enqueued before
         // the unhook — the stop-triggering click/key is the command-list
@@ -1572,13 +1572,13 @@ impl Inner {
         // matching `BulkAddCommands`'s `commandCollection` loop.
         let existing: Vec<SharedCommand> = self.with_collection(|c| c.commands().to_vec());
         let selected: Vec<usize> = at.into_iter().collect();
-        // C# `RecordForm.StopRecording` -> `BulkAddCommands(_cmdCollection,
-        // RecordAt)` (RecordForm.cs:253): the finish merge is ALWAYS an
+        // `RecordForm.StopRecording` -> `BulkAddCommands(_cmdCollection,
+        // RecordAt)`: the finish merge is ALWAYS an
         // insert — there is no Replace at stop. `RecordAt` -1 (plain
         // `Record()`) resolves to `Items.Count`, Append/PlayThenRecord
         // pass `Items.Count` explicitly, and only InsertAtCursor lands
         // mid-list. A `LoadFile` during the session (`ShowMe`/FSW —
-        // ungated in the C#, MainForm.cs:1020-1045) repopulates `Items`,
+        // ungated in the specified, the specification) repopulates `Items`,
         // so the recorded commands must be APPENDED after whatever rows
         // survived; treating Replace as clear+add here silently dropped
         // the loaded file (audit W9-N1). `merge_recorded` gets the
@@ -1604,7 +1604,7 @@ impl Inner {
             undo_payload,
         });
 
-        // Merge into the live collection — mirrors the C#
+        // Merge into the live collection — mirrors the specified
         // `BulkAddCommands(_cmdCollection, RecordAt)` call, which is an
         // INSERT at `RecordAt` for every mode: -1/Items.Count append at
         // the end (Replace included — the "replace" already happened as
@@ -1634,7 +1634,7 @@ impl Inner {
                 });
             }
             RecordMergeMode::InsertAtCursor => {
-                // No selection -> C# `Record()` ran the Replace path with
+                // No selection -> `Record()` ran the Replace path with
                 // `RecordAt == -1` — append at the end like every other
                 // non-cursor mode.
                 self.with_collection_mut(|c| {
@@ -1646,7 +1646,7 @@ impl Inner {
         }
 
         lock(&self.record_state).paused = false;
-        // Original RecordForm_FormClosing order: `BulkAddCommands`
+        // Specified RecordForm_FormClosing order: `BulkAddCommands`
         // (the merge above) runs first, THEN `RegisterHotKeys()` +
         // `_mainForm.Show()` — no window exists where main hotkeys are
         // live but the collection is still unmerged. FormClosing also
@@ -1683,7 +1683,7 @@ impl Inner {
             self.sync_record_state();
             return;
         }
-        // Pause arm. C# `_hkPause_Pressed`/`TogglePause` ordering relies
+        // Pause arm. `_hkPause_Pressed`/`TogglePause` ordering relies
         // on the hook callback having ALREADY recorded the triggering
         // event synchronously, so `PauseRecording` + `RemoveLast*` trim
         // sees it as the command-list tail. The LL-hook channel
@@ -1705,7 +1705,7 @@ impl Inner {
         let _ = self.with_recorder(|rec| {
             if hotkey_path {
                 // `_hkPause_Pressed`: PauseRecording FIRST (bPause +
-                // unhook), THEN RemoveLastKeyEvent (RecordForm.cs:294-303).
+                // unhook), THEN RemoveLastKeyEvent.
                 rec.trim_last_key_event(&settings);
             } else {
                 // `RecordForm.TogglePause` (button): PauseRecording,
@@ -1733,7 +1733,7 @@ impl Inner {
     fn play_selection_inner(&self, selected: &[usize]) {
         let mut indices = selected.to_vec();
         indices.sort_unstable();
-        // C# `ReplaySelected` has no selection guard: an empty selection
+        // `ReplaySelected` has no selection guard: an empty selection
         // yields an empty `cmdCollection` -> degenerate `Finished(0)`
         // with `_startingListIndex = -1` -> no row re-selected. Passing
         // start_index 0 gives the same `idx = -1` tail outcome.
@@ -1772,7 +1772,7 @@ impl Inner {
             Some(i) => i,
             None => len - 1,
         };
-        // C# `_endingListIndex = PlaybackPosition` with no upper clamp —
+        // `_endingListIndex = PlaybackPosition` with no upper clamp —
         // a stale idx past the end takes EVERY item (`take` clamps).
         let commands = self.with_collection(|c| c.take(idx));
         let plays = self.settings().number_of_playbacks;
@@ -1781,7 +1781,7 @@ impl Inner {
 
     /// `OnPlayAtCursorClick` / step-by-step hotkey — plays ONLY the first
     /// selected command once (`PlaybackModes.Current`). With commands
-    /// present but no valid selection C# `ReplayCurrent` still runs:
+    /// present but no valid selection `ReplayCurrent` still runs:
     /// `PrepareCollectionForPlayback` adds nothing → empty
     /// `cmdCollection` → `Finished(0)` → item 0 gets selected.
     fn play_at_cursor_inner(&self, selected: &[usize]) {
@@ -1789,16 +1789,16 @@ impl Inner {
         let idx = selected.iter().copied().min().filter(|&i| i < len);
         let (commands, start_index) = match idx {
             Some(i) => (self.with_collection(|c| c.at_cursor(i)), i),
-            // C# `ReplayCurrent` runs unconditionally: `PrepareCollection
+            // `ReplayCurrent` runs unconditionally: `PrepareCollection
             // ForPlayback` adds nothing on empty selection → empty
             // `cmdCollection` → `Finished(0)` → `_startingListIndex`
             // stays 0 → `frmPlay_PlaybackFinished` selects item 0.
             None if len > 0 => (Vec::new(), 0),
-            // len == 0: C# `Replay()`'s `IsListEmpty` guard returns
+            // len == 0: `Replay()`'s `IsListEmpty` guard returns
             // before touching anything — silent, status unchanged.
             None => return,
         };
-        // C# `ReplayCurrent` does NOT override `NumberOfPlaybacks` —
+        // `ReplayCurrent` does NOT override `NumberOfPlaybacks` —
         // `ProcessCommandChain` loops `_countPlaybacks < N` for Current
         // too, so step-by-step with X-times=N plays the command N times.
         let plays = self.settings().number_of_playbacks;
@@ -1850,7 +1850,7 @@ impl Inner {
         {
             return;
         }
-        // C# `Replay()` guards on `listCommands.Items.IsListEmpty()` —
+        // `Replay()` guards on `listCommands.Items.IsListEmpty()` —
         // the DOCUMENT list, not the play slice. Current mode with an
         // empty selection still runs a degenerate 0-command playback:
         // `Finished(0)` → `frmPlay_PlaybackFinished` selects item 0.
@@ -1869,15 +1869,15 @@ impl Inner {
             Box::new(AppPlaybackHost { inner: self.weak() }),
             settings.clone(),
         ));
-        // Original Replay(): DontRestoreMousePosition when mode == Current
+        // Specified Replay(): DontRestoreMousePosition when mode == Current
         // OR Settings.HidePlayWnd.
         engine.set_dont_restore_mouse_position(mode == PlayMode::Current || settings.hide_play_wnd);
-        // C# `PrepareCollectionForPlayback` + `MacroCommandsCollection(cmds)`:
+        // `PrepareCollectionForPlayback` + `MacroCommandsCollection(cmds)`:
         // a fresh collection that `Add`s each sliced command, inlining PLAY
         // MACRO children with `#ext` suffixes. The document collection keeps
         // PLAY MACRO as one row — expansion happens here, per play.
         let mut playback = self.with_collection(|c| c.playback_collection(&commands));
-        // C# `MacroCommandsCollection.ShowMessage` fires ONLY inside the
+        // `MacroCommandsCollection.ShowMessage` fires ONLY inside the
         // playback collection (`Add` -> duplicate LABEL warning) — the
         // document `_commands` list never warns. Route through the UI
         // request queue like the other playback dialogs.
@@ -1920,7 +1920,7 @@ impl Inner {
         self.pending_playback_finish.store(false, Ordering::SeqCst);
         self.playback_tail_done.store(false, Ordering::SeqCst);
 
-        // Original Replay(): unregisters ALL main hotkeys; the engine
+        // Specified Replay(): unregisters ALL main hotkeys; the engine
         // registers its own abort/pause inside Start().
         self.clear_armed_hotkeys();
 
@@ -1928,7 +1928,7 @@ impl Inner {
         // emits its synchronous StatusChanged, which then re-asserts the
         // same values through apply_event.
         lock(&self.playback_state).notify_started(&engine.play_status(), settings.hide_play_wnd);
-        // C# `Replay()` calls `Hide()` BEFORE `playbackForm.Show()` ->
+        // `Replay()` calls `Hide()` BEFORE `playbackForm.Show()` ->
         // `StartPlayback` — store it before `start()` so a degenerate
         // empty-slice worker (instant `Finished` -> finish tail ->
         // `main_window_visible.store(true)`) can't be clobbered back to
@@ -1953,7 +1953,7 @@ impl Inner {
     }
 
     /// Playback strip pause/play button — `tbtnPlayPause_Click` ->
-    /// `PauseResume` (restarts after finish, like the C#).
+    /// `PauseResume` (restarts after finish, like the specified).
     fn play_pause_toggle_inner(&self) {
         if let Some(engine) = self.engine() {
             engine.pause_resume();
@@ -2007,7 +2007,7 @@ impl Inner {
             || mode == PlayMode::PlayAllThenRecord
             || (settings.auto_close_shell_open && self.launched_with_args.load(Ordering::SeqCst));
         if autoclose || self.playback_strip_dismissed.load(Ordering::SeqCst) {
-            // C# `AutoCloseAfterPlayback`/shell-autoclose -> the form's
+            // `AutoCloseAfterPlayback`/shell-autoclose -> the form's
             // own `Close()`: `close_playback_strip` is what
             // `playback_strip_visible()` gates on, so the shell tick
             // hides the window. Without this the strip lingered in
@@ -2025,7 +2025,7 @@ impl Inner {
             return;
         }
         // Stopped strip stays open: keep the playback abort/pause hotkeys
-        // registered (C# `PlaybackForm._hkAbort`/`_hkPause` survive
+        // registered (`PlaybackForm._hkAbort`/`_hkPause` survive
         // `StopPlayback`; `PauseResumePlayback` restarts via
         // `StartPlayback`). The finished tail defers to FormClosed.
         self.pending_playback_finish.store(true, Ordering::SeqCst);
@@ -2046,7 +2046,7 @@ impl Inner {
     }
 
     /// Run the deferred `frmPlay_PlaybackFinished` tail when the stopped
-    /// strip is closed — C# `FormClosing` unregisters the playback
+    /// strip is closed — `FormClosing` unregisters the playback
     /// hotkeys, then `PlaybackFinished` fires the tail.
     fn run_pending_playback_finish(&self) {
         // The pending flag belongs to the run that emitted `Finished`.
@@ -2108,7 +2108,7 @@ impl Inner {
         *lock(&self.play_mode) = PlayMode::All;
 
         if mode == PlayMode::PlayAllThenRecord {
-            // Original early-returns BEFORE `RegisterHotKeys` — the main
+            // Specified early-returns BEFORE `RegisterHotKeys` — the main
             // chords are never re-armed in this window. C#
             // `PlaybackForm_FormClosing` unregisters `_hkAbort`/`_hkPause`
             // before `PlaybackFinished` -> `Record()`; do the same so the
@@ -2136,7 +2136,7 @@ impl Inner {
         // `playback_finished`'s autoclose computation before either tail
         // path can run — the strip-close for autoplay is armed there.
 
-        // C# `Replay()` arms `AutoCloseAfterPlayback` for
+        // `Replay()` arms `AutoCloseAfterPlayback` for
         // `Settings.HidePlayWnd` too — the strip closes itself on finish
         // instead of lingering in "Stopped." state. `StopPlayback` adds
         // the independent `AutoCloseShellOpen && args.Length > 1` check.
@@ -2189,7 +2189,7 @@ impl RecorderApp {
     /// recorded input. Panics on OSes without a backend yet (same as
     /// `create_host`).
     pub fn new() -> Self {
-        // C# `MainForm` does not exist while `TrialForm.ShowDialog` is
+        // `MainForm` does not exist while `TrialForm.ShowDialog` is
         // up — `RegisterHotKeys` runs in `MainForm_Load`, so production
         // defers arming until the startup gate resolves
         // (`release_main_window`).
@@ -2232,11 +2232,11 @@ impl RecorderApp {
             host,
             me: Mutex::new(Weak::new()),
             settings: Mutex::new(settings),
-            // This collection mirrors the document (C# `listCommands`),
+            // This collection mirrors the document (`listCommands`),
             // so PLAY MACRO stays a single row — `playback_collection`
             // builds the inlining playback view per play. The parser is
             // required for that expansion (strict all-or-nothing like the
-            // C# `ReadCommandsFromFile` throw).
+            // `ReadCommandsFromFile` throw).
             collection: Mutex::new({
                 let mut c = MacroCommandsCollection::new();
                 c.set_inline_play_macro(false);
@@ -2303,14 +2303,14 @@ impl RecorderApp {
 
     /// Replace settings live (settings dialog Apply): pushes the new
     /// snapshot into a running engine and re-registers the main hotkeys
-    /// (the C# settings dialog reloads hotkeys on OK). Does NOT persist —
-    /// call [`RecorderApp::save_settings`] like the C# `Settings.Save`.
+    /// (the specified settings dialog reloads hotkeys on OK). Does NOT persist —
+    /// call [`RecorderApp::save_settings`] like the specified `Settings.Save`.
     pub fn set_settings(&self, settings: Settings) {
         *lock(&self.inner.settings) = settings;
         if let Some(engine) = self.inner.engine() {
             engine.set_settings(self.inner.settings());
         }
-        // C# `MainForm.cs:1407-1408,1433-1443`: settings changes are
+        // C# the specification: settings changes are
         // applied as UnregisterHotKeys() + RegisterHotKeys(). During
         // recording the armed set is the record chords (abort/pause) —
         // cycling mains here would unregister them; C# keeps every
@@ -2346,7 +2346,7 @@ impl RecorderApp {
 
     /// Persist settings through `settings_store::save_settings`.
     /// A failed write is logged, not swallowed (w9-exceptions F2):
-    /// the C# `Settings` setters throw on registry failure, and the
+    /// the specified `Settings` setters throw on registry failure, and the
     /// port's never-crash policy keeps it non-fatal but visible.
     pub fn save_settings(&self) {
         if let Err(e) = openrecorder_engine::save_settings(&self.inner.settings()) {
@@ -2394,12 +2394,12 @@ impl RecorderApp {
         *lock(&self.inner.record_state)
     }
 
-    /// C# `StatusBarText`.
+    /// `StatusBarText`.
     pub fn status_text(&self) -> String {
         lock(&self.inner.status).clone()
     }
 
-    /// C# `IsVisible` — false while recording, playing, or while a
+    /// `IsVisible` — false while recording, playing, or while a
     /// capture picker holds the `HideMacroRecorder` state.
     pub fn main_window_visible(&self) -> bool {
         self.inner.main_window_visible.load(Ordering::SeqCst)
@@ -2407,16 +2407,16 @@ impl RecorderApp {
     }
 
     /// `UnregisterHotKeys()` — drops every registered hotkey. Public for
-    /// the modal suspend the C# performs around
+    /// the modal suspend the specified performs around
     /// `OpenSelectedItemForEditing` and `SettingsForm`
-    /// (`MainForm.cs:1407,1433`). Prefer the depth-counted
+    ///. Prefer the depth-counted
     /// [`RecorderApp::suspend_main_hotkeys_pub`] for dialog pairing.
     pub fn unregister_all_hotkeys(&self) {
         self.inner.clear_armed_hotkeys();
     }
 
     /// `RegisterHotKeys()` — re-arms the main hotkeys after a modal
-    /// suspend (recording hotkeys re-arm via `finish_recording` like the C#).
+    /// suspend (recording hotkeys re-arm via `finish_recording` like the specified).
     pub fn register_main_hotkeys_pub(&self) {
         self.inner.register_main_hotkeys();
     }
@@ -2425,7 +2425,7 @@ impl RecorderApp {
     /// with [`RecorderApp::resume_main_hotkeys_pub`] on EVERY close
     /// path. While the depth is >0 [`Inner::register_main_hotkeys`]
     /// refuses to re-arm, so playback/recording finish paths stay dead
-    /// like the C# `ShowDialog` window.
+    /// like the specified `ShowDialog` window.
     pub fn suspend_main_hotkeys_pub(&self) {
         self.inner.suspend_main_hotkeys();
     }
@@ -2470,7 +2470,7 @@ impl RecorderApp {
     }
 
     /// Shell-side override for the `MainForm.Show()`/`Hide()` flag —
-    /// the playback-finished tail needs it for the C#
+    /// the playback-finished tail needs it for the specified
     /// `if (!_bAutoClose) Show()` quirk where a manual play under `/c`
     /// leaves the main window hidden even though playback ended.
     pub fn set_main_window_visible(&self, visible: bool) {
@@ -2497,7 +2497,7 @@ impl RecorderApp {
     }
 
     /// `_engine != null && !_engine.IsStopped` — playback in progress
-    /// (paused counts as in progress, like the C#).
+    /// (paused counts as in progress, like the specified).
     pub fn is_playing(&self) -> bool {
         self.inner
             .engine()
@@ -2545,7 +2545,7 @@ impl RecorderApp {
         std::mem::take(&mut *lock(&self.inner.ui_requests))
     }
 
-    /// C# `FormClosing`: stop playback and any live input tap, release all
+    /// `FormClosing`: stop playback and any live input tap, release all
     /// hotkeys.
     pub fn shutdown(&self) {
         if let Some(engine) = self.inner.engine() {
@@ -2681,7 +2681,7 @@ impl RecorderApp {
     }
 
     /// "Play X times..." — same as Play All with an explicit count
-    /// (0 = infinite; negative rejected like the C# prompt).
+    /// (0 = infinite; negative rejected like the specified prompt).
     pub fn play_x_times(&self, plays: i32) {
         self.inner.play_x_times_inner(plays);
     }
@@ -2708,7 +2708,7 @@ impl RecorderApp {
         self.inner.play_at_cursor_inner(selected);
     }
 
-    /// Degenerate empty-slice playback — C# `PrepareCollectionForPlayback`
+    /// Degenerate empty-slice playback — `PrepareCollectionForPlayback`
     /// yields an empty `cmdCollection` for empty selections and
     /// out-of-range cursor positions; `Replay()` still opens the
     /// `PlaybackForm`, `StartPlayback` runs the instant finish, and the
@@ -2734,7 +2734,7 @@ impl RecorderApp {
     }
 
     /// Playback strip pause/play button — `tbtnPlayPause_Click` ->
-    /// `PauseResume` (restarts after finish, like the C#).
+    /// `PauseResume` (restarts after finish, like the specified).
     pub fn play_pause_toggle(&self) {
         self.inner.play_pause_toggle_inner();
     }
@@ -2906,10 +2906,10 @@ mod tests {
 
     #[test]
     fn replace_record_appends_after_mid_record_load() {
-        // W9-N1: C# `RecordForm.StopRecording` -> `BulkAddCommands(..,
+        // W9-N1: `RecordForm.StopRecording` -> `BulkAddCommands(..,
         // RecordAt == -1)` appends the recorded commands at
         // `Items.Count` — a `LoadFile` during the session repopulates
-        // `Items` and its rows must SURVIVE the stop merge. The port
+        // `Items` and its rows must SURVIVE the stop merge. This implementation
         // used to clear+add for Replace, silently dropping them.
         let (app, _host) = test_app();
         assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
@@ -2944,7 +2944,7 @@ mod tests {
         assert_eq!(vks[1], -1);
         assert!(vks.iter().skip(2).all(|&v| v == 0x41 || v == -1));
         let merge = app.last_record_merge().unwrap();
-        // C# `LogAction(AddCommands, index = Items.Count)` — the
+        // `LogAction(AddCommands, index = Items.Count)` — the
         // append point, not 0.
         assert_eq!(merge.undo_index, 2);
         assert_eq!(merge.recorded_count, 2);
@@ -3253,7 +3253,7 @@ mod tests {
             c.add(key_cmd(0x41));
             c.add(key_cmd(0x42));
         });
-        // C# `ReplayCurrent` never overrides `Settings.NumberOfPlaybacks`
+        // `ReplayCurrent` never overrides `Settings.NumberOfPlaybacks`
         // — step playback with X-times=N runs the command N times.
         let mut settings = app.settings();
         settings.number_of_playbacks = 3;
@@ -3269,7 +3269,7 @@ mod tests {
     #[test]
     fn play_selection_and_cursor_guards() {
         let (app, _host) = test_app();
-        // Empty document: every play entry is C# `Replay()`'s
+        // Empty document: every play entry is `Replay()`'s
         // `IsListEmpty` guard — silent, status unchanged, nothing plays.
         let status_before = app.status_text().to_string();
         app.play_selection(&[]);
@@ -3306,7 +3306,7 @@ mod tests {
 
     #[test]
     fn play_selection_empty_runs_degenerate_playback() {
-        // C# `ReplaySelected` has no selection guard: empty selection ->
+        // `ReplaySelected` has no selection guard: empty selection ->
         // empty cmdCollection -> `Finished(0)` -> `_startingListIndex`
         // stays -1 -> `num = -2` fails the bounds check -> no reselect.
         let (app, _host) = test_app();
@@ -3327,7 +3327,7 @@ mod tests {
 
     #[test]
     fn play_at_cursor_empty_selection_runs_degenerate_playback() {
-        // C# `ReplayCurrent` with no selection: empty cmdCollection →
+        // `ReplayCurrent` with no selection: empty cmdCollection →
         // Finished(0) → `frmPlay_PlaybackFinished` selects item 0.
         let (app, _host) = test_app();
         app.with_collection_mut(|c| {
@@ -3413,7 +3413,7 @@ mod tests {
         assert!(app.take_close_playback_strip() || app.record_strip_visible());
         app.record_key_event(0x42, KeyboardEventType::KeyDown);
         app.record_stop_from_strip();
-        // Original two commands + one recorded -> appended.
+        // Specified two commands + one recorded -> appended.
         assert_eq!(app.command_count(), 3);
         assert!(app.main_window_visible());
     }
@@ -3451,7 +3451,7 @@ mod tests {
 
     #[test]
     fn duplicate_main_hotkey_chords_first_wins() {
-        // C# `RegisterHotKeys` order is PLAY, RECORD, STEP; a chord held
+        // `RegisterHotKeys` order is PLAY, RECORD, STEP; a chord held
         // by an earlier registration makes the later `GetCanRegister`
         // probe fail -> warning, no unregister-first re-register.
         let mut settings = Settings::default();
@@ -3462,7 +3462,7 @@ mod tests {
         host.clear_calls();
         app.set_settings(settings);
         // RECORD's chord collides with PLAY's -> its register attempt
-        // failed and produced the C# warning; PLAY and STEP armed.
+        // failed and produced the specified warning; PLAY and STEP armed.
         let chord = format!("vk={chord_vk}");
         let attempts = host
             .calls_named("try_register_hotkey")
@@ -3641,7 +3641,7 @@ mod tests {
     }
 
     /// Windows ordering fix: an event delivered through the hook channel
-    /// after the pause mark (accepted at enqueue time, like the C#
+    /// after the pause mark (accepted at enqueue time, like the specified
     /// synchronous hook callback) must still record so the trim removes
     /// IT — not an earlier legitimate command. The hook feed helpers are
     /// not cfg-gated so this runs on every OS.
@@ -3678,7 +3678,7 @@ mod tests {
         assert!(vks.contains(&0x44), "pre-mark hook feed kept: {vks:?}");
     }
 
-    /// `record_lifecycle`: two concurrent record-start calls (the C#
+    /// `record_lifecycle`: two concurrent record-start calls (the specified
     /// single-UI-thread race is unreachable there) must not both pass
     /// the `is_recording` check — exactly one session starts.
     #[test]

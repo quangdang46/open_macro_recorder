@@ -6,7 +6,7 @@
 use crate::primitives::Rect;
 
 /// Row stride (bytes) of a packed 24bpp DIB, padded to a 4-byte boundary —
-/// `((width * 3) + 3) & !3`, exactly like the C# `CaptureRegion` buffer.
+/// `((width * 3) + 3) & !3`, exactly like the specified `CaptureRegion` buffer.
 pub fn bgr24_stride(width: i32) -> i32 {
     (width * 3 + 3) & !3
 }
@@ -46,7 +46,7 @@ pub fn bgr24_dib_to_rgb24(bgr: &[u8], width: i32, height: i32) -> Option<Vec<u8>
 }
 
 /// Hard ceiling on a single capture, in pixels (2^28 ≈ 268 Mpx). The
-/// C# `new Bitmap(w, h)` + `new byte[]` buffers throw
+/// `new Bitmap(w, h)` + `new byte[]` buffers throw
 /// `OutOfMemoryException` on absurd regions — surfaced as a command
 /// error — while Rust allocation failure is an uncatchable abort, so
 /// oversized rects must be rejected BEFORE any buffer is sized. ~800
@@ -57,7 +57,7 @@ pub const MAX_CAPTURE_PIXELS: i64 = 1 << 28;
 
 /// Pre-allocation validity check for a capture/search rect: well-formed
 /// (positive width AND height — an inverted rect must yield NO capture,
-/// like xplat `WindowsBackend.CaptureRegion`'s `w <= 0 || h <= 0` null)
+/// like cross-platform design `WindowsBackend.CaptureRegion`'s `w <= 0 || h <= 0` null)
 /// and within [`MAX_CAPTURE_PIXELS`]. Call BEFORE `normalize_rect`,
 /// which would silently resurrect an inverted rect into a real capture.
 pub fn capture_rect_within_limits(rect: Rect) -> bool {
@@ -67,7 +67,7 @@ pub fn capture_rect_within_limits(rect: Rect) -> bool {
 }
 
 /// Normalise a capture/search rect so `left <= right` and `top <= bottom`.
-/// The original never needed this (its rects are always well-formed), but
+/// The specified behaviour never needed this (its rects are always well-formed), but
 /// multi-monitor negative origins make hand-built rects easy to flip; the
 /// Windows path uses this before sizing the GDI bitmap so a swapped rect
 /// cannot underflow `width()`/`height()` into a huge allocation.
@@ -100,16 +100,16 @@ pub fn clamp_rect_to_screen(rect: Rect, screen: Rect) -> Option<Rect> {
     }
 }
 
-/// Port of `Extensions.SwitchColorFormatBGRRGB` (Extensions.cs:31-34):
+/// Port of `Extensions.SwitchColorFormatBGRRGB`:
 /// swaps the outer bytes of a `COLORREF`-style value
-/// (`0x00BBGGRR` -> `0x00RRGGBB`). The C# `uint` arithmetic wraps; the
+/// (`0x00BBGGRR` -> `0x00RRGGBB`). The `uint` arithmetic wraps; the
 /// operands here can never exceed `u32` (`num <= 0xFFFF`,
 /// `num * 65537 <= 0xFFFFFFFF`), so plain ops match exactly.
 ///
 /// IMPORTANT: the reference applies this to `GetPixel`'s raw return
 /// *unchecked* — `CLR_INVALID` (`0xFFFFFFFF`) swaps to `0x00FF00FF`,
 /// which is what `IF PIXEL COLOR EQUALS` compares against for
-/// off-screen/invalid reads (IfPixelColorCommand.cs:47).
+/// off-screen/invalid reads.
 pub fn switch_color_format_bgr_rgb(color: u32) -> u32 {
     let num = (color & 0xFF) ^ (color / 65536);
     color ^ num.wrapping_mul(65537)
@@ -185,7 +185,7 @@ mod tests {
     fn capture_rect_rejects_inverted_and_oversized() {
         // Well-formed rect passes.
         assert!(capture_rect_within_limits(Rect::new(10, 20, 50, 60)));
-        // Inverted edges -> NO capture (xplat CaptureRegion null), even
+        // Inverted edges -> NO capture (cross-platform design CaptureRegion null), even
         // though normalize_rect would happily swap them.
         assert!(!capture_rect_within_limits(Rect::new(50, 60, 10, 20)));
         assert!(!capture_rect_within_limits(Rect::new(10, 20, 50, 10)));

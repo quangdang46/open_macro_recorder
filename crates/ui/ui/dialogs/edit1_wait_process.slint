@@ -1,4 +1,4 @@
-// EditWaitProcessForm — port of EditWaitProcessForm.cs.
+// EditWaitProcessForm — implementation of the specification.
 // WAIT FOR PROCESS: appear/disappear radios, process-name editable dropdown
 // (sorted, live-filled from Process.GetProcesses), wildcard NOTE, regex
 // checkbox, timeout (0 = infinite).
@@ -13,12 +13,12 @@ export component EditWaitProcessForm inherits EditDialogBase {
     title-text: "By adding a WAIT FOR PROCESS statement you instruct the macro engine\nto wait for a particular process to appear or disappear.";
 
     in property <[string]> process-names: [];
-    // C# `Items.Clear()` on refresh -> SelectedIndex = -1; the
+    // `Items.Clear()` on refresh -> SelectedIndex = -1; the
     // editable combo's Text persists (CB_RESETCONTENT keeps edit text).
     changed process-names => { processes-combo.current-index = -1; }
     in-out property <string> process-name-text;
     /// Mirrors `cmbProcesses.SelectedIndex` — set by Rust to the item
-    /// index on an exact caption match (C# `ComboBox.Text` selects the
+    /// index on an exact caption match (`ComboBox.Text` selects the
     /// matching item), else -1.
     in-out property <int> process-name-index: -1;
     in-out property <int> wait-index: 0;   // 0 = appear (rbExists), 1 = disappear
@@ -72,7 +72,7 @@ export component EditWaitProcessForm inherits EditDialogBase {
     }
 
     // C# TabIndex order verified: radio group in groupBox1 (rbExists 0 /
-    // rbNotExists 1 — ONE WinForms tab stop, approximated by keeping both
+    // rbNotExists 1 — ONE the desktop UI tab stop, approximated by keeping both
     // focusable in order), then cmbProcesses(23), btnRefresh(24),
     // cbTreatAsRegex(25), ntxPause(27). Focusable declarations below
     // follow that order.
@@ -148,7 +148,7 @@ export component EditWaitProcessForm inherits EditDialogBase {
     }
 
     // Dropdown overlay — declared last so it paints above sibling
-    // controls (a WinForms ComboBox dropdown is a top-level window).
+    // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if processes-combo.open && processes-combo.values.length > 0 : ComboPopup {
         x: 95px;
         y: 187px;
@@ -170,7 +170,7 @@ export component EditWaitProcessForm inherits EditDialogBase {
         processes-combo.focus-input();
     }
 
-    /// C# `SaveCommand` validation rejections call `Control.Focus()` on
+    /// `SaveCommand` validation rejections call `Control.Focus()` on
     /// the offending field (plain focus, no SelectAll) — `focus-field`
     /// maps the [`DialogReject`] key to that control.
     public function focus-field(key: string) {

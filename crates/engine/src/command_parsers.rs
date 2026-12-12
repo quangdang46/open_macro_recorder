@@ -1,7 +1,7 @@
 //! `.mcr` line parsers — one [`CommandParser`] per command family covering
 //! every command type in the corpus (`tests/fixtures/mcr/MANIFEST.md`).
 //! `mcr` owns all line-level quirks; these impls declare the keywords they
-//! match and build the concrete commands, mirroring the C#
+//! match and build the concrete commands, mirroring the specified
 //! `CreateFromCommandString` `switch` arms.
 //!
 //! Registration: [`register_all`] is idempotent and is called automatically
@@ -42,7 +42,7 @@ fn fields<'a>(matched: MatchedLine<'a>) -> Result<(&'a str, Vec<&'a str>), Strin
     }
 }
 
-/// C# `KeyboardCommand.GetCodeByKey`: `key.IndexOf("KeyCode") > -1` →
+/// `KeyboardCommand.GetCodeByKey`: `key.IndexOf("KeyCode") > -1` →
 /// `int.Parse(key.Substring(7))` — contains-check anywhere, unconditional
 /// 7-char skip, `int.Parse` allows surrounding whitespace and throws on
 /// malformed/overflow input. Otherwise the key-name table, unknown → 0.
@@ -50,7 +50,7 @@ fn key_code_strict(key: &str) -> Result<i32, String> {
     // `IndexOf("KeyCode")` is culture-sensitive: collation-ignorable
     // chars are skipped (`Key\u{AD}Code5` hits) and U+212A == 'K'.
     if culture_contains(key, "KeyCode") {
-        // C# `key.Substring(7)` counts UTF-16 code units.
+        // `key.Substring(7)` counts UTF-16 code units.
         let tail = keycode_tail(key);
         return tail
             .trim()
@@ -63,7 +63,7 @@ fn key_code_strict(key: &str) -> Result<i32, String> {
 /// `WAIT FOR`/`WAIT FOR PROCESS` shared tail: `<appear|disappear> : <ms> : <regex>`.
 ///
 /// C# (`MacroCommand.CreateFromCommandString`, reference
-/// `MacroRecorder/MacroRecorder/MacroCommand.cs:267-275` and `:491-499`):
+/// the specification and `:491-499`):
 /// `Exists`/`WindowCaption` are read unguarded, then ONE try wraps
 /// `PauseInMilliseconds = Math.Abs(int.Parse(array[3]))` and
 /// `TreatAsRegex = array[4] == "1"`. Any failure inside the try leaves the
@@ -72,7 +72,7 @@ fn key_code_strict(key: &str) -> Result<i32, String> {
 /// `array[4]`. `Math.Abs(int.MinValue)` throws inside the try too, discarding
 /// both fields.
 fn wait_tail(fields: &[&str], start: usize) -> Result<(bool, i64, bool), String> {
-    // Outside the C# try: a missing field here is a real parse error.
+    // Outside the specified try: a missing field here is a real parse error.
     let exists = field(fields, start)? == "appear";
     let mut ms = 0i64;
     let mut regex = false;
@@ -114,7 +114,7 @@ impl CommandParser for FlowParser {
     }
 
     fn line_prefixes(&self) -> &'static [(&'static str, usize)] {
-        // C# `StartsWith("LABEL")`/`Substring(8)`, `StartsWith("COMMENT")`/
+        // `StartsWith("LABEL")`/`Substring(8)`, `StartsWith("COMMENT")`/
         // `Substring(10)` — no separator required.
         &[("LABEL", 8), ("COMMENT", 10)]
     }
@@ -171,7 +171,7 @@ impl CommandParser for FlowParser {
 /// `SET CLIPBOARD`, `INCREMENT CLIPBOARD`.
 pub struct InputParser;
 
-/// C# `s.Substring(1)` for the coordinate-prefix path: drops the first
+/// `s.Substring(1)` for the coordinate-prefix path: drops the first
 /// UTF-16 code unit unconditionally; an empty string (or a string with
 /// fewer than 1 unit — same thing) is the `ArgumentOutOfRange` throw
 /// (a parse error here). Splitting a surrogate pair leaves a lone
@@ -183,7 +183,7 @@ fn substring1(s: &str) -> Result<String, String> {
 /// `Mouse : X : Y : Event : WheelDelta : useCurXY : randCoords`.
 ///
 /// C# (`MacroCommand.CreateFromCommandString`, reference
-/// `MacroRecorder/MacroRecorder/MacroCommand.cs:190-223`): the `R`/`C`
+/// the specification): the `R`/`C`
 /// prefix is read from **X only** — `CoordinatesMode` is set and BOTH
 /// `xs`/`ys` lose their first char blindly (`ys.Substring(1)` runs even
 /// when Y carries no prefix, so `Mouse : R10 : 20 : ...` parses Y as `0`
@@ -295,9 +295,9 @@ impl CommandParser for InputParser {
                     var_name: field(&fields, 1)?.to_string(),
                 }),
                 // `SET CLIPBOARD : <text> : <promptFlag> : <promptText>` —
-                // the C# parse runs the FULL `Unescape` chain
+                // the specified parse runs the FULL `Unescape` chain
                 // (`{#crlf#}` -> CRLF, then ` :: ` -> ` : `;
-                // MacroCommand.cs:355-360 reference), while `to_line`
+                // the specification reference), while `to_line`
                 // writes `" : "` raw — the documented asymmetric flaw.
                 "SET CLIPBOARD" => {
                     let mut c = SetClipboardCommand::new(crate::unescape_text(field(&fields, 1)?));
@@ -342,7 +342,7 @@ impl CommandParser for WaitParser {
             },
             MatchedLine::Fields { keyword, fields } => match keyword {
                 // `REPEAT : <count> : <prompt> : <clipboard> : <promptText>
-                //  : <random> : <upper>` — flags go through the C# setters
+                //  : <random> : <upper>` — flags go through the specified setters
                 // (each zeroes RepeatCount); prompt text is stored raw.
                 "REPEAT" => {
                     let mut c = RepeatCommand::new();
@@ -358,7 +358,7 @@ impl CommandParser for WaitParser {
                     }
                     // `array.Length > 6` guards BOTH random fields — a
                     // 6-field `REPEAT : 5 : 0 : 0 : p : 1` leaves
-                    // RandomNumberRepeats=false (MacroCommand.cs:399-403).
+                    // RandomNumberRepeats=false.
                     if fields.len() > 6 {
                         c.set_random_number_repeats(field(&fields, 5)? == "1");
                         c.random_repeats_upper_limit = parse_int(field(&fields, 6)?)? as i64;
@@ -368,9 +368,9 @@ impl CommandParser for WaitParser {
                 // `WAIT FOR USER : <key> : <mods> : <anything> : <ms>` —
                 // when anything==1 the key/modifier fields are present but
                 // NOT parsed (C# keeps the defaults). `Modifiers` stores
-                // the raw int (C# `(HotkeyModifiers)int.Parse`) and
+                // the raw int (`(HotkeyModifiers)int.Parse`) and
                 // `PauseInMilliseconds` is `Math.Abs`'d at parse time
-                // (MacroCommand.cs:307-327 reference).
+                //.
                 "WAIT FOR USER" => {
                     let mut c = WaitForUserCommand::new();
                     if let Some(raw) = fields.get(4) {
@@ -423,8 +423,8 @@ impl CommandParser for WaitParser {
 /// The ten `IF ...` field keywords.
 pub struct IfParser;
 
-/// `IF PIXEL COLOR EQUALS` coordinate pair with the C# X-prefix quirk.
-/// C# (`MacroCommand.cs:449-462` reference) checks `xs.StartsWith("R")`
+/// `IF PIXEL COLOR EQUALS` coordinate pair with the specified X-prefix quirk.
+/// C# checks `xs.StartsWith("R")`
 /// ONLY: `RelativeCoordinates` is set and BOTH `xs`/`ys` lose their first
 /// char blindly (`ys.Substring(1)` runs even when Y carries no prefix, so
 /// `IF PIXEL COLOR EQUALS : R10 : 20 : ...` parses Y as `0` and
@@ -498,9 +498,9 @@ impl CommandParser for IfParser {
             }),
             // `IF CLIPBOARD EQUALS : <text> : <notEquals> : <compareType>` —
             // CompareType is the int discriminant; `contains` is derived
-            // (the C# reads only CompareType at evaluation).
+            // (the specified reads only CompareType at evaluation).
             //
-            // C# (`MacroCommand.cs:338-353` reference): `NOTEquals`,
+            // C#: `NOTEquals`,
             // `Contains` and `CompareType` are read inside ONE try —
             // missing tail fields leave the defaults
             // (false/false/Equals) instead of aborting. The assignments are
@@ -617,7 +617,7 @@ mod tests {
         // Canonical escape.
         assert_eq!(key_code_strict("KeyCode5"), Ok(5));
         assert_eq!(key_code_strict("KeyCode0"), Ok(0));
-        // `int.Parse` allows surrounding whitespace; the port trims the
+        // `int.Parse` allows surrounding whitespace; this implementation trims the
         // tail first — same result either way.
         assert_eq!(key_code_strict("KeyCode 42 "), Ok(42));
         assert_eq!(key_code_strict("KeyCode\t7"), Ok(7));

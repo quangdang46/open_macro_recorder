@@ -11,9 +11,9 @@
 //! downcasting), and `from_form`/`apply_to_form` Slint wrappers. The
 //! `open_edit_*` functions are the optional one-call lifecycle the shell
 //! can use instead of wiring callbacks itself; `WaitForCursorCommand`
-//! intentionally has no entry point (non-editable, like the C#).
+//! intentionally has no entry point (non-editable, like the specified).
 //!
-//! C#-faithful quirks preserved:
+//! spec-faithful quirks preserved:
 //! - `SaveCommand` persists `WheelDelta` only when the event text is
 //!   exactly `"Wheel"` — `"HorizontalWheel"` enables the box but leaves
 //!   the stored delta untouched.
@@ -35,9 +35,9 @@
 //! - `MessageBox.Show` / `WinApi.HideMacroRecorder` have no
 //!   `PlatformHost` API — [`EditDialogHooks`] lets the shell supply them.
 //! - Combo `Sorted = true` is approximated by a case-insensitive sort
-//!   (WinForms uses the current culture's linguistic compare).
+//!   (the desktop UI uses the current culture's linguistic compare).
 //! - The mouse F2/F3 keys and the delay HH/MM/SS/MSS sync run on Slint
-//!   timers (100ms/50ms) rather than WinForms `KeyUp`/`ValueChanged`
+//!   timers (100ms/50ms) rather than the desktop UI `KeyUp`/`ValueChanged`
 //!   events — same visible behaviour, coarser granularity.
 
 use std::cell::{Cell, RefCell};
@@ -64,7 +64,7 @@ use crate::{
 // Shared types
 // ===========================================================================
 
-/// What the shell should do once an edit dialog closes — the C#
+/// What the shell should do once an edit dialog closes — the specified
 /// `DialogResult` of `ShowDialog`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogOutcome {
@@ -74,7 +74,7 @@ pub enum DialogOutcome {
     Cancelled,
 }
 
-/// Why a `*Draft::apply` refused to close the dialog — the C#
+/// Why a `*Draft::apply` refused to close the dialog — the specified
 /// `PreventFormClose = true` + `MessageBox.Show` paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogReject {
@@ -90,7 +90,7 @@ pub enum DialogReject {
     },
     /// A NumericUpDown-equivalent field held unparseable text; payload
     /// names the field for the notify message. The C# NumericUpDown
-    /// can't hold invalid text, so this port-only reject has no
+    /// can't hold invalid text, so this implementation-only reject has no
     /// `Control.Focus()` counterpart.
     InvalidNumber(&'static str),
     /// `edit_dialog_fields` returned `None`/a different variant — the
@@ -99,7 +99,7 @@ pub enum DialogReject {
 }
 
 impl DialogReject {
-    /// The `focus-field` key of the C# `Control.Focus()` target, or
+    /// The `focus-field` key of the specified `Control.Focus()` target, or
     /// `None` for rejects whose C# handler doesn't refocus a field.
     pub fn focus_key(&self) -> Option<&'static str> {
         match self {
@@ -110,7 +110,7 @@ impl DialogReject {
 }
 
 /// Implemented by every edit-dialog component that declares Slint
-/// `public function focus-field(key: string)` — the C# `Control.Focus()`
+/// `public function focus-field(key: string)` — the specified `Control.Focus()`
 /// target of a rejected `SaveCommand`. Implement via
 /// [`impl_focus_field!`].
 pub trait FocusField {
@@ -131,7 +131,7 @@ macro_rules! impl_focus_field {
 }
 pub(crate) use impl_focus_field;
 
-/// The C# `SaveCommand` rejection tail: `MessageBox.Show` plus
+/// The `SaveCommand` rejection tail: `MessageBox.Show` plus
 /// `Control.Focus()` on the field named by the reject (a no-op when the
 /// reject doesn't name one — e.g. `MoveWnd`'s width/height check).
 pub fn notify_reject_focus<C: FocusField + ?Sized>(
@@ -145,7 +145,7 @@ pub fn notify_reject_focus<C: FocusField + ?Sized>(
     }
 }
 
-/// A `MessageBox.Show` request — the C# caption and icon kind that the
+/// A `MessageBox.Show` request — the specified caption and icon kind that the
 /// single-string notify used to flatten away.
 #[derive(Debug, Clone)]
 pub struct NotifyRequest {
@@ -187,7 +187,7 @@ impl NotifyRequest {
     }
 }
 
-/// Side-effects the shell supplies for the C# `MessageBox.Show` and
+/// Side-effects the shell supplies for the specified `MessageBox.Show` and
 /// `WinApi.HideMacroRecorder` calls, which have no `PlatformHost`
 /// equivalent. `None` fields are no-ops.
 #[derive(Clone, Default)]
@@ -207,7 +207,7 @@ pub struct EditDialogHooks {
     /// invoked at the top of every OK handler so rejected OKs still
     /// dirty the document (test/help buttons must NOT call it).
     pub mark_dirty: Option<Rc<dyn Fn()>>,
-    /// C# `BaseEditForm.PreventFormClose` — armed by a FAILED
+    /// `BaseEditForm.PreventFormClose` — armed by a FAILED
     /// `SaveCommand` on the `btnTest` path; the dialog's close
     /// chokepoint consumes it once (the NEXT close of any kind is
     /// cancelled). `None` for dialogs without a Test button.
@@ -216,15 +216,15 @@ pub struct EditDialogHooks {
 
 /// `SaveCommand`'s `PreventFormClose = true` on the `btnTest` path —
 /// every `test*` helper calls this when `apply` rejects so the NEXT
-/// close attempt is cancelled once (the C# `OnClosing` quirk).
+/// close attempt is cancelled once (the specified `OnClosing` quirk).
 pub(crate) fn arm_prevent_form_close(hooks: &EditDialogHooks) {
     if let Some(cell) = &hooks.prevent_form_close {
         cell.set(true);
     }
 }
 
-/// WinForms `NumericUpDown` text parse (en-US assumption, like the rest
-/// of the port): optional sign, digits, `,` group separators before the
+/// the desktop UI `NumericUpDown` text parse (en-US assumption, like the rest
+/// of this implementation): optional sign, digits, `,` group separators before the
 /// `.` decimal point. Rejects exponent/`NaN`/`inf` — `decimal.Parse`
 /// (`NumberStyles.Number`) takes none of those, unlike `f64::parse`.
 pub(crate) fn parse_updown_decimal(text: &str) -> Option<f64> {
@@ -248,7 +248,7 @@ pub(crate) fn parse_updown_decimal(text: &str) -> Option<f64> {
         .ok()
 }
 
-/// WinForms NumericUpDown can never hold invalid text; the free-text
+/// the desktop UI NumericUpDown can never hold invalid text; the free-text
 /// port parses on commit. `Ok` is clamped to the control's
 /// Minimum/Maximum, `Err` keeps the dialog open. The C# reads
 /// `(int)numX.Value` — decimal input truncates toward zero.
@@ -322,7 +322,7 @@ fn string_model(items: Vec<String>) -> ModelRc<SharedString> {
 // EditMouseForm
 // ===========================================================================
 
-/// `cmbEventType.Items` verbatim (C# `Items.AddRange`, 11 entries).
+/// `cmbEventType.Items` verbatim (`Items.AddRange`, 11 entries).
 /// Must stay in sync with `values:` in `edit1_mouse.slint`.
 pub const MOUSE_EVENT_NAMES: [&str; 11] = [
     "Click",
@@ -396,7 +396,7 @@ impl MouseDraft {
     }
 
     /// `SaveCommand` — validate and write back through the engine
-    /// accessor. `WheelDelta` is only overwritten for `"Wheel"` (the C#
+    /// accessor. `WheelDelta` is only overwritten for `"Wheel"` (the specified
     /// quirk: `HorizontalWheel` enables the box but doesn't save).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         let prev = match cmd.edit_dialog_fields() {
@@ -424,13 +424,13 @@ impl MouseDraft {
         let fields = MouseDialogFields {
             mouse_x: parse_clamped(&self.x_text, -MOUSE_XY_MAX, MOUSE_XY_MAX, "X")? as i32,
             mouse_y: parse_clamped(&self.y_text, -MOUSE_XY_MAX, MOUSE_XY_MAX, "Y")? as i32,
-            // `GetMouseCodeByEventName` (InputCommands.cs:28-32): an
+            // `GetMouseCodeByEventName`: an
             // unknown event name is an `ArgumentException` caught and
             // mapped to `LeftButtonDown` — `from_event_name` already
             // does that internally. The combo is user-editable
             // (`EditableCombo` in edit1_mouse.slint), so free text can
             // reach this. The only `Err` left is an out-of-i32-range
-            // numeric, which is an `OverflowException` the C# does NOT
+            // numeric, which is an `OverflowException` the specified does NOT
             // catch (dialog crash) — rejecting is the closest
             // representable behavior.
             mouse_event_code: MouseEventCodes::from_event_name(&self.event_text)
@@ -747,7 +747,7 @@ const DELAY_MSS_MAX: i64 = 1_000;
 const DELAY_RAND_MAX: i64 = 100_000_000;
 
 /// `EditDelayForm` field state — all five delay fields are strings; the
-/// Rust side performs the C# `ValueChanged`/`KeyUp` two-way sync.
+/// Rust side performs the specified `ValueChanged`/`KeyUp` two-way sync.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DelayDraft {
     pub ms_text: String,
@@ -764,7 +764,7 @@ pub struct DelayDraft {
 /// hours exceed the default Maximum=100 — `DelayDraft::load` rejects
 /// those stored values up front so this clamp only survives on the
 /// interactive resync path (typing >100h into tbMilliseconds crashes
-/// the original; the port clamps instead — documented divergence).
+/// the specified behaviour; this implementation clamps instead — documented divergence).
 pub fn delay_hms_from_ms(ms: i64) -> (i64, i64, i64, i64) {
     let ms = ms.clamp(0, DELAY_MS_MAX);
     let total_s = ms / 1000;
@@ -805,7 +805,7 @@ fn delay_changed_field(prev: &DelayDraft, cur: &DelayDraft) -> Option<DelayField
     }
 }
 
-/// The C# `ValueChanged`/`KeyUp` pair: when the user edited one synced
+/// The `ValueChanged`/`KeyUp` pair: when the user edited one synced
 /// field, rewrite the derived side. Unparseable input is left alone
 /// (retried on the next poll; rejected on OK). Returns true when `cur`
 /// was rewritten — the caller should write it back to the form.
@@ -841,7 +841,7 @@ pub fn delay_resync(cur: &mut DelayDraft, prev: &DelayDraft) -> bool {
             let ms = delay_ms_from_hms(hh, mm, ss, mss).clamp(0, DELAY_MS_MAX);
             cur.ms_text = ms.to_string();
             // Normalise the edited field's text to the clamped value
-            // (the C# NumericUpDown would display the clamped number).
+            // (the specified NumericUpDown would display the clamped number).
             match field {
                 DelayField::Hours => cur.hh_text = hh.to_string(),
                 DelayField::Minutes => cur.mm_text = mm.to_string(),
@@ -858,9 +858,9 @@ impl DelayDraft {
     /// `EditDelayForm_Load`: `tbMilliseconds.Value = PauseInMilliseconds`
     /// then `GetHHMMSSStringFromMilliseconds`. `tbRandomizeMS` is only
     /// assigned when `Randomize` is checked — an unchecked dialog shows
-    /// (and saves) 0, the C# quirk.
+    /// (and saves) 0, the specified quirk.
     ///
-    /// None of the C# `.Value` writes is wrapped in try/catch, so an
+    /// None of the specified `.Value` writes is wrapped in try/catch, so an
     /// out-of-range stored value throws out of `Form.Load` and the
     /// dialog fails to open. Mirrored by refusing the draft:
     /// `tbMilliseconds` (0..=1e9), `tbRandomizeMS` (0..=1e8, only when
@@ -905,7 +905,7 @@ impl DelayDraft {
 
     /// `SaveCommand` — only `tbMilliseconds.Value` is persisted; the
     /// HH/MM/SS/MSS fields are display-only (they were synced live). All
-    /// five must still parse because the C# NumericUpDowns always hold
+    /// five must still parse because the specified NumericUpDowns always hold
     /// valid numbers.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Delay(_))) {
@@ -913,7 +913,7 @@ impl DelayDraft {
         }
         let ms = parse_clamped(&self.ms_text, 0, DELAY_MS_MAX, "Milliseconds")?;
         // Hygiene: reject leftover unparseable text the poll couldn't
-        // sync (impossible through the C# NumericUpDowns).
+        // sync (impossible through the specified NumericUpDowns).
         for (text, max, field) in [
             (&self.hh_text, DELAY_HH_MAX, "Hours"),
             (&self.mm_text, DELAY_MM_MAX, "Minutes"),
@@ -961,7 +961,7 @@ impl DelayDraft {
 }
 
 /// 50ms `poll` handler shared by the timer and the OK path: detect the
-/// edited field, run the C# sync and write derived values back.
+/// edited field, run the specified sync and write derived values back.
 fn delay_poll_sync(form: &EditDelayForm, baseline: &Rc<RefCell<DelayDraft>>) {
     let mut cur = DelayDraft::from_form(form);
     let mut base = baseline.borrow_mut();
@@ -981,7 +981,7 @@ fn delay_poll_sync(form: &EditDelayForm, baseline: &Rc<RefCell<DelayDraft>>) {
 // ntxPause Maximum = 1000000, Minimum = 0 (0 = infinite).
 const WAIT_TIMEOUT_MAX: i64 = 1_000_000;
 
-/// `ComboBox.Sorted = true` approximation — WinForms sorts with the
+/// `ComboBox.Sorted = true` approximation — the desktop UI sorts with the
 /// current culture's linguistic compare (case-insensitive primary);
 /// we sort case-insensitively then ordinally for determinism.
 fn sort_titles(mut items: Vec<String>) -> Vec<String> {
@@ -998,11 +998,11 @@ pub fn window_titles_for_dialog(host: &dyn PlatformHost) -> Vec<String> {
     sort_titles(host.window_titles())
 }
 
-/// `FillProcList` — sorted process names for the combo. The WinForms
+/// `FillProcList` — sorted process names for the combo. The the desktop UI
 /// `EditWaitProcessForm` adds every `Process.GetProcesses()` entry —
 /// duplicates remain (many `svchost`); `Sorted = true` sorts but does
 /// NOT dedup. (The `Distinct().OrderBy` helper belongs to the Avalonia
-/// reference, not the shipped WinForms form.)
+/// reference, not the shipped the desktop UI form.)
 pub fn process_names_for_dialog(host: &dyn PlatformHost) -> Vec<String> {
     sort_titles(host.process_names())
 }
@@ -1431,7 +1431,7 @@ pub fn open_edit_keyboard(
 }
 
 /// Instantiate, populate and show `EditDelayForm`. A 50ms `poll` keeps
-/// the HH/MM/SS/MSS fields in sync like the C# `ValueChanged`/`KeyUp`
+/// the HH/MM/SS/MSS fields in sync like the specified `ValueChanged`/`KeyUp`
 /// handlers.
 pub fn open_edit_delay(
     cmd: SharedCommand,
@@ -1546,8 +1546,8 @@ pub fn open_edit_wait_for_window(
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let titles = window_titles_for_dialog(&*host);
-    // C# `cmbWindows.Text = caption` selects the matching item — mirror
-    // `SelectedIndex` (WinForms text matching ignores case) so the
+    // `cmbWindows.Text = caption` selects the matching item — mirror
+    // `SelectedIndex` (the desktop UI text matching ignores case) so the
     // dropdown highlights it on open.
     let idx = titles
         .iter()
@@ -1621,7 +1621,7 @@ pub fn open_edit_wait_for_window(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
-    // `EditWaitForWindowForm_Load` sets no ActiveControl — WinForms
+    // `EditWaitForWindowForm_Load` sets no ActiveControl — the desktop UI
     // focuses btnOk (first tab stop / AcceptButton).
     form.invoke_focus_primary();
     Ok(())
@@ -1846,7 +1846,7 @@ mod tests {
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.wheel_delta, 4);
 
-        // "HorizontalWheel" enables the box but keeps the old delta (C#).
+        // "HorizontalWheel" enables the box but keeps the old delta .
         let mut cmd = MouseCommand {
             wheel_delta: 7,
             ..Default::default()
@@ -2102,7 +2102,7 @@ mod tests {
         cmd.modifiers = HotkeyModifiers::CONTROL;
         cmd.pause_in_milliseconds = 1000;
 
-        // Switch to "any activity": key/modifiers must be preserved (C#).
+        // Switch to "any activity": key/modifiers must be preserved .
         let mut draft = WaitForUserDraft::load(&cmd).unwrap();
         draft.wait_index = 0;
         draft.timeout_text = "2000".to_string();
@@ -2148,7 +2148,7 @@ mod tests {
 
     #[test]
     fn headless_host_process_names_is_empty() {
-        // Unsupported backends return an empty list (the C# would list
+        // Unsupported backends return an empty list (the specified would list
         // real processes; the Windows backend fills this in).
         let host = HeadlessHost::new();
         assert!(host.process_names().is_empty());
@@ -2158,13 +2158,13 @@ mod tests {
     // ----- T4 (audit w4 §4.4 / w3-edit-flow-e2e F1): out-of-range stored
     // numerics ---------------------------------------------------------
     //
-    // C# `*Form_Load` assigns stored values to `NumericUpDown.Value`
+    // `*Form_Load` assigns stored values to `NumericUpDown.Value`
     // UNGUARDED: an out-of-range `.mcr` value throws
     // `ArgumentOutOfRangeException` and the dialog fails to open. The
     // Rust drafts `clamp()` on load and `parse_clamped` on OK, so the
-    // clamped value is silently written back — a rewrite the C# never
+    // clamped value is silently written back — a rewrite the specified never
     // performs. These tests pin the CURRENT clamp behavior; whether to
-    // replicate the C# open-failure is an open fix decision (audit w4
+    // replicate the specified open-failure is an open fix decision (audit w4
     // T4), deliberately not decided here.
 
     #[test]
@@ -2185,7 +2185,7 @@ mod tests {
         assert_eq!(draft.y_text, "-10000");
         assert_eq!(draft.wheel_delta_text, "1000");
         assert_eq!(draft.randomize_text, "100");
-        // WheelDelta only saves when the event text is "Wheel" (C#).
+        // WheelDelta only saves when the event text is "Wheel" .
         draft.event_text = "Wheel".to_string();
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.mouse_x, 10_000);

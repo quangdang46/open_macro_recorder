@@ -4,7 +4,7 @@
 //! `SendInput` `INPUT` structs instead of `mouse_event`/`SetCursorPos`),
 //! `WinHotkeyManager` (RegisterHotKey on a dedicated message-pump thread) and
 //! `WinInputHook`'s WH_KEYBOARD_LL/WH_MOUSE_LL hooks + polling
-//! `WatchAnyInput` (WindowsInput.cs).
+//! `WatchAnyInput`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -127,7 +127,7 @@ pub fn send_mouse_button(code: MouseEventCodes, delta: i32) {
 /// unreachable today — but a bare `send_key(KeyPress)` emitting down-only
 /// would leave the key stuck down (w2-backend-semantics 1.2 / bead
 /// `open-recorder-rs-qa3`). No inter-event delay: the command layer owns
-/// the C# `PauseExecution(100)` gap.
+/// the specified `PauseExecution(100)` gap.
 pub fn send_key(vk: i32, event: KeyboardEventType) {
     let num = pure::keyboard_send_vk(vk);
     // SAFETY: MapVirtualKeyW is a pure lookup; MAPVK_VK_TO_VSC = 0.
@@ -172,7 +172,7 @@ pub fn send_keybd_event(vk: i32, event: KeyboardEventType) {
 }
 
 /// Extra surface (not in `PlatformHost`): type `text` as UTF-16
-/// `KEYEVENTF_UNICODE` key events — the C# original has no equivalent (it
+/// `KEYEVENTF_UNICODE` key events — the specified specified has no equivalent (it
 /// always pastes via clipboard), provided for future use. NOTE: emits one
 /// down+up pair per UTF-16 code unit, so surrogate pairs are NOT paired
 /// downs-then-ups — unverified against any reference; do not wire up
@@ -744,7 +744,7 @@ fn hotkey_pump(
                             // arm on the same thread. A nested dispatch of
                             // the SAME hotkey would then block forever on
                             // `cb`'s mutex — `std::sync::Mutex` is not
-                            // reentrant. Kept as-is: the C# original has
+                            // reentrant. Kept as-is: the specified specified has
                             // the same single-threaded exposure.
                             let mut guard = cb.lock().unwrap_or_else(|e| e.into_inner());
                             // C# wraps the invoke in try/catch — a panicking
@@ -893,17 +893,17 @@ impl RecordedInput {
 /// message-pump thread (WinInputHook.Start/Stop). Events are forwarded to
 /// `on_event` on a separate dispatcher thread so hook callbacks stay fast.
 ///
-/// Compatibility notes vs the C# `WinInputHook`:
+/// Compatibility notes vs the specified `WinInputHook`:
 /// - Keyboard: EVERY event is delivered, `LLKHF_INJECTED` included — the
-///   C# `KeyboardCallback` reads only `VirtualKeyCode` and never checks
+///   `KeyboardCallback` reads only `VirtualKeyCode` and never checks
 ///   `flags`, so playback-injected keys record mid-session just like the
-///   original. Up/down comes from `LLKHF_UP`. The C# recording/pause
+///   specified. Up/down comes from `LLKHF_UP`. The C# recording/pause
 ///   gating and delay-command insertion are recorder concerns; here BOTH
 ///   layers gate — the proc drops events while the recorder's
-///   `accepting` flag is false (hook-time, like the xplat's
+///   `accepting` flag is false (hook-time, like the cross-platform design's
 ///   `_recording && !_paused` check) and `Recorder::on_*` re-checks at
 ///   dispatch time for anything already enqueued.
-/// - Mouse: EVERY hook message is delivered verbatim (the C# default branch
+/// - Mouse: EVERY hook message is delivered verbatim (the specified default branch
 ///   records unknown messages as raw codes); zero-delta wheel messages are
 ///   still delivered and the consumer decides (see `mouse_event_code`).
 /// - The C# hook always returns `CallNextHookEx` — recording never
@@ -920,7 +920,7 @@ pub struct InputHook {
 /// Internal channel payload. `Event` carries the send-side tick
 /// (`GetTickCount64` sampled under the slot lock after the gate check —
 /// same clock domain as `PlatformHost::tick_count`) so `Recorder` DELAYs
-/// measure event-to-event time like the C# synchronous hook callbacks,
+/// measure event-to-event time like the specified synchronous hook callbacks,
 /// not channel-drain time. `Flush` is a
 /// FIFO barrier used by [`InputHook::flush`] for the
 /// drain-before-trim ordering (see `Inner::record_pause_toggle`).
@@ -937,16 +937,16 @@ enum TapMsg {
 /// Single global slot for the event channel: hook procs are plain
 /// `extern "system"` fns and LL hook callbacks always run on the installing
 /// (pump) thread, so one recorder at a time is the supported configuration
-/// (same effective limitation as the C# single `WinInputHook` instance).
+/// (same effective limitation as the specified single `WinInputHook` instance).
 /// The paired [`AtomicBool`] is the recorder's hook-time gate
 /// (`Recorder::accepting_flag`): procs drop events while it is false —
-/// the xplat checks `_recording && !_paused` inside the proc, the
-/// original uninstalls the hooks on pause. It stays a cheap atomic load
+/// the cross-platform design checks `_recording && !_paused` inside the proc, the
+/// specified uninstalls the hooks on pause. It stays a cheap atomic load
 /// because the proc runs on the WH_KEYBOARD_LL/WH_MOUSE_LL callback.
 ///
 /// `owner` is a per-`InputHook::start` id: clears only remove the slot
 /// while that hook still owns it, so a stale pump exit or `Drop` can't
-/// disconnect a NEWER session's channel (the C# has a single
+/// disconnect a NEWER session's channel (the specified has a single
 /// `WinInputHook`; a second `start` while one is live is rejected
 /// instead of silently overwriting the slot).
 struct RecorderSlot {
@@ -973,7 +973,7 @@ impl InputHook {
     /// [`Recorder::accepting_flag`](crate::recording::Recorder::accepting_flag)):
     /// while it reads false the procs still call `CallNextHookEx` but do
     /// not enqueue. Returns `Err` if either hook fails to install or
-    /// another recorder hook is already live (the C# single
+    /// another recorder hook is already live (the specified single
     /// `WinInputHook` equivalent — a second session must not hijack the
     /// first's channel).
     pub fn start(
@@ -989,7 +989,7 @@ impl InputHook {
     /// Like [`InputHook::start`] but the callback also receives the
     /// proc-side event tick (`GetTickCount64` domain — the same clock
     /// `PlatformHost::tick_count` uses). The UI record tap uses this so
-    /// `Recorder` DELAYs measure event-to-event time like the C#
+    /// `Recorder` DELAYs measure event-to-event time like the specified
     /// synchronous hook callbacks (`SysHook_*` runs inside the hook
     /// proc), not channel-drain time.
     pub fn start_stamped(
@@ -1035,12 +1035,12 @@ impl InputHook {
                         gate: accepting,
                     });
                 }
-                // `SystemHook.cs` passes
+                // the specification passes
                 // `Marshal.GetHINSTANCE(Assembly.GetExecutingAssembly()
                 // .GetModules()[0])` as hMod — the main module's
                 // HMODULE, which `GetModuleHandleW(NULL)` returns. Modern
                 // Windows accepts NULL for WH_KEYBOARD_LL/WH_MOUSE_LL,
-                // but passing the real module handle matches the C#.
+                // but passing the real module handle matches the specified.
                 let hmod = HINSTANCE(super::exe_module_handle() as *mut std::ffi::c_void);
                 // SAFETY: LL hooks; the procs are 'static fns.
                 let kbd = unsafe {
@@ -1124,7 +1124,7 @@ impl InputHook {
         // Quit does NOT drop the backlog: `Drop` joins the pump first
         // (unhook + slot clear), so by the time `draining` starts no new
         // event can be enqueued and every queued `Event` predates the
-        // stop mark — delivering them reproduces the C# ordering where
+        // stop mark — delivering them reproduces the specified ordering where
         // the LL-hook callback already recorded the stop-triggering
         // input before `RemoveLast*` trims it.
         let dispatcher =
@@ -1224,7 +1224,7 @@ impl InputHook {
     /// across gate-check + send, so acquiring it here guarantees every
     /// accepted event is already in the channel; the `Flush` marker
     /// then lands behind them in FIFO order. Together with the
-    /// trusted hook-feed path in `Recorder` this reproduces the C#
+    /// trusted hook-feed path in `Recorder` this reproduces the specified
     /// ordering where LL-hook callbacks record synchronously on the
     /// hook thread — by the time the pause/stop handler runs, the
     /// triggering event is already the tail of the command list and
@@ -1317,14 +1317,14 @@ unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: L
     // suppress: the hook still passes the event on).
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: l_param points to a KBDLLHOOKSTRUCT for the duration of the
-        // callback. C# `KeyboardCallback` never inspects `code` — it records
+        // callback. `KeyboardCallback` never inspects `code` — it records
         // EVERY callback (HC_ACTION, HC_NOREMOVE, HC_SYSMODALUP alike), so
         // neither do we.
         {
             let s = unsafe { *(l_param.0 as *const KBDLLHOOKSTRUCT) };
-            // C# `KeyboardCallback` forwards EVERY key event — no injected
+            // `KeyboardCallback` forwards EVERY key event — no injected
             // check — so playback input recorded mid-session lands in the
-            // macro exactly like the original.
+            // macro exactly like the specified behaviour.
             let flags = s.flags.0;
             // `up` = LLKHF_UP bit; `sys` = WM_SYSKEY* wParam — the pure
             // decode lives in windows_pure so it is testable off-Windows.
@@ -1341,7 +1341,7 @@ unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: L
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
             {
-                // Hook-time gate (xplat `_recording && !_paused` inside the
+                // Hook-time gate (cross-platform design `_recording && !_paused` inside the
                 // proc): paused/stopped input is dropped here, never enqueued.
                 // The slot lock is held across gate-check + send — `flush`
                 // relies on that to quiesce in-flight procs.
@@ -1351,7 +1351,7 @@ unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: L
                     // slot lock, after the gate check. Stamping before the
                     // lock let a proc descheduled across a pause/resume
                     // enqueue a pre-resume timestamp (negative DELAY delta
-                    // + `last_event_ms` rewind); the C# uninstalls its
+                    // + `last_event_ms` rewind); the specified uninstalls its
                     // hooks while paused so no such event exists there.
                     // Stamp order now matches enqueue order.
                     let time_ms = super::tick_count();
@@ -1374,7 +1374,7 @@ unsafe extern "system" fn mouse_hook_proc(
     // `extern "system"` proc must not unwind across the FFI boundary.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: l_param points to a MSLLHOOKSTRUCT for the duration of the
-        // callback. C# `MouseCallback` likewise ignores `code` entirely.
+        // callback. `MouseCallback` likewise ignores `code` entirely.
         {
             let s = unsafe { *(l_param.0 as *const MSLLHOOKSTRUCT) };
             let ev = RecordedInput::Mouse {
@@ -1407,12 +1407,12 @@ unsafe extern "system" fn mouse_hook_proc(
 // PauseOnMouse mouse-move watch (mouse-only SystemHook port)
 // ---------------------------------------------------------------------------
 
-/// WM_MOUSEMOVE — the only message C# `PlaybackForm.SysHook_MouseEvent`
+/// WM_MOUSEMOVE — the only message `PlaybackForm.SysHook_MouseEvent`
 /// counts (`mouseEventCode == 512`).
 const WM_MOUSEMOVE_MSG: u32 = 512;
 /// `LLMHF_INJECTED` (MSLLHOOKSTRUCT.flags bit 0): set on `SendInput`
-/// moves. The C# original moved the cursor with `SetCursorPos`, which
-/// its hook never saw as a move; the port injects via `SendInput`
+/// moves. The C# specified moved the cursor with `SetCursorPos`, which
+/// its hook never saw as a move; this implementation injects via `SendInput`
 /// (D2), so without this filter playback's own moves would trip the
 /// pause rule — the hook-side equivalent of the poll's
 /// `INJECTED_MOVE_GRACE_MS`, but exact instead of time-based.
@@ -1440,7 +1440,7 @@ pub fn watch_mouse_moves(mut on_move: Box<dyn FnMut(i64) + Send>) -> Option<Box<
 }
 
 // ---------------------------------------------------------------------------
-// WatchAnyInput (WH_KEYBOARD_LL/WH_MOUSE_LL hook port of SystemHook)
+// WatchAnyInput (WH_KEYBOARD_LL/WH_MOUSE_LL hook implementation of SystemHook)
 // ---------------------------------------------------------------------------
 
 /// Reference `WaitForUserCommand` + `SystemHook`: WH_KEYBOARD_LL and
@@ -1450,15 +1450,15 @@ pub fn watch_mouse_moves(mut on_move: Box<dyn FnMut(i64) + Send>) -> Option<Box<
 /// `InputHook`'s procs deliver the same raw stream (they likewise never
 /// inspect `nCode`), so a one-shot `InputHook` session is the faithful
 /// backend: wheel notches, sub-25 ms taps and pure cursor movement are
-/// all seen event-driven, exactly like the original.
+/// all seen event-driven, exactly like the specified behaviour.
 ///
 /// The watch is a bare [`InputHook`] (Send → blanket [`InputWatch`]):
-/// dropping it unhooks both LL hooks on the pump thread, like the C#
+/// dropping it unhooks both LL hooks on the pump thread, like the specified
 /// `UninstallHooks` on watch teardown. The first observed event fires
 /// `on_input` once and closes the `accepting` gate so the procs stop
 /// enqueueing — the `SystemHook.UninstallHooks`-inside-the-handler
 /// equivalent (the hook pair itself stays installed until the watch is
-/// dropped a beat later; the C# also only unhooks inside the handler or
+/// dropped a beat later; the specified also only unhooks inside the handler or
 /// on the next input event after a timeout, so this is no worse).
 ///
 /// Falls back to the legacy [`watch_any_input_poll`] only when the hook
@@ -1466,7 +1466,7 @@ pub fn watch_mouse_moves(mut on_move: Box<dyn FnMut(i64) + Send>) -> Option<Box<
 /// `RECORDER_TX` slot). The reference would propagate `SetWindowsHookEx`
 /// failure as a `Win32Exception`; the trait can only express
 /// `Option`, and keeping the wait functional via the poll is closer to
-/// the original behaviour than returning `None` (which would silently
+/// the specified behaviour than returning `None` (which would silently
 /// run the wait to timeout/stop).
 pub fn watch_any_input(on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
     // Shared cell so the callback survives a failed `InputHook::start`
@@ -1527,7 +1527,7 @@ impl Drop for AnyInputWatch {
 /// Poll-based fallback for [`watch_any_input`] when the LL-hook session
 /// cannot be installed. `GetAsyncKeyState` misses sub-25 ms taps and
 /// scroll-wheel has no async state at all — the same blind spot the
-/// xplat port's `WatchAnyInput` had (the reference `SystemHook` reference
+/// cross-platform design port's `WatchAnyInput` had (the reference `SystemHook` reference
 /// has neither; it is hook-driven).
 fn watch_any_input_poll(on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
     let stop = Arc::new(AtomicBool::new(false));

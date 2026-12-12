@@ -1,8 +1,8 @@
 import { TextEdit } from "std-widgets.slint";
 
 // RunnerPromptDialog — the compiled runner's (`openrecorder-run` /
-// extp_etl) interactive-prompt surface, ported from
-// src-reference/ExeTemplate/MacroRecorder/{PromptForm.cs,Extensions.cs}:
+// extp_etl) interactive-prompt surface, implemented from
+// reference/ExeTemplate/MacroRecorder/{the specification,the specification}:
 //
 //   MESSAGE BOX command -> Extensions.TopMostMessageBox(text, owner,
 //       "Message", OK, icon 64)          -> mode 0
@@ -12,7 +12,7 @@ import { TextEdit } from "std-widgets.slint";
 //   SET CLIPBOARD prompt    -> PromptForm StringMultiLine -> mode 4
 //   (mode 3 = PromptForm String, single-line — kept for completeness)
 //
-// PromptForm geometry (client 292x120, PromptForm.cs InitializeComponent):
+// PromptForm geometry:
 //   lblPrompt (12,14) = PromptText verbatim (ALSO the window title —
 //   PromptText setter writes both); numericUpDown1 (15,43,75x20,
 //   Min=0 Max=100000 Value=1); textBox1 (13,31,267x48, Multiline only
@@ -20,11 +20,11 @@ import { TextEdit } from "std-widgets.slint";
 //   and there is NO CancelButton — the caption X still closes and the
 //   callers read the current values regardless of DialogResult.
 //
-// internal notes vs WinForms (Slint cannot express these):
+// internal notes vs the desktop UI (Slint cannot express these):
 //  * MessageBox/PromptForm are real OS-modal; here the dialog is a
-//    separate top-level window while the strip keeps running (the C#
+//    separate top-level window while the strip keeps running (the specified
 //    MessageBox is modal to PlaybackForm — input to the strip is NOT
-//    blocked in the port).
+//    blocked in this implementation).
 //  * numericUpDown1's up/down spinner is a plain TextInput; the value
 //    is parsed+clamped Rust-side (0..=100000, fallback = default).
 //  * MessageBox icon glyphs (64=Info / 32=Question) are not drawn.
@@ -135,7 +135,7 @@ export component RunnerPromptDialog inherits Window {
         }
     }
 
-    // IF MESSAGE Yes/No — WinForms MessageBoxButtons.YesNo order
+    // IF MESSAGE Yes/No — the desktop UI MessageBoxButtons.YesNo order
     // (Yes left, No right), same button metrics as btn-ok.
     btn-yes := Rectangle {
         x: 110px;

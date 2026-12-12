@@ -1,8 +1,8 @@
-// UpdateProgress — port of src-reference/MacroRecorder/MacroRecorder/UpdateProgress.cs (284x101 client).
+// UpdateProgress — implementation of the specification (284x101 client).
 // Modeless progress caption while the updater downloads.
-// C# `ControlBox = false` + `FormBorderStyle = FixedSingle`: no caption
-// buttons AND no caption icon in the original (WinForms drops the whole
-// control box, icon included), but the title text stays — so the port
+// `ControlBox = false` + `FormBorderStyle = FixedSingle`: no caption
+// buttons AND no caption icon in the specified behaviour (the desktop UI drops the whole
+// control box, icon included), but the title text stays — so this implementation
 // hides the icon and the X and keeps the title. Native macOS chrome
 // still shows traffic lights (closest available).
 // (UI-9, w8-window-chrome Finding 1.)
@@ -26,11 +26,11 @@ export component UpdateProgressForm inherits DialogWindow {
     title: "Updating Macro Recorder...";
 
     caption-show-close: false;
-    // C# `ControlBox=false` drops the caption icon as well as the
+    // `ControlBox=false` drops the caption icon as well as the
     // buttons; the title text stays (w8-window-chrome Finding 1).
     caption-show-icon: false;
 
-    // label1 at (73,41) — UseWaitCursor in WinForms (busy cursor not
+    // label1 at (73,41) — UseWaitCursor in the desktop UI (busy cursor not
     // expressible here).
     in-out property <string> status-text: "Downloading, please wait...";
 

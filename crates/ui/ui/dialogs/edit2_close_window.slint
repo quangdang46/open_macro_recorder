@@ -1,4 +1,4 @@
-// EditCloseWindowForm — port of EditCloseWindowForm.cs.
+// EditCloseWindowForm — implementation of the specification.
 // Close Window: window-title editable dropdown (live-filled), wildcard
 // NOTE, regex checkbox.
 import { DialogKeyScope, EditDialogBase, DlgButton, DlgCheckBox, EditableCombo, ComboPopup } from "../edit_dialog_base.slint";
@@ -17,12 +17,12 @@ export component EditCloseWindowForm inherits EditDialogBase {
     title-text: "Macro recorder will attempt to close a window with the specified title\n";
 
     in property <[string]> window-titles: [];
-    // C# `Items.Clear()` on refresh -> SelectedIndex = -1; the
+    // `Items.Clear()` on refresh -> SelectedIndex = -1; the
     // editable combo's Text persists (CB_RESETCONTENT keeps edit text).
     changed window-titles => { windows-combo.current-index = -1; }
     in-out property <string> window-title-text;
     /// Mirrors `cmbWindows.SelectedIndex` — set by Rust to the item index
-    /// on a case-insensitive caption match (C# `ComboBox.Text` selects
+    /// on a case-insensitive caption match (`ComboBox.Text` selects
     /// the matching item), else -1.
     in-out property <int> window-title-index: -1;
     in-out property <bool> treat-as-regex: false;
@@ -86,7 +86,7 @@ export component EditCloseWindowForm inherits EditDialogBase {
     }
 
     // Dropdown overlay — declared last so it paints above sibling
-    // controls (a WinForms ComboBox dropdown is a top-level window).
+    // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if windows-combo.open && windows-combo.values.length > 0 : ComboPopup {
         x: 86px;
         y: 136px;
@@ -100,14 +100,14 @@ export component EditCloseWindowForm inherits EditDialogBase {
     }
     } // dlg-keys
 
-    /// `EditCloseWindowForm_Load` sets no `ActiveControl` — WinForms
+    /// `EditCloseWindowForm_Load` sets no `ActiveControl` — the desktop UI
     /// focuses the first tab stop, `btnOk` (TabIndex 0).
     public function focus-primary() {
         dlg-keys.field-focus-claimed = true;
         root.focus-ok-button();
     }
 
-    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// `SaveCommand` validation rejections call `Control.Focus()`
     /// on the offending field (plain focus, no SelectAll) — `focus-field`
     /// maps the reject key to that control.
     public function focus-field(key: string) {

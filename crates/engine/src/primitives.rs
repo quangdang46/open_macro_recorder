@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// Port of Primitives.cs `Rect` — left/top/right/bottom edge semantics,
-/// matching System.Drawing.Rectangle usage in the original.
+/// Port of the specification `Rect` — left/top/right/bottom edge semantics,
+/// matching System.Drawing.Rectangle usage in the specified behaviour.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
     pub left: i32,
@@ -44,12 +44,12 @@ impl Rect {
         self.bottom.wrapping_sub(self.top)
     }
 
-    /// Original `IsEmpty` quirk: true only when ALL edges are zero.
+    /// Specified `IsEmpty` quirk: true only when ALL edges are zero.
     pub const fn is_empty(self) -> bool {
         self.left == 0 && self.top == 0 && self.right == 0 && self.bottom == 0
     }
 
-    /// Original `Ext.GetRectangle(top, left, bottom, right)` argument order.
+    /// Specified `Ext.GetRectangle(top, left, bottom, right)` argument order.
     pub const fn from_edges(top: i32, left: i32, bottom: i32, right: i32) -> Self {
         Self {
             left,
@@ -69,15 +69,15 @@ impl Rect {
     }
 }
 
-/// Port of Primitives.cs `MouseEventCodes`. `Click`/`RightClick` are synthetic
+/// Port of the specification `MouseEventCodes`. `Click`/`RightClick` are synthetic
 /// (-1/-2) and never appear on the wire as raw values. `Other` covers the
-/// C# `Enum.Parse` numeric escape: `(MouseEventCodes)999` stores the raw
+/// `Enum.Parse` numeric escape: `(MouseEventCodes)999` stores the raw
 /// value, `ToString()` emits the number and playback ignores it — exactly
 /// like an undefined enum member in C#.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
 pub enum MouseEventCodes {
-    // Discriminants are auto-assigned (the C# values live in `value()` —
+    // Discriminants are auto-assigned (the specified values live in `value()` —
     // explicit ones would collide with `Other`'s implicit tag).
     LeftButtonDown,
     LeftButtonUp,
@@ -114,7 +114,7 @@ impl MouseEventCodes {
         }
     }
 
-    /// C# `c.ToString()` — the variant name used in .mcr files; undefined
+    /// `c.ToString()` — the variant name used in .mcr files; undefined
     /// numeric values render as the decimal number, like `Enum.ToString`.
     pub fn name(self) -> String {
         match self {
@@ -249,7 +249,7 @@ impl MouseEventCodes {
     }
 }
 
-/// Port of Primitives.cs `CoordinatesMode`.
+/// Port of the specification `CoordinatesMode`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum CoordinatesMode {
     #[default]
@@ -258,7 +258,7 @@ pub enum CoordinatesMode {
     RelativeToCurrentMousePosition,
 }
 
-/// Port of Primitives.cs `ClipboardCompareType` — discriminants match the
+/// Port of the specification `ClipboardCompareType` — discriminants match the
 /// on-disk integer (IfClipboardCommand.ToString writes `(int)CompareType`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -270,7 +270,7 @@ pub enum ClipboardCompareType {
     Empty = 3,
 }
 
-/// Port of Primitives.cs `ShutdownType` — discriminants are the .mcr values
+/// Port of the specification `ShutdownType` — discriminants are the .mcr values
 /// (ShutDown=1, Reboot=2, LogOff=3, Lock=4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -281,7 +281,7 @@ pub enum ShutdownType {
     Lock = 4,
 }
 
-/// Port of Primitives.cs `KeyboardEventType`.
+/// Port of the specification `KeyboardEventType`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum KeyboardEventType {
@@ -292,7 +292,7 @@ pub enum KeyboardEventType {
 }
 
 impl KeyboardEventType {
-    /// C# `GetKeybEventByCode` — the variant name used in .mcr files.
+    /// `GetKeybEventByCode` — the variant name used in .mcr files.
     pub fn name(self) -> &'static str {
         match self {
             Self::KeyUp => "KeyUp",
@@ -326,7 +326,7 @@ impl HotkeyModifiers {
     pub const SHIFT: Self = Self(4);
     pub const WIN: Self = Self(8);
 
-    /// C# `HasFlag` semantics.
+    /// `HasFlag` semantics.
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
@@ -358,7 +358,7 @@ impl std::ops::BitAnd for HotkeyModifiers {
 
 /// Port of `KeyboardCommand.GetKeyByCode` — the full VK->name table used by
 /// the .mcr serializer and `hotkey_string`. Unknown codes render as
-/// `"KeyCode<n>"`, mirroring the C# fallback.
+/// `"KeyCode<n>"`, mirroring the specified fallback.
 pub fn key_name_by_vk(vk: i32) -> String {
     let name = match vk {
         8 => "Back",
@@ -484,7 +484,7 @@ pub fn key_name_by_vk(vk: i32) -> String {
 /// DIFFERENT table from `key_name_by_vk` (`GetKeyByCode`): e.g. VK 33 is
 /// `"Prior"` here but `"PageUP"` there, VK 91 is `"LWin"` vs `"LWindows"`,
 /// VK 16/17/18 are `"ShiftKey"`/`"ControlKey"`/`"Menu"`. `None` = no
-/// `Keys` member (C# `GetName` returns null).
+/// `Keys` member (`GetName` returns null).
 pub fn keys_enum_name(vk: i32) -> Option<&'static str> {
     let name = match vk {
         0 => "None",
@@ -714,7 +714,7 @@ pub fn keys_representation(vk: i32, mods: HotkeyModifiers) -> String {
 // Culture-sensitive string ops (`StringComparison.CurrentCulture`)
 // ---------------------------------------------------------------------------
 //
-// The C# `StartsWith(string)`/`IndexOf(string)`/`EndsWith(string)` overloads
+// The `StartsWith(string)`/`IndexOf(string)`/`EndsWith(string)` overloads
 // used by `MacroCommand.CreateFromCommandString`, `ReadCommandsFromFile`,
 // `KeyboardCommand.GetCodeByKey` and `IfClipboardCommand.EvaluateCondition`
 // compare with the CURRENT CULTURE's linguistic rules, not ordinally.
@@ -734,7 +734,7 @@ pub fn keys_representation(vk: i32, mods: HotkeyModifiers) -> String {
 //   (U+FB00 "ff") and fullwidth forms do NOT expand/match.
 // * `IndexOf` returns the UTF-16 index of the first NON-IGNORABLE matched
 //   char, and callers then do blind `Substring(num + 3)`/`Substring(7)`
-//   UTF-16 slices — the port reproduces that arithmetic exactly.
+//   UTF-16 slices — this implementation reproduces that arithmetic exactly.
 //
 // `String.op_Equality`/`switch` dispatch stays ordinal (C# string equality
 // is ordinal) — only the four comparison entry points below are
@@ -885,7 +885,7 @@ pub fn culture_ends_with(haystack: &str, needle: &str) -> bool {
 }
 
 /// Byte offset of UTF-16 unit `unit` in `s` — the inverse of
-/// `len_utf16` accumulation used by C# `Substring(n)` callers. A unit
+/// `len_utf16` accumulation used by `Substring(n)` callers. A unit
 /// landing strictly inside an astral (surrogate-pair) char maps to that
 /// char's START: C# would emit a lone surrogate there (unrepresentable
 /// in `&str`), and keeping the whole char preserves the downstream
@@ -927,7 +927,7 @@ pub(crate) fn utf16_units_prefix_len(s: &str, units: usize) -> usize {
 
 /// `key.Substring(7)` shared by [`vk_by_key_name`] and the strict
 /// `.mcr` path: drops the first 7 UTF-16 code units unconditionally
-/// (C# `Substring(7)` after the `IndexOf("KeyCode")` hit — NOT the match
+/// (`Substring(7)` after the `IndexOf("KeyCode")` hit — NOT the match
 /// position). Surrogate-split tails go through `from_utf16_lossy`,
 /// matching [`crate::mcr::substring_utf16`].
 pub(crate) fn keycode_tail(key: &str) -> String {
@@ -938,7 +938,7 @@ pub(crate) fn keycode_tail(key: &str) -> String {
 /// including the `"KeyCode<n>"` escape and the Return/Enter and
 /// Prior/PageUP / Next/PageDOWN aliases. Unknown names return 0.
 pub fn vk_by_key_name(key: &str) -> i32 {
-    // C# `GetCodeByKey`: `key.IndexOf("KeyCode") > -1` (ANY position, not
+    // `GetCodeByKey`: `key.IndexOf("KeyCode") > -1` (ANY position, not
     // a prefix; culture-sensitive — `Key\u{AD}Code` and `\u{212A}eyCode`
     // match) then `int.Parse(key.Substring(7))` — an absolute UTF-16
     // offset, whitespace-tolerant, and a FormatException on garbage that

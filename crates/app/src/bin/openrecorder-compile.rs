@@ -1,5 +1,5 @@
 //! `openrecorder-compile` — compile a `.mcr` into a standalone exe
-//! (internal notes.md E5). Port of the `CompileMacro.cs` CLI surface:
+//! (internal design notes E5). Port of the the specification CLI surface:
 //!
 //! ```text
 //! openrecorder-compile <input.mcr> -o <output.exe>
@@ -20,7 +20,7 @@
 //! P+Ctrl pause).
 //!
 //! The `--hideplaybox` / `--blockinput` flags default from the live
-//! `settings.json` (the original embeds the live Settings), so a bare
+//! `settings.json` (the specified behaviour embeds the live Settings), so a bare
 //! flag only ever SETS them — pass `=false` to unset a seeded value
 //! (e.g. `--hideplaybox=false` when `settings.json` has
 //! `hideplaybox=1`). `--licensed` overrides the persisted licence
@@ -57,7 +57,7 @@ const USAGE: &str = "usage: openrecorder-compile <input.mcr> -o <output.exe> \
 
 fn parse_key(value: &str) -> Result<i32> {
     // `.NET int.TryParse` accepts surrounding whitespace — trim so
-    // `--abortkey " 81 "` behaves like the original.
+    // `--abortkey " 81 "` behaves like the specified behaviour.
     let trimmed = value.trim();
     let vk = if let Ok(vk) = trimmed.parse::<i32>() {
         vk
@@ -69,7 +69,7 @@ fn parse_key(value: &str) -> Result<i32> {
             bail!("unrecognised key `{value}` — pass a VK code or a key name")
         }
     };
-    // The original stores whatever `(Keys)` int it is given verbatim in
+    // The specified behaviour stores whatever `(Keys)` int it is given verbatim in
     // the compiled-exe trailer, but the runner's backends consume VK
     // codes as `u16` (`vk as u16` truncates in the SendInput and hotkey
     // paths) — an out-of-range value would silently wrap onto a
@@ -146,7 +146,7 @@ fn parse_args() -> Result<Parsed> {
         input: PathBuf::new(),
         output: None,
         runner: None,
-        // The original embeds the LIVE Settings hotkeys/flags
+        // The specified behaviour embeds the LIVE Settings hotkeys/flags
         // (`MainForm.CompileToEXE` reads `Settings.AbortPlayKey` etc.), so
         // seed from the user's settings.json rather than bare defaults —
         // explicit --* flags still override below.
@@ -300,7 +300,7 @@ fn run() -> Result<()> {
     // to an extension-less name; the CLI matches it. `Path.HasExtension`
     // compatibility: a leading-dot name like `.exe` HAS an extension (no
     // append -> `.exe.exe` would diverge), while a trailing-dot `foo.`
-    // gets `.exe` appended (`foo..exe`, the WinForms quirk).
+    // gets `.exe` appended (`foo..exe`, the the desktop UI quirk).
     let has_extension = {
         let name = requested
             .file_name()
@@ -324,7 +324,7 @@ fn run() -> Result<()> {
     app::ensure_output_differs(&input, &output)?;
 
     // `MainForm.CompileToEXE` shows the trial reminder BEFORE touching
-    // the runner template (MainForm.cs:1144 precedes
+    // the runner template (the specification precedes
     // `AssemblyDefinition.ReadAssembly` at :1164), so it appears even
     // when the template is missing. `compile_macro` is
     // read+parse+`compile_commands` — do the read/parse here so the
@@ -357,7 +357,7 @@ fn run() -> Result<()> {
     let runner = match &args.runner {
         Some(p) => {
             // Any executable-magic file passes `compile_commands`'s
-            // runner check (compatibility: the original's
+            // runner check (compatibility: the specified
             // `AssemblyDefinition.ReadAssembly` accepts any .NET
             // assembly the same way), but only the `openrecorder-run`
             // binary knows how to play the appended payload — warn on

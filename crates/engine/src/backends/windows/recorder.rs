@@ -1,16 +1,16 @@
 //! `InputRecorder` implementation for Windows — the platform half of
-//! `WinInputHook` (WindowsInput.cs): WH_KEYBOARD_LL + WH_MOUSE_LL hooks
+//! `WinInputHook`: WH_KEYBOARD_LL + WH_MOUSE_LL hooks
 //! (see `input::InputHook`) feeding the shared [`Recorder`] state machine
 //! in `crate::recording`.
 //!
 //! The C# hook gated events on `_recording && !_paused` inside the hook
-//! proc; the xplat does the same with an atomic check. Here the
+//! proc; the cross-platform design does the same with an atomic check. Here the
 //! [`Recorder`]'s `accepting` flag (an `Arc<AtomicBool>` mirror of
 //! `accepts_events`) is handed to [`InputHook`], whose procs drop gated
 //! events before enqueueing — plus the dispatch-time `accepts_events`
 //! gate in `Recorder::on_*` stays as the authoritative second layer.
 //!
-//! Divergence note: the C# hook casts *every* unrecognized hook message
+//! Divergence note: the specified hook casts *every* unrecognized hook message
 //! to `MouseEventCodes` verbatim; `MouseEventCodes::Other(msg)` preserves
 //! those raw ids (XBUTTON etc.) the same way.
 
@@ -98,10 +98,10 @@ impl InputRecorder for WinInputRecorder {
         lock(&self.shared.recorder).set_commands_changed(callback);
     }
 
-    /// C# `WinInputHook.Start`: install both LL hooks on the pump thread
+    /// `WinInputHook.Start`: install both LL hooks on the pump thread
     /// AND arm the core recorder. Returns false when hook installation
-    /// fails (`_recording = ok` in the C#). C# also early-returns `true`
-    /// when already recording (`WindowsInput.cs` `if (_recording)
+    /// fails (`_recording = ok` in the specified). C# also early-returns `true`
+    /// when already recording (the specification `if (_recording)
     /// return true`) — without the guard a second `start()` would clear
     /// the live command list and then fail hook install on the occupied
     /// recorder slot, silently killing session 1.
@@ -165,8 +165,8 @@ impl InputRecorder for WinInputRecorder {
         lock(&self.shared.recorder).trim_last_mouse_clicks(host, settings);
     }
 
-    /// C# `Stop`: unhook first, `TimeEndPeriod(2)`, then trim trailing
-    /// DELAYs and hand back the recorded list. xplat ordering: clear
+    /// `Stop`: unhook first, `TimeEndPeriod(2)`, then trim trailing
+    /// DELAYs and hand back the recorded list. cross-platform design ordering: clear
     /// `_recording` BEFORE `UnhookWindowsHookEx` so no event enqueued
     /// between the flag flip and the unhook can pass `accepts_events`.
     fn stop(&mut self) -> Vec<SharedCommand> {
@@ -199,7 +199,7 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput, event_ms: i64) {
             // up -> KeyUp/KeyDown; sys (WM_SYSKEY*) -> on_sys_key_event_at
             // — the route decision lives in windows_pure (unit-tested).
             let d = recorded_key_dispatch(vk, up, sys);
-            // C# `SysHook_KeyboardEvent`: WM_SYSKEYUP bypasses the
+            // `SysHook_KeyboardEvent`: WM_SYSKEYUP bypasses the
             // empty-list/just-resumed skip that WM_KEYUP gets.
             if d.sys {
                 rec.on_sys_key_event_at(d.vk, d.event, event_ms, host, &settings);
@@ -220,8 +220,8 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput, event_ms: i64) {
             }
             RecordedMouseDispatch::Wheel(code) => {
                 // `(int)mouseData / 65536` — signed division of the WHOLE
-                // DWORD per reference SystemHook.cs:147, so the low MK_*
-                // word stays in (the xplat's clean-high-word read diverges
+                // DWORD per reference the specification, so the low MK_*
+                // word stays in (the cross-platform design's clean-high-word read diverges
                 // for negative deltas with modifier flags held). The
                 // `/ 120` notch step happens in `on_mouse_wheel_inner`.
                 // C# records the command even when the delta is zero.
@@ -236,7 +236,7 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput, event_ms: i64) {
                     &settings,
                 );
             }
-            // C# `SysHook_MouseEvent` records EVERY message verbatim —
+            // `SysHook_MouseEvent` records EVERY message verbatim —
             // `(MouseEventCodes)mouseEventCode` preserves unknown ids
             // (XBUTTON 523-525, etc.) with WheelDelta = 0.
             RecordedMouseDispatch::Other(other) => rec.on_mouse_button_at(

@@ -1,7 +1,7 @@
 //! Flow / structural commands — ports of `LabelCommand`, `CommentCommand`,
 //! `BreakpointCommand`, `GotoCommand`, `ExitLoopCommand`, `ElseCommand`,
 //! `EndIfCommand`, `EndRepeatCommand`, `PausePlaybackCommand` and
-//! `PlayMacroCommand` from `SimpleCommands.cs`, plus the `SkipToENDIF` /
+//! `PlayMacroCommand` from the specification, plus the `SkipToENDIF` /
 //! `SkipToELSEOrENDIF` depth-counted scans shared with the IF commands.
 
 use crate::command::{CommandContext, CommandKind, MacroCommand};
@@ -164,7 +164,7 @@ impl MacroCommand for GotoCommand {
         let command_index = ctx.label_index(&self.label_name)?;
         if let Some(repeat) = ctx.repeaters.last() {
             // The boundary is the LAST EndRepeatCommand after the repeat
-            // start (faithful to the C# scan, not nesting-matched). `num != 0`
+            // start (faithful to the specified scan, not nesting-matched). `num != 0`
             // means "an EndRepeat was found" since index 0 can't be one here.
             let mut last_end_repeat = 0usize;
             for i in repeat.command_index..ctx.commands.len() {
@@ -175,7 +175,7 @@ impl MacroCommand for GotoCommand {
             if last_end_repeat != 0
                 && (command_index < repeat.command_index || command_index > last_end_repeat)
             {
-                // C# `RepeatersStack.Pop()` then
+                // `RepeatersStack.Pop()` then
                 // `repeatCommand.ResetInternalCounter()` — the counter
                 // lives on the shared command object, so the reset hits
                 // every REMAINING entry pushed for the same REPEAT
@@ -248,7 +248,7 @@ impl MacroCommand for ExitLoopCommand {
         };
         match end {
             Some(i) => {
-                // C# `RepeatersStack.Pop()` throws InvalidOperationException
+                // `RepeatersStack.Pop()` throws InvalidOperationException
                 // on an empty stack — an unhandled worker exception that
                 // kills the process (PlaybackForm has no try/catch).
                 // Rust deliberately survives: the panic routes through the
@@ -258,7 +258,7 @@ impl MacroCommand for ExitLoopCommand {
                 }
                 // C# pops the repeater and resets its counter on success;
                 // dropping it here is observably identical — EXCEPT the
-                // counter is shared per command in the C#, so remaining
+                // counter is shared per command in the specified, so remaining
                 // entries for the same REPEAT must see the reset.
                 if let Some(popped) = ctx.repeaters.pop() {
                     for r in ctx.repeaters.iter_mut() {
@@ -331,7 +331,7 @@ impl MacroCommand for EndRepeatCommand {
             let again = state.iterate();
             (again, state.command_index, state.iteration)
         };
-        // C# `Iterate()` mutates `mInternalLoopCounter` on the shared
+        // `Iterate()` mutates `mInternalLoopCounter` on the shared
         // RepeatCommand object — every live stack entry for the same
         // REPEAT observes it (a GOTO-re-entered REPEAT has multiple
         // entries for one command). Propagate to same-command siblings.
@@ -343,7 +343,7 @@ impl MacroCommand for EndRepeatCommand {
         if jump {
             return Some(command_index);
         }
-        // C# `RepeatersStack.Pop()` with NO `ResetInternalCounter` —
+        // `RepeatersStack.Pop()` with NO `ResetInternalCounter` —
         // `Iterate()` already zeroed the (shared) counter.
         ctx.repeaters.pop();
         None
@@ -787,7 +787,7 @@ mod tests {
     #[test]
     fn endrepeat_iterate_propagates_to_same_command_siblings() {
         // Two live entries for the SAME REPEAT (a GOTO back-edge
-        // re-executed it): the C# `Iterate()` mutates the shared
+        // re-executed it): the specified `Iterate()` mutates the shared
         // command counter, so BOTH entries must advance.
         let commands = vec![
             cmd(CommandKind::Repeat),
@@ -832,7 +832,7 @@ mod tests {
     fn goto_pop_reset_hits_same_command_siblings() {
         // REPEAT@0 .. ENDOREPEAT@3 ; label "out"@5 outside -> pop. A
         // second live entry for the same REPEAT keeps its slot but its
-        // counter must reset (C# `ResetInternalCounter` hits the shared
+        // counter must reset (`ResetInternalCounter` hits the shared
         // command object).
         let commands = vec![
             cmd(CommandKind::Repeat),
@@ -1054,7 +1054,7 @@ mod tests {
 
     #[test]
     fn comment_payload_is_not_escaped_like_csharp() {
-        // C# `ToString()` concatenates CommentText raw (no " : " escaping).
+        // `ToString()` concatenates CommentText raw (no " : " escaping).
         let c = CommentCommand {
             text: "a : b".into(),
         };

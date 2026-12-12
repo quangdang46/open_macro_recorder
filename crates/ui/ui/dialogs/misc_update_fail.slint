@@ -1,4 +1,4 @@
-// UpdateFailForm — port of src-reference/MacroRecorder/MacroRecorder/UpdateFailForm.cs (516x392 client).
+// UpdateFailForm — implementation of the specification (516x392 client).
 // "Updates expired": sad face, 3 radio choices, serial-entry group, OK.
 
 import { DialogKeyScope, GroupBoxPanel, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
@@ -16,7 +16,7 @@ export component UpdateFailForm inherits DialogWindow {
     min-height: 424px;
     max-height: 424px;
     default-font-size: 11px;
-    // C# `UpdateFailForm.$this.Icon` — the dedicated small form icon
+    // `UpdateFailForm.$this.Icon` — the dedicated small form icon
     // (32+16 BMPs in the .resources), NOT the app icon.
     icon: @image-url("../../../../assets/recorder/Icons/form_icon.png");
     caption-icon: @image-url("../../../../assets/recorder/Icons/form_icon.png");
@@ -33,7 +33,7 @@ export component UpdateFailForm inherits DialogWindow {
     in-out property <string> serial: "";
 
     callback ok();
-    // Caption X — C# `Updater` ignores `ShowDialog()`'s result entirely
+    // Caption X — `Updater` ignores `ShowDialog()`'s result entirely
     // and there is no CancelButton, so X just closes the sheet without
     // applying `choice`.
     callback dismissed();
@@ -117,7 +117,7 @@ export component UpdateFailForm inherits DialogWindow {
             y: 22px;
             text: "Username:";
             // grpSerial.Enabled=false until "Enter a new serial" —
-            // WinForms disabled Label renders GrayText.
+            // the desktop UI disabled Label renders GrayText.
             color: root.choice == 2 ? #000000 : #6d6d6d;
         }
         DlgEdit {
@@ -151,7 +151,7 @@ export component UpdateFailForm inherits DialogWindow {
         width: 75px;
         height: 23px;
         text: "OK";
-        // C# `AcceptButton` — themed default-button border.
+        // `AcceptButton` — themed default-button border.
         default-button: true;
         clicked => { root.ok(); }
     }
@@ -161,7 +161,7 @@ export component UpdateFailForm inherits DialogWindow {
         x: 12px;
         y: 357px;
         width: 344px;
-        text: "PS. And remember, you can always send a note to support@OpenMacroRecorder.com...\nTalk to us, we're friendly people!";
+        text: "PS. And remember, you can always open an issue on GitHub...\nTalk to us, we're friendly people!";
         color: #6D6D6D;
         wrap: word-wrap;
     }

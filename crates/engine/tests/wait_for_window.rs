@@ -4,7 +4,7 @@
 //! on-disk token is `WAIT FOR` (`CommandName` stays `"WAIT FOR WINDOW"`);
 //! the on-disk tail is `<caption> : <appear|disappear> : <ms> : <regex>`
 //! (reference `MacroCommand.CreateFromCommandString`, reference
-//! `MacroRecorder/MacroRecorder/MacroCommand.cs:260-275`, and
+//! the specification, and
 //! `WaitForWindowCommand.ToString` `:44-48`).
 //!
 //! Reference quirks pinned here:
@@ -58,7 +58,7 @@ fn wait_for_lines(cmds: &[SharedCommand]) -> Vec<String> {
 
 /// `84-wait-for-window-match.mcr`: regex vs plain captions, `::` title
 /// escapes, wildcard/plain-text titles, an invalid-regex caption (the
-/// C# `new Regex` catch -> `WindowExists` false), a partial tail
+/// `new Regex` catch -> `WindowExists` false), a partial tail
 /// (`WAIT FOR : MissingTail : appear` — no ms/regex fields -> ms=0,
 /// regex=false, i.e. wait-forever-appear), and a `<int> : ` delay
 /// prefix. 13 commands: COMMENT + 10 WAIT FOR + DELAY + WAIT FOR.
@@ -155,7 +155,7 @@ fn wait_for_tail_sequential_try_semantics() {
     assert_eq!(wait_for_lines(&cmds), vec!["WAIT FOR : t : appear : 0 : 0"]);
 }
 
-/// Reference `WinApi.WindowExists` matching semantics via the ported
+/// Reference `WinApi.WindowExists` matching semantics via the implemented
 /// predicate `command::window_exists_item_match`:
 /// - regex arm: `RegexOptions.IgnoreCase` — case-insensitive `IsMatch`.
 /// - plain arm: `item.Trim() == caption.Trim()` is ORDINAL
@@ -163,10 +163,10 @@ fn wait_for_tail_sequential_try_semantics() {
 ///   so a case-different literal still matches through `Like`.
 /// - invalid regex pattern -> `catch {}` -> treated as NO regex (the
 ///   port passes `None`, falling back to the plain `Like` arm — NOTE:
-///   the C# returns `false` outright on regex-compile failure; see
-///   `docs/internal notes.md` if this diverges).
+///   the specified returns `false` outright on regex-compile failure; see
+///   `docs/internal design notes` if this diverges).
 #[test]
-fn window_exists_matching_case_sensitivity_per_reference() {
+fn window_exists_matching_case_sensitivity_per_spec() {
     let re = regex::RegexBuilder::new("note.*")
         .case_insensitive(true)
         .build()

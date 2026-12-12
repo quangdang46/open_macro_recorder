@@ -1,4 +1,4 @@
-// EditCSharpForm — port of src-reference/MacroRecorder/MacroRecorder/EditCSharpForm.cs.
+// EditCSharpForm — implementation of the specification.
 // RUN C# command editor. Unlike the other edit dialogs this one is a large
 // SIZABLE form (ClientSize 756x577, MinimumSize 769x607 outer,
 // FormBorderStyle=Sizable=4, MaximizeBox=true, MinimizeBox=false —
@@ -16,12 +16,12 @@ export component EditCSharpForm inherits DialogWindow {
     resize-border-width: 8px;
     in property <bool> chrome-dark: false;
     dark-chrome: chrome-dark;
-    // Custom WinForms caption (no-frame): standard 32px caption + 577px
+    // Custom the desktop UI caption (no-frame): standard 32px caption + 577px
     // client = 609px outer. C# FormBorderStyle=Sizable(4) — resizable;
     // MaximizeBox=true but MinimizeBox=false (BaseEditForm) -> max/close
     // buttons only; ShowIcon=false -> no caption icon.
     // C# MinimumSize=769x607 is an OUTER floor incl. the ~16x39px
-    // WinForms frame -> client floor ~753x568 -> our outer floor
+    // the desktop UI frame -> client floor ~753x568 -> our outer floor
     // 753x600 (32px caption replaces the frame's ~39px). Dialog .slint
     // files use unscaled C# units 1:1 (only main_window.slint carries
     // the 0.667 MS-Sans-Serif autoscale), so 753x600 IS the faithful
@@ -41,7 +41,7 @@ export component EditCSharpForm inherits DialogWindow {
     background: #f0f0f0;
     title: "Edit selected command";
 
-    // CSharpCode (multiline, accepts tabs in WinForms — Slint TextInput has
+    // CSharpCode (multiline, accepts tabs in the desktop UI — Slint TextInput has
     // no tab insertion, noted as a divergence).
     in-out property <string> code: "";
     // Rust-driven zoom state for the caption restore glyph.
@@ -136,7 +136,7 @@ export component EditCSharpForm inherits DialogWindow {
     callback ok();
     callback cancel();
 
-    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// `SaveCommand` validation rejections call `Control.Focus()`
     /// on the offending field (plain focus, no SelectAll) — `focus-field`
     /// maps the reject key to that control.
     public function focus-field(key: string) {

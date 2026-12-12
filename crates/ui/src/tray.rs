@@ -1,8 +1,8 @@
 //! System-tray icon for the Hotkey Macro Launcher — the `NotifyIcon` +
-//! `ContextMenuStrip` port (reference-design `MainForm.cs`
+//! `ContextMenuStrip` port (the reference design the specification
 //! `InitializeComponent`, lines ~299-322).
 //!
-//! C# compatibility:
+//! behaviour compatibility:
 //! - `_notifyIcon1.Text = "Hotkey Macro Launcher"` -> [`TRAY_TOOLTIP`].
 //! - `_notifyIcon1.Icon = Icons.LoadAppIcon()` (the launcher `app.ico`)
 //!   -> decoded to RGBA via the `image` crate (`ico` feature) and handed
@@ -34,7 +34,7 @@
 //! `cfg(any(windows, target_os = "macos"))`; the menu model above is
 //! platform-free so it stays unit-testable everywhere. On other
 //! platforms the launcher still runs windowed — documented in
-//! internal notes.md E6.
+//! internal design notes E6.
 
 use std::path::{Path, PathBuf};
 
@@ -53,7 +53,7 @@ pub enum TrayMenuItem {
     Exit,
 }
 
-/// `_contextMenuStrip1.Items.AddRange(...)` order (MainForm.cs:307-310).
+/// `_contextMenuStrip1.Items.AddRange(...)` order.
 pub fn tray_menu_items() -> [TrayMenuItem; 3] {
     [
         TrayMenuItem::Show,
@@ -75,7 +75,7 @@ pub fn tray_menu_label(item: TrayMenuItem) -> Option<&'static str> {
 /// What the tray layer asks the host to do. The host maps
 /// [`TrayEvent::ShowWindow`] onto `LauncherRuntime::request_show` and
 /// [`TrayEvent::Exit`] onto `LauncherRuntime::request_exit` (then
-/// `runtime.save()` + `slint::quit_event_loop()` — the C#
+/// `runtime.save()` + `slint::quit_event_loop()` — the specified
 /// `Application.Exit` -> `MainForm_FormClosing` ->
 /// `SaveHotkeysToRegistry` path).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,18 +88,18 @@ pub enum TrayEvent {
 }
 
 /// `<repo>/assets/launcher/app.ico` — `Icons.LoadAppIcon()` reads the
-/// same file in C# (`MainForm.ico` embedded resource; the port keeps the
+/// same file in C# (`MainForm.ico` embedded resource; this implementation keeps the
 /// extracted asset).
 pub fn default_icon_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/launcher/app.ico")
 }
 
 /// Decode an `.ico`/image file to the RGBA buffer `tray_icon::Icon`
-/// wants. WinForms `NotifyIcon` picks a size-appropriate frame (~16-32px
+/// wants. the desktop UI `NotifyIcon` picks a size-appropriate frame (~16-32px
 /// for the tray); `image` 0.25's `IcoDecoder::new` always selects the
 /// highest-bpp/largest `DirEntry` (`best_entry` is private — no frame
 /// selection API is exposed), so `load_from_memory` hands the tray a
-/// larger frame than WinForms would. Residual: the OS downscales it;
+/// larger frame than the desktop UI would. Residual: the OS downscales it;
 /// picking a ~32px frame would need a hand-rolled ICO directory parse.
 pub fn icon_rgba(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -163,7 +163,7 @@ mod imp {
     impl LauncherTray {
         /// Build with the default `app.ico`. A missing/undecodable icon
         /// logs to stderr and builds without one rather than failing
-        /// startup (the C# `Icons.LoadAppIcon` would throw, but a tray
+        /// startup (the specified `Icons.LoadAppIcon` would throw, but a tray
         /// icon is non-essential chrome).
         pub fn new() -> Result<Self, String> {
             Self::with_icon_path(Some(&default_icon_path()))
@@ -205,7 +205,7 @@ mod imp {
                 .map_err(|e| e.to_string())?;
             menu.append(&exit_item).map_err(|e| e.to_string())?;
 
-            // WinForms NotifyIcon shows its ContextMenuStrip on right-click
+            // the desktop UI NotifyIcon shows its ContextMenuStrip on right-click
             // only; tray-icon's default also opens it on left-click.
             let mut builder = TrayIconBuilder::new()
                 .with_tooltip(TRAY_TOOLTIP)
@@ -235,7 +235,7 @@ mod imp {
         /// one `LauncherRuntime::request_show`/`request_exit`.
         pub fn poll_events(&self) -> Vec<TrayEvent> {
             let mut events = Vec::new();
-            // `notifyIcon1_DoubleClick` — WinForms `NotifyIcon.WndProc`
+            // `notifyIcon1_DoubleClick` — the desktop UI `NotifyIcon.WndProc`
             // routes WM_L/R/MBUTTONDBLCLK to `WmMouseDown(_, 2)` ->
             // `OnDoubleClick` for ANY button, so right/middle
             // double-clicks restore the window too.

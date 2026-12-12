@@ -1,4 +1,4 @@
-// ExceptionForm — port of src-reference/MacroRecorder/MacroRecorder/ExceptionForm.cs (643x333 client).
+// ExceptionForm — implementation of the specification (643x333 client).
 // "Exception": read-only multiline error text + copy-details + close.
 
 import { DialogKeyScope, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
@@ -36,7 +36,7 @@ export component ExceptionForm inherits DialogWindow {
         height: parent.height;
         ok => { root.closed(); }
         // No `cancel` binding: C# sets only AcceptButton=btnClose with
-        // no CancelButton, so Esc is a no-op in WinForms.
+        // no CancelButton, so Esc is a no-op in the desktop UI.
     Text {
         x: 12px;
         y: 9px;
@@ -74,7 +74,7 @@ export component ExceptionForm inherits DialogWindow {
     }
     } // dlg-keys
 
-    /// ExceptionForm.cs TabIndex 0 = txException (read-only is fine —
+    /// the specification TabIndex 0 = txException (read-only is fine —
     /// C# focuses it too).
     public function focus-primary() {
         dlg-keys.field-focus-claimed = true;

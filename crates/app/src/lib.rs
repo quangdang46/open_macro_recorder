@@ -1,8 +1,8 @@
-//! Compile-to-EXE (internal notes.md E5, option (a)) — a Rust-built runner
-//! template replaces the original `extp.etl` .NET assembly.
+//! Compile-to-EXE (internal design notes E5, option (a)) — a Rust-built runner
+//! template replaces the specified behaviour `extp.etl` .NET assembly.
 //!
 //! Layout of a compiled exe, appended after the `openrecorder-run` template
-//! bytes (self-extracting, our own design — the original patched a
+//! bytes (self-extracting, our own design — the specified behaviour patched a
 //! `MacroRecorder.MacroText.txt` embedded resource with Mono.Cecil, which has
 //! no Rust equivalent):
 //!
@@ -13,10 +13,10 @@
 //! <payload: serialize_with_trailer() output — command lines + trailer>
 //! ```
 //!
-//! [`compile_macro`] is the `CompileMacro.cs` port (30-command trial cap
-//! included — gated on the `licensed` flag like the C# `verifyResult`
+//! [`compile_macro`] is the the specification port (30-command trial cap
+//! included — gated on the `licensed` flag like the specified `verifyResult`
 //! check). [`play_payload`] is the
-//! `MacroRunner/Program.cs` port: split the trailer, parse the commands,
+//! the specification port: split the trailer, parse the commands,
 //! play through [`PlaybackEngine`] on the real OS backend (only the
 //! playback-prompt role is headless).
 
@@ -41,7 +41,7 @@ pub const PAYLOAD_MAGIC: &[u8] = b"\n-- openrecorder-rs compiled macro payload v
 
 /// Marker bytes every `openrecorder-run` build carries in its image so
 /// [`compile_commands`] can verify a `--runner` template really IS the
-/// runner — the analogue of the original's
+/// runner — the analogue of the specified
 /// `AssemblyDefinition.ReadAssembly` + `GetResByName` throwing when the
 /// template is not the expected assembly. `openrecorder-run` keeps the
 /// bytes alive via `black_box` in `main`; `compile_commands` itself also
@@ -52,16 +52,16 @@ pub const RUNNER_TEMPLATE_MARKER: &[u8] = b"openrecorder-rs:openrecorder-run:run
 /// Byte length of the little-endian u64 payload length following the magic.
 const PAYLOAD_LEN_SIZE: usize = 8;
 
-/// Trial-build command cap — `CompileMacro.cs:37-42` truncates to the first
+/// Trial-build command cap — the specification truncates to the first
 /// 30 commands when unlicensed. [`compile_commands`] applies it only when
-/// `licensed == false` (the C# `verifyResult != OK` gate).
+/// `licensed == false` (the specified `verifyResult != OK` gate).
 pub const TRIAL_COMMAND_LIMIT: usize = 30;
 
-/// C# `MessageBox` text for the trial cap, surfaced on stderr instead.
+/// `MessageBox` text for the trial cap, surfaced on stderr instead.
 pub const TRIAL_LIMIT_MESSAGE: &str =
     "Only the first 30 commands will be compiled in the trial version";
 
-/// What [`compile_macro`] did — mirrors the information the C# `Compile`
+/// What [`compile_macro`] did — mirrors the information the specified `Compile`
 /// method surfaces through dialogs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompileReport {
@@ -97,10 +97,10 @@ pub fn append_payload(template: &[u8], payload: &[u8]) -> Vec<u8> {
 /// 2. **Overlay-tolerant**: accept the first (rightmost) occurrence
 ///    whose `payload_start + len <= EOF` — i.e. the payload ends where
 ///    its own length says and ANY trailing bytes are ignored. The
-///    original's Cecil resource-swap lives INSIDE the PE image, so it is
+///    specified's Cecil resource-swap lives INSIDE the PE image, so it is
 ///    immune to arbitrary post-image overlays (concatenated files,
 ///    non-Authenticode signature schemes, installer wrappers, Mach-O
-///    `codesign` blobs); this pass is the port's analogue. It only runs
+///    `codesign` blobs); this pass is this implementation's analogue. It only runs
 ///    when the strict pass found nothing, so a payload that already
 ///    validates exactly is never reinterpreted.
 pub fn extract_embedded_payload(bytes: &[u8]) -> Option<&[u8]> {
@@ -111,7 +111,7 @@ fn extract_payload_pass(bytes: &[u8], allow_trailing_overlay: bool) -> Option<&[
     // Authenticode signing (and other overlay tools) append data AFTER
     // the payload — the PKCS#7 certificate table lives at end-of-file,
     // pointed to by `IMAGE_DIRECTORY_ENTRY_SECURITY` (a file offset,
-    // not an RVA). The original is immune (Cecil patches a manifest
+    // not an RVA). The specified behaviour is immune (Cecil patches a manifest
     // resource inside the PE); mirror that by also accepting the
     // payload when it ends where the certificate table begins.
     let signed_end = pe_signed_payload_end(bytes);
@@ -134,7 +134,7 @@ fn extract_payload_pass(bytes: &[u8], allow_trailing_overlay: bool) -> Option<&[
             let signed = signed_end.is_some_and(lands_at);
             // Overlay pass: the payload need only fit before EOF —
             // trailing bytes (signature blobs, concatenated data) are
-            // ignored like the original's in-PE resource read.
+            // ignored like the specified in-PE resource read.
             let overlaid = allow_trailing_overlay
                 && start
                     .checked_add(payload_len)
@@ -229,7 +229,7 @@ fn find_magic(haystack: &[u8]) -> Option<usize> {
 /// ELF, Mach-O (32/64-bit, both endians) or a FAT/universal binary.
 /// Used to (a) gate payload extraction so plain text files can't be
 /// mistaken for compiled exes, and (b) sanity-check the `--runner`
-/// template before embedding (the original's
+/// template before embedding (the specified
 /// `AssemblyDefinition.ReadAssembly` threw on non-assemblies).
 fn is_executable_image(bytes: &[u8]) -> bool {
     bytes.len() >= 4
@@ -260,7 +260,7 @@ pub enum PayloadSource {
     RawMcrPack,
     /// Plain `.mcr` text passed as a file argument: NO trailer extraction —
     /// every line goes through the strict parse, so a stray `abortkey=`
-    /// line is an unknown-command error exactly like the original's
+    /// line is an unknown-command error exactly like the specified
     /// file-open path (`ReadCommandsFromFile` has no trailer concept).
     RawMcr,
 }
@@ -272,7 +272,7 @@ pub enum PayloadSource {
 /// `.mcr` extension (see [`read_payload_file`]). The returned
 /// [`PayloadSource`] tells the caller which parse mode applies.
 pub fn payload_from_bytes(bytes: &[u8]) -> Result<(String, PayloadSource)> {
-    // The original `new StreamReader(stream)` decodes UTF-8 with U+FFFD
+    // The specified behaviour `new StreamReader(stream)` decodes UTF-8 with U+FFFD
     // replacement and never fails on byte content — same for the
     // non-compiled file branch.
     //
@@ -315,20 +315,20 @@ pub struct TolerantParseOutcome {
 /// Unknown lines are dropped silently: the reference `extp_etl` would
 /// crash here (`Add(null)` → NRE), but the strict `ReadCommandsFromFile`
 /// path already skips them under the never-crash policy
-/// (internal notes.md E5/L-residuals), so the runner does the same.
+/// (internal design notes E5/L-residuals), so the runner does the same.
 ///
 /// A MALFORMED line is different (APP-4): a known keyword whose fields
-/// fail to parse (e.g. `DELAY : notanint` — the original's `int.Parse`
+/// fail to parse (e.g. `DELAY : notanint` — the specified `int.Parse`
 /// throw). It is reported in [`TolerantParseOutcome::malformed`] instead
 /// of being dropped: the caller must refuse to play the payload, so a
 /// corrupt compiled exe fails loudly with exit 1 and plays NOTHING —
-/// the original's observable outcome (crash, nothing played) minus the
+/// the specified observable outcome (crash, nothing played) minus the
 /// crash. Reachable only via hand-edited or damaged payloads — compiled
 /// exes emit well-formed lines.
 pub fn parse_commands_tolerant(text: &str) -> TolerantParseOutcome {
     let mut commands = Vec::new();
     let mut malformed = Vec::new();
-    // extp_etl `Program.cs` splits the payload on `"\n"` ONLY (not
+    // extp_etl the specification splits the payload on `"\n"` ONLY (not
     // `StreamReader.ReadLine`) — a lone `\r` stays inside the line and
     // is removed by the per-line `Trim()` below.
     for (i, line) in text.split('\n').enumerate() {
@@ -353,10 +353,10 @@ pub fn parse_commands_tolerant(text: &str) -> TolerantParseOutcome {
 
 /// Compile `input.mcr` into a standalone exe: parse the commands, serialize
 /// them with the settings trailer ([`eng::serialize_with_trailer`] — the
-/// `CompileMacro.cs` resource layout), and append the payload to the
+/// the specification resource layout), and append the payload to the
 /// `openrecorder-run` template binary.
 ///
-/// `licensed` mirrors the C# `verifyResult != VerifyResult.OK` gate —
+/// `licensed` mirrors the specified `verifyResult != VerifyResult.OK` gate —
 /// callers pass the persisted licence state (`LicenseChecker` in the UI,
 /// `load_license` + `verify_credentials` for the CLI).
 pub fn compile_macro(
@@ -393,7 +393,7 @@ pub fn compile_macro(
 /// `file.compile-exe` path compiles the live document collection
 /// without round-tripping through a temp `.mcr`.
 ///
-/// `licensed` mirrors the C# `verifyResult != VerifyResult.OK` gate:
+/// `licensed` mirrors the specified `verifyResult != VerifyResult.OK` gate:
 /// the 30-command cap and reminder only apply to unlicensed builds.
 /// Callers pass persisted licence state — the UI's `is_licensed`, the
 /// CLI's `load_license` + `verify_credentials`.
@@ -435,7 +435,7 @@ pub fn compile_commands(
         )
     })?;
 
-    // The template must be a runnable executable — the C#
+    // The template must be a runnable executable — the specified
     // `AssemblyDefinition.ReadAssembly` throws on non-assemblies. The
     // port requires BOTH a known binary magic (PE / Mach-O / ELF / FAT)
     // AND the [`RUNNER_TEMPLATE_MARKER`] bytes every `openrecorder-run`
@@ -478,7 +478,7 @@ pub fn compile_commands(
     let write_result = std::fs::write(&tmp, &exe)
         .with_context(|| format!("cannot write {}", tmp.display()))
         .and_then(|()| {
-            // The output must be directly executable (the C# `asm.Write`
+            // The output must be directly executable (the specified `asm.Write`
             // produces a runnable .exe; on Unix the template's mode isn't
             // carried over by `fs::write`, which creates 0644).
             #[cfg(unix)]
@@ -509,12 +509,12 @@ pub fn compile_commands(
     })
 }
 
-/// `MacroRunner/Program.cs` port: split the settings trailer, parse the
+/// the specification port: split the settings trailer, parse the
 /// command lines, play via `PlaybackEngine`, and block until
 /// `PlaybackEvent::Finished`. Returns the process exit code
 /// (0 on completion — including an EMPTY macro: the reference
 /// `extp_etl` has no empty check, `PlaybackForm` plays zero commands
-/// and auto-closes; the exit-1 "Empty macro." came from the xplat
+/// and auto-closes; the exit-1 "Empty macro." came from the cross-platform design
 /// `MacroRunner` approximation).
 ///
 /// The platform host is the REAL OS backend (`create_host`) — a compiled
@@ -555,7 +555,7 @@ pub fn play_payload_source(payload: &str, source: PayloadSource) -> i32 {
 }
 
 /// Public-runner entry point: identical to `play_payload_with` but the
-/// PlaybackForm strip is allowed to engage (`extp.etl` `Program.cs` runs
+/// PlaybackForm strip is allowed to engage (`extp.etl` the specification runs
 /// `Application.Run(PlaybackForm)` — the strip shows unless
 /// `hideplaybox=1`, with an `OPENRECORDER_RUN_NO_UI`/headless fallback).
 ///
@@ -644,7 +644,7 @@ fn play_payload_impl(
     // `HeadlessHost` (engine `backends/mod.rs`): input injection,
     // screen capture, window ops and clipboard are all trait-default
     // no-ops, so a compiled exe/`--play` run "succeeds" having done
-    // nothing. The original never shipped on these OSes, so this is a
+    // nothing. The specified behaviour never shipped on these OSes, so this is a
     // port-extension warning, not a C# behavior. Linux is excluded
     // since ENG-10: `create_host()` is the real X11 `LinuxHost`,
     // which warns itself when no DISPLAY is usable.
@@ -663,7 +663,7 @@ fn play_payload_impl(
         }
     };
 
-    // Original `extp_etl` `Settings`: every playback field is a fixed
+    // Specified `extp_etl` `Settings`: every playback field is a fixed
     // const/default EXCEPT `SpeedCoefficient`, which the static ctor
     // computes from the registry `PlaybackSpeed` +
     // `PlaybackIgnoreTimeouts` values only. The Rust equivalent of that
@@ -716,7 +716,7 @@ fn play_payload_impl(
 
     let commands = match source {
         // APP-4: a corrupt compiled payload must fail loudly — the
-        // original `extp_etl` would throw on a malformed line and play
+        // specified `extp_etl` would throw on a malformed line and play
         // nothing, so the runner reports every malformed line and exits
         // 1 WITHOUT playing the surviving subset. Unknown lines are
         // still skipped (never-crash compatibility with the strict path).
@@ -751,7 +751,7 @@ fn play_payload_impl(
     // plain `.mcr`, which is the same recorder macro in both entry
     // points: `play_text_headless` exits 1 on an empty macro, so
     // `openrecorder-run file.mcr` does too. A compiled exe / `.mcrpack`
-    // keeps the extp behaviour (exit 0): `extp_etl` `Program.cs` has NO
+    // keeps the extp behaviour (exit 0): `extp_etl` the specification has NO
     // empty check — an empty collection still runs `PlaybackForm`, whose
     // `ProcessCommandChain` finishes immediately and
     // `AutoCloseAfterPlayback` closes the form. `PlaybackEngine::start`
@@ -803,7 +803,7 @@ fn play_payload_impl(
     // placement — read before the host moves into the engine.
     let screen_w = platform_host.primary_screen_width();
 
-    // C# `host.IsStoppedFunc = () => engine.IsStopped`: the playback proxy
+    // `host.IsStoppedFunc = () => engine.IsStopped`: the playback proxy
     // already ORs the engine stop flag, so a constant-false predicate gives
     // identical `is_stopped` semantics.
     //
@@ -843,12 +843,12 @@ fn play_payload_impl(
         let _ = tx.send(event);
     });
 
-    // `extp_etl` `Program.cs`: `playbackForm.AutoCloseAfterPlayback =
+    // `extp_etl` the specification: `playbackForm.AutoCloseAfterPlayback =
     // true` then `Application.Run(playbackForm)` — the PlaybackForm
     // strip shows during playback; with `hideplaybox=1`
     // (`Settings.HidePlayWnd`; `apply_compiled_exe_trailer` already wrote
     // it into `settings`) it is created hidden and pops back on pause
-    // (`PlaybackForm.cs:344`). `maybe_new` returns `None` only on
+    //. `maybe_new` returns `None` only on
     // `OPENRECORDER_RUN_NO_UI` or when no UI can be created, and the
     // `ui` flag keeps `play_payload_with` (tests) headless.
     let strip = if ui {
@@ -873,7 +873,7 @@ fn play_payload_impl(
         }
         None => {
             // No strip (`OPENRECORDER_RUN_NO_UI`, or Slint could not
-            // create/show a window) — but NOT the prompts: the C#
+            // create/show a window) — but NOT the prompts: the specified
             // PlaybackForm stays `Visible=false` while its
             // `TopMostMessageBox`/`PromptForm` dialogs still appear, so
             // run a prompt-only event loop (same `OPENRECORDER_RUN_NO_UI`
@@ -943,7 +943,7 @@ pub fn read_payload_file(path: &Path) -> Result<(String, PayloadSource)> {
 }
 
 /// Locate the `openrecorder-run` template next to the running executable —
-/// the analogue of the C# `Path.Combine(AppContext.BaseDirectory, "extp.etl")`
+/// the analogue of the specified `Path.Combine(AppContext.BaseDirectory, "extp.etl")`
 /// lookup. `.exe` suffix on Windows.
 pub fn default_runner_template() -> Option<std::path::PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
@@ -1244,7 +1244,7 @@ mod tests {
     #[test]
     fn corrupt_compiled_payload_exits_1_and_plays_nothing() {
         // APP-4: a compiled payload with a malformed line exits 1 and
-        // plays nothing (the original extp would throw and play nothing);
+        // plays nothing (the specified behaviour extp would throw and play nothing);
         // the preflight catches it too, before any permission prompt.
         let payload = "DELAY : 5\nDELAY : notanint\nDELAY : 5\n\
                        abortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
@@ -1693,7 +1693,7 @@ mod tests {
 
     #[test]
     fn extract_tolerates_arbitrary_trailing_overlay() {
-        // W4-M6: the original's in-PE resource is immune to ANY
+        // W4-M6: the specified in-PE resource is immune to ANY
         // post-image overlay; the strict pass only knows the
         // Authenticode cert table, so the overlay-tolerant second pass
         // must recover the payload when arbitrary bytes follow it.
@@ -1722,7 +1722,7 @@ mod tests {
         // APP-5: a compiled exe re-signed AFTER compile keeps its
         // payload as long as the signer only ADDS bytes — the
         // overlay-tolerant second pass recovers the payload whenever
-        // it survives anywhere before EOF, exactly like the original's
+        // it survives anywhere before EOF, exactly like the specified
         // in-PE resource. The audit's "returns None" claim only holds
         // for a signer that TRUNCATES the trailer away (see the
         // residual note in internal notes Z20) — no extraction logic can
@@ -1839,7 +1839,7 @@ mod tests {
     fn compile_commands_rejects_foreign_executable_template() {
         // W4-M7: any executable-magic file used to pass the runner
         // check and produce a dead-payload exe. The marker requirement
-        // now rejects foreign binaries like the original's
+        // now rejects foreign binaries like the specified
         // `ReadAssembly`/resource lookup threw on non-`extp.etl` input.
         let tmp = std::env::temp_dir().join(format!("or_compile_tpl_{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();

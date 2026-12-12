@@ -1,7 +1,7 @@
-//! PlaybackForm strip for the compiled runner (`extp.etl` `Program.cs` +
-//! `PlaybackForm.cs`) — the W2-M1 playback UI for `openrecorder-run`.
+//! PlaybackForm strip for the compiled runner (`extp.etl` the specification +
+//! the specification) — the W2-M1 playback UI for `openrecorder-run`.
 //!
-//! The original compiled exe always runs `Application.Run(new PlaybackForm())`
+//! The specified behaviour compiled exe always runs `Application.Run(new PlaybackForm())`
 //! and only `Settings.HidePlayWnd` (the `hideplaybox=1` trailer key) keeps the
 //! window invisible. This module reuses the SAME `.slint` component the
 //! recorder/launcher strips use (`crates/ui/ui/playback_strip.slint`,
@@ -25,7 +25,7 @@
 //! path. `hideplaybox=1` does NOT return `None`: C# always runs
 //! `Application.Run(PlaybackForm)` and only keeps the form `Visible =
 //! false` — the strip is created hidden and pops back on pause/stop
-//! (`PlaybackForm.cs:299,344`), so this port creates it hidden and syncs
+//!, so this implementation creates it hidden and syncs
 //! its visibility from `StripState::visible` on every tick. Tests inject
 //! `HeadlessHost` through `play_payload_with`, which never engages the strip.
 
@@ -47,7 +47,7 @@ use slint::ComponentHandle;
 /// `ToolStripProgressBar.Maximum = 50` (PlaybackForm designer).
 const PLAYBACK_PROGRESS_MAX: i32 = 50;
 
-/// How often the strip drains the engine-event channel — the C# form
+/// How often the strip drains the engine-event channel — the specified form
 /// updates via `Control.Invoke` per command; 50 ms is imperceptible for a
 /// 31 px strip and keeps DELAY-heavy macros cheap. Also the prompt
 /// channel's drain period (`runner_prompt.rs`).
@@ -63,8 +63,8 @@ pub(crate) const NO_UI_ENV: &str = "OPENRECORDER_RUN_NO_UI";
 // ---------- PlaybackForm progress / count math (strips.rs ports) ----------
 
 /// `num = total > 0 ? cur * Maximum / total + 1 : 0`, applied only while
-/// `num <= Maximum` — port of `playback_progress_value` in
-/// `crates/ui/src/strips.rs` (C# `SetProgeressBar`).
+/// `num <= Maximum` — implementation of `playback_progress_value` in
+/// `crates/ui/src/strips.rs` (`SetProgeressBar`).
 fn playback_progress_value(current: usize, total: usize) -> Option<i32> {
     let num = if total > 0 {
         current as u128 * PLAYBACK_PROGRESS_MAX as u128 / total as u128 + 1
@@ -75,7 +75,7 @@ fn playback_progress_value(current: usize, total: usize) -> Option<i32> {
 }
 
 /// `lblPlayCount` text — `"N"` or `"N of M"` when `NumberOfPlaybacks > 1`
-/// (port of `iteration_count_text`; `iteration` is already 1-based).
+/// (implementation of `iteration_count_text`; `iteration` is already 1-based).
 fn iteration_count_text(iteration: usize, total_playbacks: i32) -> String {
     let mut text = iteration.to_string();
     if total_playbacks > 1 {
@@ -85,8 +85,8 @@ fn iteration_count_text(iteration: usize, total_playbacks: i32) -> String {
 }
 
 /// `tbtnPlayPause.Text` verb — C# mutates the button text with `Replace`
-/// calls (`PlaybackForm.cs:293,338,354`), so the reachable strings are
-/// `"Pause"`, `"Resume"` and `"Play"` (port of `PauseButtonText`).
+/// calls, so the reachable strings are
+/// `"Pause"`, `"Resume"` and `"Play"` (implementation of `PauseButtonText`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum PauseVerb {
     #[default]
@@ -150,9 +150,9 @@ struct StripState {
     pause_enabled: bool,
     abort_enabled: bool,
     exit_enabled: bool,
-    /// `PlaybackForm.Visible` — C# `PausePlayback` forces it `true`,
+    /// `PlaybackForm.Visible` — `PausePlayback` forces it `true`,
     /// `ResumePlayback` forces `!HidePlayWnd`, `StopPlayback` forces
-    /// `true` (`PlaybackForm.cs:299,344,360`); the tick syncs the Slint
+    /// `true`; the tick syncs the Slint
     /// window from this on every pass.
     visible: bool,
     /// `Settings.HidePlayWnd` (`hideplaybox=1`) — the resume arm of the
@@ -188,7 +188,7 @@ impl StripState {
     fn apply_event(&mut self, event: &PlaybackEvent, engine: &PlaybackEngine) {
         match event {
             PlaybackEvent::ProgressChanged { current, total } => {
-                // C# `SetProgeressBar` early-returns on `IsStopped`.
+                // `SetProgeressBar` early-returns on `IsStopped`.
                 if !engine.is_stopped() {
                     if let Some(value) = playback_progress_value(*current, *total) {
                         self.progress_value = value;
@@ -219,8 +219,8 @@ impl StripState {
                 } else if !was_finished {
                     self.pause_verb = self.pause_verb.resume_pressed();
                 }
-                // C# `PausePlayWaitForUser` disables `tbtnPlayPause` for
-                // the whole wait (`PlaybackForm.cs:434`) — the engine
+                // `PausePlayWaitForUser` disables `tbtnPlayPause` for
+                // the whole wait — the engine
                 // emits the `"Waiting for user..."` status with the
                 // `waiting_for_user` shadow already set (and clears it
                 // before the resume status), so the strip mirrors the
@@ -229,7 +229,7 @@ impl StripState {
                 // the visible state (UI-4 finding 1).
                 self.pause_enabled = !engine.waiting_for_user();
                 // C# PausePlayback forces Visible=true, ResumePlayback
-                // forces Visible=!HidePlayWnd (`PlaybackForm.cs:344,360`)
+                // forces Visible=!HidePlayWnd
                 // — the hideplaybox pause-reveal (UI-4 finding 2): the
                 // strip exists hidden while `hideplaybox=1` and pops
                 // back on pause.
@@ -247,7 +247,7 @@ impl StripState {
                 self.pause_verb = self.pause_verb.stopped();
                 self.exit_enabled = true;
                 // C# StopPlayback forces Visible=true
-                // (`PlaybackForm.cs:299`) — mirrors the recorder strip;
+                // — mirrors the recorder strip;
                 // the tick quits the loop on Finished right after, so
                 // the compiled runner closes instead of painting this.
                 self.visible = true;
@@ -272,7 +272,7 @@ pub(crate) fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSScreen;
     // `screens[0]` is the primary display — `mainScreen` would return the
-    // ACTIVE screen instead (C# `Screen.PrimaryScreen` compatibility).
+    // ACTIVE screen instead (`Screen.PrimaryScreen` compatibility).
     let mtm = MainThreadMarker::new()?;
     let screen = NSScreen::screens(mtm).firstObject()?;
     let visible = screen.visibleFrame();
@@ -308,7 +308,7 @@ pub(crate) fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
 }
 
 /// `(left, top, width)` for strip placement — working area with the full
-/// screen width as fallback (port of `working_area_origin_extent`).
+/// screen width as fallback (implementation of `working_area_origin_extent`).
 fn working_area_origin_extent(screen_w: i32) -> (i32, i32, i32) {
     primary_working_area()
         .map(|(l, t, w, _)| (l, t, w))
@@ -440,7 +440,7 @@ fn apply_strip_chrome_handle(_handle: &slint::WindowHandle) -> bool {
 }
 
 /// `GWL_STYLE` borderless + `GWL_EXSTYLE` topmost/toolwindow/noactivate +
-/// `SetWindowPos(HWND_TOPMOST)` — port of `chrome_win32` in strips.rs.
+/// `SetWindowPos(HWND_TOPMOST)` — implementation of `chrome_win32` in strips.rs.
 #[cfg(windows)]
 fn chrome_win32(hwnd: *mut core::ffi::c_void) -> bool {
     use windows_sys::Win32::Foundation::HWND;
@@ -474,7 +474,7 @@ fn chrome_win32(hwnd: *mut core::ffi::c_void) -> bool {
 
 /// `NSWindow.styleMask = Borderless | NonactivatingPanel` +
 /// `level = NSFloatingWindowLevel` + DOC-5/AC21 non-key isa-swizzle
-/// ([`make_strip_window_non_key`]) — port of `chrome_appkit` in strips.rs.
+/// ([`make_strip_window_non_key`]) — implementation of `chrome_appkit` in strips.rs.
 #[cfg(target_os = "macos")]
 fn chrome_appkit(ns_view: *mut core::ffi::c_void) -> bool {
     use objc2_app_kit::{NSFloatingWindowLevel, NSView, NSWindowStyleMask};
@@ -570,7 +570,7 @@ pub(crate) struct PlaybackStripUi {
     /// `(logical x, y)` ctor origin — re-applied every tick because
     /// `set_position` before the winit window is realised is dropped.
     origin: (i32, i32),
-    /// `tbtnPlayPause`/`tbtnAbort` tooltip suffix — the C#
+    /// `tbtnPlayPause`/`tbtnAbort` tooltip suffix — the specified
     /// `AutoToolTip` shows `button.Text`, which `PlaybackForm_Load`
     /// mutates to `"<verb>(<hotkey>)"`; only the verb mutates afterwards
     /// (tracked by `PauseVerb`), so the `"(<hotkey>)"` suffix is fixed.
@@ -586,7 +586,7 @@ impl PlaybackStripUi {
     /// `Settings.HidePlayWnd` (`hideplaybox=1`) does NOT return `None`:
     /// C# runs `Application.Run(PlaybackForm)` unconditionally and only
     /// keeps the form `Visible = false` — the strip is created but not
-    /// shown, and the tick shows it on pause (`PlaybackForm.cs:344`).
+    /// shown, and the tick shows it on pause.
     /// Chrome install + `show()` are skipped while hidden: no window
     /// handle exists yet, so the tick re-installs chrome on the first
     /// hidden→shown transition.
@@ -630,7 +630,7 @@ impl PlaybackStripUi {
         );
 
         // Callbacks — `tbtnPlayPause` -> PauseResumePlayback,
-        // `tbtnAbort` -> StopPlayback, `tbtnExit` -> Close (the C# close
+        // `tbtnAbort` -> StopPlayback, `tbtnExit` -> Close (the specified close
         // kills the process mid-playback; stopping the engine first
         // releases block-input/hotkeys cleanly, then the process exits
         // on the Finished that follows).
@@ -698,7 +698,7 @@ impl PlaybackStripUi {
         let engine_for_tick = Arc::clone(engine);
         // Prompt channel -> modal dialogs on this same event loop. The
         // worker blocks on each reply, so at most one dialog is ever
-        // outstanding (the C# `ShowDialog` serialisation).
+        // outstanding (the specified `ShowDialog` serialisation).
         let prompt_service = crate::runner_prompt::PromptService::new(prompt_rx);
 
         let tick_events = Arc::clone(&events);
@@ -751,7 +751,7 @@ impl PlaybackStripUi {
                 }
                 if finished {
                     tick_finished.store(true, std::sync::atomic::Ordering::SeqCst);
-                    // C# `AutoCloseAfterPlayback` — the form closes when
+                    // `AutoCloseAfterPlayback` — the form closes when
                     // playback stops; quitting the loop destroys the
                     // window, the "disappears at end" behaviour.
                     let _ = slint::quit_event_loop();
@@ -887,9 +887,9 @@ mod tests {
         assert_eq!(playback_progress_value(5, 10), Some(26));
         assert_eq!(playback_progress_value(9, 10), Some(46));
         // num = 51 > Maximum=50 -> the bar keeps its previous value
-        // (C# `num <= playbackProgress.Maximum` guard) -> None.
+        // (`num <= playbackProgress.Maximum` guard) -> None.
         assert_eq!(playback_progress_value(10, 10), None);
-        // total == 0 -> C# would throw; the port returns 0 (bar empty).
+        // total == 0 -> C# would throw; this implementation returns 0 (bar empty).
         assert_eq!(playback_progress_value(0, 0), Some(0));
     }
 
@@ -904,7 +904,7 @@ mod tests {
 
     #[test]
     fn pause_verb_replace_semantics() {
-        // C# `Text.Replace` chains — only the matching substring moves.
+        // `Text.Replace` chains — only the matching substring moves.
         assert_eq!(PauseVerb::Pause.pause_pressed(), PauseVerb::Resume);
         assert_eq!(PauseVerb::Pause.resume_pressed(), PauseVerb::Pause);
         assert_eq!(PauseVerb::Pause.stopped(), PauseVerb::Play);
@@ -996,7 +996,7 @@ mod tests {
 
     #[test]
     fn strip_state_wait_for_user_disables_pause_button() {
-        // UI-4 finding 1: C# `PausePlayWaitForUser` disables
+        // UI-4 finding 1: `PausePlayWaitForUser` disables
         // `tbtnPlayPause` and shows "Waiting for user..."; the resume
         // restores both. The engine emits those transitions as
         // `StatusChanged` events — replay the real event stream through
@@ -1079,7 +1079,7 @@ mod tests {
 
     #[test]
     fn strip_state_visibility_follows_pause_and_hideplaybox() {
-        // UI-4 finding 2: C# `PausePlayback` forces `Visible = true`
+        // UI-4 finding 2: `PausePlayback` forces `Visible = true`
         // even with `hideplaybox=1`; `ResumePlayback` re-hides
         // (`Visible = !HidePlayWnd`). Drive a real pause/resume and
         // replay the emitted statuses through the state.

@@ -1,8 +1,8 @@
-//! Port of `ClipboardHelper.cs` plus the clipboard-touching command helpers
+//! Port of the specification plus the clipboard-touching command helpers
 //! (`TypeTextCommand`, `TypeDateCommand`, `TypeEnvirVar`, `PasteCommand`,
 //! `ClearClipboardCommand`, `SetClipboardCommand`, `IncrementClpbrdCommand`,
 //! `IfClipboardCommand`). All OS calls go through `PlatformHost`; the UI-thread
-//! marshalling the C# does via `IPlaybackHost.RunOnUiThread` is the host
+//! marshalling the specified does via `IPlaybackHost.RunOnUiThread` is the host
 //! implementation's concern (the trait has no way to lend `&host` into a
 //! `Send` closure — `run_on_ui_thread`'s `Box<dyn FnOnce() + Send>` is
 //! `'static`, so even `type_text_via_clipboard`, which does hold
@@ -16,19 +16,19 @@ use crate::command::{parse_integer, parse_numeric, pause_execution};
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::{culture_contains, ClipboardCompareType, KeyboardEventType};
 
-/// `Clipboard.SetDataObject(value, copy, 20, 150)` (`ClipboardHelper.cs:126`):
-/// WinForms retries the WRITE up to 20 times at 150 ms intervals (~3 s)
+/// `Clipboard.SetDataObject(value, copy, 20, 150)`:
+/// the desktop UI retries the WRITE up to 20 times at 150 ms intervals (~3 s)
 /// when `OleSetClipboard` fails. These constants bound that write-retry
-/// loop — there is NO read-back verify anywhere in the original.
+/// loop — there is NO read-back verify anywhere in the specified behaviour.
 const SET_CLIPBOARD_RETRIES: u32 = 20;
 const SET_CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(150);
 
-/// Opaque clipboard snapshot — port of the `object` returned by
+/// Opaque clipboard snapshot — implementation of the `object` returned by
 /// `ClipboardHelper.Snapshot()`. `Formats` wraps whatever
 /// `PlatformHost::clipboard_snapshot_formats` produced (the Windows backend
 /// skips the handle-backed formats CF_BITMAP/CF_PALETTE/CF_ENHMETAFILE —
 /// their GlobalLock fails anyway; CF_METAFILEPICT(3) is HGLOBAL-backed
-/// and DOES round-trip, matching the reference original which skips
+/// and DOES round-trip, matching the reference behaviour which skips
 /// nothing); `Text` is the text-only
 /// fallback used when all-formats snapshots are unsupported.
 pub enum ClipboardSnapshot {
@@ -58,34 +58,34 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
 }
 
 /// Port of `ClipboardHelper.SetClipboardValue`
-/// (`ClipboardHelper.cs:109-132`). The C# first waits out clipboard
+///. The C# first waits out clipboard
 /// contention — the `GetOpenClipboardWindow` gate, `Thread.Sleep(50)` +
 /// `DoEvents` up to 20 rounds (~1 s) — and RETURNS WITHOUT WRITING when
 /// the clipboard stays busy (`num > 20 -> return`, a terminal outcome,
 /// no retry). It then marshals
 /// `Clipboard.SetDataObject(value, copy, 20, 150)` onto the UI thread;
-/// WinForms retries a FAILED `OleSetClipboard` up to 20×150 ms (~3 s)
+/// the desktop UI retries a FAILED `OleSetClipboard` up to 20×150 ms (~3 s)
 /// and returns as soon as one lands. There is NO read-back anywhere —
 /// a clipboard change made by another app after a successful write is
 /// never detected and never overwritten.
 ///
-/// The port mirrors that two-phase shape through the host:
+/// This implementation mirrors that two-phase shape through the host:
 /// [`PlatformHost::clipboard_wait_for_free`] is the contention gate
-/// (terminal give-up, exactly like the C# `return`), and
+/// (terminal give-up, exactly like the specified `return`), and
 /// [`PlatformHost::clipboard_try_set_text`] is ONE `SetDataObject`
 /// attempt whose `false` maps to `OleSetClipboard` failing to even
 /// issue the write (clipboard would not open) — the only failure
-/// WinForms can observe, since per-format `SetClipboardData` results
+/// the desktop UI can observe, since per-format `SetClipboardData` results
 /// are ignored on both sides. A host whose set cannot fail reports
-/// `true` and gets the original's fire-and-forget single write; the
+/// `true` and gets the specified fire-and-forget single write; the
 /// headless default never even opens a clipboard.
 pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) {
-    // `ClipboardHelper.cs:111-121` — ~1 s contention gate; a clipboard
+    // the specification — ~1 s contention gate; a clipboard
     // that stays open is left untouched and the function returns.
     if !host.clipboard_wait_for_free() {
         return;
     }
-    // `ClipboardHelper.cs:126` — `SetDataObject(value, copy, 20, 150)`:
+    // the specification — `SetDataObject(value, copy, 20, 150)`:
     // initial attempt, then up to 20 write retries at 150 ms, stopping
     // at the first success. No read-back, no verify poll.
     if host.clipboard_try_set_text(text) {
@@ -97,8 +97,8 @@ pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) {
             return;
         }
     }
-    // WinForms returns after the last retry regardless of outcome — the
-    // port does the same (silent give-up, like the C#'s empty catch).
+    // the desktop UI returns after the last retry regardless of outcome — the
+    // port does the same (silent give-up, like the specified's empty catch).
 }
 
 /// Port of `MacroCommand.SendControlV` for callers that don't have a
@@ -106,11 +106,11 @@ pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) {
 /// modifier VK comes from `host.shortcut_modifier_vk()` (VK_LCONTROL on
 /// Windows, VK_LWIN/Command on macOS). Events go through
 /// `host.send_keybd_event` — the `keybd_event` port (forced EXTENDEDKEY,
-/// scan 0) — matching the original's `WinApi.keybd_event` calls.
+/// scan 0) — matching the specified `WinApi.keybd_event` calls.
 fn send_control_v(host: &dyn PlatformHost, _playback: &mut dyn PlaybackHost) {
     let mod_vk = host.shortcut_modifier_vk();
     host.send_keybd_event(mod_vk, KeyboardEventType::KeyDown);
-    // C# `MacroCommand.SendControlV` calls the form-less `PauseExecution(100)`
+    // `MacroCommand.SendControlV` calls the form-less `PauseExecution(100)`
     // overload — no stop check, the gaps always run to completion.
     pause_execution(100, 0, None);
     host.send_keybd_event(0x56, KeyboardEventType::KeyDown); // 'V'
@@ -121,17 +121,17 @@ fn send_control_v(host: &dyn PlatformHost, _playback: &mut dyn PlaybackHost) {
 }
 
 /// The exact clipboard dance shared by TYPE TEXT / TYPE DATE / TYPE
-/// ENVIRONMENT (SimpleCommands.cs:202-214, 225-236, 247-259):
+/// ENVIRONMENT:
 /// snapshot -> pause 300ms -> clear -> set text (with poll) -> pause 100ms ->
 /// Ctrl+V -> pause 1000ms -> restore snapshot.
 ///
 /// `text` is a `FnOnce` evaluated INSIDE the dance — after the clear,
-/// exactly where the C# evaluates its `SetClipboardValue` argument
+/// exactly where the specified evaluates its `SetClipboardValue` argument
 /// (`DateTime.Now.ToString(FormatString)` for TYPE DATE and compiled
 /// TYPE ENVIRONMENT must read the clock ~400ms later than the command
 /// entry, not at snapshot time). A panic inside `text()` propagates like
-/// the C# `FormatException`: the clipboard is left CLEARED and the
-/// snapshot is NOT restored (the C# has no `finally` around the dance).
+/// the specified `FormatException`: the clipboard is left CLEARED and the
+/// snapshot is NOT restored (the specified has no `finally` around the dance).
 ///
 /// Callers keep their own guards: TYPE TEXT returns early on empty text
 /// while TYPE ENVIRONMENT pastes even an empty value (raw env value in
@@ -144,7 +144,7 @@ pub fn type_text_via_clipboard(
 ) {
     let snapshot = snapshot_all(host);
     // The TYPE * commands call the form-less `PauseExecution` overload —
-    // these sleeps ignore the stop flag exactly like the C#.
+    // these sleeps ignore the stop flag exactly like the specified.
     pause_execution(300, 0, None);
     host.clipboard_clear();
     let text = text();
@@ -191,7 +191,7 @@ pub fn clipboard_text(host: &dyn PlatformHost) -> Option<String> {
 }
 
 /// Evaluate the `IfClipboardCommand.CompareType` flag (the part before the
-/// `NOTEquals` inversion in `EvaluateCondition`, SimpleCommands.cs:323-338).
+/// `NOTEquals` inversion in `EvaluateCondition`, the specification).
 /// `text` is the raw clipboard text (`None` = C# null).
 pub fn clipboard_value_matches(
     text: Option<&str>,
@@ -208,7 +208,7 @@ pub fn clipboard_value_matches(
     };
     match compare_type {
         ClipboardCompareType::Equals => t == compared_text,
-        // C# `text.IndexOf(ComparedText) > -1` — culture-sensitive
+        // `text.IndexOf(ComparedText) > -1` — culture-sensitive
         // (CurrentCulture): collation-ignorable chars are skipped on both
         // sides, so `"a\u{AD}b"` contains `"ab"` and vice versa.
         ClipboardCompareType::Contains => culture_contains(t, compared_text),
@@ -461,9 +461,9 @@ mod tests {
 
     #[test]
     fn type_text_dance_evaluates_text_after_clear_before_set() {
-        // The `FnOnce` runs where the C# evaluates the SetClipboardValue
+        // The `FnOnce` runs where the specified evaluates the SetClipboardValue
         // argument: post-clear, pre-set — and a panic there leaves the
-        // clipboard CLEARED with no snapshot restore (no C# `finally`).
+        // clipboard CLEARED with no snapshot restore (no `finally`).
         let host = MockHost::new(false).with_text("old");
         let mut playback = MockPlayback::running();
         type_text_via_clipboard(
@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn set_clipboard_value_single_write_no_readback() {
         // Happy path: gate passes, first `SetDataObject` attempt lands —
-        // ONE write, ZERO clipboard reads (the original has no read-back
+        // ONE write, ZERO clipboard reads (the specified behaviour has no read-back
         // anywhere in `SetClipboardValue`).
         let host = MockHost::new(false);
         let start = Instant::now();
@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn set_clipboard_value_gives_up_when_contended() {
-        // `ClipboardHelper.cs:111-121` — a clipboard that stays open past
+        // the specification — a clipboard that stays open past
         // the ~1 s `GetOpenClipboardWindow` gate returns WITHOUT writing:
         // terminal, no retry, no write attempt at all.
         let host = MockHost::new(false).contended();
@@ -525,7 +525,7 @@ mod tests {
     #[test]
     fn set_clipboard_value_retries_the_write_like_setdataobject() {
         // Reference `Clipboard.SetDataObject(value, copy, 20, 150)`
-        // (`ClipboardHelper.cs:126`): when every write attempt fails the
+        //: when every write attempt fails the
         // WRITE is retried 20×150 ms (~3 s) — keyed on the write's own
         // failure, never on a read-back.
         let host = MockHost::new(false).failing_try_sets(usize::MAX);
@@ -539,7 +539,7 @@ mod tests {
         assert!(elapsed < Duration::from_millis(4500), "elapsed {elapsed:?}");
         // 1 initial attempt + 20 retries = 21 write attempts.
         assert_eq!(host.set_count(), 21, "write attempts");
-        // No read-back anywhere — the original never reads the clipboard
+        // No read-back anywhere — the specified behaviour never reads the clipboard
         // back in `SetClipboardValue`.
         assert_eq!(host.reads.load(Ordering::Relaxed), 0);
     }
@@ -564,7 +564,7 @@ mod tests {
         // w8-clipboard-cmds F1: the old read-back retry misread a
         // concurrent clipboard change as a failed write and overwrote
         // it. With no read-back, another app's write that lands right
-        // after ours is left alone — exactly like the original's
+        // after ours is left alone — exactly like the specified
         // fire-and-forget `SetDataObject`.
         let host = MockHost::new(false).overwrite_after_write("other app");
         set_clipboard_value("ours", &host);
@@ -580,7 +580,7 @@ mod tests {
     fn set_clipboard_value_fire_and_forget_when_set_cannot_fail() {
         // A host whose write cannot report failure (the trait default:
         // `clipboard_try_set_text` delegates to `clipboard_set_text` +
-        // `true`) gets the original's single fire-and-forget write —
+        // `true`) gets the specified single fire-and-forget write —
         // like `SetDataObject` with no observable `OleSetClipboard`
         // error. `clipboard_get_text` -> None (headless default) changes
         // nothing: there is no read-back to skip.

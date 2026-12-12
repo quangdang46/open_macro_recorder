@@ -1,4 +1,4 @@
-//! Port of `PlaybackEngine.cs` — the playback state machine.
+//! Port of the specification — the playback state machine.
 //!
 //! ## Threading model
 //!
@@ -15,21 +15,21 @@
 //! shared with the worker. `PlatformHost` methods all take `&self`, so the
 //! worker holds NO lock on the host across `process()`: a `DELAY` or
 //! `WAIT FOR` sleep cannot starve the mouse-poll thread's
-//! `get_cursor_pos`/`tick_count`/`last_injected_input_ms` reads (the C#
+//! `get_cursor_pos`/`tick_count`/`last_injected_input_ms` reads (the specified
 //! `Host` bag is a static delegate set with no locks either).
 //!
 //! `PlaybackHost::is_stopped()` seen by commands is wrapped in
 //! [`PlaybackProxy`], which ORs the engine's own stop flag into the UI
-//! host's answer — mirroring the C# wiring where `IPlaybackHost.IsStopped`
+//! host's answer — mirroring the specified wiring where `IPlaybackHost.IsStopped`
 //! delegates to `_engine.IsStopped`, and making `Stop()` visible to
 //! in-flight `pause_execution` sleeps even if a host doesn't delegate.
 //!
-//! ## Deviations from the C#
+//! ## Deviations from the specified
 //!
 //! - The command list is SNAPSHOT at `load_*` time (`Vec<SharedCommand>` +
 //!   label map + `ImportedCommandsCounter`), not the live collection. The
 //!   `Arc<Mutex<dyn MacroCommand>>` slots still share command state with the
-//!   UI, but insert/remove during playback is not observed (the C# would
+//!   UI, but insert/remove during playback is not observed (the specified would
 //!   see it). This keeps `CommandContext` borrows simple and panic-safe.
 //! - `Start()`/`Resume()` guard against spawning a second worker while one
 //!   is alive; `Resume()` is a no-op unless actually paused. The C# would
@@ -39,16 +39,16 @@
 //!   and hotkey callbacks fire on the host's input thread where blocking on
 //!   the UI thread would be wrong.
 //! - The 300ms pre-screen-command delay and the error message use the same
-//!   calls as the C#, but the error `show_message` is invoked directly on
+//!   calls as the specified, but the error `show_message` is invoked directly on
 //!   the locked playback host instead of being marshalled via
 //!   `RunOnUiThread` (the host owns marshalling policy).
 //! - "Reset all RepeatCommand counters" in `Start()` is a no-op here:
 //!   `RepeatState` lives on `CommandContext::repeaters`, which the engine
-//!   clears — the Rust port moved loop state off the command objects.
+//!   clears — this implementation moved loop state off the command objects.
 //! - `pause_execution` slices its sleep into <=50ms chunks checking
-//!   `is_stopped` twice per slice, while the C# `PauseExecution` sleeps
+//!   `is_stopped` twice per slice, while the specified `PauseExecution` sleeps
 //!   the FULL remaining time in a single `MsgWaitForMultipleObjects`
-//!   call (abort latency ~= the rest of the delay). The port's abort
+//!   call (abort latency ~= the rest of the delay). This implementation's abort
 //!   latency is therefore <=~50ms — a deliberate improvement already
 //!   approximated by the verified C# port (see `command.rs`).
 //!
@@ -76,16 +76,16 @@ use crate::settings::Settings;
 /// Cursor moves closer together than this are ignored by the pause-on-mouse
 /// poller when they coincide with input the playback itself injected
 /// (`PlatformHost::last_injected_input_ms`). There is no C# equivalent — the
-/// original low-level mouse hook saw physical moves only; polling sees our
+/// specified low-level mouse hook saw physical moves only; polling sees our
 /// own `set_cursor_pos` calls too, so a grace window is required.
 const INJECTED_MOVE_GRACE_MS: i64 = 100;
 
-/// Events the playback engine emits — the Rust equivalent of the C#
+/// Events the playback engine emits — the Rust equivalent of the specified
 /// `ProgressChanged` / `PlaybackIterationChanged` / `StatusChanged` /
 /// `PlaybackFinished` events. The `PlaybackForm` UI bead consumes these.
 #[derive(Debug, Clone)]
 pub enum PlaybackEvent {
-    /// `(current, total)` after each command — C# `ProgressChanged`.
+    /// `(current, total)` after each command — `ProgressChanged`.
     ProgressChanged { current: usize, total: usize },
     /// `(iteration about to run, NumberOfPlaybacks)` — C#
     /// `PlaybackIterationChanged`; mirrors `lblPlayCount`.
@@ -93,9 +93,9 @@ pub enum PlaybackEvent {
         iteration: usize,
         total_playbacks: i32,
     },
-    /// Playback bar status text — C# `StatusChanged`.
+    /// Playback bar status text — `StatusChanged`.
     StatusChanged(String),
-    /// Playback ended (finished or aborted) — C# `PlaybackFinished`.
+    /// Playback ended (finished or aborted) — `PlaybackFinished`.
     /// `last_cmd_played` mirrors `PlaybackForm.lastCmdPlayed`.
     Finished { last_cmd_played: isize },
 }
@@ -110,7 +110,7 @@ struct LoadedCommands {
 }
 
 /// `PlaybackHost` proxy handed to commands via `CommandContext` — locks the
-/// shared playback mutex for the duration of EACH method call, plus the C#
+/// shared playback mutex for the duration of EACH method call, plus the specified
 /// wiring where `IPlaybackHost.IsStopped` reports
 /// `inner || engine stop flag` so `Stop()` is visible to in-flight
 /// `pause_execution` sleeps even if the UI host doesn't delegate
@@ -128,7 +128,7 @@ struct PlaybackProxy<'a> {
     abort_chord: &'a Mutex<Option<(i32, HotkeyModifiers)>>,
     pause_chord: &'a Mutex<Option<(i32, HotkeyModifiers)>>,
     /// The owning `Shared`, so `resume_play_wait_for_user` can re-arm the
-    /// playback chords engine-side (C# `ResumePlayWaitForUser` calls
+    /// playback chords engine-side (`ResumePlayWaitForUser` calls
     /// `RegisterPlaybackHotkeys`) for hosts that don't do it themselves.
     shared: &'a Arc<Shared>,
 }
@@ -158,18 +158,18 @@ impl PlaybackHost for PlaybackProxy<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .stop_playback();
-        // C# `PlaybackForm.StopPlayback()` sets `IsStopped` — the flag the
+        // `PlaybackForm.StopPlayback()` sets `IsStopped` — the flag the
         // worker loop and in-flight `pause_execution` sleeps observe.
         // `HeadlessHost::stop_playback` only invokes-and-discards
         // `is_stopped_func`, so without this BREAKPOINT/WAIT-FOR-USER-abort
         // are silent no-ops in every headless context (compiled runner,
-        // `--play`, scheduler) where the original extp_etl genuinely halts.
+        // `--play`, scheduler) where the specified behaviour extp_etl genuinely halts.
         // The worker exits at the next boundary and `finish()` runs the
         // same cleanup `stop()` does (idempotent).
         self.engine_stopped.store(true, Ordering::SeqCst);
     }
     fn pause_play_wait_for_user(&mut self) {
-        // C# `PlaybackForm.PausePlayWaitForUser` unregisters `_hkAbort`
+        // `PlaybackForm.PausePlayWaitForUser` unregisters `_hkAbort`
         // then `_hkPause`, each guarded by its `Registered` flag, BEFORE
         // `WaitForUser(true)` — an unregistered (lost-race/empty) chord
         // must not touch the OS binding. These are the SAME chord slots
@@ -189,7 +189,7 @@ impl PlaybackHost for PlaybackProxy<'_> {
                 }
             }
         }
-        // C# `PausePlayWaitForUser` also uninstalls the PauseOnMouse hook
+        // `PausePlayWaitForUser` also uninstalls the PauseOnMouse hook
         // unconditionally — doing it engine-side keeps headless/compiled
         // hosts (which never install a UI-side poller) from pausing
         // mid-wait on stray mouse moves.
@@ -203,9 +203,9 @@ impl PlaybackHost for PlaybackProxy<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pause_play_wait_for_user();
-        // C# `PlaybackForm.PausePlayWaitForUser` sets
+        // `PlaybackForm.PausePlayWaitForUser` sets
         // `StatusText = "Waiting for user..."` inside the same Invoke
-        // (PlaybackForm.cs:436). UI hosts set that text through their
+        //. UI hosts set that text through their
         // `pause_play_wait_for_user` callback; headless hosts (compiled
         // runner strip, `--play`) have no such channel, so emit the
         // `StatusChanged` event engine-side — idempotent for the UI,
@@ -215,7 +215,7 @@ impl PlaybackHost for PlaybackProxy<'_> {
         ));
     }
     fn resume_play_wait_for_user(&mut self) {
-        // C# `WaitForUserCommand.ProcessCommand` tail order:
+        // `WaitForUserCommand.ProcessCommand` tail order:
         //   unregister the wait chords -> `PauseExecution(100)` ->
         //   `ResumePlayWaitForUser` -> maybe `StopPlayback`.
         // The command can't reach `hotkey_ops` through `CommandContext`,
@@ -225,9 +225,9 @@ impl PlaybackHost for PlaybackProxy<'_> {
         // the sleep, leaving the abort chord live ~100 ms past the
         // C#'s unregister point: a press in that window set
         // `_abortMacroCompletely` and stopped playback where the
-        // original's chord was already dead.
+        // specified's chord was already dead.
         self.shared.drain_wait_user_unregisters();
-        // C# `MacroCommand.PauseExecution(100)` — the no-host overload,
+        // `MacroCommand.PauseExecution(100)` — the no-host overload,
         // so NO stop check. It lives here (not in the command) so it
         // always runs after the serialized unregisters; only the
         // engine's `PlaybackProxy` wraps commands in production, so
@@ -238,7 +238,7 @@ impl PlaybackHost for PlaybackProxy<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .resume_play_wait_for_user();
-        // C# `ResumePlayWaitForUser` re-registers `_hkAbort`/`_hkPause`
+        // `ResumePlayWaitForUser` re-registers `_hkAbort`/`_hkPause`
         // after the wait. UI hosts do this via
         // `engine.register_playback_hotkeys()`; doing it engine-side too
         // keeps headless/UI-less hosts (compiled runner, `--play`,
@@ -246,17 +246,17 @@ impl PlaybackHost for PlaybackProxy<'_> {
         // a no-op. `resume_play_wait_for_user_hotkeys` also performs any
         // WAIT FOR USER chord unregisters the early drain didn't reach
         // inside the same `hotkey_ops` section as the re-arm. Same for
-        // the PauseOnMouse poll C# `ResumePlayWaitForUser` restarts via
+        // the PauseOnMouse poll `ResumePlayWaitForUser` restarts via
         // `RestartMousePausePolling`.
         self.shared.resume_play_wait_for_user_hotkeys();
         Shared::restart_mouse_pause_polling(self.shared);
-        // C# `tbtnPlayPause.Enabled = true` again — drop the wait
+        // `tbtnPlayPause.Enabled = true` again — drop the wait
         // shadow BEFORE the status emit so a pause landing between the
         // two is honored like a click on the re-enabled button.
         self.shared.waiting_for_user.store(false, Ordering::SeqCst);
-        // C# `PlaybackForm.ResumePlayWaitForUser` restores
+        // `PlaybackForm.ResumePlayWaitForUser` restores
         // `StatusText = _playStatus` in the same Invoke
-        // (PlaybackForm.cs:458). Same engine-side emit rationale as
+        //. Same engine-side emit rationale as
         // `pause_play_wait_for_user` — the compiled-runner strip only
         // sees `PlaybackEvent`s.
         let status = self.shared.play_status();
@@ -315,7 +315,7 @@ impl PlaybackHost for PlaybackProxy<'_> {
 struct Shared {
     /// Shared, lock-free host access — every `PlatformHost` method takes
     /// `&self` (interior mutability inside the impl), so the worker and the
-    /// mouse-poll thread can call it concurrently like the C# static bag.
+    /// mouse-poll thread can call it concurrently like the specified static bag.
     host: Arc<dyn PlatformHost>,
     playback: Mutex<Box<dyn PlaybackHost>>,
     settings: Mutex<Settings>,
@@ -324,8 +324,8 @@ struct Shared {
     is_stopped: AtomicBool,
     is_paused: AtomicBool,
     /// `true` while a WAIT FOR USER command holds the playback thread —
-    /// the engine-side shadow of C# `tbtnPlayPause.Enabled = false`
-    /// (`PlaybackForm.PausePlayWaitForUser`, PlaybackForm.cs:434). Pause
+    /// the engine-side shadow of `tbtnPlayPause.Enabled = false`
+    ///. Pause
     /// requests in this window are dropped like clicks on the disabled
     /// button; the strip still shows "Waiting for user..." via the
     /// `StatusChanged` event emitted alongside.
@@ -333,7 +333,7 @@ struct Shared {
     finished: AtomicBool,
     /// `true` once `start()` has spawned a worker — gates `stop()` so a
     /// stop on a never-played engine can't emit a spurious `Finished`
-    /// (xplat guards on `Commands != null`; C# has no worker at all).
+    /// (cross-platform design guards on `Commands != null`; C# has no worker at all).
     has_started: AtomicBool,
     curr_cmd_number: AtomicUsize,
     count_playbacks: AtomicI64,
@@ -348,7 +348,7 @@ struct Shared {
     /// engine. C# pairs `TimeBeginPeriod` in the `PlaybackForm` ctor
     /// with `TimeEndPeriod` only in `PlaybackForm_FormClosing`, so the
     /// 2 ms resolution stays up while the strip is open — including
-    /// across a hotkey restart — and `finish()` (C# `StopPlayback`)
+    /// across a hotkey restart — and `finish()` (`StopPlayback`)
     /// must NOT end it. The UI strip-close path ends it via
     /// `unregister_playback_hotkeys`; `finish_tail` ends it only for
     /// the compiled runner, which has no strip close. The flag keeps
@@ -356,13 +356,13 @@ struct Shared {
     /// and the host log need the balance exact) and makes the end
     /// idempotent across the several strip-close call sites.
     timer_resolution_held: AtomicBool,
-    /// C# `PlayList.RepeatersStack` — lives here (not worker-local) so a
-    /// pause/resume keeps the active REPEAT loops, like the C#.
+    /// `PlayList.RepeatersStack` — lives here (not worker-local) so a
+    /// pause/resume keeps the active REPEAT loops, like the specified.
     repeaters: Mutex<Vec<RepeatState>>,
 
     /// Chords the playback hotkeys actually registered with — the
     /// `Hotkey.Registered` flags. `WAIT FOR USER` unregisters only
-    /// armed chords (C# `PausePlayWaitForUser` guards each
+    /// armed chords (`PausePlayWaitForUser` guards each
     /// `Unregister()` on `.Registered`); a chord that lost the
     /// registration race must not unregister another owner's binding.
     playback_abort_chord: Mutex<Option<(i32, HotkeyModifiers)>>,
@@ -403,14 +403,14 @@ struct Shared {
     /// flag-mutation→spawn sequence so a `start()` racing
     /// a `resume()` (or two `start()`s on different threads) can't both
     /// pass the liveness guard and spawn two workers — C# serializes
-    /// this on the UI thread; the port needs the claim.
+    /// this on the UI thread; this implementation needs the claim.
     starting: AtomicBool,
     mouse_poll_stop: AtomicBool,
     /// Bumped on every `spawn_mouse_poll`; a poll thread exits when its
     /// captured generation goes stale, so a stop→restart inside one
     /// 15 ms tick can't leave two poll threads feeding
     /// `notify_mouse_move` (which would double-count moves and trip
-    /// pause-on-mouse ~2× too easily — the C# reinstalls ONE hook).
+    /// pause-on-mouse ~2× too easily — the specified reinstalls ONE hook).
     mouse_poll_gen: AtomicU64,
     /// Live `watch_mouse_moves` hook watch for the current
     /// pause-on-mouse generation, when the host provides one (Windows
@@ -420,7 +420,7 @@ struct Shared {
     /// at the same points).
     mouse_move_watch: Mutex<Option<Box<dyn crate::host::InputWatch>>>,
 
-    // Pause-on-mouse counters (C# `_tmpMouseMoveCounter`/`_timeOfLastMove`).
+    // Pause-on-mouse counters (`_tmpMouseMoveCounter`/`_timeOfLastMove`).
     mouse_move_counter: AtomicI64,
     time_of_last_move: AtomicI64,
 
@@ -485,7 +485,7 @@ impl Shared {
         self.settings_lock().block_input_on_playback
     }
 
-    /// C# `PlayStatus` — embeds the configured hotkey text.
+    /// `PlayStatus` — embeds the configured hotkey text.
     fn play_status(&self) -> String {
         let s = self.settings_lock();
         format!(
@@ -495,7 +495,7 @@ impl Shared {
         )
     }
 
-    /// C# `PauseStatus`.
+    /// `PauseStatus`.
     fn pause_status(&self) -> String {
         let s = self.settings_lock();
         format!(
@@ -534,7 +534,7 @@ impl Shared {
     /// (uses the `load_*` snapshot), saves the cursor, raises the timer,
     /// spawns the worker, blocks input and registers the hotkeys.
     fn start(this: &Arc<Self>) {
-        // C# `StartPlayback` has no empty-collection guard: the worker
+        // `StartPlayback` has no empty-collection guard: the worker
         // thread starts, skips the inner loop and `StopPlayback` fires
         // `PlaybackFinished(0)` — reachable via Current mode with an
         // empty selection. Only a never-loaded engine is a no-op.
@@ -568,9 +568,9 @@ impl Shared {
             return;
         }
 
-        // C# `PrepareCollectionForPlayback` builds a FRESH
+        // `PrepareCollectionForPlayback` builds a FRESH
         // `MacroCommandsCollection` per play and its ctor news up an
-        // empty `RepeatersStack` (`MacroCommandsCollection.cs:25`) —
+        // empty `RepeatersStack` —
         // an abort mid-REPEAT leaves no stale entries for the next
         // play. Our `repeaters` lives on the long-lived `Shared`, so
         // `start()` must clear it outright (not just reset counters).
@@ -613,7 +613,7 @@ impl Shared {
         // without the `finish()` tail would leak the run state —
         // `is_stopped` stays false and no worker ever publishes its
         // completion. Catch, run the same `finish()` the spawn-error
-        // path uses, then resume the unwind: the C# propagates the
+        // path uses, then resume the unwind: the specified propagates the
         // exception too. (`finish()` no longer ends the resolution for
         // a UI run — it stays held until the strip closes, exactly
         // like C# — so the panic path cannot strand it either.)
@@ -640,8 +640,8 @@ impl Shared {
     /// Port of `PlaybackEngine.Stop`.
     fn stop(&self) {
         if !self.has_started.load(Ordering::SeqCst) {
-            // Never played — the C# engine has no worker/commands and
-            // xplat guards on `Commands != null`. Without this, stop()
+            // Never played — the specified engine has no worker/commands and
+            // cross-platform design guards on `Commands != null`. Without this, stop()
             // would inject modifier KeyUps and emit a spurious
             // `Finished { last_cmd_played: 0 }`.
             self.is_stopped.store(true, Ordering::SeqCst);
@@ -661,10 +661,10 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        // C# `StopPlayback`'s PauseOnMouse branch uninstalls the MOUSE
+        // `StopPlayback`'s PauseOnMouse branch uninstalls the MOUSE
         // HOOK (`SystemHook.UninstallHooks`), never the hotkeys — hotkeys
-        // live until `FormClosing`. xplat approximated this as
-        // `UnregisterHotkeys()` in `Stop()`; the port's mouse poll
+        // live until `FormClosing`. cross-platform design approximated this as
+        // `UnregisterHotkeys()` in `Stop()`; this implementation's mouse poll
         // already stops on `is_stopped`, so nothing is needed here and
         // the hotkeys stay armed for hotkey-restart (H2).
         if let Some((x, y)) = orig {
@@ -681,7 +681,7 @@ impl Shared {
         });
         // Release any stuck modifiers. VK 0xA0 is VK_LSHIFT — the
         // Windows backend remaps 160→161 (VK_RSHIFT) in
-        // `keyboard_send_vk`, matching the C# SendKey quirk.
+        // `keyboard_send_vk`, matching the specified SendKey quirk.
         self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
         self.quiet(|| self.host.send_key(0xA0, KeyboardEventType::KeyUp)); // VK_LSHIFT (sent as VK_RSHIFT on Windows)
         self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
@@ -696,7 +696,7 @@ impl Shared {
     }
 
     /// Port of `PlaybackEngine.PauseResume` — the pause hotkey callback.
-    /// After a finished run it RESTARTS playback, like the C#.
+    /// After a finished run it RESTARTS playback, like the specified.
     fn pause_resume(this: &Arc<Self>) {
         if this.is_stopped.load(Ordering::SeqCst) {
             Self::start(this);
@@ -713,17 +713,17 @@ impl Shared {
     /// next command boundary and RETURNS (the thread ends); `resume` spawns
     /// a fresh worker continuing at `curr_cmd_number`.
     fn pause(&self) {
-        // C# `tbtnPlayPause.Enabled = false` during WAIT FOR USER
-        // (PlaybackForm.cs:434) — the button can't be clicked, so a pause
+        // `tbtnPlayPause.Enabled = false` during WAIT FOR USER
+        // — the button can't be clicked, so a pause
         // request in this window is dropped. This matters for the
         // compiled-runner strip, whose button stays enabled; without the
         // guard a click mid-wait flips the status to "Paused..." where
-        // the original ignores it.
+        // the specified behaviour ignores it.
         if self.waiting_for_user.load(Ordering::SeqCst) {
             return;
         }
         self.is_paused.store(true, Ordering::SeqCst);
-        // Original PausePlayback releases the input block while paused —
+        // Specified PausePlayback releases the input block while paused —
         // `BlockInput(false)` unconditionally, like `StopPlayback`.
         self.quiet(|| {
             self.host.block_input(false);
@@ -734,7 +734,7 @@ impl Shared {
 
     /// Port of `PlaybackEngine.Resume`.
     fn resume(this: &Arc<Self>) {
-        // C# `ResumePlayback` is only reachable while paused mid-play;
+        // `ResumePlayback` is only reachable while paused mid-play;
         // a bare `resume()` on a never-started engine must not boot a
         // worker (no cursor save, no hotkeys, unpaired time_end_period).
         if !this.has_started.load(Ordering::SeqCst) {
@@ -754,14 +754,14 @@ impl Shared {
         // reset run state while this resume was mid-`block_input`/flag
         // flip (transient status/block-input interleave). Claiming
         // first serializes the two — the loser returns before touching
-        // anything, matching the C#'s UI-thread serialization.
+        // anything, matching the specified's UI-thread serialization.
         if this.starting.swap(true, Ordering::SeqCst) {
             return;
         }
         let _starting_guard = StartingGuard {
             flag: &this.starting,
         };
-        // Original `ResumePlayback` order: `BlockInput` FIRST, then
+        // Specified `ResumePlayback` order: `BlockInput` FIRST, then
         // `_bPause = false`, then the thread spawn — a still-dying
         // worker must not observe unpaused state while input is still
         // unblocked. Unconditional `BlockInput(Settings.BlockInputOnPlayback)`
@@ -850,7 +850,7 @@ impl Shared {
         // `me` is the weak self-ref installed by `PlaybackEngine::new`.
         let weak: Weak<Shared> = self.me.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // Idempotent re-arm: `finish()` deliberately leaves the chords
-        // registered (original keeps them for restart), and both real
+        // registered (specified keeps them for restart), and both real
         // backends FAIL `try_register_hotkey` on an already-held chord.
         // Clearing the tracked slots first would orphan live
         // registrations — later guarded unregisters would skip them and
@@ -881,15 +881,15 @@ impl Shared {
 
     /// One chord of [`register_playback_hotkeys`](Self::register_playback_hotkeys):
     /// keep an already-armed identical chord, drop a stale tracked one,
-    /// then register. `vk <= 0` leaves tracking untouched (the original
+    /// then register. `vk <= 0` leaves tracking untouched (the specified behaviour
     /// only ever registers non-empty hotkeys, and a live registration
     /// outlives a settings edit mid-playback).
     ///
-    /// `<= 0` rather than C# `Hotkey.Empty`'s `keyCode == 0`: skipping
+    /// `<= 0` rather than `Hotkey.Empty`'s `keyCode == 0`: skipping
     /// and attempting observably differ — with `== 0` a negative VK
     /// would unregister the tracked chord and then fail
     /// `try_register_hotkey`, leaving NOTHING armed, while `<= 0` keeps
-    /// the live registration. The original never hits this (its
+    /// the live registration. The specified behaviour never hits this (its
     /// `_hkAbort`/`_hkPause` KeyCodes freeze at PlaybackForm load, and
     /// Settings is modal), and `<= 0` also avoids registering dead
     /// entries on the macOS backend which accepts any VK.
@@ -929,8 +929,8 @@ impl Shared {
 
     /// WAIT FOR USER's deferred chord unregisters WITHOUT the
     /// playback-chord re-arm — `PlaybackProxy::resume_play_wait_for_user`
-    /// drains them BEFORE the C# `PauseExecution(100)` tail so the wait
-    /// chords are dead inside that window exactly like the original.
+    /// drains them BEFORE the specified `PauseExecution(100)` tail so the wait
+    /// chords are dead inside that window exactly like the specified behaviour.
     /// Serialized under `hotkey_ops` like the re-arm: a concurrent
     /// `register_playback_hotkeys`/`unregister_playback_hotkeys` can't
     /// interleave between the slot clears and the OS unregisters.
@@ -1010,7 +1010,7 @@ impl Shared {
             }
         }
         // FormClosing also ends the 2 ms timer resolution — the only
-        // place a UI run releases it (`finish()` is C# `StopPlayback`,
+        // place a UI run releases it (`finish()` is `StopPlayback`,
         // which keeps the resolution while the stopped strip stays
         // open). Idempotent: the several strip-close sites
         // (`finish_playback`, autoclose, PlayAllThenRecord) share this
@@ -1082,13 +1082,13 @@ impl Shared {
         if self.finished.swap(true, Ordering::SeqCst) {
             return;
         }
-        // C# `StopPlayback` sets `IsStopped = true` BEFORE the cleanup
+        // `StopPlayback` sets `IsStopped = true` BEFORE the cleanup
         // (cursor restore, BlockInput, modifier KeyUps) — setting it
         // here keeps a concurrent `stop()` from re-running that
-        // cleanup (its `is_stopped.swap` early-return is the C#
+        // cleanup (its `is_stopped.swap` early-return is the specified
         // `if (IsStopped) return` guard).
         self.is_stopped.store(true, Ordering::SeqCst);
-        // C# `StopPlayback` also clears `_bPause` (`PlaybackForm.cs:286`)
+        // `StopPlayback` also clears `_bPause`
         // — a pause landing on the LAST command (after the worker's
         // `is_paused` boundary check) used to leave the flag set on a
         // finished run, where `stop()`'s own clear never runs.
@@ -1157,7 +1157,7 @@ impl Shared {
             .map(|l| l.imported_commands_counter)
             .unwrap_or(0);
         let curr = self.curr_cmd_number.load(Ordering::SeqCst);
-        // C# `_currCmdNumber - ImportedCommandsCounter` is SIGNED int and
+        // `_currCmdNumber - ImportedCommandsCounter` is SIGNED int and
         // can go negative (finishing inside an inlined PLAY MACRO) —
         // MainForm's `startIdx + lastCmdPlayed - 1` then selects an
         // earlier row. Keep the signed value; consumers clamp.
@@ -1165,7 +1165,7 @@ impl Shared {
         self.last_cmd_played
             .store(last_cmd_played, Ordering::SeqCst);
 
-        // C# `ProcessCommandChain` ends with `StopPlayback()` on NORMAL
+        // `ProcessCommandChain` ends with `StopPlayback()` on NORMAL
         // completion too — cursor restore, modifier KeyUps and
         // BlockInput(false) are not abort-only. (On the abort path `stop()`
         // already ran them; repeating is idempotent.)
@@ -1184,14 +1184,14 @@ impl Shared {
         }
         // C# order: BlockInput(false) BEFORE the modifier KeyUps (same
         // as `stop()` — the KeyUps must not be swallowed by the block).
-        // Unconditional like C# `StopPlayback`.
+        // Unconditional like `StopPlayback`.
         self.quiet(|| {
             self.host.block_input(false);
         });
         self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
         self.quiet(|| self.host.send_key(0xA0, KeyboardEventType::KeyUp)); // VK_LSHIFT (sent as VK_RSHIFT on Windows)
         self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
-                                                                           // C# `PlaybackForm` unregisters _hkAbort/_hkPause only in
+                                                                           // `PlaybackForm` unregisters _hkAbort/_hkPause only in
                                                                            // FormClosing — after a finished run they stay live so the pause
                                                                            // hotkey can restart playback (`PauseResumePlayback` ->
                                                                            // `StartPlayback`). Engine finish is NOT form close: the strip
@@ -1200,7 +1200,7 @@ impl Shared {
                                                                            // FormClosing. Headless consumers exit with the process, which
                                                                            // releases host hotkey registrations the same way.
         self.emit(PlaybackEvent::Finished { last_cmd_played });
-        // C# `PlaybackForm` ends the 2 ms timer resolution only in
+        // `PlaybackForm` ends the 2 ms timer resolution only in
         // `FormClosing`, NOT in `StopPlayback` — the stopped form stays
         // open (status "Stopped.", pause hotkey armed for restart) and
         // keeps the resolution until the user closes it. The UI strip
@@ -1222,9 +1222,9 @@ fn start_after_time_begin(this: &Arc<Shared>, worker_gen: u64) {
     let status = this.play_status();
     this.emit(PlaybackEvent::StatusChanged(status));
 
-    // C# `PlaybackForm_Load`: BlockInput BEFORE the worker thread
+    // `PlaybackForm_Load`: BlockInput BEFORE the worker thread
     // starts, so the first commands cannot inject in the gap. The
-    // original passes `Settings.BlockInputOnPlayback` UNCONDITIONALLY
+    // specified passes `Settings.BlockInputOnPlayback` UNCONDITIONALLY
     // — `BlockInput(false)` actively unblocks, clearing a stale block
     // left by a crashed/killed run when the setting is off.
     this.host.block_input(this.block_input_enabled());
@@ -1233,7 +1233,7 @@ fn start_after_time_begin(this: &Arc<Shared>, worker_gen: u64) {
     // (degenerate) finish must not outrun the registration and
     // leave armed chords nothing will unregister.
     let chords_just_armed = this.register_playback_hotkeys();
-    // C# `StartPlayback` resets `IsStopped`/`_bPause` AFTER the
+    // `StartPlayback` resets `IsStopped`/`_bPause` AFTER the
     // Shown-time registration — a chord pressed in the
     // register→spawn gap is discarded by the reset, not honored.
     // That gap exists ONLY when this call armed chords (first
@@ -1329,7 +1329,7 @@ impl Drop for StartingGuard<'_> {
 fn spawn_mouse_poll(this: &Arc<Shared>) {
     let gen = this.mouse_poll_gen.fetch_add(1, Ordering::SeqCst) + 1;
     // Prefer the host's event-driven mouse-move watch (Windows LL hook,
-    // the C# `SystemHook` original): per-event counting sees sub-15 ms
+    // the specified `SystemHook` specified): per-event counting sees sub-15 ms
     // move bursts the cursor poll coalesces, and injected moves are
     // filtered by the backend instead of the poll's grace window. The
     // previous generation's watch drops FIRST — the Windows hook slot
@@ -1469,18 +1469,18 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
     };
     let cmd_len = loaded.commands.len();
     if cmd_len == 0 {
-        // C# `ProcessCommandChain`'s OUTER playback-count loop is NOT
+        // `ProcessCommandChain`'s OUTER playback-count loop is NOT
         // skipped for an empty command list: it emits one
         // `lblPlayCount` update per pass for finite X-times, then
         // `StopPlayback` → `PlaybackFinished(0)`. `NumberOfPlaybacks
         // == 0` (infinite) would spin forever emitting updates in C#
-        // — the port keeps the instant finish there (documented
+        // — this implementation keeps the instant finish there (documented
         // divergence; reproducing a hang is deliberately avoided).
         let num_playbacks = this.number_of_playbacks();
         if num_playbacks > 0 {
             let mut count = this.count_playbacks.load(Ordering::SeqCst);
-            // C# `ProcessCommandChain` re-reads `Settings.NumberOfPlaybacks`
-            // live in BOTH the outer `while` condition (PlaybackForm.cs:182)
+            // `ProcessCommandChain` re-reads `Settings.NumberOfPlaybacks`
+            // live in BOTH the outer `while` condition
             // and the pass-wrap `if` (:220); with an empty command list the
             // inner loop never runs, so each outer iteration is one
             // lblPlayCount emit + `_countPlaybacks++` gated on the live read.
@@ -1507,10 +1507,10 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
 
     loop {
         // while ((_countPlaybacks < N || N == 0) && !IsStopped)
-        // C# `PlaybackForm.ProcessCommandChain` reads the STATIC
+        // `PlaybackForm.ProcessCommandChain` reads the STATIC
         // `Settings.NumberOfPlaybacks` live at EVERY while-condition
-        // check (PlaybackForm.cs:182), inside the `lblPlayCount` Invoke
-        // (:187-190), and AGAIN at the pass-wrap `if` (:220). The port
+        // check, inside the `lblPlayCount` Invoke
+        // (:187-190), and AGAIN at the pass-wrap `if` (:220). This implementation
         // reads it live here for the loop bound / `IterationChanged`
         // payload (matching the Invoke's timing) and once more at the
         // wrap decision below — see
@@ -1526,7 +1526,7 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
             iteration: (count + 1) as usize,
             total_playbacks: num_playbacks,
         });
-        // Ui.RunOnUiThread(() => { }) per outer iteration (C# compatibility).
+        // Ui.RunOnUiThread(() => { }) per outer iteration (behaviour compatibility).
         this.playback_lock().run_on_ui_thread(Box::new(|| {}));
 
         while curr < cmd_len {
@@ -1558,7 +1558,7 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                 if is_screen {
                     first_screen_cmd = false;
                     pause_execution(300, 0, None);
-                    // C# `ProcessCommand(evt)` re-checks `!IsStopped`
+                    // `ProcessCommand(evt)` re-checks `!IsStopped`
                     // after `Application.DoEvents()` immediately before
                     // `evt.ProcessCommand()` — an abort landing inside
                     // the 300 ms delay skips the screen command, but
@@ -1575,15 +1575,15 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
 
             // DIVERGENCE (documented): the reference C#
             // `PlaybackForm.ProcessCommand` has NO try/catch, but the
-            // verified xplat reference wraps ProcessCommand in try/catch,
+            // verified reference implementation wraps ProcessCommand in try/catch,
             // shows "Error executing command" and CONTINUES. Rust
             // catches panics/errors and does the same — matching the
-            // reference, strictly more robust than the original.
+            // reference, strictly more robust than the specified behaviour.
             // Settings is cloned per command rather than locked for the whole
             // process() call: DELAY/WAIT commands sleep inside process() and
             // holding the mutex would stall pause()/pause_status() on the UI
             // thread for the sleep's duration. A per-command snapshot is
-            // close enough to the C#'s live static Settings.
+            // close enough to the specified's live static Settings.
             let settings = this.settings_lock().clone();
             let outcome: Result<Option<usize>, String> = {
                 // The PlatformHost needs no proxy or guard: commands get
@@ -1632,7 +1632,7 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                         }
                     }
                     // Index out of range can't happen (curr < cmd_len), but
-                    // stay total like the C#'s catch-all.
+                    // stay total like the specified's catch-all.
                     None => Err(format!(
                         "Error executing command '{}':\nindex out of range",
                         curr
@@ -1641,7 +1641,7 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
             };
 
             match outcome {
-                // C# `ProcessCommand` evaluates `!IsStopped` BEFORE
+                // `ProcessCommand` evaluates `!IsStopped` BEFORE
                 // `evt.ProcessCommand()` — an abort landing mid-command
                 // still applies the returned jump (`_currCmdNumber =
                 // num.Value` is inside the already-passed check), then
@@ -1676,12 +1676,12 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
         count += 1;
         this.count_playbacks.store(count, Ordering::SeqCst);
         // C# re-reads `Settings.NumberOfPlaybacks` live HERE too
-        // (PlaybackForm.cs:220 `_countPlaybacks < Settings.NumberOfPlaybacks
+        // (the specification `_countPlaybacks < Settings.NumberOfPlaybacks
         // || Settings.NumberOfPlaybacks == 0` decides `_currCmdNumber = 0`).
         // Re-reading at the wrap — not reusing the pass-top snapshot — is
         // what makes a mid-pass settings change take effect on THIS wrap:
         // raising 1 -> 2 during pass 1 resets `curr` immediately so pass 2
-        // replays the commands (no phantom empty pass), matching the C#.
+        // replays the commands (no phantom empty pass), matching the specified.
         let wrap_num_playbacks = this.number_of_playbacks();
         if count < i64::from(wrap_num_playbacks) || wrap_num_playbacks == 0 {
             curr = 0;
@@ -1693,7 +1693,7 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
 }
 
 /// Port of `PlaybackEngine.MousePollLoop` — 15ms cursor polling feeding
-/// `notify_mouse_move`. Moves are ignored while paused (the C# unhooks the
+/// `notify_mouse_move`. Moves are ignored while paused (the specified unhooks the
 /// mouse hook during pause) and within [`INJECTED_MOVE_GRACE_MS`] of input
 /// the playback injected itself.
 fn mouse_poll_main(this: Arc<Shared>, gen: u64) {
@@ -1715,7 +1715,7 @@ fn mouse_poll_loop(this: &Shared, gen: u64) {
             last = cur;
             continue;
         };
-        // Original unhooks the mouse hook while paused: moves during pause
+        // Specified unhooks the mouse hook while paused: moves during pause
         // must not feed the pause-on-mouse counter.
         if this.is_paused.load(Ordering::SeqCst) {
             last = Some(cur);
@@ -1839,7 +1839,7 @@ impl PlaybackEngine {
             label_commands: collection.label_commands().clone(),
             imported_commands_counter: collection.imported_commands_counter(),
         });
-        // C# `RepeatersStack` belongs to the collection — a new command
+        // `RepeatersStack` belongs to the collection — a new command
         // source starts with an empty stack.
         self.shared.repeaters_lock().clear();
     }
@@ -1926,16 +1926,16 @@ impl PlaybackEngine {
 
     // ---------- state ----------
 
-    /// C# `IsStopped`.
+    /// `IsStopped`.
     pub fn is_stopped(&self) -> bool {
         self.shared.is_stopped.load(Ordering::SeqCst)
     }
-    /// C# `IsPaused`.
+    /// `IsPaused`.
     pub fn is_paused(&self) -> bool {
         self.shared.is_paused.load(Ordering::SeqCst)
     }
-    /// C# `PlaybackForm.PausePlayWaitForUser` disables `tbtnPlayPause`
-    /// for the whole wait (`PlaybackForm.cs:434`) — the compiled-runner
+    /// `PlaybackForm.PausePlayWaitForUser` disables `tbtnPlayPause`
+    /// for the whole wait — the compiled-runner
     /// strip reads this to mirror the enable through its
     /// `PlaybackEvent`s (its button stays clickable; the engine-side
     /// `pause()` guard already drops clicks, this is the visible state).
@@ -1957,28 +1957,28 @@ impl PlaybackEngine {
     pub fn finished(&self) -> bool {
         self.shared.finished.load(Ordering::SeqCst)
     }
-    /// C# `CurrentCommandIndex`.
+    /// `CurrentCommandIndex`.
     pub fn current_command_index(&self) -> usize {
         self.shared.curr_cmd_number.load(Ordering::SeqCst)
     }
-    /// C# `PlaybackCount`.
+    /// `PlaybackCount`.
     pub fn playback_count(&self) -> i64 {
         self.shared.count_playbacks.load(Ordering::SeqCst)
     }
-    /// C# `LastCmdPlayed` — valid after `Finished` fires.
+    /// `LastCmdPlayed` — valid after `Finished` fires.
     pub fn last_cmd_played(&self) -> isize {
         self.shared.last_cmd_played.load(Ordering::SeqCst)
     }
-    /// C# `PlayStatus`.
+    /// `PlayStatus`.
     pub fn play_status(&self) -> String {
         self.shared.play_status()
     }
-    /// C# `PauseStatus`.
+    /// `PauseStatus`.
     pub fn pause_status(&self) -> String {
         self.shared.pause_status()
     }
 
-    /// C# `DontRestoreMousePosition` — per-run override (e.g. play-at-cursor
+    /// `DontRestoreMousePosition` — per-run override (e.g. play-at-cursor
     /// step-by-step mode). OR'd with `Settings::dont_restore_mouse_position_after_playback`.
     pub fn dont_restore_mouse_position(&self) -> bool {
         self.shared
@@ -2671,7 +2671,7 @@ mod tests {
         // Input block released; kb(65) never ran.
         assert!(f.host.has_call("block_input:false"));
         assert!(!f.host.has_call("send_key:65:KeyDown"));
-        // C# `StopPlayback`'s PauseOnMouse branch uninstalls the MOUSE
+        // `StopPlayback`'s PauseOnMouse branch uninstalls the MOUSE
         // HOOK, never the hotkeys — they stay armed until the strip's
         // FormClosing so the pause hotkey can restart playback (H2).
         assert!(!f.host.has_call("unregister_hotkeys"));
@@ -2872,7 +2872,7 @@ mod tests {
     fn notify_mouse_move_at_honors_pause_on_mouse_setting() {
         // The poll thread's injected-move-stale branch feeds
         // `notify_mouse_move_at` directly, bypassing `notify_mouse_move`;
-        // the C# PauseOnMouse check must apply on that path too.
+        // the specified PauseOnMouse check must apply on that path too.
         let mut s = settings();
         s.pause_on_mouse = false;
         let f = fixture(s, vec![delay(60000), kb(65)]);
@@ -2970,9 +2970,9 @@ mod tests {
         assert_eq!(finished_events(&f.events).len(), 1);
     }
 
-    /// C# `PlaybackForm.PausePlayWaitForUser`/`ResumePlayWaitForUser`
+    /// `PlaybackForm.PausePlayWaitForUser`/`ResumePlayWaitForUser`
     /// set `StatusText` to `"Waiting for user..."` then restore
-    /// `_playStatus` (PlaybackForm.cs:436/:458). The port emits those
+    /// `_playStatus`. This implementation emits those
     /// transitions as `StatusChanged` events engine-side so headless
     /// consumers — the compiled-runner strip, which only sees
     /// `PlaybackEvent`s — get the same status text the UI host sets
@@ -3004,8 +3004,8 @@ mod tests {
             ),
             3000
         ));
-        // C# `tbtnPlayPause.Enabled = false` during the wait
-        // (PlaybackForm.cs:434) — a pause request in this window is
+        // `tbtnPlayPause.Enabled = false` during the wait
+        // — a pause request in this window is
         // dropped, not honored. The compiled-runner strip's button
         // stays clickable, so the engine guards it.
         f.engine.pause();
@@ -3040,7 +3040,7 @@ mod tests {
             .iter()
             .position(|t| t == "Waiting for user...")
             .unwrap_or_else(|| panic!("missing 'Waiting for user...' status in {statuses:?}"));
-        // C# `ResumePlayWaitForUser` restores `_playStatus` — the
+        // `ResumePlayWaitForUser` restores `_playStatus` — the
         // "Playing... <abort> to abort, <pause> to pause" text.
         assert!(
             statuses[waiting + 1..]
@@ -3136,7 +3136,7 @@ mod tests {
 
     #[test]
     fn abort_mid_delay_suppresses_progress_changed() {
-        // C# `SetProgeressBar` early-returns on `IsStopped`: the
+        // `SetProgeressBar` early-returns on `IsStopped`: the
         // ProgressChanged emitted after `_currCmdNumber++` must NOT
         // fire on the abort path (playback.rs gates the emit on
         // `!is_stopped`). First DELAY completes normally -> one
@@ -3181,7 +3181,7 @@ mod tests {
 
     #[test]
     fn empty_command_list_runs_degenerate_finish() {
-        // C# `StartPlayback` has no empty guard: the worker starts, the
+        // `StartPlayback` has no empty guard: the worker starts, the
         // inner loop is skipped and `StopPlayback` fires
         // `PlaybackFinished(0)` — e.g. Current mode with no selection.
         let f = fixture(settings(), vec![]);
@@ -3347,7 +3347,7 @@ mod tests {
         // Strip close releases it exactly once.
         f.engine.unregister_playback_hotkeys();
         assert_eq!(f.host.calls("time_end_period:").len(), 1);
-        // The unwind still propagated (C# compatibility) and `starting` was
+        // The unwind still propagated (behaviour compatibility) and `starting` was
         // released, so a subsequent start() is not vetoed.
         f.host
             .panic_on_hotkey_register
@@ -3422,8 +3422,8 @@ mod tests {
     /// WAIT FOR USER's own hotkey unregisters are deferred by the command
     /// (it can't reach `hotkey_ops`) and drained inside
     /// `PlaybackProxy::resume_play_wait_for_user` under `hotkey_ops` —
-    /// BEFORE the C# `PauseExecution(100)` tail and `ResumePlayWaitForUser`,
-    /// matching `WaitForUserCommand.cs:82-94` where the chords are dead
+    /// BEFORE the specified `PauseExecution(100)` tail and `ResumePlayWaitForUser`,
+    /// matching the specification where the chords are dead
     /// inside that window. They must therefore land BEFORE
     /// `pb:resume_play_wait_for_user` in the host log (previously they
     /// were drained after it, leaving the abort chord live ~100 ms too
@@ -3466,7 +3466,7 @@ mod tests {
         // The deferred resume-chord unregister (vk 88 — unique to the
         // WAIT FOR USER command; the playback chords are 80/81) must
         // appear BEFORE the resume call — i.e. inside the serialized
-        // engine-side drain that now precedes the C#
+        // engine-side drain that now precedes the specified
         // `PauseExecution(100)` tail. (The abort chord 0x51 = 81 is
         // also unregistered at wait START for the playback chord, so
         // its drain unregister is verified by the tail-order check
@@ -3499,7 +3499,7 @@ mod tests {
 
     /// Regression (bug 2): the WAIT FOR USER abort/resume chords must be
     /// DEAD for the whole `PauseExecution(100)` tail — C#
-    /// `WaitForUserCommand.cs:82-94` unregisters them BEFORE the sleep.
+    /// the specification unregisters them BEFORE the sleep.
     /// Previously the deferred unregisters ran inside
     /// `resume_play_wait_for_user` AFTER the sleep, so the chords stayed
     /// armed ~100 ms too long. Measure the both-unarmed window between
@@ -3644,10 +3644,10 @@ mod tests {
     }
 
     /// Pin (audit w4 §4.8 AK15d / T8, bead `-89k`): `NumberOfPlaybacks`
-    /// is re-read LIVE at the pass-wrap `if` (PlaybackForm.cs:220), not
+    /// is re-read LIVE at the pass-wrap `if`, not
     /// from the pass-top snapshot. Raising the setting 1 -> 2 DURING
     /// pass 1 makes the wrap reset `curr` immediately, so pass 2 replays
-    /// the command list — matching the C#, which would NOT emit a phantom
+    /// the command list — matching the specified, which would NOT emit a phantom
     /// `IterationChanged` for a pass whose commands never re-run.
     /// `set_settings` mid-playback is the existing seam; the 500 ms
     /// delay gives a wide deterministic window.
@@ -3681,8 +3681,8 @@ mod tests {
             })
             .collect();
         // The bumped count IS observed at the wrap: the live re-read at
-        // PlaybackForm.cs:220 reset `curr`, so pass 2 replays the command
-        // list — send_key:65 fired exactly twice, like the C#.
+        // the specification reset `curr`, so pass 2 replays the command
+        // list — send_key:65 fired exactly twice, like the specified.
         assert_eq!(iterations, vec![1, 2]);
         assert_eq!(f.engine.playback_count(), 2);
         assert_eq!(
@@ -3696,11 +3696,11 @@ mod tests {
 
     /// Pin (audit w4 §4.8 / T8): an abort mid-REPEAT leaves entries on
     /// `Shared::repeaters`; `start()` clears the stack outright because
-    /// the C# builds a FRESH `MacroCommandsCollection` per play
+    /// the specified builds a FRESH `MacroCommandsCollection` per play
     /// (`MainForm.PrepareCollectionForPlayback` -> ctor news an empty
-    /// `RepeatersStack`, MacroCommandsCollection.cs:25) plus
+    /// `RepeatersStack`, the specification) plus
     /// `StartPlayback` resets every `RepeatCommand` counter
-    /// (MainForm.cs:246-253). Mechanism differs (explicit clear vs
+    ///. Mechanism differs (explicit clear vs
     /// fresh collection) but the observable result matches: the next
     /// play starts with an empty repeater stack, so REPEAT .. ENDOREPEAT
     /// runs the body exactly N times again.

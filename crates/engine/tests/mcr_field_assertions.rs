@@ -9,18 +9,18 @@
 //! emits EVERY parsed field), `describe()`, `kind()`, `screen_search()`
 //! and `edit_dialog_fields()` (MOVE WINDOW exposes its stored state +
 //! edge rect there). Field ORDER expectations are pinned against the
-//! reference C# `ToString`s:
-//!   FindPixelCommand.cs / IfPixelFoundCommand.cs:
+//! reference `ToString`s:
+//!   the specification / the specification:
 //!     `... : <T> : <L> : <B> : <R>`  (top,left,bottom,right — NOT L:T:W:H)
-//!   FindImageCommand.cs / IfImageCommand.cs region:
+//!   the specification / the specification region:
 //!     `... : <L>;<T>;<W>;<H>`       (left,top,width,height)
-//!   IfImageCommand.cs adds a `NOTFound` flag before the region that
+//!   the specification adds a `NOTFound` flag before the region that
 //!   FindImageCommand does NOT have.
-//!   MoveWindowCommand.cs:
+//!   the specification:
 //!     `MOVE WINDOW : <caption> : <regex> : <StateCode> : <L> : <T> :
 //!      <W> : <H>` — rect is L:T:W:H edges, StateCode is the FILE code
 //!     (the stored `state` is the swapped value; see `state_code()`).
-//!   IfPixelColorCommand.cs X-prefix quirk: `R` on X strips Y's first
+//!   the specification X-prefix quirk: `R` on X strips Y's first
 //!   char blindly (`R10 : 20` -> y=0), and `R` on Y alone is a parse error.
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -272,7 +272,7 @@ fn fixture_12_if_image_fields_include_not_found_flag() {
     let canonical = canonical_image_b64();
 
     // `IF IMAGE : <b64> : 0 : 90 : 0 : 0;0;800;600`
-    // IF IMAGE field order (IfImageCommand.cs ToString):
+    // IF IMAGE field order:
     //   b64 : PositionMouseToImg : Similarity : NOTFound : L;T;W;H
     // -> posMouse=0, similarity=90, notFound=0, region 0;0;800;600.
     let expected = format!("IF IMAGE : {canonical} : 0 : 90 : 0 : 0;0;800;600");
@@ -419,7 +419,7 @@ fn edge_fields_pixel_color_r_prefix_quirk() {
         .expect("absolute IF PIXEL COLOR EQUALS");
 
     // Line 12: `IF PIXEL COLOR EQUALS : R10 : 20 : 255 : 0`
-    // C# quirk (MacroCommand.cs:449-462): the R check is on X ONLY, and
+    // C# quirk: the R check is on X ONLY, and
     // Y loses its first char blindly -> "20" becomes "0". Stored:
     // relative=true, x=10, y=0. Serialized: `R10 : R0 : 255 : 0`.
     assert_eq!(
@@ -572,7 +572,7 @@ fn rasconnect_name_and_shutdown_raw_codes() {
     ] {
         assert_eq!(line(&cmds[i]), expected);
     }
-    // describe() uses the C# enum-name-for-1..4 / number-otherwise rule.
+    // describe() uses the specified enum-name-for-1..4 / number-otherwise rule.
     assert_eq!(cmds[1].lock().unwrap().describe()[1], "ShutDown");
     assert_eq!(cmds[2].lock().unwrap().describe()[1], "0");
     assert_eq!(cmds[3].lock().unwrap().describe()[1], "99");

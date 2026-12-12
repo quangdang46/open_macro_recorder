@@ -9,11 +9,11 @@
 //! - non-object or unparseable document -> `Settings::default()` for the
 //!   WHOLE file;
 //! - a wrong-typed FIELD falls back to THAT field's default while the
-//!   other fields still load (W4-M8 per-field tolerant parse — the C#
+//!   other fields still load (W4-M8 per-field tolerant parse — the specified
 //!   registry reads each value independently; one bad value must not
 //!   reset all 37 settings);
 //! - unknown keys are ignored on load; on save they are PRESERVED in the
-//!   document (W4-H1 per-key merge — C# `SetValue` never deletes sibling
+//!   document (W4-H1 per-key merge — `SetValue` never deletes sibling
 //!   registry values), while changed settings keys are overlaid.
 
 use std::fs;
@@ -74,7 +74,7 @@ fn corrupt_json_yields_defaults() {
 
 /// 3) `"PlaybackSpeed": null` is a type error for `i32`, so ONLY that
 /// field falls back to its default (W4-M8 per-field tolerant parse —
-/// the C# `GetValue` analogue reads each value independently). The
+/// the specified `GetValue` analogue reads each value independently). The
 /// valid fields elsewhere in the same file survive. No panic.
 #[test]
 fn null_playback_speed_falls_back_per_field() {
@@ -166,7 +166,7 @@ fn absent_fields_merge_onto_defaults() {
 }
 
 /// 5) Unknown keys are ignored on load and PRESERVED on save (W4-H1
-/// per-key merge): the C# registry keeps sibling values (`Email`/`Code`,
+/// per-key merge): the specified registry keeps sibling values (`Email`/`Code`,
 /// `Hotkey{n}*`, `RecentFile{n}`) in the same key and per-value
 /// `SetValue` never deletes them — the JSON merge now matches by keeping
 /// any key this process didn't change. Changed settings keys are still

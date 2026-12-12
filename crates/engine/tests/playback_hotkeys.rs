@@ -2,7 +2,7 @@
 //! `PlaybackEngine::register_playback_hotkeys` / `unregister_playback_hotkeys`
 //! (`crates/engine/src/playback.rs`).
 //!
-//! `finish()` deliberately leaves the abort/pause chords armed (the C#
+//! `finish()` deliberately leaves the abort/pause chords armed (the specified
 //! `PlaybackForm` keeps `_hkAbort`/`_hkPause` for hotkey-restart), and both
 //! real backends FAIL `try_register_hotkey` on an already-held chord. The
 //! re-arm path (`rearm_playback_chord`) therefore:
@@ -299,7 +299,7 @@ fn rearm_replaces_stale_tracked_chord() {
 
     // Order matters: the stale chord must be freed before the new
     // registration is attempted (real backends would fail otherwise only
-    // if chords collided — here the assertion pins the C#-order cleanup).
+    // if chords collided — here the assertion pins the specified-order cleanup).
     let calls = rig.calls();
     let unreg_pos = calls
         .iter()
@@ -405,7 +405,7 @@ GOTO : x
 }
 
 /// `vk <= 0` leaves tracking untouched: a settings edit that blanks a hotkey
-/// mid-playback must not drop the still-armed chord (the original only ever
+/// mid-playback must not drop the still-armed chord (the specified behaviour only ever
 /// registers non-empty hotkeys; a live registration outlives the edit).
 #[test]
 fn nonpositive_vk_leaves_tracking_untouched() {

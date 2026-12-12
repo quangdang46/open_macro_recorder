@@ -10,7 +10,7 @@
 //! The fourth signature element is the command's `edit_dialog_fields()`
 //! (ENG-11): `describe()`/`to_line()` alone are blind to hidden flags —
 //! e.g. `IF PROCESS EXISTS`'s `TreatAsRegex` is dropped by `to_line()`
-//! (w2 F3, C#-faithful) and omitted by `describe()`, so the old
+//! (w2 F3, spec-faithful) and omitted by `describe()`, so the old
 //! three-element signature could not see save→load flip it. The dialog
 //! fields are the plain-data snapshot of every editable flag, so they
 //! make that loss — and any future one — visible to this test.
@@ -87,7 +87,7 @@ fn delay_fields(cmd: &SharedCommand) -> (i32, bool, i32) {
 }
 
 /// Indices of commands whose stored state is dropped by `to_line()` in a
-/// documented C#-faithful way, so the extended signature differs there
+/// documented spec-faithful way, so the extended signature differs there
 /// after save→load. Two shapes (both behaviorally inert — the dropped
 /// value is never consumed while its gate is off):
 /// * `IF PROCESS EXISTS` with `TreatAsRegex` set (w2 F3): `to_line()`
@@ -192,7 +192,7 @@ fn fixture_names() -> Vec<String> {
 
 fn parse_fixture(name: &str) -> Vec<SharedCommand> {
     // `File.OpenText` semantics (BOM sniff + UTF-16 decode) so the
-    // `45-utf8-bom`/`46-utf16le-bom` fixtures parse like the C# loader.
+    // `45-utf8-bom`/`46-utf16le-bom` fixtures parse like the specified loader.
     let text = mcr::read_text_csharp(&format!("{FIXTURE_DIR}/{name}")).unwrap();
     mcr::parse_commands(&text).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
@@ -201,7 +201,7 @@ fn parse_fixture(name: &str) -> Vec<SharedCommand> {
 /// `" : "` that `to_line` emits RAW (no ` :: ` re-escape), so
 /// `serialize -> parse` is genuinely NOT idempotent for exactly those
 /// commands — the emitted `" : "` re-splits the fields on the next parse.
-/// Verified C#-faithful; these commands are excluded from the round-trip
+/// Verified spec-faithful; these commands are excluded from the round-trip
 /// signature comparison (by index — order and count are still asserted)
 /// and the fixpoint is checked from the SECOND serialization onward,
 /// where the cascade has settled.
@@ -209,16 +209,16 @@ fn parse_fixture(name: &str) -> Vec<SharedCommand> {
 /// Two raw-emission shapes exist:
 /// * `SET CLIPBOARD` — `ToString` writes the text raw while the parser
 ///   applies the FULL unescape (`{#crlf#}` -> CRLF, then ` :: ` -> ` : `;
-///   `MacroCommand.cs:355-360` reference vs `SetClipboardCommand.cs`
+///   the specification reference vs the specification
 ///   `ToString`).
 /// * `IF WINDOW EXISTS` — `IfWindowExistsCommand.ToString`
-///   (`ControlFlow.cs:70`) concatenates `Windowname` with NO
+/// concatenates `Windowname` with NO
 ///   `.Replace(" : ", " :: ")`, unlike `IF WINDOW IN FOCUS`/`IF PROCESS
 ///   EXISTS` which do escape. The parser DOES unescape ` :: ` -> ` : `
 ///   (`mcr::unescape_title`), so a caption containing `" : "` re-splits.
 ///   (`IF CLIPBOARD EQUALS` is excluded: its `ToString` re-escapes
 ///   `" : "` -> `" :: "` like `escape_text`, so it stays idempotent —
-///   `IfClipboardCommand.cs:29`.)
+///   the specification.)
 const NON_IDEMPOTENT_FIXTURES: &[&str] = &[
     "04-text-clipboard.mcr",
     "14-escapes.mcr",
@@ -274,7 +274,7 @@ fn every_fixture_round_trips_through_both_serializers() {
         };
         // w2 F3 + DELAY dormant-tail loss: `IF PROCESS EXISTS : <name> : 1`
         // loses its regex flag on save, and `DELAY : 5 : 0 : 999` loses
-        // its randomize tail (both C#-faithful) — the extended signature
+        // its randomize tail (both spec-faithful) — the extended signature
         // now sees them, so those indices join the unstable set and are
         // pinned below.
         let dormant_loss = dormant_loss_indices(&cmds);
@@ -313,7 +313,7 @@ fn every_fixture_round_trips_through_both_serializers() {
                     "{name} ({variant}) serialization is not a fixpoint"
                 );
             } else {
-                // C#-faithful non-idempotent clipboard lines: every command
+                // spec-faithful non-idempotent clipboard lines: every command
                 // EXCEPT the flagged indices keeps its signature, and the
                 // serialization reaches a fixpoint from the second pass on
                 // (the mangled clipboard line re-parses to a stable form).
@@ -426,7 +426,7 @@ fn malformed_edge_fixture_aborts_at_line_12() {
 
 /// `59-parse-error-edges.mcr` aborts the whole-file parse at line 1 —
 /// `WAIT FOR USER : 88` is missing `array[2]` (modifier flags), which is
-/// indexed outside any try/catch in the C# factory.
+/// indexed outside any try/catch in the specified factory.
 #[test]
 fn parse_error_edges_fixture_aborts_at_line_1() {
     openrecorder_engine::register_command_parsers();

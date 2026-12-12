@@ -652,7 +652,7 @@ fn recorded_sample_fixtures_play_to_completion() {
 /// scripted so every conditional takes its "found/yes" branch:
 /// `IF FILE EXISTS : C:\Windows\notepad.exe` is false on non-Windows
 /// hosts, which makes the IF's ELSE/ENDIF scan run to the end of the
-/// file — C#-faithful — so assertions only cover what BOTH paths share:
+/// file — spec-faithful — so assertions only cover what BOTH paths share:
 /// early input/clipboard/URL calls, `Finished`, and `SHUTDOWN` never
 /// being reached (BREAKPOINT stops playback before it on the
 /// Windows-like path; the scan skips it on the other).
@@ -925,7 +925,7 @@ fn edge_fields_fixture_plays_to_completion() {
 /// The remaining realistic fixtures are pure input/clipboard/file-URL
 /// command streams — every host call is recorded, nothing blocks.
 /// `confirm = true` keeps the IF MESSAGE branches on their
-/// fall-through path. NOTE: TYPE TEXT/DATE/ENVIRONMENT run the C#
+/// fall-through path. NOTE: TYPE TEXT/DATE/ENVIRONMENT run the specified
 /// clipboard dance with REAL sleeps (~1.7s each, unaffected by
 /// `playback_ignore_timeouts`), so fixtures 04/14 need ~15s.
 #[test]
@@ -1033,7 +1033,7 @@ fn compiled_exe_trailer_line_is_not_a_command() {
 // ---------- corpus 22-37: files/urls, input, file/process/window cmds ----------
 
 /// `06-files-urls.mcr`: OPEN WEBSITE/OPEN FILE, two bare `IF FILE EXISTS`
-/// lines with no ENDIF (a false check scans to EOF — C#-faithful, so the
+/// lines with no ENDIF (a false check scans to EOF — spec-faithful, so the
 /// DELETE/COPY/PLAY MACRO/RASCONNECT/SHUTDOWN tail may be skipped),
 /// DELETE/COPY on nonexistent paths, PLAY MACRO as a runtime no-op
 /// (`load_commands` does not inline collections), RASCONNECT ->
@@ -1345,7 +1345,7 @@ fn escapes_clipboard_csharp_fixture_plays_to_completion() {
 }
 
 /// `35-escapes-text-payloads.mcr`: ten TYPE TEXT commands — each runs
-/// the C# clipboard dance with a REAL ~1.7s sleep (unaffected by
+/// the specified clipboard dance with a REAL ~1.7s sleep (unaffected by
 /// `playback_ignore_timeouts`), so this fixture alone costs ~17s.
 /// `confirm = true` keeps IF MESSAGE on its fall-through path.
 #[test]
@@ -1397,7 +1397,7 @@ fn field_edge_empty_middle_fixture_releases_on_scripted_input() {
 /// `randomize_milliseconds = i32::MAX`, and `pause_execution` adds
 /// `rand(0..2147483647)` REAL milliseconds on top of the base delay —
 /// `playback_ignore_timeouts` only scales `pause_in_milliseconds`, not
-/// the random component (C#-faithful), so the expected sleep is ~12
+/// the random component (spec-faithful), so the expected sleep is ~12
 /// days. `stop()` still interrupts the 50ms pause slices, so the
 /// loops-until-stopped contract holds. The later
 /// `WAIT FOR USER : 88 : 3 : 0 : 2147483647` hotkey wait and the
@@ -1512,7 +1512,7 @@ fn pixel_and_image_edge_fixtures_play_to_completion() {
             }
             // 25-if-image-*: IF IMAGE captures BEFORE checking its
             // payload (documented quirk). FIND IMAGE now also runs the
-            // C# `GetScreenshotFromRect` side-effects (park check +
+            // `GetScreenshotFromRect` side-effects (park check +
             // capture attempt on the UNCLAMPED rect) even when the
             // region clamps empty on the 0x0 screen — only the bitmap
             // search is skipped. Counts = FIND IMAGEs that reach the
@@ -1714,7 +1714,7 @@ fn case_keywords_fixture_plays_to_completion() {
 }
 
 /// `39-label-comment-collisions.mcr`: `LABELS`/`LABELED`/`COMMENTED`/
-/// `COMMENTS` hit the C# `StartsWith("LABEL")`/`StartsWith("COMMENT")`
+/// `COMMENTS` hit the specified `StartsWith("LABEL")`/`StartsWith("COMMENT")`
 /// prefixes (payloads keep the suffix, e.g: label `S : spaced`),
 /// `LABEL:no_sep_more` parses via the same prefix, lowercase
 /// `label`/`comment`/`GOTO:ok` produce nothing. LABEL/COMMENT are
@@ -1776,7 +1776,7 @@ fn repeat_minimal_fixture_plays_to_completion() {
 /// MESSAGE BOX/OPEN WEBSITE record empty args, RUN CSHARP reports
 /// unsupported, IF MESSAGE falls through with `confirm = true`, and
 /// `IF FILE EXISTS :  : x` (empty filename) is false -> its ELSE/ENDIF-
-/// less scan runs off the end of the file (C#-faithful), skipping the
+/// less scan runs off the end of the file (spec-faithful), skipping the
 /// DELETE/GOTO/PLAY MACRO/OPEN FILE/COPY FILE/RASCONNECT/IF CLIPBOARD/
 /// CLOSE WINDOW/MOVE WINDOW tail. Still a clean Finished.
 #[test]

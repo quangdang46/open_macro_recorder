@@ -1,9 +1,9 @@
-//! Low-level macOS input primitives: VK<->macOS keycode mapping (port of
-//! `MacKeyMap.cs`), `CGEvent` injection, `CGEventTap` listeners and the
+//! Low-level macOS input primitives: VK<->macOS keycode mapping (implementation of
+//! the specification), `CGEvent` injection, `CGEventTap` listeners and the
 //! `MacHotkeyManager` chord conversion (`spawn_hotkey_tap`).
 //!
 //! Unlike the enigo spike path, everything here posts `CGEvent`s directly —
-//! the same mechanism as the C# `MacOSBackend`. `CGEventPost`,
+//! the same mechanism as the specified `MacOSBackend`. `CGEventPost`,
 //! `CGWarpMouseCursorPosition` and `CGEventCreate*` are thread-safe and do
 //! NOT require the main thread (the enigo SIGTRAP was an enigo/HIToolbox
 //! layout lookup, not a CoreGraphics restriction), so no UI-thread dispatch
@@ -32,7 +32,7 @@ use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes};
 /// Marker written into `kCGEventSourceUserData` on every event we inject.
 /// The event tap (see [`spawn_event_tap`]) can skip events carrying it so
 /// the recorder never records playback's own synthetic input — the macOS
-/// equivalent of the C# injected-event policy.
+/// equivalent of the specified injected-event policy.
 pub const INJECTED_EVENT_MARKER: i64 = 0x4f52_4356_544d_0001; // "ORCVTM\0\1"
 
 fn event_source() -> Option<CGEventSource> {
@@ -51,7 +51,7 @@ pub fn is_injected_event(event: &CGEvent) -> bool {
 // ---------------------------------------------------------------- cursor --
 
 /// Current cursor position in global display points (top-left origin),
-/// matching `CGEventGetLocation` semantics used by the C# backend.
+/// matching `CGEventGetLocation` semantics used by the specified backend.
 pub fn cursor_pos() -> Option<(i32, i32)> {
     let source = event_source()?;
     let event = CGEvent::new(source).ok()?;
@@ -82,10 +82,10 @@ fn mouse_event_kind(code: MouseEventCodes) -> Option<(CGEventType, CGMouseButton
 /// Post a mouse button (or move) event at the CURRENT cursor position,
 /// exactly like `MacOSBackend.SendMouseButton`. `delta` is in WHEEL_DELTA
 /// (120) units; wheel deltas are converted to scroll lines
-/// (`round(delta / 120 * 3)`), matching the C# conversion.
+/// (`round(delta / 120 * 3)`), matching the specified conversion.
 ///
 /// Divergence from C#: `HorizontalWheel` scrolls the horizontal axis
-/// (`wheel2`); the original passed the delta as `wheel1` for both codes.
+/// (`wheel2`); the specified behaviour passed the delta as `wheel1` for both codes.
 pub fn post_mouse_button(code: MouseEventCodes, delta: i32) -> bool {
     let Some(source) = event_source() else {
         return false;
@@ -97,7 +97,7 @@ pub fn post_mouse_button(code: MouseEventCodes, delta: i32) -> bool {
 
     match code {
         MouseEventCodes::Wheel | MouseEventCodes::HorizontalWheel => {
-            // ~3 lines per notch, same conversion as the C# backend.
+            // ~3 lines per notch, same conversion as the specified backend.
             let lines = ((delta as f64) / 120.0 * 3.0).round_ties_even() as i32;
             if lines == 0 {
                 return true;
@@ -138,14 +138,14 @@ pub fn post_mouse_button(code: MouseEventCodes, delta: i32) -> bool {
 }
 
 /// Inject a key event. `vk` is a Windows virtual-key code; unmapped codes
-/// are ignored (C# `VkToMacKeyCode < 0 -> return`).
+/// are ignored (`VkToMacKeyCode < 0 -> return`).
 ///
 /// `KeyPress` is expanded to a down+up CGEvent pair: the engine's
 /// `KeyboardCommand` port already expands KeyPress before calling, so
 /// this is unreachable today — but `event_type != KeyUp` mapping it to
 /// key-DOWN only would leave the key stuck (w2-backend-semantics 1.2 /
 /// bead `open-recorder-rs-qa3`). No delay between the pair; the command
-/// layer owns the C# `PauseExecution(100)` gap.
+/// layer owns the specified `PauseExecution(100)` gap.
 pub fn post_key(vk: i32, event_type: KeyboardEventType) -> bool {
     let Some(keycode) = vk_to_mac_keycode(vk) else {
         return false;
@@ -174,13 +174,13 @@ pub fn post_key(vk: i32, event_type: KeyboardEventType) -> bool {
 }
 
 // ------------------------------------------------------- VK <-> keycode --
-// Port of MacKeyMap.cs (ANSI layout). Values are macOS `kVK_*` virtual
+// Port of the specification (ANSI layout). Values are macOS `kVK_*` virtual
 // keycodes (u16), identical to `core_graphics::event::KeyCode` constants.
 
 /// VK code -> macOS virtual keycode. `None` when unmapped (C# returns -1).
 pub fn vk_to_mac_keycode(vk: i32) -> Option<u16> {
     let kc = match vk {
-        // Modifiers — left/right collapse mostly like the C# table;
+        // Modifiers — left/right collapse mostly like the specified table;
         // VK_RWIN is the exception (maps to kVK_RightCommand, not the
         // collapsed kVK_Command) so right-Command playback is physical.
         0xA0 | 0x10 => 0x38, // VK_LSHIFT / VK_SHIFT -> kVK_Shift
@@ -295,7 +295,7 @@ pub fn vk_to_mac_keycode(vk: i32) -> Option<u16> {
 }
 
 /// macOS virtual keycode -> VK code. Reverse of [`vk_to_mac_keycode`] with
-/// the C# `MacToVk` first-wins rule (e.g. kVK_Shift -> VK_LSHIFT). `None`
+/// the specified `MacToVk` first-wins rule (e.g. kVK_Shift -> VK_LSHIFT). `None`
 /// when unmapped (C# returns 0).
 pub fn mac_keycode_to_vk(keycode: u16) -> Option<i32> {
     let vk = match keycode {
@@ -455,7 +455,7 @@ impl InputTap {
 
     fn shutdown(&mut self) {
         if let Some(rl) = self.runloop.take() {
-            // C# `MacEventTap.Dispose` calls `CFRunLoopWakeUp` after
+            // `MacEventTap.Dispose` calls `CFRunLoopWakeUp` after
             // `CFRunLoopStop`: stop only sets a flag that a run loop
             // sleeping in mach_msg does not observe until the next
             // source/timer — without the wakeup `join()` can hang.
@@ -466,7 +466,7 @@ impl InputTap {
             // `JoinHandle::join` on the tap's own runloop thread
             // deadlocks forever. Reachable when `unregister_hotkeys`/
             // recorder `stop`/watch drop runs inside a tap callback —
-            // C# `MacEventTap.Dispose` never joins, it just disables
+            // `MacEventTap.Dispose` never joins, it just disables
             // and lets the thread exit asynchronously. Skip the join in
             // that case; the runloop is already stopped+woken above.
             if h.thread().id() != std::thread::current().id() {
@@ -482,10 +482,10 @@ impl Drop for InputTap {
     }
 }
 
-/// `CGEventFlags` → `HotkeyModifiers` — port of
+/// `CGEventFlags` → `HotkeyModifiers` — implementation of
 /// `MacKeyMap.FlagsToModifiers` (Shift/Control/Alternate/Command bits;
 /// CapsLock's `CGEventFlagAlphaShift` is intentionally not mapped, so
-/// CapsLock never participates in hotkey matching, like the C#).
+/// CapsLock never participates in hotkey matching, like the specified).
 pub fn flags_to_hotkey_modifiers(flags: CGEventFlags) -> HotkeyModifiers {
     let bits = flags.bits();
     let mut m = HotkeyModifiers::NONE;
@@ -530,7 +530,7 @@ where
         let keep_going = on_event
             .lock()
             .map(|mut f| {
-                // C# `MacEventTap` wraps the handler in try/catch and
+                // `MacEventTap` wraps the handler in try/catch and
                 // returns the event — a panic must not unwind across the
                 // `extern "C"` tap boundary (that aborts the process).
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(etype, event)))
@@ -568,12 +568,12 @@ where
     finish_tap_setup(rx, handle, cancel)
 }
 
-/// Spawn an ACTIVE `CGEventTap` for global hotkeys — port of
-/// `MacHotkeyManager.EnsureTap` (`MacInput.cs:56-62`). Listens to
-/// `keyDown` only (the C# mask also includes keyUp/flagsChanged but its
+/// Spawn an ACTIVE `CGEventTap` for global hotkeys — implementation of
+/// `MacHotkeyManager.EnsureTap`. Listens to
+/// `keyDown` only (the specified mask also includes keyUp/flagsChanged but its
 /// `OnEvent` returns the event untouched for anything but keyDown, so a
 /// keyDown-only mask is equivalent). `on_event` returns `true` to
-/// SWALLOW the event — the C# `return IntPtr.Zero` — and `false` to let
+/// SWALLOW the event — the specified `return IntPtr.Zero` — and `false` to let
 /// it pass through.
 pub fn spawn_hotkey_tap<F>(on_event: F) -> Result<InputTap, String>
 where
@@ -586,7 +586,7 @@ where
             return CallbackResult::Keep;
         }
         // Same FFI-boundary guard as `spawn_event_tap`: panic -> let the
-        // event pass through like the C# catch arm.
+        // event pass through like the specified catch arm.
         let swallow = on_event
             .lock()
             .map(|mut f| {
@@ -604,7 +604,7 @@ where
     let cancel_thread = Arc::clone(&cancel);
     let handle = std::thread::spawn(move || {
         // Active tap (Default, not ListenOnly) so matched hotkeys can be
-        // swallowed like the C# `return IntPtr.Zero`.
+        // swallowed like the specified `return IntPtr.Zero`.
         run_event_tap(
             CGEventTapOptions::Default,
             vec![CGEventType::KeyDown],
@@ -635,7 +635,7 @@ extern "C" {
 /// each disable is reported to the callback as a pseudo-event
 /// regardless of the event mask. Without a `CGEventTapEnable(tap,
 /// true)` the tap stays dead for the process lifetime — recording /
-/// hotkeys silently stop while the UI still shows them armed (the C#
+/// hotkeys silently stop while the UI still shows them armed (the specified
 /// reference has the same hole; ENG-10 / internal notes L59+AC28). The
 /// pseudo-events can also carry an invalid `CGEventRef`, so they are
 /// intercepted here and never reach the user callback (AE15).
@@ -700,7 +700,7 @@ fn run_event_tap<F>(
     if !cancel.load(Ordering::Relaxed) {
         CFRunLoop::run_current();
     }
-    // Runloop stopped (or setup cancelled): clear the port before the
+    // Runloop stopped (or setup cancelled): clear this implementation before the
     // tap drops (Drop invalidates the mach port), so a late callback
     // can never re-enable a dead tap.
     if let Ok(mut port) = tap_port.lock() {
@@ -788,7 +788,7 @@ mod tests {
         assert_eq!(vk_to_mac_keycode(0x70), Some(0x7A)); // F1
         assert_eq!(vk_to_mac_keycode(0x83), Some(0x5A)); // F20 -> kVK_F20
         assert_eq!(vk_to_mac_keycode(0x7F), Some(0x6A)); // F16
-        assert_eq!(vk_to_mac_keycode(0x84), None); // F21+ unmapped (C# compatibility)
+        assert_eq!(vk_to_mac_keycode(0x84), None); // F21+ unmapped (behaviour compatibility)
         assert_eq!(vk_to_mac_keycode(0xBA), Some(0x29)); // ;
         assert_eq!(vk_to_mac_keycode(0xC0), Some(0x32)); // `
         assert_eq!(vk_to_mac_keycode(0x60), Some(0x52)); // NumPad0

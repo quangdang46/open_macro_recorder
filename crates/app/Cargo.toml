@@ -33,7 +33,7 @@ slint.workspace = true
 raw-window-handle.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# HKCU .mcr file association (internal notes.md E2) — same keys as the C#
+# HKCU .mcr file association (internal design notes E2) — same keys as the specified
 # `FileAssociate.CreateAssociation`.
 winreg = "0.52"
 # Strip chrome: SPI_GETWORKAREA placement + WS_EX_TOPMOST/

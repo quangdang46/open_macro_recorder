@@ -1,7 +1,7 @@
 //! Ports of the REPEAT command and the WAIT family:
-//! `RepeatCommand` + `WaitForUserCommand` (ScreenCommands.cs) and
+//! `RepeatCommand` + `WaitForUserCommand` and
 //! `WaitForWindowCommand` + `WaitForProcessCommand` + `WaitForCursorCommand`
-//! (SimpleCommands.cs). `EndRepeatCommand` lives in `commands::flow`.
+//!. `EndRepeatCommand` lives in `commands::flow`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,14 +17,14 @@ use crate::primitives::keys_representation;
 use crate::primitives::HotkeyModifiers;
 
 /// Port of `RepeatCommand`. Runtime loop state lives in `RepeatState` on
-/// `CommandContext::repeaters` (the C# keeps it on the command object).
+/// `CommandContext::repeaters` (the specified keeps it on the command object).
 pub struct RepeatCommand {
     /// `RepeatCount` — the fixed count, or 0 while a dynamic mode is active
-    /// (the mode setters zero it, like the C# property setters).
+    /// (the mode setters zero it, like the specified property setters).
     pub repeat_count: i64,
     prompt_number_repeats: bool,
     clipboard_number_repeats: bool,
-    /// `PromptText` — written RAW into `to_line` (the C# does not escape it,
+    /// `PromptText` — written RAW into `to_line` (the specified does not escape it,
     /// so an embedded `" : "` corrupts the round-trip; preserved flaw).
     pub prompt_text: String,
     random_number_repeats: bool,
@@ -61,21 +61,21 @@ impl RepeatCommand {
         self.random_number_repeats
     }
 
-    /// C# `PromptNumberRepeats` setter: setting true zeroes `RepeatCount`.
+    /// `PromptNumberRepeats` setter: setting true zeroes `RepeatCount`.
     pub fn set_prompt_number_repeats(&mut self, value: bool) {
         self.prompt_number_repeats = value;
         if value {
             self.repeat_count = 0;
         }
     }
-    /// C# `ClipboardNumberRepeats` setter.
+    /// `ClipboardNumberRepeats` setter.
     pub fn set_clipboard_number_repeats(&mut self, value: bool) {
         self.clipboard_number_repeats = value;
         if value {
             self.repeat_count = 0;
         }
     }
-    /// C# `RandomNumberRepeats` setter.
+    /// `RandomNumberRepeats` setter.
     pub fn set_random_number_repeats(&mut self, value: bool) {
         self.random_number_repeats = value;
         if value {
@@ -86,13 +86,13 @@ impl RepeatCommand {
 
 impl MacroCommand for RepeatCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        // C# `RepeatersStack.Push(this)` is the FIRST statement of
+        // `RepeatersStack.Push(this)` is the FIRST statement of
         // ProcessCommand — before the count is resolved — so a throw in
         // resolution leaves the command on the stack with RepeatCount
         // still at its setter-written value (0 for the dynamic modes).
         // Push first, then write the resolved count into the pushed
         // state — a throw in resolution leaves the phantom entry like
-        // the C# (the stack holds the command, count still at its
+        // the specified (the stack holds the command, count still at its
         // setter-written value).
         //
         // The C# stack holds the COMMAND OBJECT itself, so every entry
@@ -115,10 +115,10 @@ impl MacroCommand for RepeatCommand {
             repeat_count: self.repeat_count,
             iteration,
         });
-        // Resolved once per REPEAT execution — mirrors the C# assigning
+        // Resolved once per REPEAT execution — mirrors the specified assigning
         // RepeatCount inside ProcessCommand.
         if self.prompt_number_repeats {
-            // C# `PromptForm` NumericUpDown always opens at Value=1 and
+            // `PromptForm` NumericUpDown always opens at Value=1 and
             // `PromptForValue` ignores the dialog result — OK-without-edit
             // yields 1, not 0.
             self.repeat_count = ctx.playback.prompt_int(&self.prompt_text, 1) as i64;
@@ -129,7 +129,7 @@ impl MacroCommand for RepeatCommand {
                 }
             }
         } else if self.random_number_repeats {
-            // C# `new Random().Next(0, RandomRepeatsUpperLimit + 1)` —
+            // `new Random().Next(0, RandomRepeatsUpperLimit + 1)` —
             // `RandomRepeatsUpperLimit` is an `int`, so `upper + 1` is
             // unchecked int math: `upper == i32::MAX` wraps to
             // i32::MIN. `Next(min, max)` throws ArgumentOutOfRangeException
@@ -158,7 +158,7 @@ impl MacroCommand for RepeatCommand {
         // resolved count is visible to EVERY live stack entry pushed for
         // this REPEAT, so mirror it across all of them (not just the
         // top, which may not even be this command's entry after a
-        // nested push... it always is here, but the C# semantics are
+        // nested push... it always is here, but the specified semantics are
         // per-command, not per-entry).
         for r in ctx.repeaters.iter_mut() {
             if r.command_index == ctx.index {
@@ -173,7 +173,7 @@ impl MacroCommand for RepeatCommand {
     }
 
     fn describe(&self) -> Vec<String> {
-        // C# `FormatListItemInternal` always shows `RepeatCount`; the mode
+        // `FormatListItemInternal` always shows `RepeatCount`; the mode
         // setters zero it, so dynamic modes display "0" until playback
         // resolves the count (which mutates the same property).
         vec!["REPEAT".to_string(), self.repeat_count.to_string()]
@@ -213,7 +213,7 @@ impl MacroCommand for RepeatCommand {
     fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
         // C# SaveCommand order: RepeatCount first, then the mode
         // properties — their setters zero RepeatCount when enabled, so a
-        // dynamic mode always stores count 0 like the original.
+        // dynamic mode always stores count 0 like the specified behaviour.
         if let crate::command::EditDialogFields::Repeat(f) = fields {
             self.repeat_count = f.repeat_count;
             self.set_prompt_number_repeats(f.prompt_number_repeats);
@@ -226,7 +226,7 @@ impl MacroCommand for RepeatCommand {
 }
 
 /// Port of `WaitForUserCommand`. `pause_in_milliseconds` is stored
-/// `Math.Abs`'d — the C# parser applies `Math.Abs(int.Parse(array[4]))`
+/// `Math.Abs`'d — the specified parser applies `Math.Abs(int.Parse(array[4]))`
 /// at load time, so `to_line` serializes the positive value.
 pub struct WaitForUserCommand {
     /// `WaitForAnything` — default true (any input resumes).
@@ -281,7 +281,7 @@ impl MacroCommand for WaitForUserCommand {
                 // fallback `create_host()` returns off macOS/Windows):
                 // no user event can ever resume the wait, so
                 // `pause_in_milliseconds == 0` blocks until the engine
-                // stops — a silent hang the C# original (which assumes a
+                // stops — a silent hang the specified specified (which assumes a
                 // working input hook) would also hit, only loudly. Warn
                 // once per process; the wait itself is unchanged.
                 static WARNED_NO_INPUT_WATCH: AtomicBool = AtomicBool::new(false);
@@ -293,8 +293,8 @@ impl MacroCommand for WaitForUserCommand {
                 }
             }
         } else {
-            // Original skips the wait entirely when the hotkey can't register.
-            // `key <= 0` can never register (C# `Hotkey.Empty`/`Register`
+            // Specified skips the wait entirely when the hotkey can't register.
+            // `key <= 0` can never register (`Hotkey.Empty`/`Register`
             // throws → `GetCanRegister` false; Windows `RegisterHotKey`
             // fails) — macOS `try_register_hotkey` would otherwise accept
             // the dead chord and wait forever.
@@ -336,7 +336,7 @@ impl MacroCommand for WaitForUserCommand {
 
         // C# reads `PauseInMilliseconds` raw here — a negative value makes
         // `elapsed < timeout` false immediately (the parser already abs'd
-        // file-loaded values; programmatic negatives exit like the C#).
+        // file-loaded values; programmatic negatives exit like the specified).
         let timeout = self.pause_in_milliseconds;
         let start = ctx.host.tick_count();
         while !return_flow.load(Ordering::SeqCst)
@@ -346,9 +346,9 @@ impl MacroCommand for WaitForUserCommand {
             ctx.pause(100, 0);
         }
 
-        // `watch` drops here (RAII stop), like the C# Dispose.
+        // `watch` drops here (RAII stop), like the specified Dispose.
         drop(watch);
-        // Original unregisters only its own wait hotkeys; the playback
+        // Specified unregisters only its own wait hotkeys; the playback
         // abort/pause hotkeys are restored by ResumePlayWaitForUser.
         // C# guards each with `if (_hotkey.Registered)` — unregistering
         // a chord we failed to register could remove ANOTHER owner's
@@ -356,9 +356,9 @@ impl MacroCommand for WaitForUserCommand {
         if !self.wait_for_anything {
             if let Some((resume_ok, abort_ok)) = registered {
                 // C# unregisters the ABORT chord first, then the resume
-                // chord (`WaitForUserCommand.cs:87-94`) — and BOTH before
+                // chord — and BOTH before
                 // the `PauseExecution(100)` tail, so a chord press inside
-                // that window is dead in the original. The actual
+                // that window is dead in the specified behaviour. The actual
                 // unregister is still DEFERRED: this command can't reach
                 // the engine's `hotkey_ops` mutex through `CommandContext`,
                 // so the chords are recorded and
@@ -382,7 +382,7 @@ impl MacroCommand for WaitForUserCommand {
         // check) THEN `ResumePlayWaitForUser`. Both now live engine-side
         // inside `PlaybackProxy::resume_play_wait_for_user`, which drains
         // the deferred unregisters first so the wait chords are dead for
-        // the whole 100 ms window like the C#. For non-proxy
+        // the whole 100 ms window like the specified. For non-proxy
         // `PlaybackHost`s (unit-test mocks only — the engine always
         // wraps commands in `PlaybackProxy`) the tail sleep is skipped.
         ctx.playback.resume_play_wait_for_user();
@@ -443,7 +443,7 @@ impl MacroCommand for WaitForUserCommand {
     }
 }
 
-/// Escape a window/process caption for `to_line` — the C# only replaces
+/// Escape a window/process caption for `to_line` — the specified only replaces
 /// `" : "` with `" :: "` here (not the full `escape_text` chain).
 fn escape_caption(s: &str) -> String {
     s.replace(" : ", " :: ")
@@ -459,7 +459,7 @@ fn wait_loop(
     target: bool,
     mut check: impl FnMut(&dyn PlatformHost) -> bool,
 ) {
-    // Raw `PauseInMilliseconds` like the C# — a negative timeout fails the
+    // Raw `PauseInMilliseconds` like the specified — a negative timeout fails the
     // `elapsed < timeout` test immediately instead of waiting |timeout|.
     let timeout = timeout_ms;
     let start = host.tick_count();
@@ -472,12 +472,12 @@ fn wait_loop(
 }
 
 /// Port of `WaitForWindowCommand` (`WAIT FOR : ...`). `command_name` stays
-/// "WAIT FOR WINDOW" like the C#, but `to_line` writes the `WAIT FOR` token.
+/// "WAIT FOR WINDOW" like the specified, but `to_line` writes the `WAIT FOR` token.
 pub struct WaitForWindowCommand {
     pub window_caption: String,
     /// `Exists` — wait for appear (true) or disappear (false). Default true.
     pub exists: bool,
-    /// `PauseInMilliseconds` — stored `Math.Abs`'d (the C# parser abses at load).
+    /// `PauseInMilliseconds` — stored `Math.Abs`'d (the specified parser abses at load).
     pub pause_in_milliseconds: i64,
     pub treat_as_regex: bool,
 }
@@ -563,7 +563,7 @@ pub struct WaitForProcessCommand {
     pub process_name: String,
     /// `Exists` — wait for appear (true) or disappear (false). Default true.
     pub exists: bool,
-    /// `PauseInMilliseconds` — stored `Math.Abs`'d (the C# parser abses at load).
+    /// `PauseInMilliseconds` — stored `Math.Abs`'d (the specified parser abses at load).
     pub pause_in_milliseconds: i64,
     pub treat_as_regex: bool,
 }
@@ -807,8 +807,8 @@ mod tests {
         KeyUp(i32),
         Cursor(i32, i32),
         /// Scroll wheel. The reference's `WH_MOUSE_LL` hook sees
-        /// `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` (`SystemHook.cs:135-159`), but
-        /// the ported poll has NO observable for it — no wheel VK and no
+        /// `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL`, but
+        /// the implemented poll has NO observable for it — no wheel VK and no
         /// cursor move — so it is deliberately invisible here, pinning
         /// the documented blind spot.
         Wheel,
@@ -993,7 +993,7 @@ mod tests {
 
     #[test]
     fn repeat_repush_shares_counter_and_count_with_live_entry() {
-        // C# `RepeatersStack.Push(this)` pushes the command OBJECT — a
+        // `RepeatersStack.Push(this)` pushes the command OBJECT — a
         // GOTO back-edge re-executing REPEAT while an entry is live
         // (reachable when the repeat has no ENDOREPEAT, so GotoCommand's
         // pop guard doesn't fire) shares `mInternalLoopCounter`/
@@ -1061,7 +1061,7 @@ mod tests {
 
         // Non-integer clipboard keeps the previous RepeatCount (C# skips
         // assign). Set the count AFTER enabling the mode — the setter zeroes
-        // it, like the C# property setter.
+        // it, like the specified property setter.
         let mut f2 = Fixture::new();
         *f2.host.clipboard.lock().unwrap() = Some("abc".to_string());
         let mut cmd2 = RepeatCommand::new();
@@ -1133,7 +1133,7 @@ mod tests {
         assert!(f.host.unregistered.lock().unwrap().is_empty());
         let pending = crate::command::take_wait_user_pending_unregisters();
         assert_eq!(pending.len(), 2);
-        // C# `WaitForUserCommand.cs:87-94` unregisters the abort chord
+        // C# the specification unregisters the abort chord
         // first, then the resume chord.
         assert_eq!(
             pending[0],
@@ -1168,7 +1168,7 @@ mod tests {
 
     #[test]
     fn wait_for_user_abort_play_key_zero_never_registers() {
-        // C# `Hotkey.GetCanRegister` -> `Register` throws
+        // `Hotkey.GetCanRegister` -> `Register` throws
         // NotSupportedException on `Empty` (keyCode == 0) -> returns
         // false, so AbortPlayKey == 0 registers nothing. The macOS
         // backend would happily take vk 0 — the guard must skip the
@@ -1229,7 +1229,7 @@ mod tests {
 
     #[test]
     fn wait_for_window_negative_timeout_exits_immediately() {
-        // C# `PauseInMilliseconds == 0 || elapsed < timeout`: a negative
+        // `PauseInMilliseconds == 0 || elapsed < timeout`: a negative
         // timeout (only reachable programmatically — the parser abs's at
         // load) fails the comparison on the first check, so the loop body
         // never runs.
@@ -1309,7 +1309,7 @@ mod tests {
     //
     // Reference: `WaitForUserCommand` any-input mode installs real
     // low-level hooks — `SetWindowsHookEx(WH_KEYBOARD_LL)` +
-    // `SetWindowsHookEx(WH_MOUSE_LL)` (`SystemHook.cs:161-184`) — which
+    // `SetWindowsHookEx(WH_MOUSE_LL)` — which
     // see EVERY input message, including `WM_MOUSEWHEEL` and key
     // taps shorter than any poll interval.
     //
@@ -1360,7 +1360,7 @@ mod tests {
         // Wheel has no VK state and doesn't move the cursor — the poll
         // has NO observable for it, so wheel-only input never fires
         // `on_input`. The reference's WH_MOUSE_LL sees WM_MOUSEWHEEL and
-        // resumes (`SystemHook.cs:145-148` decodes the delta).
+        // resumes.
         let mut f = Fixture::new();
         *f.host.poll_events.lock().unwrap() =
             (0..30).map(|i| (5 + i * 10, PollEvent::Wheel)).collect();

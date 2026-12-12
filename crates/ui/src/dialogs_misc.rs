@@ -2,26 +2,26 @@
 //! `EditForms/{SettingsForm,ScheduleForm,WelcomeForm,AboutForm,TrialForm,
 //! PromptForm,BulkEditTimeoutsForm,ExceptionForm,ColorPickerForm,
 //! ImageOverlayForm,UpdateProgress,UpdateFailForm}.cs`. `HotkeyBindDialog`
-//! is a port invention (the C# menu item launches MacroLauncher.exe).
+//! is a port invention (the specified menu item launches MacroLauncher.exe).
 //!
 //! All logic is data-level and headless-testable: each dialog gets a
 //! plain-Rust draft/spec type plus `apply_*`/`from_*` Slint wrappers, so
 //! the app shell only has to instantiate the component, wire callbacks
 //! and call `.show()`.
 //!
-//! C# compatibility notes:
+//! behaviour compatibility notes:
 //! - `SettingsForm.btnOK_Click` writes every `Settings.*` field after
 //!   [`validate_hotkeys`] passes; `trackBar1.Value` maps to
 //!   `PlaybackSpeed = 10 - Value` (Value 0 -> 9, unreachable with the
 //!   1..=9 slider but kept verbatim).
 //! - `PromptForm` has a single OK button — there is no Cancel; callers
-//!   that need "value even on dismiss" (C# `PlaybackForm.PromptInt`)
+//!   that need "value even on dismiss" (`PlaybackForm.PromptInt`)
 //!   read the properties before closing. See [`PromptSpec`].
 //! - `ScheduleForm` maps to the app scheduler (`crates/app/src/scheduler.rs`:
 //!   `schtasks.exe` on Windows, launchd on macOS, no-op on Linux —
 //!   internal notes E4); the engine has no
 //!   scheduler types, so [`ScheduleSpec`] is this module's data contract
-//!   for the app-scheduler bead. The C# form never validates — the
+//!   for the app-scheduler bead. The specified form never validates — the
 //!   DateTimePicker is always valid — but our Slint port exposes the
 //!   first-run value as text, so [`ScheduleSpec::validate`] is the
 //!   dialog-side equivalent.
@@ -30,7 +30,7 @@
 //!   this module keeps only the UI-facing pieces (`LicenseVerify`,
 //!   `TrialView`, `TrialDraft` + Slint glue).
 //! - `HotkeyBindDialog` is a C#-port invention for the
-//!   launcher-absent path (the original always launched
+//!   launcher-absent path (the specified behaviour always launched
 //!   `MacroLauncher.exe` and exited); its grid is a display-only model.
 
 use chrono::{Datelike, Timelike};
@@ -175,7 +175,7 @@ impl SettingsDraft {
     }
 
     /// `btnOK_Click` write-back — call only after [`validate_hotkeys`]
-    /// succeeds (the C# handler returns early on failure and leaves the
+    /// succeeds (the specified handler returns early on failure and leaves the
     /// form open). Does NOT persist; the caller runs
     /// `settings_store::save_settings`.
     pub fn apply_to_settings(&self, settings: &mut Settings) {
@@ -210,7 +210,7 @@ impl SettingsDraft {
         settings.hide_recording_confirmation = self.hide_rec_confirmation;
     }
 
-    /// `ValidateHotkeys` — the five duplicate-chord checks in the C#
+    /// `ValidateHotkeys` — the five duplicate-chord checks in the specified
     /// order, returning the verbatim MessageBox text of the first hit.
     /// Chords compare on `(vk, modifiers)` exactly like
     /// `Hotkey == Hotkey && HotkeyModifiersNative == HotkeyModifiersNative`.
@@ -260,7 +260,7 @@ impl SettingsDraft {
 }
 
 /// `Settings.PlaybackSpeed -> trackBar1.Value` (`10 - speed`), clamped to
-/// the trackbar range like the WinForms setter would require.
+/// the trackbar range like the the desktop UI setter would require.
 fn speed_position_from_playback_speed(speed: i32) -> i32 {
     (10 - speed).clamp(SPEED_POSITION_MIN, SPEED_POSITION_MAX)
 }
@@ -325,7 +325,7 @@ pub fn settings_draft_from_form(form: &SettingsForm) -> SettingsDraft {
 
 /// Push a draft into the form (`SettingsForm_Load` equivalent). The
 /// checkbox/radio enablement and autoplay->autoclose coupling live in the
-/// `.slint` `changed` handlers, matching the C# `*_CheckedChanged` methods.
+/// `.slint` `changed` handlers, matching the specified `*_CheckedChanged` methods.
 pub fn apply_settings_draft_to_form(draft: &SettingsDraft, form: &SettingsForm) {
     form.set_auto_play_shell_open(draft.auto_play_shell_open);
     form.set_auto_close_shell_open(draft.auto_close_shell_open);
@@ -435,7 +435,7 @@ pub struct PromptSpec {
     pub mode: PromptMode,
     /// Empty -> the slint shows "Enter a value:" / title "Enter a value".
     pub prompt_text: String,
-    /// C# `promptForm.Text` override — only `FindCommand` sets it
+    /// `promptForm.Text` override — only `FindCommand` sets it
     /// ("Find command"); empty -> title follows `prompt_text` like the
     /// `PromptText` setter does (`lblPrompt.Text` + `this.Text`).
     pub window_title: String,
@@ -526,7 +526,7 @@ impl PromptSpec {
     }
 
     /// `IntValue` — clamped into `[min_value, max_value]` like the
-    /// WinForms `NumericUpDown` would hold it.
+    /// the desktop UI `NumericUpDown` would hold it.
     pub fn int_result(&self) -> i32 {
         self.int_value.clamp(self.min_value, self.max_value)
     }
@@ -601,7 +601,7 @@ impl ScheduleFrequency {
     }
 }
 
-/// `dateTimePicker1` value — `CustomFormat "yyyy-MM-dd  HH:mm"` (the C#
+/// `dateTimePicker1` value — `CustomFormat "yyyy-MM-dd  HH:mm"` (the specified
 /// format string literally contains TWO spaces between date and time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FirstRunDateTime {
@@ -656,7 +656,7 @@ impl FirstRunDateTime {
     }
 
     pub fn is_valid(&self) -> bool {
-        // C# `dateTimePicker1` leaves MinDate/MaxDate at the defaults:
+        // `dateTimePicker1` leaves MinDate/MaxDate at the defaults:
         // 1753-01-01 .. 9998-12-31.
         (1753..=9998).contains(&self.year)
             && (1..=12).contains(&self.month)
@@ -668,7 +668,7 @@ impl FirstRunDateTime {
 
     /// `DateTimePicker` default — current local date/time.
     pub fn now() -> Self {
-        // C# `DateTimePicker.Value` defaults to local `DateTime.Now`.
+        // `DateTimePicker.Value` defaults to local `DateTime.Now`.
         let now = chrono::Local::now().naive_local();
         Self {
             year: now.year(),
@@ -679,7 +679,7 @@ impl FirstRunDateTime {
         }
     }
 
-    /// `DayOfWeek` as C# `DayName` expects it (0=Sunday..6=Saturday).
+    /// `DayOfWeek` as `DayName` expects it (0=Sunday..6=Saturday).
     /// Test-only — production schedule code doesn't need the weekday.
     #[cfg(test)]
     fn day_of_week(&self) -> u32 {
@@ -738,7 +738,7 @@ impl ScheduleSpec {
         }
     }
 
-    /// `btnOK_Click` gate: the C# menu only opens the form for a saved
+    /// `btnOK_Click` gate: the specified menu only opens the form for a saved
     /// file, but the dialog itself never checked — we expose the check so
     /// headless callers can enforce "requires saved file" uniformly.
     pub fn validate(&self, macro_file_path: &str) -> Result<(), ScheduleError> {
@@ -848,7 +848,7 @@ pub fn apply_schedule_draft_to_form(draft: &ScheduleDraft, form: &ScheduleForm) 
     form.set_minutes(draft.minutes);
     // C# assigns `dateTimePicker1.Value` directly; the .slint picker takes
     // the same y/m/d/h/m parts, so parse the draft text here. Draft text
-    // is always `format()` output, but fall back to `now()` (the C#
+    // is always `format()` output, but fall back to `now()` (the specified
     // default) rather than push an invalid date into the picker.
     let dt = FirstRunDateTime::parse(&draft.first_run_text).unwrap_or_else(FirstRunDateTime::now);
     form.set_first_run_year(dt.year);
@@ -934,9 +934,9 @@ pub fn apply_welcome_draft_to_form(draft: &WelcomeDraft, form: &WelcomeForm) {
 // AboutForm (379x198) — license-state driven
 // ===========================================================================
 
-/// `lblVersion` — the designer placeholder is `"2.2.2.2"` but the C#
+/// `lblVersion` — the designer placeholder is `"2.2.2.2"` but the specified
 /// ctor overwrites it with `Assembly.GetExecutingAssembly().GetName()
-/// .Version` = `"0.1.0.0"` (`Properties/AssemblyInfo.cs:16`), so the
+/// .Version` = `"0.1.0.0"`, so the
 /// runtime text is the assembly version, not the designer value.
 pub const ABOUT_VERSION_TEXT: &str = "0.1.0.0";
 /// `lblDescription` when `VerifySerialNumber() != OK`.
@@ -965,9 +965,9 @@ pub fn load_about_form(form: &AboutForm, registered_user: Option<&str>) {
 /// `GetTrialDaysLeft(40)` argument — the trial length.
 pub const TRIAL_LENGTH_DAYS: i32 = 40;
 /// `btnPurchase` URL (`Process.Start`).
-pub const TRIAL_PURCHASE_URL: &str = "http://www.OpenMacroRecorder.com/macro-recorder/purchase/";
+pub const TRIAL_PURCHASE_URL: &str = "https://github.com/quangdang46/open-macro-recorder";
 /// `btnRegister` upgrade URL (only reachable when Register() == Expired).
-pub const TRIAL_UPGRADE_URL: &str = "http://www.OpenMacroRecorder.com/macro-recorder/upgrade/";
+pub const TRIAL_UPGRADE_URL: &str = "https://github.com/quangdang46/open-macro-recorder/releases";
 
 /// KeyGen `VerifyResult` mapped for the UI. Real verification lives in
 /// `crate::licensing::LicenseState` (engine `license` module); this enum
@@ -1122,7 +1122,7 @@ pub fn apply_exception_to_form(form: &ExceptionForm, text: &str) {
 // HotkeyBindDialog (520x400) — launcher-absent grid (display-only)
 // ===========================================================================
 
-/// One input triple for the bind grid (the C#-port dialog only *shows* the
+/// One input triple for the bind grid (the specified-port dialog only *shows* the
 /// rows; binding itself lives in the launcher).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeyBindEntry {
@@ -1206,7 +1206,7 @@ impl UpdateFailChoice {
 
 /// `rbDismiss` -> `Settings.CheckForUpdates = false`; `rbCheckPricing` ->
 /// opens the purchase URL (shell's job); `rbEnterSerial` -> `Register()`
-/// (the C# discards the return but `Register`'s own side effects run).
+/// (the specified discards the return but `Register`'s own side effects run).
 pub fn update_fail_apply_choice(choice: UpdateFailChoice, settings: &mut Settings) {
     if choice == UpdateFailChoice::Dismiss {
         settings.check_for_updates = false;

@@ -1,12 +1,12 @@
 //! ENG-3 / w2 F1–F4: `.mcr` round-trip data losses that are C#-FAITHFUL.
 //!
-//! The reference original loses data the same way in all four cases
-//! (`SetClipboardCommand.cs:39-42`, `IfWindowExistsCommand.cs:21-24`,
-//! `IfProcessExistsCommand.cs:24-27`, `MacroCommand.cs:164-168` — see
+//! The reference behaviour loses data the same way in all four cases
+//! (the specification, the specification,
+//! the specification, the specification — see
 //! `audit/w2-mcr-roundtrip.md`, verdict: "No Rust `to_line()` contradicts
-//! the reference C# `ToString()`"). These tests PIN the lossy behaviour
-//! so a future "fix" cannot silently diverge the port from the original:
-//! each test asserts the save→load rewrite the original also performs.
+//! the reference `ToString()`"). These tests PIN the lossy behaviour
+//! so a future "fix" cannot silently diverge this implementation from the specified behaviour:
+//! each test asserts the save→load rewrite the specified behaviour also performs.
 //! No behaviour is changed here — only observability (w2 recommended
 //! action 1: a field-level round-trip assertion for the IF PROCESS EXISTS
 //! regex flag, which the `(command_name, describe, to_line)` corpus
@@ -148,7 +148,7 @@ fn trailing_separator_stripped_on_reload_like_csharp() {
 
 /// ENG-11: `DELAY` with `Randomize=false` parses `RandomizeMilliseconds`
 /// (`array[3]`, unguarded when `array.Length > 2`) but `to_line()` omits
-/// the `: 0 : <ms>` tail — the original's `ToString` does the same
+/// the `: 0 : <ms>` tail — the specified `ToString` does the same
 /// (w8-mcr-bytes diff taxonomy: "`DELAY : N : 0 : 0` -> `DELAY : N`").
 /// The dropped value is behaviorally inert: `process()` passes
 /// `randomize ? rand_ms : 0` to `pause()`, so playback is identical.

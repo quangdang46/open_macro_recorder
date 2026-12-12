@@ -1,5 +1,5 @@
-// ColorPickerForm — port of src-reference/MacroRecorder/MacroRecorder/ColorPickerForm.cs (284x122 client,
-// FixedToolWindow=5, TopMost). Live "color under mouse" readout: the WinForms
+// ColorPickerForm — implementation of the specification (284x122 client,
+// FixedToolWindow=5, TopMost). Live "color under mouse" readout: the the desktop UI
 // 100ms timer samples GetCursorPos/GetPixel; here Rust owns sampling and
 // writes the properties, `poll` fires every 100ms as the tick.
 
@@ -26,7 +26,7 @@ export component ColorPickerForm inherits DialogWindow {
     in-out property <string> cursor-x: "";
     in-out property <string> cursor-y: "";
     in-out property <color> sampled-color: #ffffff;
-    // C# `ColorPickerForm_KeyUp` — F2 confirms on key RELEASE (KeyCode 113),
+    // `ColorPickerForm_KeyUp` — F2 confirms on key RELEASE (KeyCode 113),
     // sampling cursor pos/pixel at that moment; Escape is ignored.
     in-out property <bool> f2-down: false;
     in-out property <int> last-x: 0;
@@ -55,8 +55,8 @@ export component ColorPickerForm inherits DialogWindow {
     caption-maximized: root.window-maximized;
 
     poll-timer := Timer {
-        // C# `timer1 = new Timer(components)` never sets Interval —
-        // WinForms Timer default is 100ms.
+        // `timer1 = new Timer(components)` never sets Interval —
+        // the desktop UI Timer default is 100ms.
         interval: 100ms;
         running: root.poll-active;
         triggered => { root.poll(); }

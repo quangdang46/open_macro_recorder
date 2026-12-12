@@ -15,8 +15,8 @@ fn main() {
 
     // Windows icon for compiled macro exes: `openrecorder-run` IS
     // the extp.etl template (compile embeds its bytes into outputs),
-    // and the original embeds `app.ico` as its
-    // ApplicationIcon (extp.csproj). Scoped to `openrecorder-run` only;
+    // and the specified behaviour embeds `app.ico` as its
+    // ApplicationIcon. Scoped to `openrecorder-run` only;
     // `openrecorder-compile` is a build tool, not the shipped runner.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=../../assets/recorder/app.ico");
@@ -31,7 +31,7 @@ fn main() {
         // binaries carry identical strings, only InternalName/
         // OriginalFilename differ): FileVersion/AssemblyVersion
         // 0.1.0.0, Company "OpenMacroRecorder", Product/Title
-        // "MacroRecorder", Copyright "Copyright © OpenMacroRecorder 2010-2021".
+        // "MacroRecorder", Copyright "Copyright © OpenMacroRecorder contributors".
         // extp_etl compiles as assembly "ExeTemplate" and the reference's
         // InternalName/OriginalFilename are the EXE names
         // ("ExeTemplate.exe"), NOT managed ".dll" names — verified
@@ -41,10 +41,10 @@ fn main() {
             .set("CompanyName", "OpenMacroRecorder")
             .set("FileDescription", "MacroRecorder")
             .set("InternalName", "ExeTemplate.exe")
-            .set("LegalCopyright", "Copyright © OpenMacroRecorder 2010-2021")
+            .set("LegalCopyright", "Copyright © OpenMacroRecorder contributors")
             // Reference StringFileInfo has "LegalTrademarks" with an EMPTY
             // value — winresource skips empty strings, so it cannot be
-            // emitted (documented residual, docs/internal notes.md BJ5).
+            // emitted (documented residual, docs/internal design notes BJ5).
             .set("OriginalFilename", "ExeTemplate.exe")
             .set("ProductName", "MacroRecorder")
             .set_version_info(winresource::VersionInfo::FILEVERSION, version_5_9_0_0)

@@ -1,4 +1,4 @@
-// Base for the port's dialog windows: no-frame + the shared WinForms
+// Base for this implementation's dialog windows: no-frame + the shared the desktop UI
 // caption bar + a client area that receives the subclass's children via
 // @children, so every control keeps its designer client coords (y=0 is
 // the top of the client area, below the 32px caption).
@@ -12,9 +12,9 @@ import { DialogCaption } from "dialog_caption.slint";
 export component DialogWindow inherits Window {
     no-frame: true;
 
-    // C# `ControlBox=false` forms keep the caption text but drop the X.
+    // `ControlBox=false` forms keep the caption text but drop the X.
     in property <bool> caption-show-close: true;
-    // C# `ShowIcon=false` forms (WelcomeForm, EditCSharpForm) drop the
+    // `ShowIcon=false` forms (WelcomeForm, EditCSharpForm) drop the
     // caption icon; the title shifts left.
     in property <bool> caption-show-icon: true;
     // C# MinimizeBox/MaximizeBox — only the sizable top-level forms
@@ -25,7 +25,7 @@ export component DialogWindow inherits Window {
     in property <bool> caption-show-max: false;
     // Restore-glyph state while the window is zoomed.
     in-out property <bool> caption-maximized: false;
-    // C# `this.Icon` — forwarded to the caption (each C# form carries
+    // `this.Icon` — forwarded to the caption (each specified form carries
     // its own .ico; default is the recorder icon).
     in property <image> caption-icon: @image-url("../../../assets/recorder/Icons/app_icon.png");
     // Caption strip height — 32px for normal forms; FixedToolWindow /

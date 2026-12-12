@@ -14,7 +14,7 @@
 //!   parsing — e.g. "d" is the short date "M/d/yyyy", "t" is "h:mm tt",
 //!   "s" is the sortable ISO pattern.
 //!
-//! Each `process()` runs the full clipboard dance (~1.7 s of C#-faithful
+//! Each `process()` runs the full clipboard dance (~1.7 s of spec-faithful
 //! pauses), so the suite stays small and asserts on the clipboard text
 //! the command staged for Ctrl+V.
 

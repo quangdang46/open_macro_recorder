@@ -1,5 +1,5 @@
-//! WinForms `menuStrip1` keyboard navigation — the state machine behind
-//! `MainWindow.menu-nav-key` (MainForm.cs `menuStrip1` Alt handling +
+//! the desktop UI `menuStrip1` keyboard navigation — the state machine behind
+//! `MainWindow.menu-nav-keythe specificationmenuStrip1` Alt handling +
 //! `ToolStripMenuItem` dropdown arrow/Enter/Esc behaviour).
 //!
 //! .slint cannot iterate a model (no loops in expressions, recursion is
@@ -17,7 +17,7 @@
 //!
 //! `sub1`/`sub2` are the open popup row indices (drop->sub1, mid->sub2).
 //! Selection never lands on `sep`, `visible:false` or `enabled:false`
-//! rows — WinForms skips them entirely.
+//! rows — the desktop UI skips them entirely.
 
 use crate::{MenuLeafItem, MenuNode1, MenuNode2};
 use slint::{Model, ModelRc};
@@ -41,11 +41,11 @@ pub enum NavKey {
     Right,
     Enter,
     Esc,
-    /// Bare Alt press — toggles menu mode (WinForms `menuStrip1`).
+    /// Bare Alt press — toggles menu mode (the desktop UI `menuStrip1`).
     Alt,
-    /// F10 — same menu-mode toggle as Alt in WinForms.
+    /// F10 — same menu-mode toggle as Alt in the desktop UI.
     F10,
-    /// Home — first selectable row (WinForms ToolStripDropDown).
+    /// Home — first selectable row (the desktop UI ToolStripDropDown).
     Home,
     /// End — last selectable row.
     End,
@@ -53,12 +53,12 @@ pub enum NavKey {
     PageUp,
     /// PageDown — highlight down one page of selectable rows.
     PageDown,
-    /// Space — activates the highlighted row like Enter (WinForms menus).
+    /// Space — activates the highlighted row like Enter (the desktop UI menus).
     Space,
 }
 
-/// Rows a PageUp/PageDown moves the highlight by. WinForms pages by the
-/// dropdown's visible item count; the port has no viewport model for the
+/// Rows a PageUp/PageDown moves the highlight by. the desktop UI pages by the
+/// dropdown's visible item count; this implementation has no viewport model for the
 /// menu surfaces, so a fixed page approximates it.
 pub const PAGE_ROWS: i32 = 10;
 
@@ -89,7 +89,7 @@ impl NavKey {
 #[derive(Clone, Debug, PartialEq)]
 pub struct NavRow {
     /// `visible && !sep && enabled` — the only rows selection/activation
-    /// may land on (WinForms skips the rest entirely).
+    /// may land on (the desktop UI skips the rest entirely).
     pub selectable: bool,
     /// Row opens a submenu/popup on Right or Enter.
     pub popup: bool,
@@ -171,9 +171,9 @@ fn last_sel(rows: &[NavRow]) -> i32 {
 }
 
 /// Next selectable row after `from` in direction `dir` (+1/-1);
-/// -1 when the level ends (WinForms does not wrap vertically). From
+/// -1 when the level ends (the desktop UI does not wrap vertically). From
 /// "no highlight" (-1) Down lands on the first selectable row and Up
-/// on the last — the WinForms `ToolStripDropDown` rule.
+/// on the last — the the desktop UI `ToolStripDropDown` rule.
 fn step(rows: &[NavRow], from: i32, dir: i32) -> i32 {
     // `from` can go stale when the row set shrinks under an open menu
     // (File > Recent rebuilds) — an out-of-range index would otherwise
@@ -263,7 +263,7 @@ fn drop_rows_at<'a>(ctx: &'a NavCtx, idx: i32) -> &'a [NavRow] {
 }
 
 /// Open the dropdown for top-level menu `idx` with the first row
-/// highlighted (WinForms selects the first item on keyboard open).
+/// highlighted (the desktop UI selects the first item on keyboard open).
 fn open_dropdown(s: &mut MenuNavState, ctx: &NavCtx, idx: i32) {
     s.open_index = idx;
     s.sel_top = idx;
@@ -275,8 +275,8 @@ fn open_dropdown(s: &mut MenuNavState, ctx: &NavCtx, idx: i32) {
     s.menu_kb = true;
 }
 
-/// Cycle to the adjacent top-level dropdown (WinForms Left/Right on the
-/// menu bar and inside a leaf-less popup). Wraps around like WinForms.
+/// Cycle to the adjacent top-level dropdown (the desktop UI Left/Right on the
+/// menu bar and inside a leaf-less popup). Wraps around like the desktop UI.
 fn cycle_menu(s: &mut MenuNavState, ctx: &NavCtx, dir: i32) {
     let next = (s.open_index + dir).rem_euclid(TITLES as i32);
     open_dropdown(s, ctx, next);
@@ -288,7 +288,7 @@ fn open_sub1(s: &mut MenuNavState, ctx: &NavCtx) {
     let Some(row) = get(drop_rows_at(ctx, s.open_index), s.sel_drop) else {
         return;
     };
-    // WinForms: a disabled ToolStripMenuItem never expands its dropdown.
+    // the desktop UI: a disabled ToolStripMenuItem never expands its dropdown.
     if !row.selectable || !row.popup || row.sub_first < 0 {
         return;
     }
@@ -363,7 +363,7 @@ fn enter_row(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) -> Option<(String, 
     }
 }
 
-/// Close everything — dropdown, popups, menu mode (WinForms Esc on the
+/// Close everything — dropdown, popups, menu mode (the desktop UI Esc on the
 /// top dropdown level / after activating an item).
 fn close_all(s: &mut MenuNavState) {
     s.menu_kb = false;
@@ -377,7 +377,7 @@ fn close_all(s: &mut MenuNavState) {
 }
 
 /// Collapse an open top-level dropdown back to the menu bar. When menu
-/// mode was keyboard-initiated (`menu_kb`) WinForms keeps the title
+/// mode was keyboard-initiated (`menu_kb`) the desktop UI keeps the title
 /// highlighted and menu mode active; a MOUSE-opened dropdown
 /// (`menu_kb == false` — click/hover opens never enter menu mode)
 /// dismisses entirely instead of leaving phantom menu mode behind.
@@ -395,7 +395,7 @@ fn collapse_drop_to_title(s: &mut MenuNavState) {
     }
 }
 
-/// Close the innermost popup only (WinForms Esc inside a submenu).
+/// Close the innermost popup only (the desktop UI Esc inside a submenu).
 fn close_innermost(s: &mut MenuNavState) {
     if s.sub2 >= 0 {
         s.sub2 = -1;
@@ -411,7 +411,7 @@ fn close_innermost(s: &mut MenuNavState) {
 }
 
 /// Left arrow: close the innermost popup, or at the top-level dropdown
-/// move to the PREVIOUS top-level menu (WinForms `MenuStrip` dropdown
+/// move to the PREVIOUS top-level menu (the desktop UI `MenuStrip` dropdown
 /// Left/Right traverse the menu bar — `ToolStripDropDown` delegates
 /// unhandled Left/Right to the parent `MenuStrip`, which selects the
 /// adjacent title and opens its dropdown). Only `Level::Drop` is a
@@ -420,7 +420,7 @@ fn close_innermost(s: &mut MenuNavState) {
 fn left_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
     match lvl {
         Level::Title => {
-            // WinForms MenuStrip: Left/Right on the menu bar move to the
+            // the desktop UI MenuStrip: Left/Right on the menu bar move to the
             // adjacent title AND open its dropdown (arrow-only menu
             // traversal), like Down/Enter do for the highlighted title.
             let next = if s.sel_top < 0 {
@@ -441,14 +441,14 @@ fn left_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
 }
 
 /// Right arrow: open the highlighted row's popup; on a leaf row cycle
-/// to the next top-level menu (WinForms behaviour). At the top-level
+/// to the next top-level menu (the desktop UI behaviour). At the top-level
 /// dropdown (`Level::Drop`) an unhandled Right likewise moves to the
 /// NEXT top-level menu; inside submenus it pops/cycles the same way —
 /// a submenu's Right on a leaf row still cycles the whole menu bar.
 fn right_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
     match lvl {
         Level::Title => {
-            // WinForms MenuStrip: Right on the menu bar moves to the
+            // the desktop UI MenuStrip: Right on the menu bar moves to the
             // adjacent title AND opens its dropdown.
             let next = if s.sel_top < 0 {
                 0
@@ -483,7 +483,7 @@ fn vertical_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level, dir: i32) {
     match lvl {
         Level::Title => {
             // Only Down opens the highlighted title's dropdown — there
-            // is no row above the title strip, so Up is a no-op (WinForms
+            // is no row above the title strip, so Up is a no-op (the desktop UI
             // MenuStrip behavior).
             if dir > 0 {
                 let idx = if s.sel_top >= 0 { s.sel_top } else { 0 };
@@ -551,7 +551,7 @@ fn edge_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level, first: bool) {
 }
 
 /// PageUp/PageDown: move the level's highlight a page of selectable
-/// rows. No-op on the title strip (WinForms menu bar has no paging).
+/// rows. No-op on the title strip (the desktop UI menu bar has no paging).
 fn page_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level, dir: i32) {
     match lvl {
         Level::Title => {}
@@ -588,7 +588,7 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
 
     match key {
         NavKey::Alt | NavKey::F10 => {
-            // WinForms menuStrip1: Alt toggles menu mode. With a dropdown
+            // the desktop UI menuStrip1: Alt toggles menu mode. With a dropdown
             // open, Alt returns to the menu bar with that title
             // highlighted; a second Alt (or Esc) exits menu mode.
             if s.open_index >= 0 {
@@ -611,7 +611,7 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
         NavKey::Esc => {
             if s.open_index >= 0 || s.menu_kb {
                 match level(st) {
-                    // WinForms MenuStrip Esc pops ONE level: an open
+                    // the desktop UI MenuStrip Esc pops ONE level: an open
                     // dropdown (no submenu) returns to the menu bar with
                     // its title still highlighted and menu mode kept —
                     // but only when menu mode was keyboard-initiated;
@@ -624,7 +624,7 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
             }
         }
         NavKey::Enter | NavKey::Space => {
-            // WinForms menus treat Space like Enter on the selected item.
+            // the desktop UI menus treat Space like Enter on the selected item.
             if s.open_index >= 0 || s.menu_kb {
                 activate = enter_row(&mut s, ctx, level(st));
             }
@@ -671,7 +671,7 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
 
 /// Index of the next selectable row whose `text` starts with `needle`
 /// (both already lowercase), searching AFTER `from` and wrapping —
-/// WinForms menu/dropdown incremental search cycles. -1 when none.
+/// the desktop UI menu/dropdown incremental search cycles. -1 when none.
 fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
     let n = rows.len() as i32;
     if n == 0 {
@@ -691,7 +691,7 @@ fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
     -1
 }
 
-/// Menu/dropdown incremental search (WinForms `ToolStrip`/`MenuStrip`
+/// Menu/dropdown incremental search (the desktop UI `ToolStrip`/`MenuStrip`
 /// type-ahead). `needle` is the caller's accumulated lowercase buffer.
 /// Only moves the highlight — a matched row with a popup does NOT
 /// auto-open its submenu (same as arrow-key navigation, which requires
@@ -704,7 +704,7 @@ pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState
     match level(st) {
         Level::Title => {
             // Menu bar: pick the next title whose label starts with the
-            // needle and open its dropdown (WinForms opens the menu).
+            // needle and open its dropdown (the desktop UI opens the menu).
             let n = TITLES_TEXT.len() as i32;
             for off in 1..=n {
                 let i = (s.sel_top + off).rem_euclid(n);
@@ -963,7 +963,7 @@ mod tests {
 
     #[test]
     fn title_left_right_opens_adjacent_dropdown() {
-        // WinForms MenuStrip: Left/Right on the menu bar move to the
+        // the desktop UI MenuStrip: Left/Right on the menu bar move to the
         // adjacent title AND open its dropdown (arrow-only traversal).
         let st = MenuNavState {
             menu_kb: true,
@@ -1046,7 +1046,7 @@ mod tests {
 
     #[test]
     fn up_from_no_selection_lands_on_last_row() {
-        // WinForms ToolStripDropDown: Up with no highlight selects the
+        // the desktop UI ToolStripDropDown: Up with no highlight selects the
         // LAST selectable row (same rule popup_nav/context_nav follow).
         let st = MenuNavState {
             open_index: 0,
@@ -1215,7 +1215,7 @@ mod tests {
         assert_eq!(res.state.open_index, 0);
         assert_eq!(res.state.sel_drop, 3);
         // Esc at drop level returns to the menu bar: dropdown closed,
-        // title highlighted, menu mode kept (WinForms pops one level).
+        // title highlighted, menu mode kept (the desktop UI pops one level).
         let res = nav_key(&res.state, NavKey::Esc, &c);
         assert_eq!(res.state.open_index, -1);
         assert_eq!(res.state.sel_top, 0);
@@ -1252,7 +1252,7 @@ mod tests {
 
     #[test]
     fn left_at_top_dropdown_cycles_to_previous_menu() {
-        // WinForms MenuStrip: Left inside a TOP-LEVEL dropdown moves to
+        // the desktop UI MenuStrip: Left inside a TOP-LEVEL dropdown moves to
         // the previous menu title and opens its dropdown (arrow-only
         // menu-bar traversal) — it does NOT collapse to the title.
         let st = MenuNavState {
@@ -1332,7 +1332,7 @@ mod tests {
 
     #[test]
     fn right_at_top_dropdown_leaf_row_cycles_to_next_menu() {
-        // WinForms: Right on a leaf row of the top-level dropdown moves
+        // the desktop UI: Right on a leaf row of the top-level dropdown moves
         // to the NEXT menu title and opens its dropdown.
         let st = MenuNavState {
             menu_kb: true,
@@ -1361,7 +1361,7 @@ mod tests {
 
     #[test]
     fn disabled_popup_row_never_opens_submenu() {
-        // WinForms: a disabled ToolStripMenuItem (enabled=false) does
+        // the desktop UI: a disabled ToolStripMenuItem (enabled=false) does
         // not expand on Enter/Right even when it carries children.
         let mut menus = seven_menus();
         menus[0] = vec![

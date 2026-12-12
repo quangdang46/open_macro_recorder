@@ -1,4 +1,4 @@
-// EditWaitForWindowForm — port of EditWaitForWindowForm.cs.
+// EditWaitForWindowForm — implementation of the specification.
 // WAIT FOR WINDOW: appear/disappear radios, window-title editable dropdown
 // (sorted, live-filled), wildcard NOTE, regex checkbox, timeout (0 = infinite).
 //
@@ -13,13 +13,13 @@ export component EditWaitForWindowForm inherits EditDialogBase {
     title-text: "By adding a WAIT FOR WINDOW statement you instruct the macro engine to\nwait for a particular window to appear or disappear.";
 
     in property <[string]> window-titles: [];
-    // C# `Items.Clear()` on refresh -> SelectedIndex = -1; the
+    // `Items.Clear()` on refresh -> SelectedIndex = -1; the
     // editable combo's Text persists (CB_RESETCONTENT keeps edit text).
     changed window-titles => { windows-combo.current-index = -1; }
     in-out property <string> window-title-text;
     /// Mirrors `cmbWindows.SelectedIndex`: the Rust side sets it to the
     /// item index when the loaded caption exactly matches a listed
-    /// title (C# `ComboBox.Text` selects the matching item), else -1.
+    /// title (`ComboBox.Text` selects the matching item), else -1.
     in-out property <int> window-title-index: -1;
     in-out property <int> wait-index: 0;   // 0 = appear (rbExists), 1 = disappear
     in-out property <bool> treat-as-regex: false;
@@ -72,7 +72,7 @@ export component EditWaitForWindowForm inherits EditDialogBase {
     }
 
     // C# TabIndex order verified: radio group in groupBox1 (rbExists 0 /
-    // rbNotExists 1 — ONE WinForms tab stop, approximated by keeping both
+    // rbNotExists 1 — ONE the desktop UI tab stop, approximated by keeping both
     // focusable in order), then cmbWindows(5), btnRefresh(6), ntxPause(9),
     // cbTreatAsRegex(11). Focusable declarations below follow that order.
 
@@ -147,7 +147,7 @@ export component EditWaitForWindowForm inherits EditDialogBase {
     }
 
     // Dropdown overlay — declared last so it paints above sibling
-    // controls (a WinForms ComboBox dropdown is a top-level window).
+    // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if windows-combo.open && windows-combo.values.length > 0 : ComboPopup {
         x: 87px;
         y: 185px;
@@ -161,14 +161,14 @@ export component EditWaitForWindowForm inherits EditDialogBase {
     }
     } // dlg-keys
 
-    /// `EditWaitForWindowForm_Load` sets no `ActiveControl` — WinForms
+    /// `EditWaitForWindowForm_Load` sets no `ActiveControl` — the desktop UI
     /// focuses the first tab stop, `btnOk` (AcceptButton, TabIndex 0).
     public function focus-primary() {
         dlg-keys.field-focus-claimed = true;
         root.focus-ok-button();
     }
 
-    /// C# `SaveCommand` validation rejections call `Control.Focus()` on
+    /// `SaveCommand` validation rejections call `Control.Focus()` on
     /// the offending field (plain focus, no SelectAll) — `focus-field`
     /// maps the [`DialogReject`] key to that control.
     public function focus-field(key: string) {

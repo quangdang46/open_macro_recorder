@@ -1,8 +1,8 @@
 //! Windows GDI screen-capture primitives — the `#[cfg(windows)]` host-side
-//! half of the `screen_match.rs` helpers (port of
+//! half of the `screen_match.rs` helpers (implementation of
 //! `WindowsBackend.CaptureRegion` / `GetPixelRgb` / `ScreenWidth` /
 //! `ScreenHeight` and the `GetForegroundWindowRect` delegate in
-//! `reference-design/src/MacroEngine/Platform/WindowsBackend.cs`).
+//! the specification).
 //!
 //! wired by parent: add `pub mod screen;` inside `backends/windows` and
 //! delegate the `PlatformHost` methods to these functions:
@@ -50,10 +50,10 @@ mod metrics {
     pub const CYSCREEN: i32 = 1; // SM_CYSCREEN
 }
 
-/// Primary-monitor width — port of `Host.ScreenWidth =
-/// GetSystemMetrics(SM_CXSCREEN)` (WindowsBackend.cs:31). Note this is the
-/// *primary* monitor only, matching the C# exactly; multi-monitor whole-
-/// screen searches are bounded by it just like the original.
+/// Primary-monitor width — implementation of `Host.ScreenWidth =
+/// GetSystemMetrics(SM_CXSCREEN)`. Note this is the
+/// *primary* monitor only, matching the specified exactly; multi-monitor whole-
+/// screen searches are bounded by it just like the specified behaviour.
 #[cfg(windows)]
 pub fn screen_width() -> i32 {
     // SAFETY: GetSystemMetrics has no preconditions and cannot fail.
@@ -165,7 +165,7 @@ mod win {
 // ---------------------------------------------------------------------------
 
 /// Capture `rect` (global screen coords, any sign) as packed RGB24 —
-/// port of `WindowsBackend.CaptureRegion` (WindowsBackend.cs:240).
+/// implementation of `WindowsBackend.CaptureRegion`.
 ///
 /// Pipeline: `GetDC(NULL)` -> `CreateCompatibleDC` ->
 /// `CreateCompatibleBitmap` -> `BitBlt(SRCCOPY)` -> `GetDIBits` requesting
@@ -174,11 +174,11 @@ mod win {
 /// with 4-byte-aligned stride, which [`bgr24_dib_to_rgb24`] unpacks.
 ///
 /// Returns `None` for empty/inverted rects, allocation failure, or any GDI
-/// error — the C# `catch { return null; }` equivalent. Like the original,
+/// error — the specified `catch { return null; }` equivalent. Like the specified behaviour,
 /// out-of-bounds edges are clipped by `BitBlt`, not pre-clamped.
 ///
 /// UNVERIFIED on real Windows hardware (bead open-recorder-rs-jun /
-/// docs/WINDOWS-SMOKE.md §10):
+/// the Windows smoke checklist §10):
 /// - Whether `BitBlt(SRCCOPY)` from `GetDC(NULL)` composites identically
 ///   to the reference's `Graphics.CopyFromScreen` for the cursor sprite,
 ///   layered/transparent windows and hardware-accelerated surfaces
@@ -186,7 +186,7 @@ mod win {
 ///   neither captures the cursor layer).
 /// - Whether `BitBlt` returns NONZERO for a source rect fully outside
 ///   the virtual screen: a "successful" empty-intersection blit would
-///   leave the fresh compatible bitmap's pixels undefined (the C#
+///   leave the fresh compatible bitmap's pixels undefined (the specified
 ///   `new Bitmap` + `CopyFromScreen` path has the same exposure —
 ///   internal notes BH1(b)); a failed blit returns `None` here, which is
 ///   what routes `get_pixel_color`'s fallback to the `0x00FF00FF`
@@ -194,12 +194,12 @@ mod win {
 #[cfg(windows)]
 pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
     // Guard BEFORE normalize_rect: an inverted SEARCH AREA/REGION must
-    // yield NO capture — xplat `WindowsBackend.CaptureRegion` returns
+    // yield NO capture — cross-platform design `WindowsBackend.CaptureRegion` returns
     // null for `w <= 0 || h <= 0`, and normalizing first would silently
     // resurrect it into a real capture. The same check also enforces
     // MAX_CAPTURE_PIXELS so a crafted huge region can't drive the GDI
     // bitmap / `vec![0u8; stride*h]` / `w*h*3` allocations into an
-    // uncatchable alloc abort (the C# threw OutOfMemoryException into
+    // uncatchable alloc abort (the specified threw OutOfMemoryException into
     // the command error path instead).
     if !capture_rect_within_limits(rect) {
         return None;
@@ -209,7 +209,7 @@ pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
     let (w, h) = (rect.width(), rect.height());
 
     // Safety: all calls below are plain Win32 GDI; every handle is checked
-    // and released in the same order as the C# `finally`.
+    // and released in the same order as the specified `finally`.
     unsafe {
         let screen_dc = win::GetDC(std::ptr::null_mut());
         if win::is_null(screen_dc) {
@@ -286,7 +286,7 @@ pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
             })
         })();
 
-        // Same release order as the C# `finally`.
+        // Same release order as the specified `finally`.
         if !win::is_null(old) {
             win::SelectObject(mem_dc, old);
         }
@@ -301,21 +301,21 @@ pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
     }
 }
 
-/// 0xRRGGBB of one screen pixel via `GetPixel` — port of
+/// 0xRRGGBB of one screen pixel via `GetPixel` — implementation of
 /// `WinApi.GetPixelUintColor` + `Extensions.SwitchColorFormatBGRRGB`
-/// (WinApi.cs:418-424, Extensions.cs:31-34).
+///.
 ///
 /// The reference NEVER checks the Win32 results: `GetDC`/`GetPixel`/
 /// `ReleaseDC` return values are all ignored, so a failed `GetDC` or an
 /// off-screen coordinate still yields `GetPixel`'s `CLR_INVALID`
 /// (`0xFFFFFFFF`), which `SwitchColorFormatBGRRGB` swaps — unchecked —
 /// to `0x00FF00FF`. That is the value `IF PIXEL COLOR EQUALS` compares
-/// against for invalid reads (IfPixelColorCommand.cs:47). This
+/// against for invalid reads. This
 /// function therefore always returns `Some`; `None` is reserved for the
 /// trait contract (non-Windows/mock backends may still decline).
 ///
 /// UNVERIFIED on real Windows hardware (bead open-recorder-rs-jun /
-/// docs/WINDOWS-SMOKE.md §10.2): whether the `get_pixel_color` 1×1
+/// the Windows smoke checklist §10.2): whether the `get_pixel_color` 1×1
 /// capture fallback sees `0x000000` (a BitBlt that "succeeds" on a
 /// fully-clipped rect leaves the destination bitmap undefined/zeroed)
 /// or `0x00FF00FF` (BitBlt fails → `None` → the `CLR_INVALID`-swapped
@@ -335,8 +335,8 @@ pub fn get_pixel_rgb(x: i32, y: i32) -> Option<u32> {
 }
 
 /// Rect of the foreground window via `GetForegroundWindow` +
-/// `GetWindowRect` — port of `Host.GetForegroundWindowRect`
-/// (WindowsBackend.cs:48). The screen_match foreground-window-only path
+/// `GetWindowRect` — implementation of `Host.GetForegroundWindowRect`
+///. The screen_match foreground-window-only path
 /// consumes this through `PlatformHost::get_foreground_window_rect`.
 /// `None` when there is no foreground window or the rect query fails.
 /// (The windows/system agent may already provide this for window ops;

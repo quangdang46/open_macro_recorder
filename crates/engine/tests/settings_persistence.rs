@@ -87,7 +87,7 @@ fn full_settings_round_trip() {
     assert_eq!(as_json(&s), as_json(&loaded));
 }
 
-/// Missing and corrupt files both yield defaults — the C# `Load` swallows
+/// Missing and corrupt files both yield defaults — the specified `Load` swallows
 /// all I/O and parse errors.
 #[test]
 fn missing_and_corrupt_files_yield_defaults() {
@@ -114,7 +114,7 @@ fn missing_and_corrupt_files_yield_defaults() {
 }
 
 /// Partial JSON merges onto defaults field-by-field (`#[serde(default)]`
-/// on the struct); unknown keys are ignored like the C# reader.
+/// on the struct); unknown keys are ignored like the specified reader.
 #[test]
 fn partial_json_merges_with_defaults() {
     let path = temp_file("partial");
@@ -176,7 +176,7 @@ fn pause_play_key_19_migration_on_load() {
     assert_eq!(s.pause_play_key_mod, HotkeyModifiers::NONE);
 }
 
-/// Window geometry round-trips through JSON — C# `Settings.WindowTop`/
+/// Window geometry round-trips through JSON — `Settings.WindowTop`/
 /// `Left`/`Width`/`Height` live in the same registry key as the rest of
 /// `Settings`, so the single JSON store keeps them too.
 #[test]
@@ -240,7 +240,7 @@ fn recent_files_round_trip_and_quirks() {
     assert!(load_recent_files_from(&path).is_empty());
 }
 
-/// `serde` field names are PascalCase matching the C# `SettingsData`
+/// `serde` field names are PascalCase matching the specified `SettingsData`
 /// JSON store, including the preserved `StandartToolbar` typo.
 #[test]
 fn json_field_names_match_csharp_settingsdata() {

@@ -1,11 +1,11 @@
-// WinForms dialog caption bar — 32px strip drawn inside no-frame
+// the desktop UI dialog caption bar — 32px strip drawn inside no-frame
 // dialog windows: app icon + window title (elided) + the caption
-// buttons the C# Form exposes (close always; min/max only when the
+// buttons the specified Form exposes (close always; min/max only when the
 // form's MinimizeBox/MaximizeBox allow them — sizable top-level forms
 // like the launcher MainForm and EditCSharpForm/ColorPickerForm).
-// `show-close: false` is the C# `ControlBox=false` case (title text
+// `show-close: false` is the specified `ControlBox=false` case (title text
 // stays, buttons go — UpdateProgressForm); `show-icon: false` is the
-// C# `ShowIcon=false` case (WelcomeForm, EditCSharpForm).
+// `ShowIcon=false` case (WelcomeForm, EditCSharpForm).
 //
 // Drag: WindowMoveArea covers the bar on platforms where winit's
 // borderless drag works; on macOS the bin's NSEvent monitor performs
@@ -23,7 +23,7 @@ export component DialogCaption inherits Rectangle {
     // restore glyph while the window is zoomed.
     in property <bool> maximized: false;
     in property <bool> show-icon: true;
-    // C# `this.Icon` per form — recorder icon by default; the launcher
+    // `this.Icon` per form — recorder icon by default; the launcher
     // passes its own app icon.
     in property <image> icon-source: @image-url("../../../assets/recorder/Icons/app_icon.png");
     // System dark mode (set by the host window's `dark-chrome`): the

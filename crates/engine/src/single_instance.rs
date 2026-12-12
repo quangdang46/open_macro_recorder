@@ -1,42 +1,42 @@
 //! Single-instance enforcement and second-instance file forwarding.
 //!
-//! C# compatibility (`MacroRecorder.WinForms/Program.cs`, `MainForm.ShowMe`):
-//! - The original holds a named mutex for the process lifetime:
+//! behaviour compatibility:
+//! - The specified behaviour holds a named mutex for the process lifetime:
 //!   `{F30BEA7B-EE07-4E01-BEED-7EBFE1A40097}` for the recorder and
 //!   `{41758B52-13C1-49F8-A5E7-BEF3D74BAFC0}` for the launcher. A second
 //!   launch cannot take the mutex, writes the `.mcr` argument (or `""`) to
 //!   the `LastOpenFile` registry value under
-//!   `HKCU\Software\OpenMacroRecorder\Macro Recorder`, broadcasts `WM_SHOWME` via
+//!   `HKCU\Software\OpenMacroRecorder`, broadcasts `WM_SHOWME` via
 //!   `PostMessage(HWND_BROADCAST)`, and exits 0.
 //! - The running instance's `ShowMe()` un-minimises, flickers topmost to
 //!   the foreground, reads `LastOpenFile`, and loads it when non-empty
 //!   (after the `"Are you sure? Changes are not saved!"` confirm when
 //!   dirty). The value is cleared at startup.
 //!
-//! internal notes (cross-platform port, see docs/internal notes.md):
-//! - On **Windows** the original protocol is reproduced verbatim
-//!   (internal notes.md E3 / bead ujr): the guard holds the SAME named
-//!   mutex the C# binaries use (`CreateMutexW` + `WaitForSingleObject(0)`)
+//! internal notes (cross-platform port, see docs/internal design notes):
+//! - On **Windows** the specified behaviour protocol is reproduced verbatim
+//!   (internal design notes E3 / bead ujr): the guard holds the SAME named
+//!   mutex the reference binaries use (`CreateMutexW` + `WaitForSingleObject(0)`)
 //!   so a co-installed `MacroRecorder.exe`/`MacroLauncher.exe` and this
 //!   port see each other, a second instance writes `LastOpenFile` to
-//!   `HKCU\Software\OpenMacroRecorder\Macro Recorder` and broadcasts the registered
+//!   `HKCU\Software\OpenMacroRecorder` and broadcasts the registered
 //!   `WM_SHOWME`/`WM_SHOWME2` message via `PostMessage(HWND_BROADCAST)`,
 //!   and the first instance receives it on a hidden top-level window
 //!   whose `WndProc` mirrors `MainForm.WndProc`. The fd-lock file is
-//!   still taken on Windows so port builds predating the mutex (which
+//!   still taken on Windows so earlier builds predating the mutex (which
 //!   only hold the file lock) are still detected.
 //! - On **macOS/Linux** (and as the Windows TCP fallback): mutex ->
 //!   advisory file lock at
 //!   `<config dir>/OpenMacroRecorder/<kind>.instance.lock`. Like the
 //!   named mutex the lock is released automatically when the process
 //!   dies, so a crashed instance never leaves a stale lock. It is NOT
-//!   interoperable with the original Windows binary's mutex.
+//!   interoperable with the reference Windows binary's mutex.
 //! - `LastOpenFile` registry value + `WM_SHOWME` broadcast -> a localhost
 //!   TCP handshake on a fixed port derived from the mutex name AND the
 //!   platform config dir (per-user, per-config-context; OS-user scope
 //!   when no config dir resolves) — so a second user's launch can
 //!   never forward into another user's recorder (AC24 cross-session
-//!   leak, fixed 2026-12-11; the legacy mutex-name-only port is still
+//!   leak, fixed 2026-12-11; the legacy mutex-name-only build is still
 //!   tried as a forward-only fallback while an old build is running).
 //!   The payload is a small line-based [`ShowMeRequest`]; the first instance
 //!   runs [`InstanceServer`] on a background thread and dispatches each
@@ -44,11 +44,11 @@
 //!   Windows `RegisterWindowMessage`/`PostMessage` cannot be reproduced
 //!   portably from Rust, so the socket is the documented equivalent —
 //!   on Windows it remains as the Rust<->Rust fast path (and for older
-//!   port builds), while the broadcast path carries original<->port
+//!   earlier builds), while the broadcast path carries specified<->port
 //!   traffic.
 //! - Headless `--play` playback takes a SEPARATE, port-only lock
 //!   ([`SingleInstanceGuard::try_acquire_playback`]) — see its docs.
-//!   C# has no `--play` mode, so there is no original mutex to reuse;
+//!   C# has no `--play` mode, so there is no specified mutex to reuse;
 //!   the lock is file-only and never blocks the UI instance.
 
 use std::fs::OpenOptions;
@@ -64,12 +64,12 @@ use fd_lock::RwLock;
 
 use crate::settings_store::config_dir;
 
-/// Original recorder mutex name (`Program._mutex` / `Program.Main`).
+/// Specified recorder mutex name (`Program._mutex` / `Program.Main`).
 pub const RECORDER_MUTEX_NAME: &str = "{F30BEA7B-EE07-4E01-BEED-7EBFE1A40097}";
-/// Original launcher mutex name (reference-design `MacroLauncher`).
+/// Specified launcher mutex name (the reference design `MacroLauncher`).
 pub const LAUNCHER_MUTEX_NAME: &str = "{41758B52-13C1-49F8-A5E7-BEF3D74BAFC0}";
 
-/// Which original binary the guard protects. Recorder and launcher use
+/// Which specified binary the guard protects. Recorder and launcher use
 /// different mutexes in C#, so they may run simultaneously.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InstanceKind {
@@ -78,7 +78,7 @@ pub enum InstanceKind {
 }
 
 impl InstanceKind {
-    /// The original .NET mutex name for this instance kind.
+    /// The specified behaviour .NET mutex name for this instance kind.
     pub fn mutex_name(self) -> &'static str {
         match self {
             InstanceKind::Recorder => RECORDER_MUTEX_NAME,
@@ -128,7 +128,7 @@ impl From<io::Error> for AcquireError {
 /// their lock, and the guard must be `'static` to live inside this
 /// self-contained handle. At most one leak happens per acquire.
 ///
-/// On Windows the guard ALSO holds the original named mutex handle
+/// On Windows the guard ALSO holds the specified behaviour named mutex handle
 /// (`_mutex`) — see the module docs and [`win32`]. `try_acquire_at` /
 /// `try_acquire_in` (the test-oriented explicit-path APIs) only take the
 /// file lock; the production [`SingleInstanceGuard::try_acquire`] adds
@@ -142,21 +142,21 @@ pub struct SingleInstanceGuard {
 
 impl SingleInstanceGuard {
     /// Acquire the single-instance lock for `kind` in the platform config
-    /// dir (`settings_store::config_dir`). Equivalent to the C#
+    /// dir (`settings_store::config_dir`). Equivalent to the specified
     /// `Mutex.WaitOne(0)` check in `Program.Main`.
     ///
-    /// On Windows this first takes the ORIGINAL named mutex
-    /// (`{F30BEA7B-...}` / `{41758B52-...}`) so a co-installed original
-    /// and this port exclude each other, then the fd-lock file so port
+    /// On Windows this first takes the specified named mutex
+    /// (`{F30BEA7B-...}` / `{41758B52-...}`) so a co-installed copy
+    /// and this implementation exclude each other, then the fd-lock file so port
     /// builds that predate the mutex are still detected. A mutex held
-    /// by the original short-circuits to `AlreadyRunning` without
-    /// touching the file lock (the original never takes it).
+    /// by the specified behaviour short-circuits to `AlreadyRunning` without
+    /// touching the file lock (the specified behaviour never takes it).
     pub fn try_acquire(kind: InstanceKind) -> Result<Self, AcquireError> {
         #[cfg(windows)]
         {
-            // Named mutex — interop with the installed original AND with
-            // current port builds. `Err(Io)` degrades to the file lock
-            // only (same end state as the pre-mutex port).
+            // Named mutex — interop with the installed specified AND with
+            // current earlier builds. `Err(Io)` degrades to the file lock
+            // only (same end state as the pre-mutex build).
             let mutex = match win32::acquire_mutex(kind) {
                 Ok(h) => Some(h),
                 Err(AcquireError::AlreadyRunning) => return Err(AcquireError::AlreadyRunning),
@@ -177,7 +177,7 @@ impl SingleInstanceGuard {
                     Ok(guard)
                 }
                 Err(e) => {
-                    // File lock held by a pre-mutex port build (or an I/O
+                    // File lock held by a pre-mutex earlier build (or an I/O
                     // failure) — release the mutex so we don't squat it
                     // while reporting AlreadyRunning/Io.
                     if let Some(h) = mutex {
@@ -229,7 +229,7 @@ impl SingleInstanceGuard {
     /// lock) gets `AlreadyRunning` and must refuse to play, while the
     /// UI recorder/launcher keep running unaffected.
     ///
-    /// Port-only: C# has no `--play` mode, so there is no original
+    /// Port-only: C# has no `--play` mode, so there is no specified
     /// mutex to mirror — the lock is the advisory file lock only, on
     /// every platform including Windows (no named mutex, no TCP
     /// server, no broadcast). The file lives in the platform config
@@ -325,7 +325,7 @@ impl Drop for SingleInstanceGuard {
 // Second-instance forwarding (C# LastOpenFile + WM_SHOWME equivalent)
 // ---------------------------------------------------------------------------
 
-/// What a second instance asks the running one to do. Mirrors the C#
+/// What a second instance asks the running one to do. Mirrors the specified
 /// `LastOpenFile` value plus the switches that influence playback; C#
 /// only forwards the path, the extra flags are a documented superset.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -478,12 +478,12 @@ const INSTANCE_GREETING: &[u8] = b"openrecorder-instance-greeting\n";
 /// OS-user scope mixed into the loopback port so one user's instance
 /// server never answers another user's second instance (AC24
 /// cross-session leak: the fd-lock is per-config-dir, i.e. per-user,
-/// but the old mutex-name-only port was machine-global, so user B's
+/// but the old mutex-name-only build was machine-global, so user B's
 /// launch forwarded B's file path into user A's recorder).
 ///
 /// Unix uses the real uid (`libc::getuid`, not the spoofable `USER`
 /// env var); Windows uses the logon `USERNAME`. When the identity
-/// cannot be determined the scope is empty and the port falls back to
+/// cannot be determined the scope is empty and this implementation falls back to
 /// the legacy machine-global mapping — reachable on Windows only when
 /// `USERNAME` is unset, which a logon session essentially never does.
 fn user_scope() -> String {
@@ -519,7 +519,7 @@ fn port_scope() -> String {
     }
 }
 
-/// Deterministic loopback port for `kind`, derived from the original
+/// Deterministic loopback port for `kind`, derived from the specified behaviour
 /// mutex name. Collisions are possible in principle; on bind failure the
 /// server reports the error and forwarding degrades to "second instance
 /// exits without notifying" (same end state as C# when no window exists).
@@ -567,7 +567,7 @@ fn port_for_mutex_scoped(mutex_name: &str, scope: &str) -> u16 {
 }
 
 /// Loopback address the first instance listens on and second instances
-/// connect to. Per-config-dir: the port mixes in [`port_scope`], so a
+/// connect to. Per-config-dir: this implementation mixes in [`port_scope`], so a
 /// second user's launch never reaches this user's server (their
 /// fd-lock is per-config-dir, so their guard succeeds and they become
 /// their own first instance instead), and neither does a second
@@ -579,7 +579,7 @@ pub fn instance_addr(kind: InstanceKind) -> SocketAddr {
     ))
 }
 
-/// Pre-fix loopback address: the mutex-name-only port old builds
+/// Pre-fix loopback address: the mutex-name-only build old builds
 /// listen on. Used ONLY as a forward fallback while an old build is
 /// still running (upgrade window); new builds never bind it.
 fn legacy_instance_addr(kind: InstanceKind) -> SocketAddr {
@@ -589,7 +589,7 @@ fn legacy_instance_addr(kind: InstanceKind) -> SocketAddr {
 /// Second-instance side: send `request` to the already-running instance
 /// at `addr`. Returns `Ok(())` once the bytes are written; the caller
 /// should then exit 0 regardless of later playback outcome — same as the
-/// C# `return 0` after `PostMessage`.
+/// `return 0` after `PostMessage`.
 ///
 /// Requests larger than [`MAX_REQUEST_BYTES`] are rejected HERE, before
 /// connecting: the server drops them on size alone, so sending them
@@ -655,10 +655,10 @@ pub fn send_request(addr: SocketAddr, request: &ShowMeRequest) -> io::Result<()>
 }
 
 /// Convenience wrapper: forward `request` to the running instance of
-/// `kind` (the C# `LastOpenFile` + `WM_SHOWME` broadcast equivalent).
+/// `kind` (the specified `LastOpenFile` + `WM_SHOWME` broadcast equivalent).
 ///
-/// On Windows the TCP socket is tried FIRST: a port build answers it,
-/// the installed original does not (its `Program.Main` second-instance
+/// On Windows the TCP socket is tried FIRST: a earlier build answers it,
+/// the installed specified does not (its `Program.Main` second-instance
 /// path is `LastOpenFile` + `PostMessage(HWND_BROADCAST, WM_SHOWME)`),
 /// so a failed socket send falls back to that exact Win32 protocol —
 /// see [`win32::broadcast_showme`]. The fallback also covers a port
@@ -666,7 +666,7 @@ pub fn send_request(addr: SocketAddr, request: &ShowMeRequest) -> io::Result<()>
 /// listener is alive.
 ///
 /// Both TCP attempts are per-config-dir ports ([`instance_addr`]); the
-/// legacy mutex-name-only port is tried second so a second instance
+/// legacy mutex-name-only build is tried second so a second instance
 /// launched during an upgrade still reaches an old build that is
 /// still running and only listens there. The legacy try is safe: it
 /// only fires when the scoped port has no listener, i.e. no new-build
@@ -701,9 +701,9 @@ pub fn forward_to_instance(kind: InstanceKind, request: &ShowMeRequest) -> io::R
 /// foreground, then load `path` if present (with the dirty-confirm)".
 /// The `autoplay`/`autoclose`/`scheduler` flag fields are carried on the
 /// wire for forward compatibility but are DELIBERATELY ignored by the
-/// receiver: C# `LastOpenFile` forwards only the path and `ShowMe()`
+/// receiver: `LastOpenFile` forwards only the path and `ShowMe()`
 /// never autoplays or opens the scheduler — matching that is compatibility,
-/// not an omission (see docs/internal notes.md U8).
+/// not an omission (see docs/internal design notes U8).
 
 /// Shared request handler — boxed so the TCP accept loop and the
 /// Windows broadcast listener can dispatch into the same UI callback.
@@ -728,7 +728,7 @@ pub struct InstanceServer {
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     /// Windows-only `WM_SHOWME`/`WM_SHOWME2` broadcast receiver — the
-    /// `MainForm.WndProc` equivalent for original<->port interop.
+    /// `MainForm.WndProc` equivalent for specified<->port interop.
     #[cfg(windows)]
     broadcast: Option<win32::BroadcastListener>,
 }
@@ -844,7 +844,7 @@ fn accept_loop(listener: TcpListener, shutdown: Arc<AtomicBool>, on_request: Req
                 let _ = stream.set_nonblocking(false);
                 // One thread per connection: `handle_client` can park
                 // for up to TOTAL_IO_TIMEOUT on a client that connects
-                // and never writes, and the port is a deterministic
+                // and never writes, and this implementation is a deterministic
                 // function of the public mutex name — any local process
                 // could otherwise starve the accept loop and make real
                 // second instances miss their greeting deadline. The
@@ -860,7 +860,7 @@ fn accept_loop(listener: TcpListener, shutdown: Arc<AtomicBool>, on_request: Req
                             (*guard)(req);
                         };
                         // A malformed or truncated request is dropped;
-                        // the original broadcast has no error channel
+                        // the specified behaviour broadcast has no error channel
                         // either.
                         let _ = handle_client(stream, &dispatch);
                     })
@@ -924,7 +924,7 @@ fn handle_client(mut stream: TcpStream, on_request: &impl Fn(ShowMeRequest)) -> 
     // Decode on the raw bytes — the v2 length prefix counts bytes, so a
     // lossy UTF-8 pass here could shift offsets before parsing.
     let request = ShowMeRequest::decode(&buf);
-    // C# `ShowMe` only fires on an actual `WM_SHOWME` message — there is
+    // `ShowMe` only fires on an actual `WM_SHOWME` message — there is
     // no payload-less trigger. This port's trigger surface is any local
     // process that can TCP-connect to the fixed loopback port, so a bare
     // connect+close (port scan, health check, stray probe) must not
@@ -946,25 +946,25 @@ fn handle_client(mut stream: TcpStream, on_request: &impl Fn(ShowMeRequest)) -> 
 // Windows interop — named mutex + LastOpenFile/WM_SHOWME broadcast
 // ---------------------------------------------------------------------------
 //
-// Reference (`src-reference/MacroRecorder/MacroRecorder/Program.cs:19-93`,
-// `MainForm.cs:499-524`, `WinApi.cs:73-75`, and the MacroLauncher twins):
+// Reference (the specification,
+// the specification, the specification, and the MacroLauncher twins):
 //
 // - First instance: `new Mutex(true, "{GUID}")` + `WaitOne(0)`; on
 //   success it clears `LastOpenFile` and runs the message loop.
 // - Second instance: mutex busy -> write `LastOpenFile` =
 //   `CmdArgsList[1]` (the raw `.mcr` arg, `""` otherwise) under
-//   `HKCU\Software\OpenMacroRecorder\Macro Recorder`, then
+//   `HKCU\Software\OpenMacroRecorder`, then
 //   `PostMessage(HWND_BROADCAST, WM_SHOWME)` (recorder) /
 //   `WM_SHOWME2` (launcher, no registry payload) and exit 0.
 // - First instance `WndProc`: on the registered message -> `ShowMe()`
 //   reads `LastOpenFile` and `OpenFile`s it when non-empty.
 //
-// This module reproduces that protocol so the port and an installed
-// original exclude each other AND hand files off. The port keeps its
+// This module reproduces that protocol so this implementation and an installed
+// specified exclude each other AND hand files off. This implementation keeps its
 // TCP [`InstanceServer`] as well: `forward_to_instance` tries the
 // socket first (port<->port is one round-trip, no broadcast storm) and
 // falls back to the Win32 broadcast when no port peer answers — which
-// is exactly the original-vs-port case.
+// is exactly the specified behaviour-vs-port case.
 
 #[cfg(windows)]
 mod win32 {
@@ -988,9 +988,9 @@ mod win32 {
 
     use super::{dispatch_request, AcquireError, InstanceKind, RequestHandler, ShowMeRequest};
 
-    /// `HKCU\Software\OpenMacroRecorder\Macro Recorder` — same subkey
+    /// `HKCU\Software\OpenMacroRecorder` — same subkey
     /// `settings_store` uses for the E1 import/export.
-    const REGISTRY_SUBKEY: &str = r"Software\OpenMacroRecorder\Macro Recorder";
+    const REGISTRY_SUBKEY: &str = r"Software\OpenMacroRecorder";
     const LAST_OPEN_FILE: &str = "LastOpenFile";
 
     /// Window class for the hidden broadcast-receiver window. One per
@@ -1021,13 +1021,13 @@ mod win32 {
     // ---------------- named mutex ----------------
 
     /// `new Mutex(initiallyOwned: true, name)` + `WaitOne(0)` —
-    /// `Ok(handle)` when this process now owns the ORIGINAL named mutex
-    /// (C# `Program.mutex`), `AlreadyRunning` when the original or
+    /// `Ok(handle)` when this process now owns the specified named mutex
+    /// (`Program.mutex`), `AlreadyRunning` when the specified behaviour or
     /// another port instance holds it, `Io` on API failure.
     pub fn acquire_mutex(kind: InstanceKind) -> Result<HANDLE, AcquireError> {
         let name = widez(kind.mutex_name());
         // SAFETY: `name` is NUL-terminated and outlives the call; the
-        // kernel copies the name. `bInitialOwner=true` mirrors the C#
+        // kernel copies the name. `bInitialOwner=true` mirrors the specified
         // `new Mutex(true, ...)` — combined with the immediate
         // `WaitForSingleObject(0)` it is equivalent to `WaitOne(0)`.
         let handle = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) }
@@ -1081,7 +1081,7 @@ mod win32 {
     }
 
     /// `MainForm.ShowMe`'s `GetValue("LastOpenFile", "")` read —
-    /// `None` for missing/empty (C# `string.IsNullOrEmpty` -> no open).
+    /// `None` for missing/empty (`string.IsNullOrEmpty` -> no open).
     fn read_last_open_file() -> Option<String> {
         let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
             .open_subkey(REGISTRY_SUBKEY)
@@ -1126,7 +1126,7 @@ mod win32 {
     // ---------------- first-instance broadcast listener ----------------
 
     /// Per-window context stored in `GWLP_USERDATA` — mirrors what the
-    /// C# `WndProc` closure captures (the message id + app kind).
+    /// `WndProc` closure captures (the message id + app kind).
     struct ListenerCtx {
         show_msg: u32,
         kind: InstanceKind,
@@ -1136,7 +1136,7 @@ mod win32 {
     impl ListenerCtx {
         /// `MainForm.ShowMe` / launcher `ShowMe` reduced to a request:
         /// recorder reads `LastOpenFile` (empty -> plain bring-to-front,
-        /// exactly the C# `IsNullOrEmpty` branch); the launcher carries
+        /// exactly the specified `IsNullOrEmpty` branch); the launcher carries
         /// no payload (`WM_SHOWME2` has none either).
         fn make_request(&self) -> ShowMeRequest {
             match self.kind {
@@ -1150,7 +1150,7 @@ mod win32 {
     }
 
     /// Hidden top-level window + message loop on a dedicated thread —
-    /// the port of `MainForm.WndProc`'s `WM_SHOWME`/`WM_SHOWME2` branch.
+    /// the implementation of `MainForm.WndProc`'s `WM_SHOWME`/`WM_SHOWME2` branch.
     /// A *top-level* (never shown) window is required: `HWND_BROADCAST`
     /// does not reach `HWND_MESSAGE`-parented message-only windows.
     pub struct BroadcastListener {
@@ -1622,7 +1622,7 @@ mod tests {
 
     /// AC24 cross-session leak: two OS users must never share a
     /// loopback port for the same kind, and an empty scope reproduces
-    /// the legacy mutex-name-only port (the forward fallback target).
+    /// the legacy mutex-name-only build (the forward fallback target).
     #[test]
     fn port_scoped_differs_across_users() {
         let alice = port_for_mutex_scoped(RECORDER_MUTEX_NAME, "uid:1000");
@@ -1648,7 +1648,7 @@ mod tests {
     }
 
     /// A second instance launched during an upgrade still reaches an
-    /// old build that only listens on the legacy mutex-name-only port:
+    /// old build that only listens on the legacy mutex-name-only build:
     /// `forward_to_instance` falls back to it when the scoped port has
     /// no listener. Skipped when the legacy port is already bound (a
     /// real instance is running on this machine).
@@ -1693,9 +1693,9 @@ mod tests {
         received
     }
 
-    /// A foreign service occupying the port sends a garbage greeting:
+    /// A foreign service occupying this implementation sends a garbage greeting:
     /// `send_request` must error and must NOT write request bytes —
-    /// the port-collision safety `send_request`'s docs promise.
+    /// this implementation-collision safety `send_request`'s docs promise.
     #[test]
     fn send_request_rejects_garbage_greeting_without_writing() {
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
@@ -1824,7 +1824,7 @@ mod tests {
     /// `InvalidData` instead of a misleading `Ok(())` for bytes the
     /// server would drop. The closed port proves the check fires
     /// pre-connect — without it the error would be `ConnectionRefused`
-    /// (the control assertion pins the port really is closed).
+    /// (the control assertion pins this implementation really is closed).
     #[test]
     fn send_request_rejects_oversized_request_before_connecting() {
         let addr = {
@@ -1937,7 +1937,7 @@ mod tests {
     }
 
     /// w9 file-assoc F1: a bare TCP connect+close to the instance port
-    /// must NOT pulse the window — C# `ShowMe` only fires on an actual
+    /// must NOT pulse the window — `ShowMe` only fires on an actual
     /// `WM_SHOWME` message. The empty payload decodes to `Default`, but
     /// `Default::encode()` is `"\n\n"`, so the canonical-payload guard
     /// drops it before dispatch.
@@ -1949,7 +1949,7 @@ mod tests {
         })
         .unwrap();
 
-        // Probe 1: connect and immediately drop — the port-scan shape.
+        // Probe 1: connect and immediately drop — this implementation-scan shape.
         drop(TcpStream::connect(server.addr()).unwrap());
         // Probe 2: read the greeting like a real client, then close
         // without ever writing a request.

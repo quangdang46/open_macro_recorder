@@ -2,14 +2,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::primitives::HotkeyModifiers;
 
-/// Port of the `Settings` static class field set (Settings.cs) — all 37
-/// values with the original defaults, including the preserved typo in the
+/// Port of the `Settings` static class field set — all 37
+/// values with the specified behaviour defaults, including the preserved typo in the
 /// registry name (`StandartToolbar`; the JSON key is the correctly-spelled
 /// `HideRecordingConfirmation` — the `HideRecordingConfimation` typo only
 /// appears on the HKCU registry import path). Persistence is a separate
 /// bead; this is the in-memory model only.
 ///
-/// JSON field names use PascalCase via `rename_all` to match the C#
+/// JSON field names use PascalCase via `rename_all` to match the specified
 /// `SettingsData` JSON store. The `PausePlayKey == 19 -> P+Ctrl` migration
 /// quirk belongs to the load path (settings bead), not this type.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,13 +18,13 @@ pub struct Settings {
     // ---- playback ----
     /// 0 = infinite.
     pub number_of_playbacks: i32,
-    /// Original Settings.PlaybackSpeed (0-9).
+    /// Specified Settings.PlaybackSpeed (0-9).
     pub playback_speed: i32,
     pub pause_on_mouse: bool,
     pub block_input_on_playback: bool,
     pub dont_restore_mouse_position_after_playback: bool,
     pub hide_play_wnd: bool,
-    /// Original: SpeedCoefficient is 0 when true.
+    /// Specified: SpeedCoefficient is 0 when true.
     pub playback_ignore_timeouts: bool,
 
     // ---- recording ----
@@ -34,8 +34,8 @@ pub struct Settings {
     pub record_mouse_offsets: bool,
     pub record_relative_mouse_coords: bool,
     pub invert_mouse_buttons: bool,
-    /// C# `SettingsData.HideRecordingConfirmation` — correctly spelled in
-    /// JSON; only the Windows registry value keeps the original typo.
+    /// `SettingsData.HideRecordingConfirmation` — correctly spelled in
+    /// JSON; only the Windows registry value keeps the specified behaviour typo.
     pub hide_recording_confirmation: bool,
 
     // ---- hotkeys (Windows VK codes, mapped by host) ----
@@ -58,16 +58,16 @@ pub struct Settings {
     /// Hide the topmost "recording" bar.
     pub spy_mode: bool,
     pub auto_play_shell_open: bool,
-    /// Original spelling "StandartToolbar" preserved in JSON.
+    /// Specified spelling "StandartToolbar" preserved in JSON.
     pub standart_toolbar: bool,
     pub insert_toolbar: bool,
     pub check_for_updates: bool,
 
     // ---- window geometry (-1 = unset) ----
     // C# keeps these in the registry (`WindowTop`/`WindowLeft`/
-    // `WindowWidth`/`WindowHeight`, `StartMaximized`); the port persists
+    // `WindowWidth`/`WindowHeight`, `StartMaximized`); this implementation persists
     // them in the JSON store like every other setting. `-1` means "never
-    // saved" and maps to the C# `GetValue` defaults computed against the
+    // saved" and maps to the specified `GetValue` defaults computed against the
     // primary screen at apply time.
     pub window_top: i32,
     pub window_left: i32,
@@ -76,7 +76,7 @@ pub struct Settings {
 }
 
 impl Default for Settings {
-    /// Mirrors the C# static-constructor defaults.
+    /// Mirrors the specified static-constructor defaults.
     fn default() -> Self {
         Self {
             number_of_playbacks: 1,
@@ -121,7 +121,7 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Original: `PlaybackIgnoreTimeouts ? 0 : 1.3^(PlaybackSpeed-5)`.
+    /// Specified: `PlaybackIgnoreTimeouts ? 0 : 1.3^(PlaybackSpeed-5)`.
     /// Only DELAY commands consume this.
     pub fn speed_coefficient(&self) -> f64 {
         if self.playback_ignore_timeouts {

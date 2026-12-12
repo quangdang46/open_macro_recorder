@@ -1,6 +1,6 @@
 // RecordForm port — borderless topmost recording strip.
-// Source: reference-design/src/MacroRecorder.WinForms/RecordForm.cs (+ the
-// original reference RecordForm.InitializeComponent).
+// Source: the specification (+ the
+// specified reference RecordForm.InitializeComponent).
 //
 // C# geometry: FormBorderStyle.None, TopMost, ShowInTaskbar=false,
 // WS_EX_NOACTIVATE (CreateParams), AutoScaleMode=None, ClientSize 268x30.
@@ -15,12 +15,12 @@
 // (reference_recordform.png measures 249px wide).
 //
 // There is deliberately NO status label, counter or close button: the
-// original strip is just the two buttons (pausing/resuming and
+// specified strip is just the two buttons (pausing/resuming and
 // trim+stop+save are driven by hotkeys registered on the form).
 //
 // Position: Top = WorkingArea.Top, Left = WorkingArea.Left or
 // Screen.PrimaryScreen.Bounds.Width - Width when
-// Settings.PlayRecFormsOnTheRight — note the original quirk: the right-edge
+// Settings.PlayRecFormsOnTheRight — note the specified behaviour quirk: the right-edge
 // basis is the full screen Bounds.Width, NOT WorkingArea.Width (that is
 // the PlaybackForm basis). `record_strip_origin()` in strips.rs handles it.
 //
@@ -28,7 +28,7 @@
 //  * No borderless/topmost/no-taskbar/WS_EX_NOACTIVATE window flags
 //    (native chrome is applied from Rust — `install_strip_chrome`).
 //  * The visible ToolStrip grip is drawn as the measured dot glyph and
-//    drags the strip window (`WindowMoveArea`, UI-8); the C# grip drags
+//    drags the strip window (`WindowMoveArea`, UI-8); the specified grip drags
 //    the ToolStrip within its form — same user-visible outcome for a
 //    strip-sized borderless form. The shell tick stops pinning the
 //    strip origin once the realised window confirms it, so a grip drag
@@ -37,13 +37,13 @@
 //    owner — that orchestration lives in the Rust glue, not the strip.
 
 export component RecordStrip inherits Window {
-    // C# `FormBorderStyle.None` — the native frame/taskbar entry must not
+    // `FormBorderStyle.None` — the native frame/taskbar entry must not
     // appear even for the ~1s before `install_strip_chrome` strips it
     // (and permanently on Linux, where the Win32/AppKit chrome paths
     // are cfg'd out).
     no-frame: true;
     resize-border-width: 0px;
-    // C# `RecordForm_Load`: Width = toolStrip1.Width and the ToolStrip
+    // `RecordForm_Load`: Width = toolStrip1.Width and the ToolStrip
     // AutoSizes — the buttons shrink to their icon+text content, so the
     // real strip is ~249px, NOT the 282 designer Size (reference_recordform
     // .png measures 249). tbtnPause ~110, sep ~6, tbtnStop ~116.
@@ -56,7 +56,7 @@ export component RecordStrip inherits Window {
     // (the 243 edge pixels are a screenshot border artifact).
     background: @linear-gradient(180deg, #fdfdfd 0%, #f9f9f9 50%, #f6f6f6 100%);
     title: "RecordForm";
-    // C# `RecordForm.$this.Icon` — dedicated small form icon (borderless
+    // `RecordForm.$this.Icon` — dedicated small form icon (borderless
     // window, so never painted, but the asset is the faithful one).
     icon: @image-url("../../../assets/recorder/Icons/form_icon.png");
 
@@ -66,7 +66,7 @@ export component RecordStrip inherits Window {
     in property <string> pause-text: "Pause recording";
     // tbtnPause.AutoSize grows the item when the text lengthens to
     // "Resume recording", pushing the separator and tbtnStop right; the
-    // fixed-width form then clips Stop's tail (RecordForm.cs:142).
+    // fixed-width form then clips Stop's tail.
     in property <bool> is-paused: false;
     // ToolTipText incl. the "(Ctrl+R)" hotkey suffix (strips.rs helpers).
     in property <string> pause-tip: "";
@@ -80,10 +80,10 @@ export component RecordStrip inherits Window {
     callback stop();
 
     // Grip column: RecordForm leaves GripStyle at its default (Auto), so
-    // the strip shows the WinForms grip glyph. reference_recordform.png
+    // the strip shows the the desktop UI grip glyph. reference_recordform.png
     // measures it as a single column of five 2x2 black dots at x3-4,
     // y4+4i — the classic ToolStrip grip dot grid rendered sparse.
-    // Draggable like the C# ToolStrip grip (UI-8): WindowMoveArea is the
+    // Draggable like the specified ToolStrip grip (UI-8): WindowMoveArea is the
     // same drag path the dialog caption uses. Width stops at the pause
     // button's left edge (x 9px) so it can never steal a pause press —
     // the button is declared after (on top) regardless.
@@ -197,10 +197,10 @@ export component RecordStrip inherits Window {
         stop-touch := TouchArea {
             width: 100%;
             height: 100%;
-            // C# `tbtnStop.MouseUp` (RecordForm.cs:301-306,456), NOT
+            // `tbtnStop.MouseUp`, NOT
             // Click: fires on left-button release over the button even
             // when the press started elsewhere (no mouse capture in
-            // the original). `clicked` would require press+release
+            // the specified behaviour). `clicked` would require press+release
             // inside. The bounds check keeps a press-inside /
             // release-outside drag from stopping (the grabbed
             // TouchArea still receives that up event).

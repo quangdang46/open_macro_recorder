@@ -1,4 +1,4 @@
-// EditIfClipForm — port of src-reference/MacroRecorder/MacroRecorder/EditIfClipForm.cs (POLISH FIX: the
+// EditIfClipForm — implementation of the specification (POLISH FIX: the
 // IF CLIPBOARD editor, IfClipboardCommand). BaseEditIfForm chrome.
 
 import {
@@ -36,7 +36,7 @@ export component EditIfClipForm inherits EditDialogBase {
 
     // label1 at (12,86); txClipboardText at (15,102,477x53).
     // C# TabIndex order (BaseEditIfForm OK=0, Cancel=1, lblHelp=3, btnTest=4
-    // first): txClipboardText(5), groupBox1(6 — WinForms treats its four
+    // first): txClipboardText(5), groupBox1(6 — the desktop UI treats its four
     // radios as ONE tab stop; approximated per-control in TabIndex order
     // rbEquals=0, rbContains=1, rbGreaterThan=2, rbEmpty=3), cbNOTEqual(7).
     dlg-keys := DialogKeyScope {
@@ -131,7 +131,7 @@ export component EditIfClipForm inherits EditDialogBase {
         tx-clip.select-all-input();
     }
 
-    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// `SaveCommand` validation rejections call `Control.Focus()`
     /// on the offending field (plain focus, no SelectAll) — `focus-field`
     /// maps the reject key to that control.
     public function focus-field(key: string) {

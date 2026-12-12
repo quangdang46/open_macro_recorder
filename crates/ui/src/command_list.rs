@@ -1,8 +1,8 @@
 //! Glue between [`openrecorder_engine::collection::MacroCommandsCollection`]
-//! and `ui/command_list.slint` — the port of `MainForm.RefreshGrid` plus
+//! and `ui/command_list.slint` — the implementation of `MainForm.RefreshGrid` plus
 //! each command's `FormatListItemInternal`/`ListItemColor` and
-//! `MacroCommand.FormatListItem` (there is no `MainForm.Designer.cs`;
-//! `InitializeComponent` is inline in MainForm.cs).
+//! `MacroCommand.FormatListItem` (there is no the specification;
+//! `InitializeComponent` is inline in the specification).
 //!
 //! Row model: the generated [`crate::CommandRow`] struct (re-exported by
 //! `main_window.rs`; the standalone `command_list_widget::CommandRow` is the
@@ -11,9 +11,9 @@
 //! so clicks arrive via `selection-changed(index, ctrl, shift)` and the
 //! parent applies [`click_selection`] + [`apply_selection`].
 //!
-//! C#-faithful details preserved here:
+//! spec-faithful details preserved here:
 //! - column 0 is `command_name()`; `describe()[0]` is IGNORED (it drifted
-//!   from CommandName in several commands — see xplat MainWindow.axaml.cs).
+//!   from CommandName in several commands — see cross-platform design the specification).
 //! - detail columns are `describe()[1..=3]`, missing entries -> "".
 //! - `EndIf`/`EndRepeat` dedent BEFORE their own row is measured, `If`/
 //!   `Repeat` indent AFTER theirs (so END IF aligns with its IF).
@@ -21,8 +21,8 @@
 //!   DelayCommand), Mouse -> RGB(0,128,0),
 //!   Keyboard -> Blue, everything else -> Red. Detail columns inherit the
 //!   same color — reference pixels show red commands render ALL columns red
-//!   (WinForms subitems take the item's ForeColor unless overridden, and
-//!   the C# only overrides them to the same colour).
+//!   (the desktop UI subitems take the item's ForeColor unless overridden, and
+//!   the specified only overrides them to the same colour).
 //! - icons: `iconNN.png` (16x16) per the `FormatListItemInternal` type switch,
 //!   matched here by `command_name()` since trait objects can't downcast.
 
@@ -37,7 +37,7 @@ use slint::{Color, SharedString};
 use crate::palette::icon_path;
 use crate::CommandRow;
 
-/// `SystemColors.GrayText` — WinForms default is RGB(109,109,109) (#6d6d6d).
+/// `SystemColors.GrayText` — the desktop UI default is RGB(109,109,109) (#6d6d6d).
 /// darker than `Color::Gray` (#808080) which the Avalonia port approximated.
 const GRAY_TEXT: Color = Color::from_rgb_u8(0x6d, 0x6d, 0x6d);
 const DETAIL_BLACK: Color = Color::from_rgb_u8(0, 0, 0);
@@ -46,7 +46,7 @@ const DETAIL_BLACK: Color = Color::from_rgb_u8(0, 0, 0);
 // (255,0,0), Color.Blue (0,0,255), Color.FromArgb(0,128,0). Wine's display
 // pipeline shifts these on a wide-gamut panel (measured reference glyph
 // pixels read 238,46,20 / 0,14,246 / 41,114,28), but that is a Wine render
-// artifact, not the app's colour: real Windows GDI and the xplat port
+// artifact, not the app's colour: real Windows GDI and the cross-platform design port
 // both use the pure values, so we do too.
 const RED_TXT: Color = Color::from_rgb_u8(255, 0, 0);
 const BLUE_TXT: Color = Color::from_rgb_u8(0, 0, 255);
@@ -62,7 +62,7 @@ fn item_color_slint(kind: ItemColor) -> Color {
     }
 }
 
-/// The C# `FormatListItemInternal`/`CmdImageIndex` switches on command TYPE; the Rust trait
+/// The `FormatListItemInternal`/`CmdImageIndex` switches on command TYPE; the Rust trait
 /// object only exposes `command_name()`, which is unique per command class,
 /// so the same mapping is expressed on names. `-1` = no icon (e.g. STUB).
 fn icon_index_for(command_name: &str) -> i32 {
@@ -108,15 +108,15 @@ fn icon_index_for(command_name: &str) -> i32 {
 }
 
 /// `CmdImageIndex` + `ImgIndex`: `icon{idx:D2}.png` from
-/// `assets/recorder/Icons`, 16x16. Missing file -> empty image (C# `ImgIndex`
+/// `assets/recorder/Icons`, 16x16. Missing file -> empty image (`ImgIndex`
 /// returns -1 and the item simply shows no icon).
 ///
 /// The reference never re-reads icon files per row: `MainForm` embeds all 36
 /// images ONCE in the `imgListCmd` `ImageList` (`imgListCmd.ImageStream` in
-/// `InitializeComponent`, MainForm.cs:3709) and each `ListViewItem` only
+/// `InitializeComponentthe specificationListViewItem` only
 /// stores an integer `ImageIndex` — comctl32 paints from the already-decoded
 /// image list. The Rust port's `CommandRow.icon` is an `slint::Image`, so the
-/// equivalent is a decoded-image cache keyed by the SAME index the C#
+/// equivalent is a decoded-image cache keyed by the SAME index the specified
 /// `ImageIndex` uses. Without it every `rows_from_collection` pass called
 /// `Image::load_from_path` per row — Slint's own `IMAGE_CACHE` still stats
 /// the file (`CachedPath::new` -> `fs::metadata`) on every call, i.e. ~N
@@ -141,7 +141,7 @@ fn icon_for(command_name: &str) -> slint::Image {
 }
 
 thread_local! {
-    /// Decoded command icons keyed by `ImageIndex` — the port of the
+    /// Decoded command icons keyed by `ImageIndex` — the implementation of the
     /// `imgListCmd` `ImageList` (bounded: 36 slots, 16x16 px each).
     /// `slint::Image` clones share the same decoded buffer.
     static ICON_CACHE: RefCell<HashMap<i32, slint::Image>> = RefCell::new(HashMap::new());
@@ -155,15 +155,15 @@ thread_local! {
 }
 
 // ---------------------------------------------------------------------------
-// `ListViewItem.IndentCount` side store (MainForm.cs)
+// `ListViewItem.IndentCount` side store
 // ---------------------------------------------------------------------------
 //
 // C# keeps `IndentCount` as per-`ListViewItem` state, NOT derived from the
 // command structure on every paint. `RedrawListViewIndent`
-// (MainForm.cs:2336-2372) is the only wholesale recompute and runs only
+// is the only wholesale recompute and runs only
 // from `BulkAddCommands`, `DeleteSelected`, `DeleteAt` and — for
 // IF/REPEAT/END IF/END REPEAT only — `AddNewCommandToList`
-// (MainForm.cs:1425-1445). `listCommands_DragDrop` clones carry the value
+//. `listCommands_DragDrop` clones carry the value
 // with the item; `MoveSelected` re-`Insert`s the swapped neighbour as a
 // NEW `ListViewItem` (`Items.Insert(i, val.Text, val.ImageIndex)` —
 // `IndentCount` is not copied, so it resets to 0); in-place edits
@@ -174,7 +174,7 @@ thread_local! {
 // refresh, so the per-item values live here — a positional `Vec<i32>`
 // parallel to `collection.commands()`, keyed by the collection's address
 // (the document `AppState.collection` is never moved after startup).
-// `edit_flow.rs` mirrors every C# `Items` mutation with the matching
+// `edit_flow.rs` mirrors every `Items` mutation with the matching
 // update; [`rows_from_collection`] validates the book by row count and
 // member `Arc` sum and falls back to a structural recompute when they
 // diverge (unhooked `collection_mut` writes, address reuse in tests).
@@ -211,7 +211,7 @@ fn member_sum(commands: &[SharedCommand]) -> u64 {
         .fold(0u64, |acc, c| acc.wrapping_add(member_ptr(c)))
 }
 
-/// Flow-command classes for indent bookkeeping — mirrors the C# `is`
+/// Flow-command classes for indent bookkeeping — mirrors the specified `is`
 /// checks: `IfMacroCommand` (every IF* subclass), `RepeatCommand`,
 /// `EndIfCommand`, `EndRepeatCommand`. `ElseCommand` is in NONE of them.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -295,7 +295,7 @@ fn indent_snapshot(collection: &MacroCommandsCollection) -> Vec<i32> {
     with_book(collection, |book| book.indents.clone())
 }
 
-/// C# `Items.Insert`/`Add` of fresh `ListViewItem`s — `IndentCount`
+/// `Items.Insert`/`Add` of fresh `ListViewItem`s — `IndentCount`
 /// defaults to 0. Call BEFORE the matching `collection.insert_at`/`add`:
 /// the book is advanced to the post-insert shape (zeroed slots + member
 /// sum) while the collection still shows the pre-insert state.
@@ -318,7 +318,7 @@ pub(crate) fn indent_note_insert(
     });
 }
 
-/// C# `Items.Remove`/`RemoveAt` — the item's stored `IndentCount` leaves
+/// `Items.Remove`/`RemoveAt` — the item's stored `IndentCount` leaves
 /// with it. Call BEFORE the matching collection removal.
 pub(crate) fn indent_note_remove(
     collection: &MacroCommandsCollection,
@@ -353,7 +353,7 @@ pub(crate) fn indent_note_remove_range(
     });
 }
 
-/// C# `Items.Clear()` — every `ListViewItem` (and its `IndentCount`) is
+/// `Items.Clear()` — every `ListViewItem` (and its `IndentCount`) is
 /// dropped; the next access rebuilds structurally like a fresh load.
 pub(crate) fn indent_note_clear(collection: &MacroCommandsCollection) {
     let key = book_key(collection);
@@ -377,8 +377,8 @@ pub(crate) fn indent_note_replace(
     });
 }
 
-/// C# `listCommands_DragDrop`: each dragged item is re-inserted as a
-/// `Clone()` then the original removed — `Clone()` carries `IndentCount`,
+/// `listCommands_DragDrop`: each dragged item is re-inserted as a
+/// `Clone()` then the specified behaviour removed — `Clone()` carries `IndentCount`,
 /// so the stored value TRAVELS with the row. Call BEFORE the collection's
 /// remove/insert pair (`from`/`to` in the same coordinates the collection
 /// ops use: `to` is the post-removal insert index).
@@ -393,9 +393,9 @@ pub(crate) fn indent_note_move(collection: &MacroCommandsCollection, from: usize
     });
 }
 
-/// C# `MoveSelected`: the swapped neighbour is re-inserted via
+/// `MoveSelected`: the swapped neighbour is re-inserted via
 /// `Items.Insert(i, val.Text, val.ImageIndex)` — a NEW `ListViewItem`
-/// whose `IndentCount` defaults to 0 (the C# copies ForeColor/SubItems/
+/// whose `IndentCount` defaults to 0 (the specified copies ForeColor/SubItems/
 /// Tag but NOT IndentCount). Call BEFORE the collection remove/insert.
 pub(crate) fn indent_note_move_selected(
     collection: &MacroCommandsCollection,
@@ -411,10 +411,10 @@ pub(crate) fn indent_note_move_selected(
     });
 }
 
-/// C# `RedrawListViewIndent(startFrom)` (MainForm.cs:2336-2372): recompute
+/// `RedrawListViewIndent(startFrom)`: recompute
 /// stored indents from `start_from` to the end, seeded by the STORED
 /// (possibly stale) indent of `start_from - 1`. Early-returns when
-/// `start_from >= count`, like the C#.
+/// `start_from >= count`, like the specified.
 pub(crate) fn indent_redraw_from(collection: &MacroCommandsCollection, start_from: usize) {
     with_book(collection, |book| {
         if start_from >= book.indents.len() {
@@ -446,17 +446,17 @@ pub(crate) fn indent_redraw_from(collection: &MacroCommandsCollection, start_fro
     });
 }
 
-/// C# `AddNewCommandToList` tail (MainForm.cs:1425-1445): after the edit
+/// `AddNewCommandToList` tail: after the edit
 /// dialog resolves OK, the inserted row's `IndentCount` is set from the
 /// PREVIOUS item's stored value (+1 when that item is IF/REPEAT/END IF/
 /// END REPEAT), and — only when the NEW command is one of those four
 /// types — `RedrawListViewIndent` runs from the insert index.
 ///
-/// `num` is the C# insert index (`-1` = appended with no focused item);
+/// `num` is the specified insert index (`-1` = appended with no focused item);
 /// `live_pos` is the inserted command's CURRENT index (`val.Index` — the
 /// C# sets `IndentCount` on the item object, so a record merge that moved
 /// the row still lands on it; `None` = the item already left the list,
-/// where the C# write is a no-op but the redraw still runs).
+/// where the specified write is a no-op but the redraw still runs).
 pub(crate) fn indent_apply_insert_rule(
     collection: &MacroCommandsCollection,
     num: i64,
@@ -491,7 +491,7 @@ pub(crate) fn indent_apply_insert_rule(
 }
 
 /// Port of `MainForm.RefreshGrid`: one [`CommandRow`] per command with the
-/// stored IF/REPEAT indent level (C# `ListViewItem.IndentCount` — stale
+/// stored IF/REPEAT indent level (`ListViewItem.IndentCount` — stale
 /// values included), describe split and colors resolved. `selected`
 /// starts false — apply [`apply_selection`] afterwards.
 pub fn rows_from_collection(collection: &MacroCommandsCollection) -> Vec<CommandRow> {
@@ -527,7 +527,7 @@ pub fn rows_from_collection(collection: &MacroCommandsCollection) -> Vec<Command
         let describe = command.describe();
         let item_color = command.item_color();
         let name_color = item_color_slint(item_color);
-        // Reference-verified: WinForms ListView subitems inherit the item's
+        // Reference-verified: the desktop UI ListView subitems inherit the item's
         // ForeColor — red commands show ALL columns red, not just the
         // name (the Mouse/Keyboard/Delay explicit SubItems[x].ForeColor
         // sets use the same colour as the item, so they change nothing).
@@ -569,13 +569,13 @@ pub fn apply_selection(rows: &mut [CommandRow], indices: &[usize]) {
     }
 }
 
-/// WinForms ListView click semantics for `selection-changed`:
+/// the desktop UI ListView click semantics for `selection-changed`:
 /// - plain click: select only `index`, anchor := index
 /// - Ctrl+click: toggle `index`, anchor := index
 /// - Shift+click: select the anchor..=index range (anchor unchanged)
 ///
 /// Returns `(new_selection_sorted, new_anchor)`. `anchor` is the index the
-/// last plain/Ctrl click landed on (WinForms `AnchorIndex`-ish).
+/// last plain/Ctrl click landed on (the desktop UI `AnchorIndex`-ish).
 pub fn click_selection(
     current: &[usize],
     index: usize,
@@ -630,7 +630,7 @@ mod tests {
     use openrecorder_engine::primitives::{KeyboardEventType, MouseEventCodes};
     use std::sync::{Arc, Mutex};
 
-    /// Command with no icon mapping (C# `_ => -1`).
+    /// Command with no icon mapping (`_ => -1`).
     struct Stub;
     impl openrecorder_engine::command::MacroCommand for Stub {
         fn process(
@@ -694,7 +694,7 @@ mod tests {
         add(&mut coll, CommentCommand { text: "x".into() });
 
         let rows = rows_from_collection(&coll);
-        // Reference-verified: WinForms subitems inherit item ForeColor, so
+        // Reference-verified: the desktop UI subitems inherit item ForeColor, so
         // every detail column takes the row color — including red rows.
         assert_eq!(rows[0].detail_color, GRAY_TEXT);
         assert_eq!(rows[1].detail_color, BLUE_TXT);
@@ -749,7 +749,7 @@ mod tests {
 
     #[test]
     fn indent_drag_carries_indent_with_row() {
-        // w2 F1 (STALE at audit HEAD): C# `listCommands_DragDrop`
+        // w2 F1 (STALE at audit HEAD): `listCommands_DragDrop`
         // re-inserts a `Clone()` of the dragged item, and `Clone()`
         // carries `IndentCount` — the stored indent TRAVELS with the
         // row; no `RedrawListViewIndent` runs. A structural recompute
@@ -772,13 +772,13 @@ mod tests {
         coll.remove_at(1);
         coll.insert_at(2, dragged);
         // Structural indents for [IF, END IF, DELAY] would be [0, 0, 0];
-        // the dragged row keeps its stored 1 like the C# clone.
+        // the dragged row keeps its stored 1 like the specified clone.
         assert_eq!(indents_of(&coll), vec![0, 0, 1]);
     }
 
     #[test]
     fn indent_move_selected_resets_neighbour_to_zero() {
-        // w2 F1 (STALE at audit HEAD): C# `MoveSelected` re-`Insert`s
+        // w2 F1 (STALE at audit HEAD): `MoveSelected` re-`Insert`s
         // the swapped neighbour as a NEW `ListViewItem` — `IndentCount`
         // defaults to 0 (never copied) — and never calls
         // `RedrawListViewIndent`, so every other stored indent stays
@@ -809,7 +809,7 @@ mod tests {
 
     #[test]
     fn indent_plain_insert_keeps_followers_stale() {
-        // w2 F1 (STALE at audit HEAD): C# `AddNewCommandToList` sets the
+        // w2 F1 (STALE at audit HEAD): `AddNewCommandToList` sets the
         // inserted row's `IndentCount` from the PREVIOUS item's stored
         // value (+1 when that item is IF/REPEAT/END IF/END REPEAT) and
         // only runs `RedrawListViewIndent` when the NEW command is a
@@ -992,7 +992,7 @@ mod tests {
         add(&mut coll, Stub); // no icon
         let rows = rows_from_collection(&coll);
         // Loaded icons carry their source path; the unmapped STUB gets the
-        // default (empty) image like C# `ImgIndex == -1`.
+        // default (empty) image like `ImgIndex == -1`.
         assert!(rows[0].icon.path().is_some());
         assert!(rows[1].icon.path().is_some());
         assert!(rows[2].icon.path().is_none());
@@ -1051,7 +1051,7 @@ mod tests {
     #[test]
     fn click_selection_collapses_multi_selection_on_plain_release() {
         // Plain press+release (no drag) on an already-selected row emits
-        // `selection-changed(i, false, false)` on mouse-up — the WinForms
+        // `selection-changed(i, false, false)` on mouse-up — the the desktop UI
         // ListView collapses the multi-selection to the clicked row and
         // moves the anchor, exactly like a plain click_selection call.
         let (sel, anchor) = click_selection(&[0, 2, 4], 2, false, false, 0, 6);
@@ -1121,7 +1121,7 @@ mod tests {
     fn large_refresh_decodes_each_icon_index_once() {
         // Regression guard for the per-row `Image::load_from_path` bug:
         // `RefreshGrid`-equivalent `rows_from_collection` must behave like
-        // the C# `imgListCmd` ImageList — one decode per ImageIndex, shared
+        // the specified `imgListCmd` ImageList — one decode per ImageIndex, shared
         // by every row — not one file decode per row per refresh. The
         // pre-cache code issued ~N `load_from_path` calls for N rows.
         let commands = openrecorder_engine::mcr::parse_commands(&large_macro_text(1000)).unwrap();

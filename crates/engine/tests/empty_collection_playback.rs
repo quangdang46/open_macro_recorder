@@ -1,4 +1,4 @@
-//! Integration test: an EMPTY command collection still runs the C#
+//! Integration test: an EMPTY command collection still runs the specified
 //! outer playback-count loop — `worker_main_inner`'s `cmd_len == 0`
 //! branch emits one `IterationChanged` per pass for a finite
 //! `NumberOfPlaybacks`, then `Finished`. Regression coverage for the
@@ -31,7 +31,7 @@ fn wait_for(mut cond: impl FnMut() -> bool, timeout_ms: u64) -> bool {
 
 /// `number_of_playbacks = 3` + zero commands -> exactly three
 /// `IterationChanged { iteration: 1..=3, total_playbacks: 3 }` events,
-/// then one `Finished`. Mirrors the C# `lblPlayCount` updates the empty
+/// then one `Finished`. Mirrors the specified `lblPlayCount` updates the empty
 /// `ProcessCommandChain` outer loop still performs.
 #[test]
 fn empty_collection_emits_iteration_changed_per_playback() {
@@ -124,7 +124,7 @@ fn empty_collection_single_playback_emits_one_iteration() {
         .count();
     assert_eq!(iterations, 1);
     // One playback pass -> exactly one Finished, and it reports
-    // `last_cmd_played: 0` for the empty list (C# `PlaybackFinished(0)`).
+    // `last_cmd_played: 0` for the empty list (`PlaybackFinished(0)`).
     let finished: Vec<_> = events
         .iter()
         .filter(|e| matches!(e, PlaybackEvent::Finished { .. }))
