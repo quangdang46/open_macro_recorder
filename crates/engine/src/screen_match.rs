@@ -541,6 +541,12 @@ struct MetafileBlit {
     stretch_mode: u32,
     /// Clip snapshot at record time (device coords).
     clip: Option<MetafileClip>,
+    /// Source is the playback DC itself (WMF without-bitmap
+    /// / without-DIB blit forms): `src` is a device-coords
+    /// rect of the canvas as painted by earlier draws, and
+    /// `img` is a dummy replaced by a canvas snapshot when
+    /// compositing reaches this blit.
+    canvas_source: bool,
 }
 
 /// Affine dest parallelogram of a blit: corners (origin,
@@ -1603,7 +1609,7 @@ fn composite_metafile_draws(
         return None;
     }
     let mut rgb24 = vec![0u8; (cw * ch * 3) as usize];
-    for draw in &norm {
+    for draw in &mut norm {
         let b = match draw {
             MetafileDraw::Shape(shape) => {
                 rasterize_metafile_shape(shape, &mut rgb24, (cx, cy, cw, ch))?;
@@ -1617,7 +1623,22 @@ fn composite_metafile_draws(
                 gradient_fill_metafile(gradient, &mut rgb24, (cx, cy, cw, ch))?;
                 continue;
             }
-            MetafileDraw::Blit(b) => b,
+            MetafileDraw::Blit(b) => {
+                if b.canvas_source {
+                    // Self-blit: snapshot the canvas as painted
+                    // so far (overlap reads pre-blit pixels);
+                    // src device coords become snapshot coords.
+                    b.img = Rgb24Image {
+                        width: cw as i32,
+                        height: ch as i32,
+                        rgb24: rgb24.clone(),
+                    };
+                    b.src.0 -= cx;
+                    b.src.1 -= cy;
+                    b.canvas_source = false;
+                }
+                b
+            }
         };
         // Clip the dest rect to the canvas before iterating, so a
         // hostile dest size cannot force unbounded work.
@@ -2850,6 +2871,19 @@ fn wmf_blit_image(mut img: Rgb24Image, mono: bool, state: &MetafileState) -> Rgb
         }
     }
     img
+}
+
+/// Source rect of a WMF self-blit (without-bitmap /
+/// without-DIB form, MS-WMF 2.3.1.1-2.3.1.5): the playback
+/// device context is the source, so the logical source rect
+/// converts to device coordinates like the dest rect. A
+/// rotated/sheared mapping would make the source a
+/// parallelogram of the canvas, which is not reproduced.
+fn wmf_canvas_src(xform: MetafileXform, src: (i64, i64, i64, i64)) -> Option<(i64, i64, i64, i64)> {
+    if !xform.is_diagonal() {
+        return None;
+    }
+    Some(xform.blit_dest(src, true)?.0)
 }
 
 /// Whether a dashed pen is in an "on" run at `distance` device
@@ -5236,13 +5270,27 @@ impl MetafileDraw {
                 )
             }
             Self::Blit(b) => {
-                let (x, y, w, h) = b.dest;
-                (
-                    if w < 0 { x + w } else { x },
-                    if h < 0 { y + h } else { y },
-                    w.abs(),
-                    h.abs(),
-                )
+                let norm = |(x, y, w, h): (i64, i64, i64, i64)| {
+                    (
+                        if w < 0 { x + w } else { x },
+                        if h < 0 { y + h } else { y },
+                        w.abs(),
+                        h.abs(),
+                    )
+                };
+                let dest = norm(b.dest);
+                if !b.canvas_source {
+                    return dest;
+                }
+                // A self-blit reads the canvas, so its source
+                // rect must be inside the canvas too (black
+                // where nothing painted it yet).
+                let src = norm(b.src);
+                let x0 = dest.0.min(src.0);
+                let y0 = dest.1.min(src.1);
+                let x1 = (dest.0 + dest.2).max(src.0 + src.2);
+                let y1 = (dest.1 + dest.3).max(src.1 + src.3);
+                (x0, y0, x1 - x0, y1 - y0)
             }
             Self::Shape(s) => {
                 let (width, aligned) = match s.pen {
@@ -9587,6 +9635,7 @@ fn emf_multiformats_draw(data: &[u8], state: &MetafileState) -> Option<Option<Me
         pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
         stretch_mode: state.dc.stretch_mode,
         clip: state.effective_clip()?,
+        canvas_source: false,
     })))
 }
 
@@ -14703,6 +14752,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     pattern,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
+                    canvas_source: false,
                 }));
             }
             // EMR_MASKBLT (78) / EMR_PLGBLT (79): source DIB plus
@@ -14864,6 +14914,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     pattern,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
+                    canvas_source: false,
                 }));
             }
             // EMR_SETDIBITSTODEVICE (80): xDest, yDest, xSrc, ySrc,
@@ -14914,6 +14965,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                             pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
                             stretch_mode: state.dc.stretch_mode,
                             clip: state.effective_clip()?,
+                            canvas_source: false,
                         }));
                     }
                 }
@@ -14966,6 +15018,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     pattern: state.pattern_for(rop, xform)?,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
+                    canvas_source: false,
                 }));
             }
             // Any other record draws, clips, or escapes in ways
@@ -15400,6 +15453,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     pattern: state.pattern_for(rop, xform)?,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
+                    canvas_source: false,
                 }));
             }
             // META_SETMAPMODE: as EMF, an out-of-range mode is
@@ -15493,10 +15547,13 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     pattern: state.pattern_for(rop, xform)?,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
+                    canvas_source: false,
                 }));
             }
             // META_DIBSTRETCHBLT: rop, srcH, srcW, ySrc, xSrc,
-            // destH, destW, yDest, xDest, DIB (RGB colors implied).
+            // destH, destW, yDest, xDest, DIB (RGB colors
+            // implied). The without-DIB form is exactly
+            // (0x0B + 3) WORDs and self-blits the playback DC.
             0x0B41 => {
                 if rec.len() < 26 {
                     return None;
@@ -15505,16 +15562,28 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if !metafile_rop_supported(rop) {
                     return None;
                 }
-                let img = match decode_metafile_dib(&rec[26..], None) {
+                let canvas_source = rec.len() == 28;
+                let img = match (rec.len() > 28)
+                    .then(|| decode_metafile_dib(&rec[26..], None))
+                    .flatten()
+                {
                     Some(img) => img,
-                    None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
+                    None if canvas_source || !metafile_rop_needs_source(rop) => {
+                        metafile_dummy_img()
+                    }
                     None => return None,
                 };
                 let xform = state.dc.mapping.xform()?;
                 let (dest, affine) = xform.blit_dest((p(9)?, p(8)?, p(7)?, p(6)?), true)?;
+                let src = (p(5)?, p(4)?, p(3)?, p(2)?);
+                let src = if canvas_source {
+                    wmf_canvas_src(xform, src)?
+                } else {
+                    src
+                };
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
-                    src: (p(5)?, p(4)?, p(3)?, p(2)?),
+                    src,
                     dest,
                     op: MetafileOp::Rop(rop),
                     mask: None,
@@ -15523,12 +15592,13 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     pattern: state.pattern_for(rop, xform)?,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
+                    canvas_source,
                 }));
             }
             // META_DIBBITBLT: rop, ySrc, xSrc, height, width,
-            // yDest, xDest, DIB. The no-DIB form is reproduced
-            // only for source-free ROPs (DSTINVERT etc.); a
-            // pattern/device source is not.
+            // yDest, xDest, DIB. The without-DIB form is
+            // exactly (0x09 + 3) WORDs and self-blits the
+            // playback DC, as META_BITBLT does.
             0x0940 => {
                 if rec.len() < 22 {
                     return None;
@@ -15537,16 +15607,28 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if !metafile_rop_supported(rop) {
                     return None;
                 }
-                let img = match decode_metafile_dib(&rec[22..], None) {
+                let canvas_source = rec.len() == 24;
+                let img = match (rec.len() > 24)
+                    .then(|| decode_metafile_dib(&rec[22..], None))
+                    .flatten()
+                {
                     Some(img) => img,
-                    None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
+                    None if canvas_source || !metafile_rop_needs_source(rop) => {
+                        metafile_dummy_img()
+                    }
                     None => return None,
                 };
                 let xform = state.dc.mapping.xform()?;
                 let (dest, affine) = xform.blit_dest((p(7)?, p(6)?, p(5)?, p(4)?), true)?;
+                let src = (p(3)?, p(2)?, p(5)?, p(4)?);
+                let src = if canvas_source {
+                    wmf_canvas_src(xform, src)?
+                } else {
+                    src
+                };
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
-                    src: (p(3)?, p(2)?, p(5)?, p(4)?),
+                    src,
                     dest,
                     op: MetafileOp::Rop(rop),
                     mask: None,
@@ -15555,16 +15637,16 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     pattern: state.pattern_for(rop, xform)?,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
+                    canvas_source,
                 }));
             }
             // META_BITBLT (MS-WMF 2.3.1.1): rop, ySrc, xSrc,
             // height, width, yDest, xDest, then optionally a
             // Bitmap16 source. The without-bitmap form
             // (RecordSize == (0x09 + 3) WORDs, one reserved
-            // word past xDest) reads the playback DC itself,
-            // so only source-free ROPs are reproduced there;
-            // a source-needing ROP fails cleanly, as does a
-            // Bitmap16 at a palette-index depth. A mono
+            // word past xDest) self-blits the playback DC
+            // itself. A Bitmap16 at a palette-index depth
+            // still fails cleanly. A mono
             // Bitmap16 converts 0 bits to the DC text colour
             // and 1 bits to the bk colour before the ROP, as
             // GDI's mono-to-colour conversion does.
@@ -15576,17 +15658,26 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if !metafile_rop_supported(rop) {
                     return None;
                 }
+                let canvas_source = rec.len() == 24;
                 let bitmap = (rec.len() > 24).then(|| &rec[22..]);
                 let img = match bitmap.and_then(wmf_bitmap16) {
                     Some((img, mono)) => wmf_blit_image(img, mono, &state),
-                    None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
+                    None if canvas_source || !metafile_rop_needs_source(rop) => {
+                        metafile_dummy_img()
+                    }
                     None => return None,
                 };
                 let xform = state.dc.mapping.xform()?;
                 let (dest, affine) = xform.blit_dest((p(7)?, p(6)?, p(5)?, p(4)?), true)?;
+                let src = (p(3)?, p(2)?, p(5)?, p(4)?);
+                let src = if canvas_source {
+                    wmf_canvas_src(xform, src)?
+                } else {
+                    src
+                };
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
-                    src: (p(3)?, p(2)?, p(5)?, p(4)?),
+                    src,
                     dest,
                     op: MetafileOp::Rop(rop),
                     mask: None,
@@ -15595,6 +15686,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     pattern: state.pattern_for(rop, xform)?,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
+                    canvas_source,
                 }));
             }
             // META_STRETCHBLT (MS-WMF 2.3.1.5): rop, srcHeight,
@@ -15611,17 +15703,26 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if !metafile_rop_supported(rop) {
                     return None;
                 }
+                let canvas_source = rec.len() == 28;
                 let bitmap = (rec.len() > 28).then(|| &rec[28..]);
                 let img = match bitmap.and_then(wmf_bitmap16) {
                     Some((img, mono)) => wmf_blit_image(img, mono, &state),
-                    None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
+                    None if canvas_source || !metafile_rop_needs_source(rop) => {
+                        metafile_dummy_img()
+                    }
                     None => return None,
                 };
                 let xform = state.dc.mapping.xform()?;
                 let (dest, affine) = xform.blit_dest((p(10)?, p(9)?, p(8)?, p(7)?), true)?;
+                let src = (p(5)?, p(4)?, p(3)?, p(2)?);
+                let src = if canvas_source {
+                    wmf_canvas_src(xform, src)?
+                } else {
+                    src
+                };
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
-                    src: (p(5)?, p(4)?, p(3)?, p(2)?),
+                    src,
                     dest,
                     op: MetafileOp::Rop(rop),
                     mask: None,
@@ -15630,6 +15731,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     pattern: state.pattern_for(rop, xform)?,
                     stretch_mode: state.dc.stretch_mode,
                     clip: state.effective_clip()?,
+                    canvas_source,
                 }));
             }
             // META_SETDIBTODEV: usage, numscans, startscan, srcY,
@@ -15662,6 +15764,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                             pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
                             stretch_mode: state.dc.stretch_mode,
                             clip: state.effective_clip()?,
+                            canvas_source: false,
                         }));
                     }
                 }
@@ -26457,9 +26560,9 @@ mod tests {
     /// 1bpp converts 0 bits to the text colour and 1 bits to
     /// the bk colour, as GDI's mono-to-colour conversion),
     /// and the without-bitmap form (RecordSize ==
-    /// (RecordFunction >> 8) + 3 words) reproduces only
-    /// source-free ROPs — a source-needing ROP there reads
-    /// the playback DC itself and fails cleanly. Also pins
+    /// (RecordFunction >> 8) + 3 words) self-blits the
+    /// playback DC (see decode_to_rgb24_wmf_self_blit).
+    /// Also pins
     /// META_PATBLT at its MS-WMF RecordType value 0x061D.
     #[test]
     fn decode_to_rgb24_wmf_bitblt_stretchblt_bitmap16() {
@@ -26549,17 +26652,113 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
         assert_eq!(decoded.rgb24, [[0, 0, 255], [0, 0, 255]].concat());
 
-        // Fail-clean: source-needing ROP without a bitmap
-        // (playback-DC self-blit), an 8bpp device-dependent
-        // bitmap (palette indices, no colour table), a
-        // truncated bitmap, and an unknown ROP.
-        assert!(decode_to_rgb24(&wrap_wmf(&bitblt(0x00CC_0020, None))).is_none());
-        assert!(decode_to_rgb24(&wrap_wmf(&stretchblt(0x00CC_0020, None))).is_none());
+        // Fail-clean: an 8bpp device-dependent bitmap
+        // (palette indices, no colour table), a truncated
+        // bitmap, and an unknown ROP. The without-bitmap
+        // self-blit form is covered by
+        // decode_to_rgb24_wmf_self_blit.
         let indexed = bitmap16(8, 2, &[0, 1]);
         assert!(decode_to_rgb24(&wrap_wmf(&bitblt(0x00CC_0020, Some(&indexed)))).is_none());
         let truncated = bitmap16(24, 8, &[30, 20, 10]);
         assert!(decode_to_rgb24(&wrap_wmf(&bitblt(0x00CC_0020, Some(&truncated)))).is_none());
         assert!(decode_to_rgb24(&wrap_wmf(&bitblt(0x1234_5678, Some(&color24)))).is_none());
+    }
+
+    /// WMF self-blit: the without-bitmap / without-DIB forms
+    /// of META_BITBLT, META_STRETCHBLT, META_DIBBITBLT and
+    /// META_DIBSTRETCHBLT use the playback device context as
+    /// the source (MS-WMF 2.3.1.1-2.3.1.5; RecordSize ==
+    /// (RecordFunction >> 8) + 3 WORDs), so they copy pixels
+    /// drawn by earlier records, snapshot-style for overlap.
+    #[test]
+    fn decode_to_rgb24_wmf_self_blit() {
+        let a = [10, 20, 30];
+        let b = [200, 100, 50];
+        // Paint 2x1 [a, b] at (0, 0) via a 24bpp Bitmap16.
+        let mut paint = Vec::new();
+        paint.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+        for n in [0i16, 0, 1, 2, 0, 0] {
+            paint.extend_from_slice(&n.to_le_bytes());
+        }
+        for n in [0u16, 2, 1, 8] {
+            paint.extend_from_slice(&n.to_le_bytes());
+        }
+        paint.extend_from_slice(&[1, 24, 30, 20, 10, 50, 100, 200, 0, 0]);
+        let paint = wmf_record(0x0922, &paint);
+        // Without-source record: rop, i16 params, reserved word.
+        let self_blit = |function: u16, rop: u32, params: &[i16]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&rop.to_le_bytes());
+            for n in params {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p.extend_from_slice(&0u16.to_le_bytes());
+            wmf_record(function, &p)
+        };
+
+        // META_BITBLT src (0,0,2,1) -> dest (0,1): row copied.
+        let mut recs = paint.clone();
+        recs.extend_from_slice(&self_blit(0x0922, 0x00CC_0020, &[0, 0, 1, 2, 1, 0]));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert_eq!(decoded.rgb24, [a, b, a, b].concat());
+
+        // Overlapping self-blit reads the pre-blit canvas:
+        // src (0,0,2,1) -> dest (1,0) gives [a, a, b].
+        let mut recs = paint.clone();
+        recs.extend_from_slice(&self_blit(0x0922, 0x00CC_0020, &[0, 0, 1, 2, 0, 1]));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(decoded.rgb24, [a, a, b].concat());
+
+        // META_STRETCHBLT src (0,0,1,1) -> dest (0,1,2,1);
+        // its reserved word is already among the params, so
+        // the without-bitmap form needs no extra padding.
+        let mut recs = paint.clone();
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00CC_0020u32.to_le_bytes());
+        for n in [1i16, 1, 0, 0, 0, 1, 2, 1, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x0B23, &p));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(decoded.rgb24, [a, b, a, a].concat());
+
+        // META_DIBBITBLT / META_DIBSTRETCHBLT without a DIB,
+        // NOTSRCCOPY inverts the copied row.
+        let mut recs = paint.clone();
+        recs.extend_from_slice(&self_blit(0x0940, 0x0033_0008, &[0, 0, 1, 2, 1, 0]));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(
+            decoded.rgb24,
+            [a, b, [245, 235, 225], [55, 155, 205]].concat()
+        );
+        let mut recs = paint.clone();
+        recs.extend_from_slice(&self_blit(0x0B41, 0x00CC_0020, &[1, 2, 0, 0, 1, 2, 1, 0]));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(decoded.rgb24, [a, b, a, b].concat());
+
+        // Source outside the painted area reads black canvas.
+        let mut recs = paint.clone();
+        recs.extend_from_slice(&self_blit(0x0922, 0x00CC_0020, &[5, 5, 1, 2, 1, 0]));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        let w = decoded.width as usize;
+        assert_eq!(decoded.rgb24[w * 3..w * 3 + 6], [0; 6]);
+
+        // Fail-clean: a source-needing ROP in a record too
+        // short for the without-bitmap form (no reserved
+        // word), and an unknown ROP in the self-blit form.
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00CC_0020u32.to_le_bytes());
+        for n in [0i16, 0, 1, 2, 1, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        assert!(decode_to_rgb24(&wrap_wmf(&wmf_record(0x0922, &p))).is_none());
+        assert!(decode_to_rgb24(&wrap_wmf(&self_blit(
+            0x0922,
+            0x1234_5678,
+            &[0, 0, 1, 2, 1, 0]
+        )))
+        .is_none());
     }
 
     /// META_STRETCHDIB with an arbitrary ROP over the 2x1 DIB.
