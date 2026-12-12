@@ -2838,13 +2838,17 @@ fn emf_pattern_brush(rec: &[u8], mono: bool, palette: Option<&MetafilePalette>) 
 }
 
 /// WMF Bitmap16 object (MS-WMF 2.2.2.1): type, width,
-/// height, widthBytes, planes, bitsPixel, then top-down
-/// device-dependent bits. Monochrome (1bpp, returned as a
-/// 0/255 mask with the flag set) and 24/32bpp colour
+/// height, widthBytes, planes, bitsPixel in `bytes`, with
+/// the top-down device-dependent bits passed separately
+/// (their offset depends on the carrying record: directly
+/// after the 10-byte header in a blit, after the partial
+/// Bitmap16 and Reserved fields in
+/// META_CREATEPATTERNBRUSH). Monochrome (1bpp, returned
+/// as a 0/255 mask with the flag set) and 24/32bpp colour
 /// bitmaps are reproduced; other depths are palette
 /// indices with no colour table in the record and return
 /// `None`.
-fn wmf_bitmap16(bytes: &[u8]) -> Option<(Rgb24Image, bool)> {
+fn wmf_bitmap16(bytes: &[u8], bits: &[u8]) -> Option<(Rgb24Image, bool)> {
     let width = rd_u16(bytes, 2)? as i64;
     let height = rd_u16(bytes, 4)? as i64;
     let stride = rd_u16(bytes, 6)? as usize;
@@ -2852,7 +2856,6 @@ fn wmf_bitmap16(bytes: &[u8]) -> Option<(Rgb24Image, bool)> {
     if planes != 1 || width <= 0 || height <= 0 || width * height > LENIENT_BMP_MAX_PIXELS {
         return None;
     }
-    let bits = &bytes[10.min(bytes.len())..];
     if bpp == 1 {
         return mono_pattern_image(width, height, stride, bits, false).map(|img| (img, true));
     }
@@ -2885,10 +2888,20 @@ fn wmf_bitmap16(bytes: &[u8]) -> Option<(Rgb24Image, bool)> {
     ))
 }
 
-/// Pattern brush from a WMF META_CREATEPATTERNBRUSH record,
-/// whose parameter is a Bitmap16.
+/// Pattern brush from a WMF META_CREATEPATTERNBRUSH record
+/// (MS-WMF 2.3.4.4): a partial Bitmap16 (14 bytes, its
+/// 4-byte Bits field MUST be ignored), 18 Reserved bytes
+/// (MUST be ignored), then the Pattern pixel data, whose
+/// length is `(((Width * BitsPixel + 15) >> 4) << 1) *
+/// Height`. The pattern therefore starts 32 bytes into
+/// the parameters, not directly after the 10-byte
+/// Bitmap16 header as in a blit record.
 fn wmf_pattern_brush(rec: &[u8]) -> MetafileBrush {
-    match rec.get(6..).and_then(wmf_bitmap16) {
+    let decoded = match (rec.get(6..), rec.get(6 + 14 + 18..)) {
+        (Some(header), Some(pattern)) => wmf_bitmap16(header, pattern),
+        _ => None,
+    };
+    match decoded {
         Some((img, mono)) => MetafileBrush::Pattern {
             img: Arc::new(img),
             mono,
@@ -5768,7 +5781,20 @@ fn arc_join_cut(
 /// At any higher limit the readings can disagree and
 /// the join still fails cleanly, as does a miter
 /// join's clipped plane, whose distance is a multiple
-/// of the same ambiguous width (DOC-20). `u`/`w` are
+/// of the same ambiguous width (DOC-20) -- even at a
+/// limit low enough that every reading triggers the
+/// clip: the official text (Microsoft Learn LineJoin:
+/// Miter produces "a sharp corner or a clipped
+/// corner"; Pen.MiterLimit / MS-EMFPLUS
+/// EmfPlusPenOptionalData: the limit is the maximum
+/// ratio of miter length to line width) does not pin
+/// where the clip plane sits once the literal plane
+/// falls behind the bevel diagonal, and clamping it
+/// to that diagonal, keeping the literal plane (a
+/// notch into the join quadrant), and bevelling are
+/// all consistent with the cited text, so no
+/// certainly-past-limit subset is pinned there.
+/// `u`/`w` are
 /// the incoming/outgoing unit directions and `half`
 /// half the nominal width.
 fn miter_clipped_bevel_certain(
@@ -15551,7 +15577,9 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     _ => MetafileBrush::Unsupported,
                 },
             )),
-            // META_CREATEPATTERNBRUSH: a Bitmap16.
+            // META_CREATEPATTERNBRUSH: partial Bitmap16,
+            // Reserved, then Pattern (see
+            // `wmf_pattern_brush`).
             0x01F9 => state.alloc(MetafileObject::Brush(wmf_pattern_brush(rec))),
             // META_CREATEPENINDIRECT: style, width point, colour.
             0x02FA => state.alloc(MetafileObject::Pen(metafile_pen(
@@ -16002,7 +16030,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
                 let canvas_source = rec.len() == 24;
                 let bitmap = (rec.len() > 24).then(|| &rec[22..]);
-                let img = match bitmap.and_then(wmf_bitmap16) {
+                let img = match bitmap.and_then(|b| wmf_bitmap16(b, b.get(10..).unwrap_or(&[]))) {
                     Some((img, mono)) => wmf_blit_image(img, mono, &state),
                     None if canvas_source || !metafile_rop_needs_source(rop) => {
                         metafile_dummy_img()
@@ -16047,7 +16075,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
                 let canvas_source = rec.len() == 28;
                 let bitmap = (rec.len() > 28).then(|| &rec[28..]);
-                let img = match bitmap.and_then(wmf_bitmap16) {
+                let img = match bitmap.and_then(|b| wmf_bitmap16(b, b.get(10..).unwrap_or(&[]))) {
                     Some((img, mono)) => wmf_blit_image(img, mono, &state),
                     None if canvas_source || !metafile_rop_needs_source(rop) => {
                         metafile_dummy_img()
@@ -29472,6 +29500,14 @@ mod tests {
             p.extend_from_slice(&n.to_le_bytes()); // type, width, height, widthBytes
         }
         p.extend_from_slice(&[1, 1]); // planes, bitsPixel
+                                      // MS-WMF META_CREATEPATTERNBRUSH: the partial
+                                      // Bitmap16 is 14 bytes (a 4-byte Bits field that
+                                      // MUST be ignored), then 18 Reserved bytes that
+                                      // MUST be ignored, then the Pattern pixel data.
+                                      // Garbage in both ignored fields must not leak
+                                      // into the tile.
+        p.extend_from_slice(&[0xFF; 4]); // Bits (ignored)
+        p.extend_from_slice(&[0xFF; 18]); // Reserved (ignored)
         p.extend_from_slice(&[0b1000_0000, 0, 0b0100_0000, 0]); // top-down rows
         recs.extend_from_slice(&wmf_record(0x01F9, &p)); // META_CREATEPATTERNBRUSH
         recs.extend_from_slice(&wmf_record(0x012D, &1u16.to_le_bytes()));
@@ -29485,6 +29521,28 @@ mod tests {
             red, green, red, green,
         ]
         .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // WMF colour pattern 2x1 at 24bpp, same spec
+        // layout: the Pattern data (BGR, top-down) tiles
+        // its own pixels, ignoring Bits/Reserved garbage.
+        let a = [10, 20, 30];
+        let b = [200, 100, 50];
+        let mut recs = null_pen(0);
+        let mut p = Vec::new();
+        for n in [0u16, 2, 1, 6] {
+            p.extend_from_slice(&n.to_le_bytes()); // type, width, height, widthBytes
+        }
+        p.extend_from_slice(&[1, 24]); // planes, bitsPixel
+        p.extend_from_slice(&[0xFF; 4]); // Bits (ignored)
+        p.extend_from_slice(&[0xFF; 18]); // Reserved (ignored)
+        p.extend_from_slice(&[30, 20, 10, 50, 100, 200]); // BGR pixels a, b
+        recs.extend_from_slice(&wmf_record(0x01F9, &p)); // META_CREATEPATTERNBRUSH
+        recs.extend_from_slice(&wmf_record(0x012D, &1u16.to_le_bytes()));
+        recs.extend_from_slice(&wmf_rect(4, 2));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 2));
+        let want: Vec<u8> = [a, b, a, b, a, b, a, b].concat();
         assert_eq!(decoded.rgb24, want);
 
         // WMF DIB pattern (dib_2x1 colours) as PatBlt PATCOPY
