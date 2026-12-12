@@ -26842,6 +26842,162 @@ mod tests {
         }
     }
 
+    /// EMF+ RecordType inventory (ENG-4): MS-EMFPLUS
+    /// 2.1.1.1 defines 0x4001..=0x403A contiguously. This
+    /// pins the record types no other fixture names, so a
+    /// swapped dispatch number cannot stay green: Comment
+    /// (0x4003) and the inert property records
+    /// SetAntiAliasMode/SetTextRenderingHint/
+    /// SetTextContrast/SetPixelOffsetMode/
+    /// SetCompositingQuality (0x401E/0x401F/0x4020/
+    /// 0x4022/0x4024, flag value 1 — none of them is
+    /// SetCompositingMode 0x4023, so an alpha fill still
+    /// blends source-over instead of overwriting),
+    /// MultiplyWorldTransform (0x402C: matrix element
+    /// order, and pre- vs post-multiply via the A flag
+    /// 0x2000 against an existing translation, which do
+    /// not commute) and RotateWorldTransform (0x402F:
+    /// +90 degrees is clockwise in y-down space, applied
+    /// before the existing translation when pre-multiplied).
+    /// StrokeFillPath (0x4037) and the terminal-server
+    /// SetTSGraphics/SetTSClip (0x4039/0x403A) stay
+    /// fail-clean, as do the undefined neighbours
+    /// 0x4000/0x403B.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_record_type_inventory() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])); // white
+        let fill = |color: u32, rect: [i16; 4]| {
+            let mut data = dwords(&[color, 1]);
+            for n in rect {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data) // FillRects, inline ARGB, compressed
+        };
+        let base = || {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, white) = ([200, 0, 0], [255, 255, 255]);
+        // Comment data is private and inert; the inert
+        // property records with value 1 do not switch
+        // compositing to SourceCopy: alpha-128 black over
+        // white blends to 127, it does not overwrite to 0.
+        let mut stream = base();
+        stream.extend_from_slice(&plus(0x4003, 0, &dwords(&[0xDEAD_BEEF, 0x0102_0304])));
+        for kind in [0x401Eu16, 0x401F, 0x4020, 0x4022, 0x4024] {
+            stream.extend_from_slice(&plus(kind, 1, &[]));
+        }
+        stream.extend_from_slice(&fill(0x8000_0000, [0, 0, 1, 1]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&img, 0, 0), [127, 127, 127]);
+        assert_eq!(px(&img, 1, 0), white);
+        // MultiplyWorldTransform element order: the third
+        // element is M21 (x' = x + y), so the unit square
+        // at (0,1) shears to x 1..2 on row 1; the
+        // transposed reading would shear it downwards.
+        let mut stream = base();
+        stream.extend_from_slice(&plus(0x402C, 0, &floats(&[1.0, 0.0, 1.0, 1.0, 0.0, 0.0])));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 1, 1, 1]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&img, 1, 1), red);
+        assert_eq!(px(&img, 0, 1), white);
+        assert_eq!(px(&img, 0, 2), white);
+        // Multiply pre/post against an existing x+1
+        // translation with an x2 scale: pre-multiplied
+        // (A clear) scales the square first, landing at
+        // x 1..3; post-multiplied (A set) translates
+        // first, landing at x 2..4.
+        for (flags, want) in [
+            (0u16, [white, red, red, white]),
+            (0x2000, [white, white, red, red]),
+        ] {
+            let mut stream = base();
+            stream.extend_from_slice(&plus(0x402A, 0, &floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0])));
+            stream.extend_from_slice(&plus(
+                0x402C,
+                flags,
+                &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            ));
+            stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+            let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+            assert_eq!(
+                [
+                    px(&img, 0, 0),
+                    px(&img, 1, 0),
+                    px(&img, 2, 0),
+                    px(&img, 3, 0)
+                ],
+                want,
+                "flags {flags:#x}"
+            );
+        }
+        // RotateWorldTransform +90 degrees, pre-multiplied
+        // against an existing x+2 translation: the 2x1
+        // rect at the origin rotates clockwise (y-down)
+        // to x -1..0, y 0..2, then translates to column 1,
+        // rows 0..2. The opposite rotation direction would
+        // put it above the canvas.
+        let mut stream = base();
+        stream.extend_from_slice(&plus(0x402A, 0, &floats(&[1.0, 0.0, 0.0, 1.0, 2.0, 0.0])));
+        stream.extend_from_slice(&plus(0x402F, 0, &floats(&[90.0])));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 2, 1]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&img, 1, 0), red);
+        assert_eq!(px(&img, 1, 1), red);
+        assert_eq!(px(&img, 2, 0), white);
+        assert_eq!(px(&img, 1, 2), white);
+        // Deferred and undefined record types fail the
+        // whole decode, even after a supported fill.
+        for kind in [0x4037u16, 0x4039, 0x403A, 0x4000, 0x403B] {
+            let mut stream = base();
+            stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+            stream.extend_from_slice(&plus(kind, 0, &dwords(&[0, 0, 0, 0])));
+            assert!(
+                decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none(),
+                "kind {kind:#x}"
+            );
+        }
+    }
+
     /// EMF+ graphics containers (ENG-4): BeginContainer
     /// (DestRect/SrcRect/PageUnit), BeginContainerNoParams and
     /// EndContainer nest a fresh world transform and clip
