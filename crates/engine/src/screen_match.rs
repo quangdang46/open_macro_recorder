@@ -12989,10 +12989,17 @@ impl EmfPlusState {
     /// or EmfPlusBlendFactors blend factors (0x08), each
     /// PositionCount, positions, then colours/factors —
     /// and EmfPlusFocusScaleData (0x40: count 2, scales
-    /// in (0, 1)), with gamma correction (0x80) carrying
-    /// no data. Preset/blend positions run 0 at the
-    /// boundary to 1 at the centre, and a blend factor is
-    /// the fraction of the centre colour. The
+    /// in (0, 1) exclusive, 2.2.2.18), with gamma
+    /// correction (0x80) carrying no data. Preset/blend
+    /// positions run 0 at the boundary to 1 at the
+    /// centre, and a blend factor is the fraction of the
+    /// centre colour, as GDI+ defines them (the
+    /// MS-EMFPLUS position wording states the inverse).
+    /// Table validation follows the spec's MUSTs
+    /// (2.2.2.4/2.2.2.5, as in the linear gradient): a
+    /// preset table need not span 0..=1 or be monotonic
+    /// and may hold one colour, while a blend table
+    /// spans 0..=1 with at least two positions. The
     /// surrounding colours are the colours of discrete
     /// boundary points (MS-EMFPLUS 2.2.2.29): several
     /// equal ones collapse to one boundary colour, and
@@ -13232,22 +13239,34 @@ impl EmfPlusState {
         let mut stops = None;
         let mut blend = None;
         if flags & 0x0C != 0 {
+            // Table validation follows the spec's MUSTs, as
+            // in the linear gradient: blend-factor
+            // positions/factors lie in [0, 1] with at least
+            // two positions spanning 0..=1 (2.2.2.5), while
+            // preset positions only lie in [0, 1] (2.2.2.4
+            // — a table not spanning the gradient clamps to
+            // its end colours and one colour is solid);
+            // neither table has a monotonic MUST, so a
+            // decreasing table resolves through its first
+            // matching segment (DOC-20). Counts cap at 1024
+            // against hostile allocations.
+            let preset = flags & 0x04 != 0;
             let count = rd_u32(data, off)? as usize;
-            if !(2..=1024).contains(&count) {
+            let min = if preset { 1 } else { 2 };
+            if !(min..=1024).contains(&count) {
                 return None;
             }
             off += 4;
             let mut positions = Vec::with_capacity(count);
             for i in 0..count {
-                positions.push(emf_plus_f32(data, off + i * 4)?);
+                let position = emf_plus_f32(data, off + i * 4)?;
+                if !(0.0..=1.0).contains(&position) {
+                    return None;
+                }
+                positions.push(position);
             }
             off += count * 4;
-            if positions[0] != 0.0
-                || positions[count - 1] != 1.0
-                || positions
-                    .windows(2)
-                    .any(|pair| pair[0] > pair[1] || !(0.0..=1.0).contains(&pair[0]))
-            {
+            if !preset && (positions[0] != 0.0 || positions[count - 1] != 1.0) {
                 return None;
             }
             if flags & 0x04 != 0 {
@@ -32080,6 +32099,371 @@ mod tests {
         for brush in &bad {
             assert!(scene(brush, false).is_some(), "unused: {brush:02x?}");
             assert!(scene(brush, true).is_none(), "used: {brush:02x?}");
+        }
+    }
+
+    /// EMF+ path-gradient blend/preset validation
+    /// exactness (ENG-4). Spec (MS-EMFPLUS):
+    /// PathGradientBrushData 2.2.2.29 (relevant flags
+    /// Path 0x01 / Transform 0x02 / PresetColors 0x04 /
+    /// BlendFactorsH 0x08 / FocusScales 0x40 /
+    /// IsGammaCorrected 0x80; BlendFactorsV and
+    /// DoNotTransform are not path flags, 2.1.2.1),
+    /// PathGradientBrushOptionalData 2.2.2.30 (transform,
+    /// then BlendPattern, then FocusScaleData;
+    /// BlendPattern MUST NOT contain both preset colours
+    /// and blend factors), BlendColors 2.2.2.4
+    /// (positions MUST lie in [0, 1]; no count, span, or
+    /// monotonic MUST), BlendFactors 2.2.2.5
+    /// (positions/factors MUST lie in [0, 1], at least
+    /// two positions, first always 0 and last always 1,
+    /// each position only *generally* greater than the
+    /// last), FocusScaleData 2.2.2.18 (count MUST be 2,
+    /// scales MUST lie in (0, 1) exclusive). Positions
+    /// run 0 at the boundary to 1 at the centre and a
+    /// blend factor is the fraction of the centre colour,
+    /// as GDI+ SetBlend/SetInterpolationColors define
+    /// them (the MS-EMFPLUS position wording states the
+    /// inverse). Leniency where the spec states no MUST
+    /// (DOC-20): a preset table not spanning 0..=1 clamps
+    /// to its end colours, a one-colour preset is solid,
+    /// and a decreasing position table resolves through
+    /// its first matching segment. Counts cap at 1024
+    /// against hostile allocations. A centre outside the
+    /// boundary (2.2.2.29 allows any location), differing
+    /// surrounding colours not numbering the boundary
+    /// vertices, and a zero surrounding-colour count
+    /// stay unsupported (DOC-20). Malformed optional
+    /// data is inert until the brush is used.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_path_gradient_blend_exactness() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Boundary path: the 4x3 canvas rectangle.
+        let boundary_path = {
+            let mut path = dwords(&[0xDBC0_1002, 4, 0]);
+            path.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 4.0, 3.0, 0.0, 3.0]));
+            path.extend_from_slice(&[0, 1, 1, 0x81]);
+            let mut v = dwords(&[path.len() as u32]);
+            v.extend_from_slice(&path);
+            v
+        };
+        let boundary_points = {
+            let mut v = dwords(&[4]);
+            v.extend_from_slice(&floats(&[2.0, 0.0, 4.0, 1.5, 2.0, 3.0, 0.0, 1.5]));
+            v
+        };
+        // Brush object data; the centre (1.5, 1.5) is
+        // off-centre, so the middle row's gradient
+        // positions are 1/3, 1, 0.6, 0.2 left to right.
+        let brush = |flags: u32,
+                     wrap: u32,
+                     center: u32,
+                     surround: &[u32],
+                     boundary: &[u8],
+                     optional: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 3, flags, wrap, center]);
+            data.extend_from_slice(&floats(&[1.5, 1.5]));
+            data.extend_from_slice(&dwords(&[surround.len() as u32]));
+            data.extend_from_slice(&dwords(surround));
+            data.extend_from_slice(boundary);
+            data.extend_from_slice(optional);
+            data
+        };
+        let good = |flags: u32, optional: &[u8]| {
+            brush(
+                flags | 0x01,
+                4,
+                0xFFFF_FFFF,
+                &[0xFF00_0000],
+                &boundary_path,
+                optional,
+            )
+        };
+        let fill = |id: u32| {
+            let mut data = dwords(&[id, 1]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+            plus(0x400A, 0, &data)
+        };
+        // The brush under test is object 0 over a black
+        // ground (object 2); a solid object 1 fills
+        // instead when it stays unused.
+        let scene = |brush_data: &[u8], used: bool| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0100, brush_data));
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0101,
+                &dwords(&[0xDBC0_1002, 0, 0xFF11_2233]),
+            ));
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0102,
+                &dwords(&[0xDBC0_1002, 0, 0xFF00_0000]),
+            ));
+            stream.extend_from_slice(&fill(2));
+            stream.extend_from_slice(&fill(if used { 0 } else { 1 }));
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let row = |brush_data: &[u8]| {
+            let img = scene(brush_data, true).unwrap();
+            [0usize, 1, 2, 3].map(|x| img.rgb24[(4 + x) * 3])
+        };
+        let preset = |positions: &[f32], colors: &[u32]| {
+            let mut v = dwords(&[positions.len() as u32]);
+            v.extend_from_slice(&floats(positions));
+            v.extend_from_slice(&dwords(colors));
+            v
+        };
+        let blend = |positions: &[f32], factors: &[f32]| {
+            let mut v = dwords(&[positions.len() as u32]);
+            v.extend_from_slice(&floats(positions));
+            v.extend_from_slice(&floats(factors));
+            v
+        };
+        // Preset colours need not span 0..=1 (2.2.2.4
+        // states no span MUST): outside the table the end
+        // colours hold, inside it interpolates.
+        let span = preset(&[0.2, 0.8], &[0xFF00_0000, 0xFFFF_FFFF]);
+        assert_eq!(row(&good(0x04, &span)), [57, 255, 170, 0]);
+        // A one-colour preset is solid, even over
+        // differing per-vertex surrounding colours.
+        let one = preset(&[0.5], &[0xFF80_4020]);
+        let corners = [0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FF00];
+        let img = scene(
+            &brush(0x01 | 0x04, 4, 0xFFFF_FFFF, &corners, &boundary_path, &one),
+            true,
+        )
+        .unwrap();
+        assert_eq!(px(&img, 0, 1), [0x80, 0x40, 0x20]);
+        assert_eq!(px(&img, 3, 1), [0x80, 0x40, 0x20]);
+        // Decreasing preset positions (no monotonic MUST)
+        // resolve through the first segment, so the
+        // trailing red never paints; a decreasing table
+        // that also fails to span clamps to its last
+        // colour everywhere past the first segment.
+        let decreasing = preset(&[0.0, 1.0, 0.5], &[0xFF00_0000, 0xFFFF_FFFF, 0xFFFF_0000]);
+        assert_eq!(row(&good(0x04, &decreasing)), [85, 255, 153, 51]);
+        let decreasing = preset(&[0.75, 0.25], &[0xFF00_0000, 0xFFFF_FFFF]);
+        assert_eq!(row(&good(0x04, &decreasing)), [255, 255, 255, 255]);
+        // Equal preset positions are a zero-width segment:
+        // the later colour wins past it.
+        let step = preset(
+            &[0.0, 0.5, 0.5, 1.0],
+            &[0xFF00_0000, 0xFF00_0000, 0xFFFF_FFFF, 0xFFFF_FFFF],
+        );
+        assert_eq!(row(&good(0x04, &step)), [0, 255, 255, 0]);
+        // The blend table still spans 0..=1 (a MUST,
+        // 2.2.2.5) but may dip in between: position 1/3 is
+        // 2/3 along the first segment, 0.6 is 7/15 along
+        // the last.
+        let decreasing = blend(&[0.0, 0.5, 0.25, 1.0], &[0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(row(&good(0x08, &decreasing)), [170, 255, 119, 102]);
+        // Zero-width blend segments at both ends: the
+        // factor at the centre is the third entry's 0,
+        // not the last entry's 1.
+        let step = blend(&[0.0, 0.0, 1.0, 1.0], &[0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(row(&good(0x08, &step)), [170, 0, 102, 204]);
+        // Gamma correction interpolates the preset/blend
+        // result in gamma space.
+        assert_eq!(row(&good(0x04 | 0x80, &span)), [129, 255, 212, 0]);
+        let img = scene(&good(0x08 | 0x80, &decreasing), true).unwrap();
+        assert_eq!(px(&img, 0, 1), [212, 212, 212]);
+        // Focus scales remap the position before the
+        // preset table applies; optional data order is
+        // transform, blend pattern, focus scales.
+        let mut optional = span.clone();
+        optional.extend_from_slice(&dwords(&[2]));
+        optional.extend_from_slice(&floats(&[0.5, 0.5]));
+        assert_eq!(row(&good(0x04 | 0x40, &optional)), [198, 255, 255, 85]);
+        let mut optional = floats(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        optional.extend_from_slice(&span);
+        optional.extend_from_slice(&dwords(&[2]));
+        optional.extend_from_slice(&floats(&[0.5, 0.5]));
+        assert_eq!(
+            row(&good(0x02 | 0x04 | 0x40, &optional)),
+            [198, 255, 255, 85]
+        );
+        // A brush transform shifts the sampled positions:
+        // translating x by 1 moves the centre to pixel 2
+        // and leaves pixel 0 outside, at the boundary
+        // colour.
+        let mut optional = floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0]);
+        optional.extend_from_slice(&decreasing);
+        assert_eq!(row(&good(0x02 | 0x08, &optional)), [0, 170, 255, 119]);
+        // Several equal surrounding colours collapse to
+        // one boundary colour however many there are.
+        assert_eq!(
+            row(&brush(
+                0x01 | 0x04,
+                4,
+                0xFFFF_FFFF,
+                &[0xFF00_0000; 5],
+                &boundary_path,
+                &span,
+            )),
+            [57, 255, 170, 0]
+        );
+        // Differing per-vertex colours feed the blend
+        // remainder: pixel (0, 1) meets the left edge at
+        // its midpoint (yellow/red) with factor 2/3.
+        let img = scene(
+            &brush(
+                0x01 | 0x08,
+                4,
+                0xFFFF_FFFF,
+                &corners,
+                &boundary_path,
+                &decreasing,
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(px(&img, 0, 1), [255, 212, 170]);
+        // A half-alpha centre colour interpolates alpha
+        // with the blend factor and composites source-over
+        // the black ground.
+        let identity = blend(&[0.0, 1.0], &[0.0, 1.0]);
+        let img = scene(
+            &brush(
+                0x01 | 0x08,
+                4,
+                0x80FF_FFFF,
+                &[0xFF00_0000],
+                &boundary_path,
+                &identity,
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(px(&img, 2, 1), [107, 107, 107]);
+        // Malformed forms are inert until used.
+        let focus = |count: u32, scales: [f32; 2]| {
+            let mut v = dwords(&[count]);
+            v.extend_from_slice(&floats(&scales));
+            v
+        };
+        let mut focus_first = focus(2, [0.5, 0.5]);
+        focus_first.extend_from_slice(&identity);
+        let mut extra = identity.clone();
+        extra.extend_from_slice(&dwords(&[0]));
+        let mut huge_count = good(0, &[]);
+        huge_count[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut nan_center = good(0, &[]);
+        nan_center[20..24].copy_from_slice(&f32::NAN.to_le_bytes());
+        let big_preset = preset(&vec![0.5; 1025], &vec![0xFF00_0000; 1025]);
+        let bad: Vec<Vec<u8>> = vec![
+            // Preset: count 0, positions outside [0, 1] or
+            // NaN, truncated colour, count past the cap.
+            good(0x04, &preset(&[], &[])),
+            good(0x04, &preset(&[-0.25, 1.0], &[0xFF00_0000, 0xFFFF_FFFF])),
+            good(0x04, &preset(&[0.0, 1.25], &[0xFF00_0000, 0xFFFF_FFFF])),
+            good(0x04, &preset(&[f32::NAN], &[0xFF00_0000])),
+            good(0x04, &span[..span.len() - 4]),
+            good(0x04, &big_preset),
+            // Blend: count below 2, first/last position not
+            // 0/1, factor or position outside [0, 1] or
+            // NaN, truncated factor.
+            good(0x08, &blend(&[0.0], &[0.0])),
+            good(0x08, &blend(&[0.25, 1.0], &[0.0, 1.0])),
+            good(0x08, &blend(&[0.0, 0.75], &[0.0, 1.0])),
+            good(0x08, &blend(&[0.0, 1.0], &[-0.5, 1.0])),
+            good(0x08, &blend(&[0.0, 1.0], &[0.0, 1.5])),
+            good(0x08, &blend(&[0.0, 1.0], &[0.0, f32::NAN])),
+            good(0x08, &blend(&[0.0, f32::NAN, 1.0], &[0.0, 0.5, 1.0])),
+            good(0x08, &identity[..identity.len() - 4]),
+            // Preset and blend together (MUST NOT, 2.2.2.30).
+            good(0x0C, &span),
+            // Focus: count other than 2, scale at or outside
+            // the exclusive (0, 1) bounds or NaN, truncated.
+            good(0x40, &focus(1, [0.5, 0.5])),
+            good(0x40, &focus(3, [0.5, 0.5])),
+            good(0x40, &focus(2, [0.0, 0.5])),
+            good(0x40, &focus(2, [0.5, 1.0])),
+            good(0x40, &focus(2, [-0.5, 0.5])),
+            good(0x40, &focus(2, [0.5, f32::NAN])),
+            good(0x40, &focus(2, [0.5, 0.5])[..8]),
+            // Optional data out of order, trailing dword,
+            // singular/NaN/truncated transform.
+            good(0x08 | 0x40, &focus_first),
+            good(0x08, &extra),
+            good(0x02, &floats(&[0.0; 6])),
+            good(0x02, &floats(&[f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0])),
+            good(0x02, &floats(&[1.0, 0.0, 0.0, 1.0, 0.0])),
+            // Flags not relevant to a path gradient
+            // (BlendFactorsV, an undefined bit,
+            // DoNotTransform), gamma with trailing data.
+            good(0x10, &identity),
+            good(0x20, &[]),
+            good(0x100, &[]),
+            good(0x80, &dwords(&[0])),
+            // Unknown WrapMode, including a negative one.
+            brush(0x01, 5, 0xFFFF_FFFF, &[0xFF00_0000], &boundary_path, &[]),
+            brush(
+                0x01,
+                u32::MAX,
+                0xFFFF_FFFF,
+                &[0xFF00_0000],
+                &boundary_path,
+                &[],
+            ),
+            // No surrounding colour, a hostile count,
+            // differing colours not numbering the boundary
+            // vertices or on a spline boundary, a NaN
+            // centre point.
+            brush(0x01, 4, 0xFFFF_FFFF, &[], &boundary_path, &[]),
+            huge_count,
+            brush(
+                0x01 | 0x04,
+                4,
+                0xFFFF_FFFF,
+                &[0xFF00_0000, 0xFFFF_0000],
+                &boundary_path,
+                &span,
+            ),
+            brush(0x08, 4, 0xFFFF_FFFF, &corners, &boundary_points, &identity),
+            nan_center,
+        ];
+        for brush_data in &bad {
+            let img = scene(brush_data, false).unwrap();
+            assert_eq!(px(&img, 0, 1), [0x11, 0x22, 0x33], "unused");
+            assert!(scene(brush_data, true).is_none(), "used");
         }
     }
 
