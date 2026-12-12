@@ -10551,6 +10551,18 @@ fn emf_plus_argb(value: u32) -> ([u8; 3], u8) {
     )
 }
 
+/// An EmfPlusGraphicsVersion field (MS-EMFPLUS 2.2.2.19,
+/// the Version of every graphics object in 2.2.1):
+/// MetafileSignature 0xDBC01 over a GraphicsVersion of 1
+/// or 2 (2.1.1.12). The graphics version is
+/// vendor-extensible (1.7), but an extension is only
+/// interoperable when both sides implement it, so an
+/// unknown version is malformed here, as for the font
+/// and string-format objects.
+fn emf_plus_version_ok(b: &[u8], off: usize) -> bool {
+    matches!(rd_u32(b, off), Some(0xDBC0_1001 | 0xDBC0_1002))
+}
+
 fn emf_plus_f32(b: &[u8], off: usize) -> Option<f64> {
     let v = f32::from_bits(rd_u32(b, off)?) as f64;
     v.is_finite().then_some(v)
@@ -11804,7 +11816,9 @@ impl EmfPlusState {
     /// the points/types. Trailing alignment padding (at
     /// most three bytes) is ignored.
     fn parse_path(data: &[u8]) -> Option<EmfPlusObject> {
-        rd_u32(data, 0)?;
+        if !emf_plus_version_ok(data, 0) {
+            return None;
+        }
         let count = rd_u32(data, 4)? as usize;
         let flags = rd_u32(data, 8)?;
         if count > 0x100000 || flags & !0x7800 != 0 {
@@ -12082,7 +12096,9 @@ impl EmfPlusState {
     /// data short of / longer than the stride rows (bar
     /// alignment padding) returns `None`.
     fn emf_plus_image(data: &[u8], off: usize) -> Option<(Arc<Vec<u8>>, i64, i64)> {
-        rd_u32(data, off)?;
+        if !emf_plus_version_ok(data, off) {
+            return None;
+        }
         match rd_u32(data, off + 4)? {
             1 => {}
             2 => return Self::emf_plus_metafile_image(data.get(off + 8..)?),
@@ -12937,7 +12953,9 @@ impl EmfPlusState {
                 return None;
             }
             let base = off + 4;
-            rd_u32(data, base)?; // version
+            if !emf_plus_version_ok(data, base) {
+                return None;
+            }
             if rd_u32(data, base + 4)? != 1 {
                 return None; // not AdjustableArrow
             }
@@ -13051,9 +13069,20 @@ impl EmfPlusState {
     }
 
     fn object(&mut self, object_type: u32, data: &[u8]) -> Option<EmfPlusObject> {
-        // Every graphics object starts with a version dword.
+        // Every graphics object (MS-EMFPLUS 2.2.1) starts
+        // with an EmfPlusGraphicsVersion. A malformed
+        // version makes the object unsupported, inert
+        // until used, as other malformations of the
+        // brush/pen/image/image-attributes/font/
+        // string-format types do; path and region
+        // malformations fail the decode at once, and so
+        // does a bad version there (the path check itself
+        // is in `parse_path`, the image check in
+        // `emf_plus_image`).
         rd_u32(data, 0)?;
+        let version_ok = emf_plus_version_ok(data, 0);
         Some(match object_type {
+            1 | 2 if !version_ok => EmfPlusObject::Unsupported,
             // EmfPlusBrush: version, BrushType, BrushData.
             // Solid (0), hatch (1), texture (2),
             // path-gradient (3, Clamp subset) and linear
@@ -13084,6 +13113,9 @@ impl EmfPlusState {
             // RegionNodeCount + 1 preorder region nodes
             // filling the rest of the object data exactly.
             4 => {
+                if !version_ok {
+                    return None;
+                }
                 let count = rd_u32(data, 4)? as usize;
                 let mut off = 8usize;
                 let mut nodes = 0usize;
@@ -13116,7 +13148,7 @@ impl EmfPlusState {
             // names it, inert otherwise.
             6 => {
                 let well_formed = data.len() >= 24
-                    && matches!(rd_u32(data, 0), Some(0xDBC0_1001 | 0xDBC0_1002))
+                    && emf_plus_version_ok(data, 0)
                     && emf_plus_f32(data, 4).is_some()
                     && rd_u32(data, 8).is_some_and(|unit| unit <= 6)
                     && rd_u32(data, 12).is_some_and(|style| style & !0xF == 0)
@@ -13154,7 +13186,7 @@ impl EmfPlusState {
             7 => {
                 let dword = |off: usize| rd_u32(data, off);
                 let well_formed = data.len() >= 60
-                    && matches!(dword(0), Some(0xDBC0_1001 | 0xDBC0_1002))
+                    && emf_plus_version_ok(data, 0)
                     && dword(4).is_some_and(|flags| flags & !0x8000_7C27 == 0)
                     && dword(8).is_some_and(|language| language <= 0xFFFF)
                     && dword(24).is_some_and(|language| language <= 0xFFFF)
@@ -13194,7 +13226,7 @@ impl EmfPlusState {
             // distinction is not reproduced (unverified
             // against GDI+, DOC-20).
             8 => EmfPlusObject::ImageAttributes(
-                (data.len() == 24)
+                (version_ok && data.len() == 24)
                     .then(|| {
                         let wrap = rd_u32(data, 8)?;
                         let clamp = emf_plus_argb(rd_u32(data, 12)?);
@@ -18777,6 +18809,195 @@ mod tests {
         }] {
             let mut stream = header.clone();
             stream.extend_from_slice(&bad);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ painting-object Version fields (ENG-4): every
+    /// graphics object (MS-EMFPLUS 2.2.1.1 brush, 2.2.1.7
+    /// pen, 2.2.1.6 path, 2.2.1.8 region, 2.2.1.4 image,
+    /// 2.2.1.5 image attributes, and the 2.2.1.2 custom
+    /// line cap embedded in a pen) starts with an
+    /// EmfPlusGraphicsVersion (2.2.2.19): MetafileSignature
+    /// 0xDBC01 over a GraphicsVersion of 1 or 2 (2.1.1.12).
+    /// The nested EmfPlusImage of a texture brush and the
+    /// inline EmfPlusPath of a region path node carry the
+    /// same field. A zeroed, unknown-version (0xDBC01003)
+    /// or wrong-signature version is malformed, exactly as
+    /// for the font/string-format objects: it fails the
+    /// decode when the object is used. Unused, a malformed
+    /// brush/pen/image/image-attributes object stays inert
+    /// (stored unsupported, as other malformations of those
+    /// types), while a malformed path/region fails at once,
+    /// also as their other malformations do.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_object_versions() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // Versions, in order: brush, pen, path, region,
+        // region inline path, image, image attributes,
+        // texture brush, texture image, custom-cap pen,
+        // custom line cap.
+        let objects = |v: [u32; 11]| {
+            let rect_path = |version: u32, x: f32| {
+                let mut data = dwords(&[version, 4, 0]);
+                data.extend_from_slice(&floats(&[x, 0.0, x + 1.0, 0.0, x + 1.0, 1.0, x, 1.0]));
+                data.extend_from_slice(&[0, 1, 1, 0x81]);
+                data
+            };
+            let mut pen_data = dwords(&[v[1], 0, 0, 0]);
+            pen_data.extend_from_slice(&floats(&[1.0]));
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let path = rect_path(v[4], 3.0);
+            let mut region_data = dwords(&[v[3], 0, 0x1000_0001, path.len() as u32]);
+            region_data.extend_from_slice(&path);
+            let mut cap_pen_data = dwords(&[v[9], 0, 0x1004, 0]);
+            cap_pen_data.extend_from_slice(&floats(&[1.0]));
+            cap_pen_data.extend_from_slice(&dwords(&[0xFF, 60, v[10], 1]));
+            cap_pen_data.extend_from_slice(&floats(&[1.0, 1.0, 0.0]));
+            cap_pen_data.extend_from_slice(&dwords(&[1, 0, 0, 0]));
+            cap_pen_data.extend_from_slice(&floats(&[10.0, 1.0, 0.0, 0.0, 0.0, 0.0]));
+            cap_pen_data.extend_from_slice(&dwords(&[0, 0xFF00_FFFF]));
+            vec![
+                plus(0x4008, 0x0100, &dwords(&[v[0], 0, 0xFF11_2233])),
+                plus(0x4008, 0x0201, &pen_data),
+                plus(0x4008, 0x0302, &rect_path(v[2], 2.0)),
+                plus(0x4008, 0x0403, &region_data),
+                plus(
+                    0x4008,
+                    0x0504,
+                    &dwords(&[v[5], 1, 1, 1, 4, 0x0026_200A, 0, 0xFFFF_FF00]),
+                ),
+                plus(0x4008, 0x0805, &dwords(&[v[6], 0, 4, 0xFF00_0000, 0, 0])),
+                plus(
+                    0x4008,
+                    0x0106,
+                    &dwords(&[v[7], 2, 0, 0, v[8], 1, 1, 1, 4, 0x0026_200A, 0, 0xFFFF_00FF]),
+                ),
+                plus(0x4008, 0x0207, &cap_pen_data),
+            ]
+        };
+        // Each object paints its own pixel of the 4x3
+        // canvas (see the assertions below).
+        let fill_rect = |brush: u32, x: i16, y: i16| {
+            let mut data = dwords(&[brush, 1]);
+            for n in [x, y, 1, 1] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0x4000, &data)
+        };
+        let lines = |pen: u16, from: [f32; 2], to: [f32; 2]| {
+            let mut data = dwords(&[2]);
+            data.extend_from_slice(&floats(&[from[0], from[1], to[0], to[1]]));
+            plus(0x400D, pen, &data)
+        };
+        let draw_image = |attr: u32, dest: [f32; 4]| {
+            let mut data = dwords(&[attr, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 1.0, 1.0]));
+            data.extend_from_slice(&floats(&dest));
+            plus(0x401A, 4, &data)
+        };
+        let draws = vec![
+            fill_rect(0, 0, 0),
+            lines(1, [1.0, 0.0], [2.0, 0.0]),
+            plus(0x4014, 0x8002, &dwords(&[0xFF00_C800])),
+            plus(0x4013, 0x8003, &dwords(&[0xFF00_00C8])),
+            draw_image(0, [0.0, 1.0, 1.0, 1.0]),
+            draw_image(5, [1.0, 1.0, 1.0, 1.0]),
+            fill_rect(6, 2, 1),
+            lines(7, [2.0, 2.0], [3.0, 2.0]),
+        ];
+        let scene = |versions: [u32; 11]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            for object in objects(versions) {
+                stream.extend_from_slice(&object);
+            }
+            for draw in &draws {
+                stream.extend_from_slice(draw);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // GraphicsVersion 1 is as well-formed as 2.
+        let img = scene([0xDBC0_1001; 11]).unwrap();
+        let px = |x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        assert_eq!(px(0, 0), [17, 34, 51]); // brush
+        assert_eq!(px(1, 0), [200, 0, 0]); // pen
+        assert_eq!(px(2, 0), [0, 200, 0]); // path
+        assert_eq!(px(3, 0), [0, 0, 200]); // region
+        assert_eq!(px(0, 1), [255, 255, 0]); // image
+        assert_eq!(px(1, 1), [255, 255, 0]); // image + attributes
+        assert_eq!(px(2, 1), [255, 0, 255]); // texture brush
+        assert_eq!(px(3, 1), [255, 255, 255]); // untouched
+        assert_eq!(px(2, 2), [0, 255, 255]); // custom-cap pen
+        assert_eq!(px(0, 2), [255, 255, 255]); // untouched
+                                               // Any one bad version fails the decode that uses
+                                               // the object.
+        for index in 0..11 {
+            for bad in [0, 0xDBC0_1003, 0x1234_1002] {
+                let mut versions = [0xDBC0_1002; 11];
+                versions[index] = bad;
+                assert!(scene(versions).is_none(), "version {index} = {bad:#010x}");
+            }
+        }
+        // Unused malformed brush/pen/image/attributes/
+        // texture/custom-cap-pen objects are inert: an
+        // inline fill still paints.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        let bad_objects = objects([0; 11]);
+        for index in [0, 1, 4, 5, 6, 7] {
+            stream.extend_from_slice(&bad_objects[index]);
+        }
+        let mut fill_data = dwords(&[0xFF00_C800, 1]);
+        for n in [0i16, 0, 1, 1] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        stream.extend_from_slice(&plus(0x400A, 0xC000, &fill_data));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(&img.rgb24[0..3], &[0, 200, 0]);
+        // Unused malformed path/region objects fail at
+        // once, as their other malformations do.
+        for index in [2, 3] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&bad_objects[index]);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
     }
