@@ -1707,7 +1707,8 @@ enum MetafilePen {
 /// a geometric pen or a CreatePen pen wider than 1 device
 /// unit; the latter has round caps and joins. Stroke
 /// rasterization itself still uses the square pen stamp (the
-/// exact-edge residual, AC27).
+/// exact-edge residual, AC27), trimmed to a geometric pen's
+/// end cap on an open arc outline (see the arc arm).
 #[derive(Clone, Copy, PartialEq)]
 struct MetafilePenWiden {
     geometric: bool,
@@ -5209,6 +5210,12 @@ struct MetafileCapCut {
     /// adjustable arrow custom cap (cap 4); `None`
     /// otherwise.
     arrow: Option<(f64, f64, f64)>,
+    /// Limit the cut to the cap's neighbourhood (the
+    /// GDI arc caps): the rest of the figure can lie
+    /// past an end's tangent plane -- the connecting
+    /// line west of the arc end, say -- and must not
+    /// be trimmed by that end's cap.
+    local: bool,
 }
 
 impl MetafileCapCut {
@@ -5284,6 +5291,9 @@ impl MetafileCapCut {
 
     fn cuts(&self, x: i64, y: i64) -> bool {
         let (dx, dy) = ((x - self.endpoint.0) as f64, (y - self.endpoint.1) as f64);
+        if self.local && dx.hypot(dy) > self.half + 1.0 {
+            return false;
+        }
         dx * self.outward.0 + dy * self.outward.1 > 0.0 && !self.contains(dx, dy)
     }
 
@@ -5314,8 +5324,9 @@ struct MetafileCanvas<'a> {
     /// a miter join within its limit and for every GDI
     /// pen).
     join_cuts: Vec<MetafileJoinCut>,
-    /// End-cap cuts of the open polyline being stroked
-    /// (empty for closed figures and every GDI pen).
+    /// End-cap cuts of the open figure being stroked
+    /// (empty for closed figures; an EMF+ pen's caps on
+    /// a polyline, a GDI geometric pen's on an arc).
     cap_cuts: Vec<MetafileCapCut>,
 }
 
@@ -5959,6 +5970,7 @@ impl MetafileCanvas<'_> {
                         _ => None,
                     },
                     arrow,
+                    local: false,
                 };
                 self.cap_cuts.push(cut);
                 if cap != 0
@@ -7413,11 +7425,13 @@ fn rasterize_metafile_shape(
                 // figure), so its caps paint nothing, as on
                 // DrawEllipse; a full-sweep arc is still an
                 // open figure with coincident endpoints, so
-                // both caps paint. Caps with a connecting
-                // line or under a pen at
-                // least the smaller diameter wide (the
-                // centreline ellipse degenerates) stay
-                // unsupported.
+                // both caps paint. EMF+ caps with a
+                // connecting line (no EMF+ record makes
+                // one) or under a pen at least the
+                // smaller diameter wide (the centreline
+                // ellipse degenerates) stay unsupported;
+                // a GDI geometric pen's PS_ENDCAP_* on
+                // the same outline is reproduced below.
                 // A compound line is reproduced on an arc
                 // narrower than the smaller diameter, and
                 // at any width on the outside ring, as
@@ -7609,6 +7623,99 @@ fn rasterize_metafile_shape(
                 }
                 if join_cut_unsupported {
                     return None;
+                }
+                // A GDI geometric pen's end cap
+                // (Microsoft Learn ExtCreatePen: the end
+                // cap is specified for geometric pens --
+                // PS_ENDCAP_ROUND/SQUARE/FLAT) on an open
+                // arc outline narrower than the smaller
+                // diameter: the figure's ends are the
+                // connecting line's start point when an
+                // ArcTo/AngleArc line runs into the arc
+                // (Microsoft Learn AngleArc: a line
+                // segment from the current position to
+                // the beginning of the arc, then the arc,
+                // drawn using the current pen), otherwise
+                // the arc's centreline start, and the
+                // arc's centreline end. The cap cuts trim
+                // the square stamp's overshoot past each
+                // end to the cap shape (nothing for flat,
+                // the width square, the disc of diameter
+                // the width), and the extension paints
+                // after the closing outline below. A
+                // pie/chord is closed, so no cap; at or
+                // past the smaller diameter the centreline
+                // degenerates and the square stamp stands
+                // (AC27 residual).
+                let saved_cap_cuts = std::mem::take(&mut cv.cap_cuts);
+                let mut gdi_caps: Vec<MetafileCapCut> = Vec::new();
+                if paint.widen.geometric
+                    && arc.kind == MetafileArcKind::Arc
+                    && arc.sweep != 0.0
+                    && width < (r - l).min(b - t)
+                {
+                    let cap = match paint.widen.cap {
+                        0 => 2, // PS_ENDCAP_ROUND
+                        1 => 1, // PS_ENDCAP_SQUARE
+                        _ => 0, // PS_ENDCAP_FLAT
+                    };
+                    let (cx, cy, _, _) = arc.centre_radii();
+                    let (mid_rx, mid_ry) = (
+                        (outer_radii.0 + inner_radii.0) / 2.0,
+                        (outer_radii.1 + inner_radii.1) / 2.0,
+                    );
+                    let tangent = |angle: f64| {
+                        let deriv = (-mid_rx * angle.sin(), mid_ry * angle.cos());
+                        let norm = deriv.0.hypot(deriv.1);
+                        let unit = (deriv.0 / norm, deriv.1 / norm);
+                        if arc.sweep >= 0.0 {
+                            unit
+                        } else {
+                            (-unit.0, -unit.1)
+                        }
+                    };
+                    let centreline = |angle: f64| {
+                        (
+                            (cx + mid_rx * angle.cos()).round() as i64,
+                            (cy + mid_ry * angle.sin()).round() as i64,
+                        )
+                    };
+                    let lo = -(width / 2);
+                    let make =
+                        |endpoint: (i64, i64), outward: (f64, f64), start: bool| MetafileCapCut {
+                            endpoint,
+                            outward,
+                            start,
+                            cap,
+                            half: width as f64 / 2.0,
+                            lo: lo as f64,
+                            hi: (lo + width - 1) as f64,
+                            width: width as f64,
+                            tip_inv: None,
+                            arrow: None,
+                            local: true,
+                        };
+                    let start_tangent = tangent(arc.start);
+                    let start_cut = match arc.connect {
+                        Some(from) if from != start_px => {
+                            let d = ((start_px.0 - from.0) as f64, (start_px.1 - from.1) as f64);
+                            let len = d.0.hypot(d.1);
+                            make(from, (-d.0 / len, -d.1 / len), true)
+                        }
+                        _ => make(
+                            centreline(arc.start),
+                            (-start_tangent.0, -start_tangent.1),
+                            true,
+                        ),
+                    };
+                    let end_cut = make(
+                        centreline(arc.start + arc.sweep),
+                        tangent(arc.start + arc.sweep),
+                        false,
+                    );
+                    cv.cap_cuts.push(start_cut);
+                    cv.cap_cuts.push(end_cut);
+                    gdi_caps = vec![start_cut, end_cut];
                 }
                 // One dash phase for the whole figure: an
                 // ArcTo/AngleArc connecting line runs into the
@@ -7863,6 +7970,32 @@ fn rasterize_metafile_shape(
                         MetafileArcKind::Arc => {}
                     }
                 }
+                // GDI geometric end-cap extensions (see
+                // above): a cap whose dash run is off at
+                // that end of the figure paints nothing,
+                // as on a straight figure. Painted with
+                // the cap cuts still installed, so each
+                // extension is trimmed to its own shape.
+                for (i, cut) in gdi_caps.iter().enumerate() {
+                    let at = if i == 0 { 0.0 } else { phase };
+                    if cut.cap == 0
+                        || !(paint.dash.is_empty()
+                            || dash_on(paint.dash, at - if at > 0.0 { 0.5 } else { 0.0 }))
+                    {
+                        continue;
+                    }
+                    let reach = cut.reach();
+                    for y in cut.endpoint.1 - reach..=cut.endpoint.1 + reach {
+                        for x in cut.endpoint.0 - reach..=cut.endpoint.0 + reach {
+                            let (dx, dy) =
+                                ((x - cut.endpoint.0) as f64, (y - cut.endpoint.1) as f64);
+                            if cut.contains(dx, dy) {
+                                cv.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
+                            }
+                        }
+                    }
+                }
+                cv.cap_cuts = saved_cap_cuts;
                 cv.join_cuts = saved_join_cuts;
                 // Line-cap extensions of an open arc (see
                 // the subset check above; a pie/chord is a
@@ -7975,6 +8108,7 @@ fn rasterize_metafile_shape(
                                 _ => None,
                             },
                             arrow,
+                            local: false,
                         };
                         let reach = cut.reach();
                         for y in cut.endpoint.1 - reach..=cut.endpoint.1 + reach {
@@ -8973,7 +9107,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// of the line width; likewise a miter turn past the
 /// miter limit), compound lines on a
 /// curved outline at least the smaller diameter wide or
-/// with Inset alignment, caps on a
+/// with Inset alignment, EMF+ caps on a
 /// connecting-line arc outline or under a pen at least
 /// the smaller diameter wide, or the reserved
 /// MultiFormat records (0x4005..0x4007) —
@@ -27597,6 +27731,77 @@ mod tests {
             );
             assert_eq!(px(&decoded, 8, 4), black, "anglearc join {join:#x} body");
             assert_eq!(px(&decoded, 7, 5), black, "anglearc join {join:#x} body");
+        }
+
+        // PS_ENDCAP_* on a connecting-line arc outline
+        // (Microsoft Learn ExtCreatePen: the end cap is
+        // specified for geometric pens, round/square/
+        // flat; AngleArc draws a line segment from the
+        // current position to the beginning of the arc,
+        // then the arc, using the current pen). AngleArc
+        // centre (5,4) radius 3 from east
+        // counterclockwise, connecting line from (2,4),
+        // width 4: the figure's ends are the connecting
+        // line's start (2,4) and the arc end (centreline
+        // (5,3), travel west). At the start, flat paints
+        // nothing west of x=2, square the full stamp
+        // overshoot, round the disc of diameter 4; at
+        // the end, (4,2) is inside the round disc and
+        // the square but past the flat end, and (3,2)
+        // only inside the square.
+        for (cap, start_edge, start_corner, end_disc, end_square) in [
+            (0x200u32, &blue, &blue, &blue, &blue),  // FLAT
+            (0x100, &black, &black, &black, &black), // SQUARE
+            (0x000, &black, &blue, &black, &blue),   // ROUND
+        ] {
+            let mut recs = bg();
+            recs.extend_from_slice(&ext_pen(3, 0x1_0000 | cap | 0x2000, 4));
+            recs.extend_from_slice(&emf_rec(27, &i32s(&[2, 4]))); // MOVETOEX
+            let mut q = i32s(&[5, 4, 3]);
+            q.extend_from_slice(&0f32.to_le_bytes());
+            q.extend_from_slice(&90f32.to_le_bytes());
+            recs.extend_from_slice(&emf_rec(41, &q)); // ANGLEARC
+            let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+            assert_eq!(
+                px(&decoded, 1, 4),
+                *start_edge,
+                "anglearc cap {cap:#x} start"
+            );
+            assert_eq!(
+                px(&decoded, 0, 2),
+                *start_corner,
+                "anglearc cap {cap:#x} start corner"
+            );
+            assert_eq!(
+                px(&decoded, 4, 2),
+                *end_disc,
+                "anglearc cap {cap:#x} end disc"
+            );
+            assert_eq!(
+                px(&decoded, 3, 2),
+                *end_square,
+                "anglearc cap {cap:#x} end square"
+            );
+            assert_eq!(px(&decoded, 2, 4), black, "anglearc cap {cap:#x} body");
+        }
+        // The same caps on an open arc with no connecting
+        // line (EMR_ARC (2,1)-(8,7) east to south
+        // clockwise, width 4): the start cap centres on
+        // the centreline start (6,4) extending north, so
+        // (6,3) paints under square/round but not flat,
+        // and (6,2) only under square.
+        for (cap, near, far) in [
+            (0x200u32, &blue, &blue),
+            (0x100, &black, &black),
+            (0x000, &black, &blue),
+        ] {
+            let mut recs = bg();
+            recs.extend_from_slice(&ext_pen(3, 0x1_0000 | cap | 0x2000, 4));
+            recs.extend_from_slice(&emf_rec(57, &i32s(&[2]))); // AD_CLOCKWISE
+            recs.extend_from_slice(&emf_rec(45, &i32s(&[2, 1, 8, 7, 8, 4, 5, 7]))); // ARC
+            let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+            assert_eq!(px(&decoded, 6, 3), *near, "arc cap {cap:#x} near");
+            assert_eq!(px(&decoded, 6, 2), *far, "arc cap {cap:#x} far");
         }
 
         // The DC miter limit also governs the direct
