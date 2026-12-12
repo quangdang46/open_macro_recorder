@@ -13728,8 +13728,11 @@ impl EmfPlusState {
             // Solid (0), hatch (1), texture (2),
             // path-gradient (3, Clamp subset) and linear
             // gradient (4) are reproduced, including
-            // their optional data.
-            1 => match rd_u32(data, 4)? {
+            // their optional data. A brush truncated
+            // before its BrushType is unsupported like
+            // any other brush malformation, inert until
+            // used, not a decode failure.
+            1 => match rd_u32(data, 4).unwrap_or(u32::MAX) {
                 0 if data.len() == 12 => {
                     EmfPlusObject::Brush(EmfPlusBrush::Solid(emf_plus_argb(rd_u32(data, 8)?)))
                 }
@@ -31181,6 +31184,208 @@ mod tests {
             good(0x02, &floats(&[0.0; 6])),
         ] {
             assert!(scene(&bad).is_none());
+        }
+    }
+
+    /// EMF+ brush optional-data exactness (ENG-4): the
+    /// BrushData flags relevant to each brush form
+    /// (MS-EMFPLUS 2.1.2.1; linear 2.2.2.24, path
+    /// 2.2.2.29, texture 2.2.2.45, hatch 2.2.2.20 with no
+    /// flags or optional data) are the only ones accepted,
+    /// each optional field (transform, blend/preset table,
+    /// focus scales, texture image) must be present in
+    /// full and end the object exactly -- an extra dword
+    /// before or after it, a truncated field, a blend
+    /// PositionCount the table does not fill, a focus
+    /// count other than 2 (2.2.2.18), or a boundary path
+    /// size the path does not fill makes the brush
+    /// unsupported. Like every other brush malformation
+    /// that is inert while the brush is unused -- even a
+    /// brush truncated before its BrushType -- and fails
+    /// cleanly only when a fill names it.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_brush_optional_exactness() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let fill = |brush: u32| {
+            let mut data = dwords(&[brush, 1]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+            plus(0x400A, 0, &data)
+        };
+        // The brush under test is object 0; a solid brush
+        // object 1 fills instead when it stays unused.
+        let scene = |brush_data: &[u8], used: bool| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0100, brush_data));
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0101,
+                &dwords(&[0xDBC0_1002, 0, 0xFF11_2233]),
+            ));
+            stream.extend_from_slice(&fill(if used { 0 } else { 1 }));
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // Valid forms of each kind, mutated below.
+        let preset = {
+            let mut v = dwords(&[3]);
+            v.extend_from_slice(&floats(&[0.0, 0.5, 1.0]));
+            v.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0xFF00_0000]));
+            v
+        };
+        let linear = |flags: u32, optional: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 4, flags, 4]);
+            data.extend_from_slice(&floats(&[0.5, 0.0, 3.0, 0.0]));
+            data.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0, 0]));
+            data.extend_from_slice(optional);
+            data
+        };
+        let boundary_path = {
+            let mut path = dwords(&[0xDBC0_1002, 4, 0]);
+            path.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 4.0, 3.0, 0.0, 3.0]));
+            path.extend_from_slice(&[0, 1, 1, 0x81]);
+            let mut v = dwords(&[path.len() as u32]);
+            v.extend_from_slice(&path);
+            v
+        };
+        let path_gradient = |flags: u32, boundary: &[u8], optional: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 3, flags, 4, 0xFFFF_FFFF]);
+            data.extend_from_slice(&floats(&[2.0, 1.5]));
+            data.extend_from_slice(&dwords(&[1, 0xFF00_0000]));
+            data.extend_from_slice(boundary);
+            data.extend_from_slice(optional);
+            data
+        };
+        // 1x1 32bppARGB texture image (stored BGRA).
+        let image = dwords(&[0xDBC0_1002, 1, 1, 1, 4, 0x0026_200A, 0, 0xFF00_00FF]);
+        let texture = |flags: u32, optional: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 2, flags, 0]);
+            data.extend_from_slice(optional);
+            data
+        };
+        let focus = {
+            let mut v = dwords(&[2]);
+            v.extend_from_slice(&floats(&[0.5, 0.5]));
+            v
+        };
+        let extra = |mut data: Vec<u8>| {
+            data.extend_from_slice(&dwords(&[0]));
+            data
+        };
+        let before = |head: &[u8], tail: &[u8]| {
+            let mut v = head.to_vec();
+            v.extend_from_slice(&dwords(&[0]));
+            v.extend_from_slice(tail);
+            v
+        };
+        // Controls: each unmutated form fills.
+        for good in [
+            linear(0x04, &preset),
+            path_gradient(0x01 | 0x40, &boundary_path, &focus),
+            texture(0, &image),
+            dwords(&[0xDBC0_1002, 1, 0, 0xFF00_0000, 0xFFFF_FFFF]),
+        ] {
+            assert!(scene(&good, true).is_some());
+        }
+        let mut short_preset = preset.clone();
+        short_preset.truncate(preset.len() - 8);
+        let mut count_preset = preset.clone();
+        count_preset[0] = 4; // PositionCount past the table
+        let mut big_boundary = boundary_path.clone();
+        big_boundary[0] += 4; // BoundaryPathSize past the path
+        let mut small_boundary = boundary_path.clone();
+        small_boundary[0] -= 4; // BoundaryPathSize inside the path
+        let bad: Vec<Vec<u8>> = vec![
+            // Truncated before / at the fixed fields.
+            dwords(&[0xDBC0_1002]),
+            dwords(&[0xDBC0_1002, 4]),
+            dwords(&[0xDBC0_1002, 3]),
+            dwords(&[0xDBC0_1002, 2]),
+            dwords(&[0xDBC0_1002, 1, 0, 0xFF00_0000]),
+            // Solid / hatch trailing dword; unknown style.
+            extra(dwords(&[0xDBC0_1002, 0, 0xFF11_2233])),
+            extra(dwords(&[0xDBC0_1002, 1, 0, 0xFF00_0000, 0xFFFF_FFFF])),
+            dwords(&[0xDBC0_1002, 1, 53, 0xFF00_0000, 0xFFFF_FFFF]),
+            // Linear: flags relevant only to other forms
+            // (Path, FocusScales, DoNotTransform).
+            linear(0x01, &[]),
+            linear(0x40, &[]),
+            linear(0x100, &[]),
+            // Linear: extra dword before / after the blend
+            // table, truncated table, count past the table,
+            // truncated transform.
+            linear(0x04, &before(&[], &preset)),
+            extra(linear(0x04, &preset)),
+            linear(0x04, &short_preset),
+            linear(0x04, &count_preset),
+            linear(0x02, &floats(&[1.0, 0.0, 0.0, 1.0, 1.0])),
+            // Path: flags relevant only to other forms
+            // (BlendFactorsV is pinned in its own fixture;
+            // DoNotTransform and an undefined bit here).
+            path_gradient(0x01 | 0x100, &boundary_path, &[]),
+            path_gradient(0x01 | 0x20, &boundary_path, &[]),
+            // Path: extra dword before / after the focus
+            // data, truncated focus, focus count other
+            // than 2, boundary size off by a dword.
+            path_gradient(0x01 | 0x40, &boundary_path, &before(&[], &focus)),
+            extra(path_gradient(0x01 | 0x40, &boundary_path, &focus)),
+            path_gradient(0x01 | 0x40, &boundary_path, &focus[..8]),
+            path_gradient(0x01 | 0x40, &boundary_path, &{
+                let mut v = dwords(&[3]);
+                v.extend_from_slice(&floats(&[0.5, 0.5]));
+                v
+            }),
+            path_gradient(0x01, &big_boundary, &[]),
+            path_gradient(0x01, &small_boundary, &[]),
+            // Texture: flags relevant only to other forms,
+            // extra dword before / after the image, image
+            // absent, truncated transform eating the image.
+            texture(0x01, &image),
+            texture(0x08, &image),
+            texture(0x40, &image),
+            texture(0, &before(&[], &image)),
+            extra(texture(0, &image)),
+            texture(0, &[]),
+            texture(0x02, &{
+                let mut v = floats(&[1.0, 0.0, 0.0, 1.0, 0.0]);
+                v.extend_from_slice(&image);
+                v
+            }),
+        ];
+        for brush in &bad {
+            assert!(scene(brush, false).is_some(), "unused: {brush:02x?}");
+            assert!(scene(brush, true).is_none(), "used: {brush:02x?}");
         }
     }
 
