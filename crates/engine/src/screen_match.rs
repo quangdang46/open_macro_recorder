@@ -199,12 +199,20 @@ fn decode_bmp_lenient(encoded: &[u8]) -> Option<Rgb24Image> {
 /// BITMAPINFOHEADER (or COREHEADER) — no `BM` file header. Used for
 /// bare DIBs extracted from ICO entries (height already halved) and,
 /// via [`decode_bmp_lenient`], for `BM` files.
-/// Palette argument for DIB decoding: `None` is DIB_RGB_COLORS
-/// (colour table holds RGB entries); `Some(palette)` is
-/// DIB_PAL_COLORS (colour table holds 16-bit indices into the
-/// selected logical palette, or the default palette when
-/// `palette` is `None`).
-type DibPal<'a> = Option<Option<&'a MetafilePalette>>;
+/// Palette argument for DIB decoding (MS-WMF ColorUsage
+/// 2.1.1.6; MS-EMF DIBColors has only the first two):
+/// `Rgb` is DIB_RGB_COLORS (colour table holds RGB entries);
+/// `PalColors` is DIB_PAL_COLORS (colour table holds 16-bit
+/// indices into the selected logical palette, or the default
+/// palette when the inner palette is `None`); `PalIndices`
+/// is DIB_PAL_INDICES (no colour table exists and the pixels
+/// themselves are indices into that palette).
+#[derive(Clone, Copy)]
+enum DibPal<'a> {
+    Rgb,
+    PalColors(Option<&'a MetafilePalette>),
+    PalIndices(Option<&'a MetafilePalette>),
+}
 
 /// Logical palette entries: RGB plus the PALETTEENTRY flags
 /// byte (PC_RESERVED gates AnimatePalette).
@@ -255,17 +263,31 @@ fn read_pal_palette(
     offset: usize,
     count: usize,
     palette: Option<&MetafilePalette>,
-) -> Option<Vec<(u8, u8, u8)>> {
+) -> Option<Vec<Option<(u8, u8, u8)>>> {
     (0..count)
         .map(|i| {
             let index = rd_u16(dib, offset + i * 2).unwrap_or(0);
-            resolve_palette_index(palette, index)
+            resolve_palette_index(palette, index).map(Some)
         })
         .collect()
 }
 
+/// Identity colour table of a DIB_PAL_INDICES DIB: entry `i`
+/// is palette index `i` itself. An index the palette does
+/// not define stays `None` and fails only if a pixel uses
+/// it, unlike a DIB_PAL_COLORS table entry, which the record
+/// explicitly declares.
+fn pal_indices_palette(
+    count: usize,
+    palette: Option<&MetafilePalette>,
+) -> Vec<Option<(u8, u8, u8)>> {
+    (0..count)
+        .map(|i| resolve_palette_index(palette, i as u16))
+        .collect()
+}
+
 fn decode_bmp_lenient_dib(dib: &[u8]) -> Option<Rgb24Image> {
-    decode_bmp_lenient_dib_pal(dib, None)
+    decode_bmp_lenient_dib_pal(dib, DibPal::Rgb)
 }
 
 fn decode_bmp_lenient_dib_pal(dib: &[u8], pal: DibPal) -> Option<Rgb24Image> {
@@ -288,12 +310,19 @@ fn decode_bmp_lenient_dib_pal(dib: &[u8], pal: DibPal) -> Option<Rgb24Image> {
         match pal {
             // DIB_PAL_COLORS entries are 16-bit indices even
             // under a core header.
-            Some(palette_sel) => {
+            DibPal::PalColors(palette_sel) => {
                 palette = read_pal_palette(dib, 12, count, palette_sel)?;
                 data_start = 12 + count * 2;
             }
-            None => {
-                palette = read_palette(dib, 12, count, 3);
+            DibPal::PalIndices(palette_sel) => {
+                palette = pal_indices_palette(count, palette_sel);
+                data_start = 12;
+            }
+            DibPal::Rgb => {
+                palette = read_palette(dib, 12, count, 3)
+                    .into_iter()
+                    .map(Some)
+                    .collect();
                 data_start = 12 + count * 3;
             }
         }
@@ -309,7 +338,10 @@ fn decode_bmp_lenient_dib_pal(dib: &[u8], pal: DibPal) -> Option<Rgb24Image> {
         // Cap at the palette size for the bit depth: a hostile
         // `colors_used` must not force a giant allocation.
         let count = if bpp <= 8 {
-            if colors_used == 0 {
+            if colors_used == 0 || matches!(pal, DibPal::PalIndices(_)) {
+                // No colour table is declared under
+                // DIB_PAL_INDICES, so ColorsUsed does not
+                // bound the identity table.
                 1usize << bpp
             } else {
                 (colors_used as usize).min(1usize << bpp)
@@ -325,13 +357,20 @@ fn decode_bmp_lenient_dib_pal(dib: &[u8], pal: DibPal) -> Option<Rgb24Image> {
             0
         };
         match pal {
-            Some(palette_sel) => {
+            DibPal::PalColors(palette_sel) => {
                 palette =
                     read_pal_palette(dib, header_size as usize + masks_len, count, palette_sel)?;
                 data_start = header_size as usize + masks_len + count * 2;
             }
-            None => {
-                palette = read_palette(dib, header_size as usize + masks_len, count, 4);
+            DibPal::PalIndices(palette_sel) => {
+                palette = pal_indices_palette(count, palette_sel);
+                data_start = header_size as usize + masks_len;
+            }
+            DibPal::Rgb => {
+                palette = read_palette(dib, header_size as usize + masks_len, count, 4)
+                    .into_iter()
+                    .map(Some)
+                    .collect();
                 data_start = header_size as usize + masks_len + count * 4;
             }
         }
@@ -406,19 +445,28 @@ fn decode_bmp_lenient_dib_pal(dib: &[u8], pal: DibPal) -> Option<Rgb24Image> {
                         )
                     }
                 }
-                8 => palette
-                    .get(byte(x as usize) as usize)
-                    .copied()
-                    .unwrap_or((0, 0, 0)),
+                8 => match palette.get(byte(x as usize) as usize) {
+                    Some(Some(rgb)) => *rgb,
+                    Some(None) => return None,
+                    None => (0, 0, 0),
+                },
                 4 => {
                     let b = byte((x / 2) as usize);
                     let idx = if x % 2 == 0 { b >> 4 } else { b & 0x0F } as usize;
-                    palette.get(idx).copied().unwrap_or((0, 0, 0))
+                    match palette.get(idx) {
+                        Some(Some(rgb)) => *rgb,
+                        Some(None) => return None,
+                        None => (0, 0, 0),
+                    }
                 }
                 _ => {
                     let b = byte((x / 8) as usize);
                     let idx = ((b >> (7 - (x % 8))) & 1) as usize;
-                    palette.get(idx).copied().unwrap_or((0, 0, 0))
+                    match palette.get(idx) {
+                        Some(Some(rgb)) => *rgb,
+                        Some(None) => return None,
+                        None => (0, 0, 0),
+                    }
                 }
             };
             let o = ((y * width + x) * 3) as usize;
@@ -830,12 +878,19 @@ fn decode_metafile_dib(dib: &[u8], pal: DibPal) -> Option<Rgb24Image> {
 /// data-start computation. EMF records store BMI and bits as
 /// separate buffers, so the BMI is padded/truncated to this length
 /// before the bits are appended to rebuild a contiguous DIB.
-fn dib_info_len(bmi: &[u8], pal_colors: bool) -> Option<usize> {
+fn dib_info_len(bmi: &[u8], pal: DibPal) -> Option<usize> {
     let header_size = rd_u32(bmi, 0)?;
     if header_size == 12 {
         let bpp = rd_u16(bmi, 10)? as u32;
         let count = if bpp <= 8 { 1usize << bpp } else { 0 };
-        Some(12 + count * if pal_colors { 2 } else { 3 })
+        Some(
+            12 + count
+                * match pal {
+                    DibPal::Rgb => 3,
+                    DibPal::PalColors(_) => 2,
+                    DibPal::PalIndices(_) => 0,
+                },
+        )
     } else if matches!(header_size, 40 | 108 | 124) {
         if bmi.len() < 40 {
             return None;
@@ -844,7 +899,7 @@ fn dib_info_len(bmi: &[u8], pal_colors: bool) -> Option<usize> {
         let compression = rd_u32(bmi, 16)?;
         let colors_used = rd_u32(bmi, 32)?;
         let count = if bpp <= 8 {
-            if colors_used == 0 {
+            if colors_used == 0 || matches!(pal, DibPal::PalIndices(_)) {
                 1usize << bpp
             } else {
                 (colors_used as usize).min(1usize << bpp)
@@ -857,7 +912,16 @@ fn dib_info_len(bmi: &[u8], pal_colors: bool) -> Option<usize> {
         } else {
             0
         };
-        Some(header_size as usize + masks_len + count * if pal_colors { 2 } else { 4 })
+        Some(
+            header_size as usize
+                + masks_len
+                + count
+                    * match pal {
+                        DibPal::Rgb => 4,
+                        DibPal::PalColors(_) => 2,
+                        DibPal::PalIndices(_) => 0,
+                    },
+        )
     } else {
         None
     }
@@ -885,7 +949,7 @@ fn decode_emf_dib(
         }
         return None;
     }
-    let info_len = dib_info_len(bmi, pal.is_some())?;
+    let info_len = dib_info_len(bmi, pal)?;
     let mut dib = Vec::with_capacity(info_len + bits.len());
     dib.extend_from_slice(&bmi[..bmi.len().min(info_len)]);
     dib.resize(info_len, 0); // short palette reads black, as lenient BMP
@@ -992,7 +1056,7 @@ fn decode_emf_dib_band(
         return Some(None);
     };
     let bits = record.get(off_bits as usize..(off_bits as usize).checked_add(cb_bits as usize)?)?;
-    let info_len = dib_info_len(bmi, pal.is_some())?;
+    let info_len = dib_info_len(bmi, pal)?;
     let mut dib = Vec::with_capacity(info_len + bits.len());
     dib.extend_from_slice(&bmi[..bmi.len().min(info_len)]);
     dib.resize(info_len, 0); // short palette reads black, as lenient BMP
@@ -2815,7 +2879,11 @@ fn emf_pattern_brush(rec: &[u8], mono: bool, palette: Option<&MetafilePalette>) 
         return unsupported;
     }
     if !mono {
-        let pal = if usage == 1 { Some(palette) } else { None };
+        let pal = if usage == 1 {
+            DibPal::PalColors(palette)
+        } else {
+            DibPal::Rgb
+        };
         return match decode_emf_dib(rec, off_bmi, cb_bmi, off_bits, cb_bits, pal) {
             Some(img) => MetafileBrush::Pattern {
                 img: Arc::new(img),
@@ -2913,7 +2981,11 @@ fn ext_pen_pattern_brush(
     if usage > 1 {
         return unsupported;
     }
-    let pal = if usage == 1 { Some(palette) } else { None };
+    let pal = if usage == 1 {
+        DibPal::PalColors(palette)
+    } else {
+        DibPal::Rgb
+    };
     let Some(mut img) = decode_emf_dib(rec, off_bmi, cb_bmi, off_bits, cb_bits, pal) else {
         return unsupported;
     };
@@ -4134,14 +4206,25 @@ impl MetafileState {
         }
     }
 
-    /// DIB colour-table interpretation for a blit usage value
-    /// against the currently selected palette; an unknown
-    /// usage fails.
+    /// DIB colour-table interpretation for an EMF blit usage
+    /// value (MS-EMF DIBColors: DIB_RGB_COLORS /
+    /// DIB_PAL_COLORS only) against the currently selected
+    /// palette; an unknown usage fails.
     fn dib_pal(&self, usage: u32) -> Option<DibPal<'_>> {
         match usage {
-            0 => Some(None),
-            1 => Some(Some(self.dc.palette.as_deref())),
+            0 => Some(DibPal::Rgb),
+            1 => Some(DibPal::PalColors(self.dc.palette.as_deref())),
             _ => None,
+        }
+    }
+
+    /// As [`Self::dib_pal`] for a WMF ColorUsage field
+    /// (MS-WMF 2.1.1.6), which also defines DIB_PAL_INDICES:
+    /// no colour table, pixels are palette indices.
+    fn wmf_dib_pal(&self, usage: u32) -> Option<DibPal<'_>> {
+        match usage {
+            2 => Some(DibPal::PalIndices(self.dc.palette.as_deref())),
+            _ => self.dib_pal(usage),
         }
     }
 
@@ -17296,8 +17379,9 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // ColorUsage contents, and its Target may be a
             // Bitmap16 object instead of a DIB; any other
             // style MUST be assumed BS_DIBPATTERNPT, with
-            // ColorUsage 0 or 1 (DIB_PAL_COLORS resolves
-            // through the palette selected at creation).
+            // ColorUsage a ColorUsage value (2.1.1.6):
+            // DIB_PAL_COLORS / DIB_PAL_INDICES resolve
+            // through the palette selected at creation.
             0x0142 => {
                 if rec.len() < 10 {
                     return None;
@@ -17305,14 +17389,13 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 state.alloc(MetafileObject::Brush(
                     match (rd_u16(rec, 6), rd_u16(rec, 8), rec.get(10..)) {
                         (Some(style), Some(usage), Some(target)) => {
-                            let pal = if style != 3 && usage == 1 {
-                                Some(state.dc.palette.as_deref())
+                            let pal = if style == 3 {
+                                Some(DibPal::Rgb)
                             } else {
-                                None
+                                state.wmf_dib_pal(usage as u32)
                             };
-                            let dib = (style == 3 || usage <= 1)
-                                .then(|| decode_metafile_dib(target, pal))
-                                .flatten()
+                            let dib = pal
+                                .and_then(|pal| decode_metafile_dib(target, pal))
                                 .map(|img| (img, false));
                             let decoded = dib.or_else(|| {
                                 (style == 3)
@@ -17728,7 +17811,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if rec.len() < 28 {
                     return None;
                 }
-                let pal = state.dib_pal(rd_u16(rec, 10)? as u32)?;
+                let pal = state.wmf_dib_pal(rd_u16(rec, 10)? as u32)?;
                 let rop = rd_u32(rec, 6)?;
                 if !metafile_rop_supported(rop) {
                     return None;
@@ -17776,7 +17859,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 let without_dib = rec.len() == 28;
                 if !(without_dib && metafile_rop_needs_source(rop)) {
                     let img = match (rec.len() > 28)
-                        .then(|| decode_metafile_dib(&rec[26..], None))
+                        .then(|| decode_metafile_dib(&rec[26..], DibPal::Rgb))
                         .flatten()
                     {
                         Some(img) => img,
@@ -17826,7 +17909,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 let without_dib = rec.len() == 24;
                 if !(without_dib && metafile_rop_needs_source(rop)) {
                     let img = match (rec.len() > 24)
-                        .then(|| decode_metafile_dib(&rec[22..], None))
+                        .then(|| decode_metafile_dib(&rec[22..], DibPal::Rgb))
                         .flatten()
                     {
                         Some(img) => img,
@@ -17970,7 +18053,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if rec.len() < 24 {
                     return None;
                 }
-                let pal = state.dib_pal(rd_u16(rec, 6)? as u32)?;
+                let pal = state.wmf_dib_pal(rd_u16(rec, 6)? as u32)?;
                 let (cx, cy) = (p(6)?, p(5)?);
                 if cx <= 0 || cy <= 0 {
                     return None;
@@ -43361,7 +43444,8 @@ mod tests {
     /// colour, 1 bit = bk colour) and META_DIBCREATEPATTERNBRUSH
     /// (colour DIB, also as a PatBlt pattern operand), EMF
     /// EMR_CREATEMONOBRUSH and EMR_CREATEDIBPATTERNBRUSHPT.
-    /// DIB_PAL_COLORS usage stays unsupported.
+    /// DIB_PAL_INDICES usage is covered by
+    /// `decode_to_rgb24_wmf_pattern_tail_escape_bytecount`.
     #[test]
     fn decode_to_rgb24_metafile_pattern_brush() {
         let red = [255, 0, 0];
@@ -43468,7 +43552,7 @@ mod tests {
         // MS-WMF 2.3.4.8: Style, ColorUsage, then Target.
         // BS_PATTERN forces DIB_RGB_COLORS regardless of the
         // ColorUsage contents; any other style is treated as
-        // BS_DIBPATTERNPT and ColorUsage must be 0 or 1.
+        // BS_DIBPATTERNPT and ColorUsage a ColorUsage value.
         let dib_patblt = |style: u16, usage: u16| {
             let mut p = Vec::new();
             p.extend_from_slice(&style.to_le_bytes());
@@ -43492,7 +43576,7 @@ mod tests {
         // the same pattern; an unknown usage stays unsupported.
         let decoded = decode_to_rgb24(&wrap_wmf(&dib_patblt(6, 1))).unwrap();
         assert_eq!(decoded.rgb24, want);
-        assert!(decode_to_rgb24(&wrap_wmf(&dib_patblt(5, 2))).is_none());
+        assert!(decode_to_rgb24(&wrap_wmf(&dib_patblt(5, 3))).is_none());
         // BS_PATTERN ignores ColorUsage contents (forced
         // DIB_RGB_COLORS); BS_SOLID is assumed BS_DIBPATTERNPT.
         let decoded = decode_to_rgb24(&wrap_wmf(&dib_patblt(3, 0xFFFF))).unwrap();
@@ -43599,6 +43683,227 @@ mod tests {
         ]
         .concat();
         assert_eq!(decoded.rgb24, want);
+    }
+
+    /// WMF pattern-brush Target/Pattern tails and META_ESCAPE
+    /// ByteCount framing (MS-WMF 2.3.4.8 META_DIBCREATEPATTERN-
+    /// BRUSH Style/ColorUsage/Target, 2.3.4.4 META_CREATE-
+    /// PATTERNBRUSH Pattern length formula, 2.1.1.6 ColorUsage,
+    /// 2.3.6 escape records): a non-BS_PATTERN ColorUsage MUST
+    /// be a ColorUsage value, and DIB_PAL_INDICES (2) means no
+    /// colour table exists and the pixels are indices into the
+    /// current logical palette -- as in META_STRETCHDIB, whose
+    /// ColorUsage likewise MUST be a ColorUsage value. Bytes
+    /// past the declared DIB/Pattern are not read; a Pattern
+    /// shorter than its formula length is an unsupported brush
+    /// (playback continues undrawn, fails cleanly drawn). An
+    /// escape ByteCount is a byte count inside a WORD-sized
+    /// record, so an odd count leaves one padding byte that is
+    /// not escape data, bytes past ByteCount are not read, and
+    /// a ByteCount past the record fails cleanly.
+    #[test]
+    fn decode_to_rgb24_wmf_pattern_tail_escape_bytecount() {
+        let (a, b, c, d) = ([10, 20, 30], [200, 100, 50], [1, 2, 3], [250, 240, 230]);
+        let (red, green, black) = ([255, 0, 0], [0, 255, 0], [0, 0, 0]);
+        let null_pen = |slot: u16| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&5u16.to_le_bytes()); // PS_NULL
+            p.extend_from_slice(&1i16.to_le_bytes());
+            p.extend_from_slice(&0i16.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            let mut v = wmf_record(0x02FA, &p);
+            v.extend_from_slice(&wmf_record(0x012D, &slot.to_le_bytes()));
+            v
+        };
+        let rect_4x3 = || {
+            let mut p = Vec::new();
+            for n in [3i16, 4, 0, 0] {
+                p.extend_from_slice(&n.to_le_bytes()); // bottom, right, top, left
+            }
+            wmf_record(0x041B, &p)
+        };
+        let set_pixel = |x: i16, y: i16, colorref: u32| {
+            let mut p = colorref.to_le_bytes().to_vec();
+            p.extend_from_slice(&y.to_le_bytes());
+            p.extend_from_slice(&x.to_le_bytes());
+            wmf_record(0x041F, &p)
+        };
+        // Logical palette [a, b, c, d] in slot 0, selected.
+        let palette = || {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0x0300u16.to_le_bytes());
+            p.extend_from_slice(&4u16.to_le_bytes());
+            for e in [a, b, c, d] {
+                p.extend_from_slice(&[e[0], e[1], e[2], 0]);
+            }
+            let mut v = wmf_record(0x00F7, &p); // META_CREATEPALETTE
+            v.extend_from_slice(&wmf_record(0x0234, &0u16.to_le_bytes())); // SELECTPALETTE
+            v
+        };
+        let dib_brush = |style: u16, usage: u16, target: &[u8]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&style.to_le_bytes());
+            p.extend_from_slice(&usage.to_le_bytes());
+            p.extend_from_slice(target);
+            wmf_record(0x0142, &p)
+        };
+
+        // DIB_PAL_INDICES pattern brush: 8bpp 3x2, no colour
+        // table, pixels are palette indices; garbage past the
+        // DIB bits (Target tail) is not read. Tile over 4x3.
+        let mut target = dib_raw(3, 2, 8, 0, &[], &[&[1, 0, 2], &[3, 2, 0]]);
+        target.extend_from_slice(&[0xFF; 6]); // Target tail
+        let mut recs = palette();
+        recs.extend_from_slice(&dib_brush(6, 2, &target)); // brush slot 1
+        recs.extend_from_slice(&null_pen(2));
+        recs.extend_from_slice(&wmf_record(0x012D, &1u16.to_le_bytes()));
+        recs.extend_from_slice(&rect_4x3());
+        let decoded = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let want: Vec<u8> = [
+            b, a, c, b, //
+            d, c, a, d, //
+            b, a, c, b,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // DIB_PAL_INDICES with no selected palette resolves
+        // through the default palette's static colours
+        // (249 red, 250 green), tiled by PatBlt PATCOPY.
+        let target = dib_raw(2, 2, 8, 0, &[], &[&[249, 250], &[250, 249]]);
+        let mut recs = dib_brush(5, 2, &target);
+        recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00F0_0021u32.to_le_bytes()); // PATCOPY
+        for n in [3i16, 4, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x061D, &p));
+        let decoded = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        let want: Vec<u8> = [
+            red, green, red, green, //
+            green, red, green, red, //
+            red, green, red, green,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // An index the palette does not define, and a
+        // ColorUsage past the enumeration, are unsupported
+        // brushes: drawn they fail cleanly, undrawn playback
+        // continues.
+        for (usage, target) in [
+            (2u16, dib_raw(2, 1, 8, 0, &[], &[&[100, 249]])),
+            (3, dib_2x1()),
+        ] {
+            let mut recs = dib_brush(6, usage, &target);
+            recs.extend_from_slice(&null_pen(1));
+            recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+            recs.extend_from_slice(&rect_4x3());
+            assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).is_none());
+            let mut recs = dib_brush(6, usage, &target);
+            recs.extend_from_slice(&set_pixel(3, 0, 0x0000_00FF));
+            recs.extend_from_slice(&set_pixel(0, 2, 0x0000_FF00));
+            let decoded = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+            let want: Vec<u8> = [
+                black, black, black, red, //
+                black, black, black, black, //
+                green, black, black, black,
+            ]
+            .concat();
+            assert_eq!(decoded.rgb24, want);
+        }
+
+        // META_STRETCHDIB shares the ColorUsage enumeration:
+        // DIB_PAL_INDICES blits palette indices with no table.
+        let mut recs = palette();
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+        p.extend_from_slice(&2u16.to_le_bytes()); // DIB_PAL_INDICES
+        for n in [1i16, 2, 0, 0, 3, 4, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&dib_raw(2, 1, 8, 0, &[], &[&[1, 0]]));
+        recs.extend_from_slice(&wmf_record(0x0F43, &p));
+        let decoded = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        let want: Vec<u8> = [b, b, a, a, b, b, a, a, b, b, a, a].concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // META_CREATEPATTERNBRUSH: Pattern tail past the
+        // formula length (3x1 24bpp = 10 bytes) is not read;
+        // a Pattern short of the formula is unsupported.
+        let create_pattern = |pattern: &[u8]| {
+            let mut p = Vec::new();
+            for n in [0u16, 3, 1, 10] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p.extend_from_slice(&[1, 24]); // planes, bitsPixel
+            p.extend_from_slice(&[0xFF; 4]); // Bits (ignored)
+            p.extend_from_slice(&[0xFF; 18]); // Reserved (ignored)
+            p.extend_from_slice(pattern);
+            wmf_record(0x01F9, &p)
+        };
+        let mut pattern = vec![30, 20, 10, 50, 100, 200, 3, 2, 1, 0xEE];
+        pattern.extend_from_slice(&[0xFF; 4]); // Pattern tail
+        let mut recs = create_pattern(&pattern);
+        recs.extend_from_slice(&null_pen(1));
+        recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+        recs.extend_from_slice(&rect_4x3());
+        let decoded = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        let want: Vec<u8> = [a, b, c, a, a, b, c, a, a, b, c, a].concat();
+        assert_eq!(decoded.rgb24, want);
+        let mut recs = create_pattern(&pattern[..6]); // third pixel missing
+        recs.extend_from_slice(&null_pen(1));
+        recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+        recs.extend_from_slice(&rect_4x3());
+        assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).is_none());
+        let mut recs = create_pattern(&pattern[..6]);
+        recs.extend_from_slice(&set_pixel(3, 0, 0x0000_00FF));
+        let decoded = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(decoded.rgb24[9..12], red);
+
+        // META_ESCAPE odd ByteCount: the padding byte and any
+        // bytes past ByteCount are not escape data, so an
+        // MFCOMMENT whose embedded-metafile identifier is
+        // completed only by the padding/tail stays inert.
+        let escape = |function: u16, byte_count: u16, data_and_tail: &[u8]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&function.to_le_bytes());
+            p.extend_from_slice(&byte_count.to_le_bytes());
+            p.extend_from_slice(data_and_tail);
+            wmf_record(0x0626, &p)
+        };
+        let want: Vec<u8> = [
+            black, black, black, red, //
+            black, black, black, black, //
+            green, black, black, black,
+        ]
+        .concat();
+        let mut recs = set_pixel(3, 0, 0x0000_00FF);
+        for esc in [
+            escape(15, 3, b"WMFC"),                   // identifier split by ByteCount
+            escape(15, 0, b"WMFC"),                   // identifier only in the tail
+            escape(8, 1, &[25, 0xFF]),                // QUERYESCSUPPORT, odd count
+            escape(23, 4, &[1, 0, 0, 0, 0xFF, 0xFF]), // SETMITERLIMIT + tail
+        ] {
+            recs.extend_from_slice(&esc);
+        }
+        recs.extend_from_slice(&set_pixel(0, 2, 0x0000_FF00));
+        let decoded = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(decoded.rgb24, want);
+        for esc in [
+            escape(15, 5, b"WMFCx\0"),    // identifier inside ByteCount
+            escape(15, 7, b"WMFC"),       // ByteCount past the record
+            escape(23, 3, &[1, 0, 0, 0]), // SETMITERLIMIT count != 4
+            escape(23, 5, &[1, 0, 0, 0, 0, 0]),
+            escape(25, 3, &[0, 0, 0, 0]), // drawing escape, odd count
+        ] {
+            let mut recs = set_pixel(3, 0, 0x0000_00FF);
+            recs.extend_from_slice(&esc);
+            recs.extend_from_slice(&set_pixel(0, 2, 0x0000_FF00));
+            assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).is_none());
+        }
     }
 
     /// Dashed cosmetic pens: PS_DASH/PS_DOT runs with bk-colour
