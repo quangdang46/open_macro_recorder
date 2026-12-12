@@ -14828,26 +14828,41 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     )),
                 )?;
             }
-            // EMR_EXTCREATEPEN: ihPen, off/cb Bmi, off/cb Bits,
-            // then EXTLOGPEN style, width, brush style, colour,
-            // hatch, style-entry count, style entries. Only a
-            // solid brush style is reproduced; a hatched/pattern
-            // pen brush stays unsupported. PS_USERSTYLE entries
-            // are read from the record (a count running past it
-            // is malformed).
+            // EMR_EXTCREATEPEN (MS-EMF 2.3.7.9): ihPen, off/cb
+            // Bmi, off/cb Bits, then the LogPenEx (2.2.20)
+            // style, width, brush style, colour, hatch,
+            // NumStyleEntries, and that many StyleEntry words,
+            // then the optional BitmapBuffer. Only a solid
+            // brush style is reproduced; a hatched/pattern pen
+            // brush stays unsupported. A NumStyleEntries whose
+            // StyleEntry array runs past the record body is
+            // structurally malformed -- the declared LogPenEx
+            // is not in the record -- whatever the pen style,
+            // brush style, or index, as with a palette-entry
+            // count past its record; a count the body holds
+            // but ExtCreatePen would refuse (zero for
+            // PS_USERSTYLE, nonzero without it, over 16) is
+            // an unsupported pen object instead. Words past
+            // the declared entries are BitmapBuffer/extra
+            // data and are ignored.
             95 => {
                 let style = rd_u32(rec, 28)?;
                 let brush_style = rd_u32(rec, 36)?;
                 let count = rd_u32(rec, 48)? as usize;
-                let mut entries = Vec::new();
-                let mut malformed = false;
-                for i in 0..count.min(17) {
-                    match rd_u32(rec, 52 + i * 4) {
-                        Some(entry) => entries.push(entry),
-                        None => malformed = true,
-                    }
+                if count
+                    .checked_mul(4)
+                    .and_then(|bytes| bytes.checked_add(52))
+                    .is_none_or(|end| end > rec.len())
+                {
+                    return None;
                 }
-                let pen = if brush_style == 0 && !malformed {
+                // Only the first 17 entries can matter: over
+                // the ExtCreatePen limit of 16 the pen is
+                // unsupported however the rest read.
+                let entries: Vec<u32> = (0..count.min(17))
+                    .map(|i| rd_u32(rec, 52 + i * 4))
+                    .collect::<Option<Vec<u32>>>()?;
+                let pen = if brush_style == 0 {
                     metafile_pen(
                         style,
                         rd_i32(rec, 32)? as i64,
@@ -34517,6 +34532,235 @@ mod tests {
             mixed.extend_from_slice(&wmf_px(0, 2, 0x0000_FF00));
             assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &mixed)).is_none());
         }
+    }
+
+    /// EMR_EXTCREATEPEN style-entry count (MS-EMF 2.3.7.9
+    /// ihPen/offBmi/cbBmi/offBits/cbBits/elp/BitmapBuffer,
+    /// LogPenEx 2.2.20 PenStyle/Width/BrushStyle/ColorRef/
+    /// BrushHatch/NumStyleEntries/StyleEntry: NumStyleEntries
+    /// is the number of elements in StyleEntry and SHOULD be
+    /// zero without PS_USERSTYLE, StyleEntry lengths are
+    /// 32-bit unsigned, geometric lengths logical units;
+    /// Win32 ExtCreatePen: cStyle must be zero without
+    /// PS_USERSTYLE, is limited to 16, cosmetic entries are
+    /// style units, geometric entries logical units): a
+    /// count whose entries run past the record body is
+    /// structurally malformed and fails the decode even when
+    /// the pen is never drawn, its brush style is
+    /// unsupported, or its index could not be created --
+    /// the declared LogPenEx simply is not in the record.
+    /// A count the body does hold but ExtCreatePen would
+    /// refuse (zero entries for PS_USERSTYLE, entries
+    /// without it, over 16, an all-zero array) is an
+    /// unsupported pen object: playback continues undrawn
+    /// and fails cleanly only when drawn with, as for a
+    /// WMF META_CREATEPENINDIRECT PS_USERSTYLE pen, whose
+    /// LogPen form carries no style array at all. Words
+    /// past the declared entries are the optional
+    /// BitmapBuffer / extra data and are ignored. Whether
+    /// real GDI accepts zero-length or all-zero entries is
+    /// not spec-pinned (DOC-20); a single zero run is
+    /// reproduced as a zero-length dash/gap.
+    #[test]
+    fn decode_to_rgb24_metafile_extcreatepen_style_entries() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let u32s = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let i32s = |ns: &[i32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let (red, green, black) = ([255, 0, 0], [0, 255, 0], [0, 0, 0]);
+        let want: Vec<u8> = [
+            black, black, black, red, //
+            black, black, black, black, //
+            green, black, black, black,
+        ]
+        .concat();
+        // SETPIXELV red at (3,0), green at (0,2).
+        let emf_px = |x: u32, y: u32, colorref: u32| emf_rec(15, &u32s(&[x, y, colorref]));
+        // EXTCREATEPEN: ihPen, empty DIB offsets, PenStyle,
+        // Width, BrushStyle, red ColorRef, BrushHatch,
+        // NumStyleEntries, the entries the body carries,
+        // then any extra words.
+        let ext_pen = |ih: u32,
+                       style: u32,
+                       width: u32,
+                       brush_style: u32,
+                       count: u32,
+                       entries: &[u32],
+                       extra: &[u32]| {
+            let mut p = u32s(&[
+                ih,
+                0,
+                0,
+                0,
+                0,
+                style,
+                width,
+                brush_style,
+                0x0000_00FF,
+                0,
+                count,
+            ]);
+            p.extend_from_slice(&u32s(entries));
+            p.extend_from_slice(&u32s(extra));
+            emf_rec(95, &p)
+        };
+        let interleaved = |rec: &[u8]| {
+            let mut recs = emf_px(3, 0, 0x0000_00FF);
+            recs.extend_from_slice(rec);
+            recs.extend_from_slice(&emf_px(0, 2, 0x0000_FF00));
+            recs
+        };
+        // Count past the body: malformed, drawn or not.
+        for bad in [
+            ext_pen(1, 7, 1, 0, 2, &[2], &[]),       // cosmetic, one missing
+            ext_pen(1, 0x1_0007, 1, 0, 1, &[], &[]), // geometric, none carried
+            ext_pen(1, 0, 1, 0, 2, &[1], &[]),       // solid: declared array missing
+            ext_pen(1, 7, 1, 2, 3, &[1, 1], &[]),    // hatched brush masks nothing
+            ext_pen(0, 7, 1, 0, 2, &[1], &[]),       // reserved index masks nothing
+            ext_pen(1, 7, 1, 0, 17, &[1; 16], &[]),  // over-limit and short
+            ext_pen(1, 7, 1, 0, 100, &[1; 17], &[]), // past the read cap
+            ext_pen(1, 7, 1, 0, u32::MAX, &[1, 1], &[]),
+        ] {
+            assert!(decode_to_rgb24(&wrap_emf(&interleaved(&bad))).is_none());
+        }
+        // Count held by the body but refused by ExtCreatePen:
+        // an unsupported pen, so undrawn playback continues
+        // between the two pixels.
+        for unsupported in [
+            ext_pen(1, 7, 1, 0, 0, &[], &[]), // PS_USERSTYLE, no entries
+            ext_pen(1, 0x1_0007, 1, 0, 0, &[], &[]),
+            ext_pen(1, 0, 1, 0, 2, &[2, 1], &[]), // entries without the style
+            ext_pen(1, 7, 1, 0, 17, &[1; 17], &[]), // over the 16 limit
+            ext_pen(1, 7, 1, 0, 2, &[0, 0], &[]), // all-zero array
+            ext_pen(1, 7, 1, 0, 1, &[0], &[]),
+        ] {
+            let img = decode_to_rgb24(&wrap_emf(&interleaved(&unsupported))).unwrap();
+            assert_eq!((img.width, img.height), (4, 3));
+            assert_eq!(img.rgb24, want);
+            // Drawn with, it fails cleanly.
+            let mut recs = unsupported;
+            recs.extend_from_slice(&emf_rec(37, &u32s(&[1]))); // SELECTOBJECT
+            recs.extend_from_slice(&emf_rec(27, &i32s(&[0, 1]))); // MOVETOEX
+            recs.extend_from_slice(&emf_rec(54, &i32s(&[4, 1]))); // LINETO
+            assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        }
+        // Valid arrays drawn on row 1 of the 4x3 canvas, bk
+        // green filling the gaps: cosmetic entries are style
+        // units (x3 device pixels), geometric entries are
+        // logical units, entries are unsigned, a zero run
+        // paints/skips nothing, and words past the declared
+        // entries are ignored.
+        let line = |pen: Vec<u8>| {
+            let mut recs = emf_rec(25, &u32s(&[0x0000_FF00])); // SETBKCOLOR
+            recs.extend_from_slice(&pen);
+            recs.extend_from_slice(&emf_rec(37, &u32s(&[1])));
+            recs.extend_from_slice(&emf_rec(27, &i32s(&[0, 1])));
+            recs.extend_from_slice(&emf_rec(54, &i32s(&[4, 1])));
+            decode_to_rgb24(&wrap_emf(&recs)).unwrap()
+        };
+        for (pen, row) in [
+            (ext_pen(1, 7, 1, 0, 2, &[1, 1], &[]), [red, red, red, green]),
+            (
+                ext_pen(1, 7, 1, 0, 2, &[1, 1], &[0xDEAD, 123]),
+                [red, red, red, green],
+            ),
+            (
+                ext_pen(1, 0x1_0007, 1, 0, 2, &[2, 1], &[]),
+                [red, red, green, red],
+            ),
+            (ext_pen(1, 7, 1, 0, 2, &[0, 1], &[]), [green; 4]),
+            (ext_pen(1, 7, 1, 0, 2, &[1, 0], &[]), [red; 4]),
+            (ext_pen(1, 0x1_0007, 1, 0, 2, &[0, 1], &[]), [green; 4]),
+            (ext_pen(1, 0x1_0007, 1, 0, 2, &[2, 0], &[]), [red; 4]),
+            (ext_pen(1, 7, 1, 0, 2, &[u32::MAX, 1], &[]), [red; 4]),
+            (
+                ext_pen(1, 7, 1, 0, 2, &[1, u32::MAX], &[]),
+                [red, red, red, green],
+            ),
+            (ext_pen(1, 0x1_0007, 1, 0, 2, &[u32::MAX, 1], &[]), [red; 4]),
+            (
+                ext_pen(1, 7, 1, 0, 16, &[1; 16], &[]),
+                [red, red, red, green],
+            ),
+            (
+                ext_pen(1, 0x1_0007, 1, 0, 16, &[1; 16], &[]),
+                [red, green, red, green],
+            ),
+        ] {
+            let img = line(pen);
+            assert_eq!((img.width, img.height), (4, 3));
+            let want: Vec<u8> = [[black; 4], row, [black; 4]].concat().concat();
+            assert_eq!(img.rgb24, want);
+        }
+        // A valid pen at a reserved/stock-flag index is a
+        // failed creation: selecting the index leaves the
+        // green pen in place and playback continues.
+        for ih in [0u32, 0x8000_0001] {
+            let mut recs = emf_rec(38, &u32s(&[1, 0, 1, 0, 0x0000_FF00])); // CREATEPEN
+            recs.extend_from_slice(&emf_rec(37, &u32s(&[1])));
+            recs.extend_from_slice(&ext_pen(ih, 7, 1, 0, 2, &[1, 1], &[]));
+            recs.extend_from_slice(&emf_rec(37, &u32s(&[ih])));
+            recs.extend_from_slice(&emf_rec(27, &i32s(&[0, 1])));
+            recs.extend_from_slice(&emf_rec(54, &i32s(&[4, 1])));
+            let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+            let want: Vec<u8> = [[black; 4], [green; 4], [black; 4]].concat().concat();
+            assert_eq!(img.rgb24, want, "ih={ih:#x}");
+        }
+        // WMF META_CREATEPENINDIRECT carries a LogPen with no
+        // style array: PS_USERSTYLE there is an unsupported
+        // pen, undrawn playback continues between the pixels.
+        let wmf_px = |x: i16, y: i16, colorref: u32| {
+            let mut p = colorref.to_le_bytes().to_vec();
+            p.extend_from_slice(&y.to_le_bytes());
+            p.extend_from_slice(&x.to_le_bytes());
+            wmf_record(0x041F, &p)
+        };
+        let mut p = Vec::new();
+        p.extend_from_slice(&7u16.to_le_bytes()); // PS_USERSTYLE
+        p.extend_from_slice(&1i16.to_le_bytes());
+        p.extend_from_slice(&0i16.to_le_bytes());
+        p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+        let wmf_pen = wmf_record(0x02FA, &p);
+        let mut recs = wmf_px(3, 0, 0x0000_00FF);
+        recs.extend_from_slice(&wmf_pen);
+        recs.extend_from_slice(&wmf_px(0, 2, 0x0000_FF00));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.rgb24, want);
+        let mut recs = wmf_pen;
+        recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+        recs.extend_from_slice(&wmf_record(
+            0x0214,
+            &[1i16, 0]
+                .iter()
+                .flat_map(|n| n.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        ));
+        recs.extend_from_slice(&wmf_record(
+            0x0213,
+            &[1i16, 4]
+                .iter()
+                .flat_map(|n| n.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        ));
+        assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).is_none());
     }
 
     /// Delete-object semantics (MS-EMF 2.3.8.3 + 3.1.1.1,
