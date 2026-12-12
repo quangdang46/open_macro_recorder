@@ -15555,25 +15555,39 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }),
             0x02FB => state.alloc(MetafileObject::Other),
             0x02FD | 0x06FE => state.alloc(MetafileObject::Unsupported),
-            // META_DIBCREATEPATTERNBRUSH: usage word, then a
-            // packed DIB; DIB_PAL_COLORS resolves through the
-            // palette selected at creation time.
+            // META_DIBCREATEPATTERNBRUSH (MS-WMF 2.3.4.8):
+            // Style, ColorUsage, then Target. BS_PATTERN
+            // forces DIB_RGB_COLORS regardless of the
+            // ColorUsage contents, and its Target may be a
+            // Bitmap16 object instead of a DIB; any other
+            // style MUST be assumed BS_DIBPATTERNPT, with
+            // ColorUsage 0 or 1 (DIB_PAL_COLORS resolves
+            // through the palette selected at creation).
             0x0142 => state.alloc(MetafileObject::Brush(
-                match (rd_u16(rec, 6), rec.get(8..)) {
-                    (Some(usage @ (0 | 1)), Some(dib)) => match decode_metafile_dib(
-                        dib,
-                        if usage == 1 {
+                match (rd_u16(rec, 6), rd_u16(rec, 8), rec.get(10..)) {
+                    (Some(style), Some(usage), Some(target)) => {
+                        let pal = if style != 3 && usage == 1 {
                             Some(state.dc.palette.as_deref())
                         } else {
                             None
-                        },
-                    ) {
-                        Some(img) => MetafileBrush::Pattern {
-                            img: Arc::new(img),
-                            mono: false,
-                        },
-                        None => MetafileBrush::Unsupported,
-                    },
+                        };
+                        let dib = (style == 3 || usage <= 1)
+                            .then(|| decode_metafile_dib(target, pal))
+                            .flatten()
+                            .map(|img| (img, false));
+                        let decoded = dib.or_else(|| {
+                            (style == 3)
+                                .then(|| wmf_bitmap16(target, target.get(10..).unwrap_or(&[])))
+                                .flatten()
+                        });
+                        match decoded {
+                            Some((img, mono)) => MetafileBrush::Pattern {
+                                img: Arc::new(img),
+                                mono,
+                            },
+                            None => MetafileBrush::Unsupported,
+                        }
+                    }
                     _ => MetafileBrush::Unsupported,
                 },
             )),
@@ -29549,8 +29563,13 @@ mod tests {
         // operand, 4x2: the 2x1 pattern tiles both ways.
         let a = [10, 20, 30];
         let b = [200, 100, 50];
-        let dib_patblt = |usage: u16| {
+        // MS-WMF 2.3.4.8: Style, ColorUsage, then Target.
+        // BS_PATTERN forces DIB_RGB_COLORS regardless of the
+        // ColorUsage contents; any other style is treated as
+        // BS_DIBPATTERNPT and ColorUsage must be 0 or 1.
+        let dib_patblt = |style: u16, usage: u16| {
             let mut p = Vec::new();
+            p.extend_from_slice(&style.to_le_bytes());
             p.extend_from_slice(&usage.to_le_bytes());
             p.extend_from_slice(&dib_2x1());
             let mut recs = wmf_record(0x0142, &p); // META_DIBCREATEPATTERNBRUSH
@@ -29563,15 +29582,46 @@ mod tests {
             recs.extend_from_slice(&wmf_record(0x061D, &p)); // META_PATBLT
             recs
         };
-        let decoded = decode_to_rgb24(&wrap_wmf(&dib_patblt(0))).unwrap();
+        let decoded = decode_to_rgb24(&wrap_wmf(&dib_patblt(5, 0))).unwrap();
         assert_eq!((decoded.width, decoded.height), (4, 2));
         let want: Vec<u8> = [a, b, a, b, a, b, a, b].concat();
         assert_eq!(decoded.rgb24, want);
         // DIB_PAL_COLORS on a 24bpp DIB (no colour table) is
         // the same pattern; an unknown usage stays unsupported.
-        let decoded = decode_to_rgb24(&wrap_wmf(&dib_patblt(1))).unwrap();
+        let decoded = decode_to_rgb24(&wrap_wmf(&dib_patblt(6, 1))).unwrap();
         assert_eq!(decoded.rgb24, want);
-        assert!(decode_to_rgb24(&wrap_wmf(&dib_patblt(2))).is_none());
+        assert!(decode_to_rgb24(&wrap_wmf(&dib_patblt(5, 2))).is_none());
+        // BS_PATTERN ignores ColorUsage contents (forced
+        // DIB_RGB_COLORS); BS_SOLID is assumed BS_DIBPATTERNPT.
+        let decoded = decode_to_rgb24(&wrap_wmf(&dib_patblt(3, 0xFFFF))).unwrap();
+        assert_eq!(decoded.rgb24, want);
+        let decoded = decode_to_rgb24(&wrap_wmf(&dib_patblt(0, 0))).unwrap();
+        assert_eq!(decoded.rgb24, want);
+        // BS_PATTERN with a Bitmap16 Target (mono 2x2,
+        // header then Bits directly): 0 bits take the text
+        // colour, 1 bits the bk colour, tiled by PatBlt.
+        let mut recs = wmf_record(0x0209, &0x0000_00FFu32.to_le_bytes()); // text red
+        recs.extend_from_slice(&wmf_record(0x0201, &0x0000_FF00u32.to_le_bytes())); // bk green
+        let mut p = Vec::new();
+        p.extend_from_slice(&3u16.to_le_bytes()); // BS_PATTERN
+        p.extend_from_slice(&0xFFFFu16.to_le_bytes()); // ColorUsage ignored
+        for n in [0u16, 2, 2, 2] {
+            p.extend_from_slice(&n.to_le_bytes()); // Bitmap16 header
+        }
+        p.extend_from_slice(&[1, 1]); // planes, bitsPixel
+        p.extend_from_slice(&[0b1000_0000, 0, 0b0100_0000, 0]); // Bits
+        recs.extend_from_slice(&wmf_record(0x0142, &p));
+        recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00F0_0021u32.to_le_bytes()); // PATCOPY
+        for n in [2i16, 4, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x061D, &p)); // META_PATBLT
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 2));
+        let want: Vec<u8> = [green, red, green, red, red, green, red, green].concat();
+        assert_eq!(decoded.rgb24, want);
 
         fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
             let mut v = Vec::new();
