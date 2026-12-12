@@ -2952,7 +2952,22 @@ fn compound_on(compound: &[f64], fraction: f64) -> bool {
 /// inner ellipse sits at normalised radius
 /// `q_inner(phi)`, so the fraction across the ring is
 /// `(1 - q) / (1 - q_inner)`. On a circle this is the
-/// radial fraction `(radius - rho) / width`.
+/// radial fraction `(radius - rho) / width`. When the
+/// pen is at least a radius wide on an axis the inner
+/// ellipse degenerates past the centre and that
+/// normalised interpolation breaks down (its
+/// denominator vanishes at the smaller diameter), but
+/// the fraction itself stays defined — Microsoft
+/// Learn Pen.CompoundArray: the values are fractions
+/// of the distance across the width of the pen — so
+/// it is then the pixel centre's radial distance from
+/// the outer edge over the pen width (the width being
+/// the outer radii less the inner, equal on both axes
+/// off the anisotropic-tip path, whose inner radii
+/// stay positive). The centre's fraction is then the
+/// smaller radius over the width, not 1: a stripe
+/// past that fraction never paints, as the offset
+/// curve it bounds has already collapsed.
 fn compound_fraction_ellipse(
     centre: (f64, f64),
     radii: (f64, f64),
@@ -2960,10 +2975,23 @@ fn compound_fraction_ellipse(
     x: i64,
     y: i64,
 ) -> f64 {
-    let u = (
-        (x as f64 + 0.5 - centre.0) / radii.0,
-        (y as f64 + 0.5 - centre.1) / radii.1,
-    );
+    let v = (x as f64 + 0.5 - centre.0, y as f64 + 0.5 - centre.1);
+    if inner.0 <= 0.0 || inner.1 <= 0.0 {
+        let width = radii.0 - inner.0;
+        let rho = v.0.hypot(v.1);
+        if width <= 0.0 {
+            return 1.0;
+        }
+        if rho == 0.0 {
+            return radii.0.min(radii.1) / width;
+        }
+        // Radial distance from the centre to the outer
+        // ellipse along the pixel's direction.
+        let e = (v.0 / rho, v.1 / rho);
+        let d = 1.0 / ((e.0 / radii.0).powi(2) + (e.1 / radii.1).powi(2)).sqrt();
+        return (d - rho) / width;
+    }
+    let u = (v.0 / radii.0, v.1 / radii.1);
     let q = u.0.hypot(u.1);
     if q == 0.0 {
         return 1.0;
@@ -6796,7 +6824,14 @@ fn tip_ring_inner_radii(tip: [f64; 4], rx: f64, ry: f64) -> Option<(f64, f64)> {
 
 /// Pixel-centre inclusion for an ellipse given by centre
 /// and radii (the anisotropic-tip ring's inner ellipse).
+/// A non-positive radius is the degenerate inner ellipse
+/// of a pen at least a radius wide: it contains nothing,
+/// so the ring is the whole outer ellipse rather than an
+/// annulus around a mirrored inner ellipse.
 fn ellipse_contains_radii(centre: (f64, f64), radii: (f64, f64), x: i64, y: i64) -> bool {
+    if radii.0 <= 0.0 || radii.1 <= 0.0 {
+        return false;
+    }
     let dx = (x as f64 + 0.5 - centre.0) / radii.0;
     let dy = (y as f64 + 0.5 - centre.1) / radii.1;
     dx * dx + dy * dy <= 1.0
@@ -7510,17 +7545,25 @@ fn rasterize_metafile_shape(
                 // line stripes when both are set. A
                 // compound line (fractions across the pen
                 // width, Pen.CompoundArray) is likewise
-                // reproduced narrower than the smaller
-                // diameter: fraction 0 at the left of the
+                // reproduced at any width: fraction 0 at
+                // the left of the
                 // clockwise travel is the ring's outer
                 // edge, measured across the shrunk-ellipse
                 // ring in normalised coordinates (see
                 // `compound_fraction_ellipse`; the exact
                 // GDI+ offset-curve edge is a residual,
-                // DOC-20). A pen at least the smaller
-                // diameter wide on the inside ring (the
-                // shrunk inner ellipse degenerates)
-                // still fails cleanly; on the outside
+                // DOC-20). A compound pen at least the
+                // smaller diameter wide on the inside
+                // ring paints too: the shrunk inner
+                // ellipse degenerates past the centre,
+                // but the fraction is still the distance
+                // from the outer edge over the pen width
+                // (see `compound_fraction_ellipse`), so
+                // stripes past the smaller radius over
+                // the width never paint. A dashed-line
+                // cap at that width on the inside ring
+                // still fails cleanly (its centreline
+                // ellipse degenerates); on the outside
                 // ring such a pen paints, its compound
                 // fractions measuring across the full
                 // width grown outside the outline and
@@ -7560,21 +7603,11 @@ fn rasterize_metafile_shape(
                     None => None,
                 };
                 let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
-                if (dash_cap_on
+                if dash_cap_on
                     && width >= (r - l).min(b - t)
                     // The outside ring's grown centreline
                     // does not degenerate at this width.
-                    && !matches!(paint.style.alignment, 2 | 3))
-                    || (tip_radii.is_none()
-                        && !paint.style.compound.is_empty()
-                        && width >= (r - l).min(b - t)
-                        // The outside ring (Left/Outset)
-                        // does not degenerate at this
-                        // width: its inner edge is the
-                        // outline and the compound
-                        // fractions measure across the
-                        // full width grown outside it.
-                        && !matches!(paint.style.alignment, 2 | 3))
+                    && !matches!(paint.style.alignment, 2 | 3)
                 {
                     return None;
                 }
@@ -7607,7 +7640,18 @@ fn rasterize_metafile_shape(
                             }
                             None => {
                                 ellipse_contains(outer.0, outer.1, outer.2, outer.3, x, y)
-                                    && !ellipse_contains(inner.0, inner.1, inner.2, inner.3, x, y)
+                                    // A degenerate inner rect
+                                    // (pen at least a radius
+                                    // wide) contains nothing:
+                                    // the ring is the whole
+                                    // outer ellipse, not an
+                                    // annulus around the
+                                    // mirrored rect.
+                                    && !(inner.2 > inner.0
+                                        && inner.3 > inner.1
+                                        && ellipse_contains(
+                                            inner.0, inner.1, inner.2, inner.3, x, y,
+                                        ))
                             }
                         } {
                             let compound_on = paint.style.compound.is_empty() || {
@@ -8023,9 +8067,11 @@ fn rasterize_metafile_shape(
                 // a GDI geometric pen's PS_ENDCAP_* on
                 // the same outline is reproduced below.
                 // A compound line is reproduced on an arc
-                // narrower than the smaller diameter, and
-                // at any width on the outside ring, as
-                // on the ellipse ring: fraction 0 at the
+                // at any width on either ring, as on the
+                // ellipse ring (the inside ring's
+                // degenerate fraction is the distance
+                // from the outer edge over the width):
+                // fraction 0 at the
                 // left of travel is the outer edge for a
                 // clockwise sweep and the inner edge
                 // counterclockwise; the closing/connecting
@@ -8074,13 +8120,6 @@ fn rasterize_metafile_shape(
                     || (matches!(paint.style.alignment, 2 | 3 | 4)
                         && arc.kind != MetafileArcKind::Arc
                         && arc.sweep == 0.0)
-                    || (paint.style.tip.is_none()
-                        && !paint.style.compound.is_empty()
-                        && paint.width >= (r - l).min(b - t)
-                        // As on the ellipse ring, the
-                        // outside ring does not degenerate
-                        // at this width.
-                        && !ring_outside)
                     || (emf_plus_pen
                         && matches!(join, 1 | 2 | 3)
                         && ((paint.style.alignment != 0
@@ -9869,9 +9908,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// caps/a dashed-line cap/a miter-clipped join
 /// (its bevel fallback's trigger ratio is a multiple
 /// of the line width; likewise a miter turn past the
-/// miter limit), compound lines on a
-/// curved outline at least the smaller diameter wide or
-/// with Inset alignment, EMF+ caps on a
+/// miter limit), compound lines with
+/// Inset alignment, EMF+ caps on a
 /// connecting-line arc outline or under a pen at least
 /// the smaller diameter wide, the reserved
 /// MultiFormat records (0x4005..0x4007),
@@ -20470,17 +20508,32 @@ mod tests {
             ),
             (green, green, red, red, green)
         );
-        // The inside ring at this width still fails
-        // cleanly (the shrunk inner ellipse degenerates):
-        // Centre and Right on the ellipse, Left on a
-        // counterclockwise arc.
-        assert!(draw(0x400, 4.0, &compound(&[0.0, 0.5]), &small).is_none());
+        // The inside ring at this width paints too: the
+        // shrunk inner ellipse has degenerated past the
+        // centre, but a compound fraction is still the
+        // distance from the outer edge as a fraction of
+        // the pen width (Pen.CompoundArray), so on this
+        // radius-2 circle at width 4 no pixel centre
+        // reaches fraction .5 (the centre itself is
+        // exactly .5) and the {0, .25, .75, 1} inner
+        // stripe never paints: edge pixels red, centre
+        // green, Centre and Right on the ellipse and
+        // Left on the counterclockwise arc (fraction 0
+        // at the inner edge there, so the .75 stripe is
+        // the one that paints the edge) alike.
+        let img = draw(0x400, 4.0, &compound(&[0.0, 0.25, 0.75, 1.0]), &small).unwrap();
+        assert_eq!(
+            (px(&img, 7, 4), px(&img, 7, 5), px(&img, 7, 7)),
+            (red, green, red)
+        );
         let mut optional = dwords(&[4]);
-        optional.extend_from_slice(&compound(&[0.0, 0.5]));
-        assert!(draw(0x600, 4.0, &optional, &small).is_none());
+        optional.extend_from_slice(&compound(&[0.0, 0.25, 0.75, 1.0]));
+        let img = draw(0x600, 4.0, &optional, &small).unwrap();
+        assert_eq!((px(&img, 7, 4), px(&img, 7, 5)), (red, green));
         let mut optional = dwords(&[2]);
-        optional.extend_from_slice(&compound(&[0.0, 0.5]));
-        assert!(draw(0x600, 4.0, &optional, &arc).is_none());
+        optional.extend_from_slice(&compound(&[0.0, 0.25, 0.75, 1.0]));
+        let img = draw(0x600, 4.0, &optional, &arc).unwrap();
+        assert_eq!((px(&img, 7, 4), px(&img, 7, 5)), (red, green));
         // A non-circular curved outline is inside the
         // subset (covered pixel-exactly by
         // `decode_to_rgb24_metafile_emf_plus_pen_compound_dash_cap_elliptical`).
@@ -20498,8 +20551,11 @@ mod tests {
     /// ring — fraction 0 at the left of travel, the outer
     /// edge clockwise and the inner edge on a
     /// counterclockwise arc — including under a dash
-    /// pattern. A pen at least the smaller diameter
-    /// wide fails cleanly (AC27); the non-circular
+    /// pattern, and past the smaller diameter, where
+    /// the fraction is the radial distance from the
+    /// outer edge over the width and stripes past the
+    /// radius over the width never paint; the
+    /// non-circular
     /// outline is covered by
     /// `decode_to_rgb24_metafile_emf_plus_pen_compound_dash_cap_elliptical`.
     #[test]
@@ -20608,14 +20664,25 @@ mod tests {
         let arc_ccw = plus(0x4012, 0, &floats(&[0.0, -180.0, 2.0, 2.0, 8.0, 8.0]));
         let img = draw(0x400, 2.0, &compound(&[0.0, 0.5]), &arc_ccw).unwrap();
         assert_eq!((px(&img, 5, 2), px(&img, 5, 3)), (green, red));
-        // Outside the subset, compound outlines fail
-        // cleanly: a pen as wide as the smaller
-        // diameter.
+        // A pen wider than the smaller diameter on the
+        // inside ring: the fraction is the distance from
+        // the outer edge over the pen width, so at
+        // width 12 on this radius-4 circle {0, .25}
+        // paints only within 3 of the edge and the
+        // centre (fraction ~.31) is the compound space;
+        // the non-circular ellipse (radii 5x4) and its
+        // arc paint likewise.
+        let img = draw(0x400, 12.0, &compound(&[0.0, 0.25]), &ellipse).unwrap();
+        assert_eq!(
+            (px(&img, 5, 2), px(&img, 5, 5), px(&img, 5, 9)),
+            (red, green, red)
+        );
         let wide_ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
-        assert!(draw(0x400, 8.0, &compound(&[0.0, 0.5]), &wide_ellipse).is_none());
+        let img = draw(0x400, 12.0, &compound(&[0.0, 0.25]), &wide_ellipse).unwrap();
+        assert_eq!((px(&img, 6, 2), px(&img, 6, 5)), (red, green));
         let wide_arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
-        assert!(draw(0x400, 8.0, &compound(&[0.0, 0.5]), &wide_arc).is_none());
-        assert!(draw(0x400, 8.0, &compound(&[0.0, 0.5]), &ellipse).is_none());
+        let img = draw(0x400, 12.0, &compound(&[0.0, 0.25]), &wide_arc).unwrap();
+        assert_eq!((px(&img, 6, 9), px(&img, 6, 6)), (red, green));
     }
 
     /// EMF+ compound line and dashed-line cap on a
@@ -20635,9 +20702,12 @@ mod tests {
     /// point of the centreline ellipse along its
     /// parametric tangent — on the outside ring
     /// (Outset) centred on the centreline ellipse
-    /// grown by half the width instead. A pen at
-    /// least the smaller diameter wide on the inside
-    /// ring still fails cleanly (AC27). Before this,
+    /// grown by half the width instead. A compound
+    /// pen at least the smaller diameter wide on the
+    /// inside ring paints (fraction = distance from
+    /// the outer edge over the width); a dashed-line
+    /// cap at that width still fails cleanly (AC27).
+    /// Before this,
     /// every such outline decoded to `None`.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_compound_dash_cap_elliptical() {
@@ -20859,11 +20929,14 @@ mod tests {
             ),
             (red, green, green, red)
         );
-        // Outside the subset, compound/dash-cap outlines
-        // fail cleanly: a pen as wide as the smaller
-        // diameter on the inside ring.
-        assert!(draw(0x400, 8.0, &compound(&[0.0, 0.5]), &ellipse).is_none());
-        assert!(draw(0x400, 8.0, &compound(&[0.0, 0.5]), &arc).is_none());
+        // A compound pen as wide as the smaller diameter
+        // on the inside ring paints (fraction = distance
+        // from the outer edge over the width; see
+        // `decode_to_rgb24_metafile_emf_plus_pen_compound`);
+        // a dashed-line cap at that width still fails
+        // cleanly (its centreline ellipse degenerates).
+        assert!(draw(0x400, 8.0, &compound(&[0.0, 0.5]), &ellipse).is_some());
+        assert!(draw(0x400, 8.0, &compound(&[0.0, 0.5]), &arc).is_some());
         let mut optional = dwords(&[5, 2, 2]);
         optional.extend_from_slice(&floats(&[2.0, 2.0]));
         assert!(draw(0x160, 8.0, &optional, &ellipse).is_none());
