@@ -8022,14 +8022,15 @@ fn rasterize_metafile_shape(
                 // while the round join keeps the tip
                 // ellipse centred on the offset vertex, as
                 // at centre alignment. A
-                // bevel/round/miter-clipped join on the
+                // bevel/round join on the
                 // inside ring (Inset, Right clockwise,
                 // Left counterclockwise, with or without a
                 // tip), a miter join past its limit
                 // on the inside ring or under a tip, and a
-                // miter-clipped join past its limit under
-                // a tip (within it the sharp corner
-                // stands), still
+                // miter-clipped join past its limit on the
+                // inside ring or under a tip (within it
+                // the sharp corner stands, as under a
+                // miter join), still
                 // fail cleanly: on the inside ring the
                 // offset arc meets the offset closing line
                 // at a parametric angle far from the
@@ -8175,7 +8176,8 @@ fn rasterize_metafile_shape(
                         && arc.sweep == 0.0)
                     || (emf_plus_pen
                         && matches!(join, 1 | 2 | 3)
-                        && ((paint.style.alignment != 0
+                        && ((matches!(join, 1 | 2)
+                            && paint.style.alignment != 0
                             && arc.kind != MetafileArcKind::Arc
                             && !ring_outside)
                             // A tip or compound join cuts
@@ -8252,7 +8254,8 @@ fn rasterize_metafile_shape(
                     // alignment or under a tip is unpinned
                     // (see above), as is a miter-clipped
                     // join's bevel fallback (join 3 past
-                    // its limit) under a tip, whose
+                    // its limit) on the inside ring or
+                    // under a tip, whose
                     // trigger ratio's line width the tip
                     // makes direction-dependent; within
                     // the limit join 3 keeps the sharp
@@ -8277,8 +8280,9 @@ fn rasterize_metafile_shape(
                                 || (paint.style.tip.is_some()
                                     && arc.kind != MetafileArcKind::Arc)))
                             || (join == 3
-                                && paint.style.tip.is_some()
-                                && arc.kind != MetafileArcKind::Arc));
+                                && arc.kind != MetafileArcKind::Arc
+                                && (paint.style.tip.is_some()
+                                    || (paint.style.alignment != 0 && !ring_outside))));
                     let tip = paint.style.tip;
                     let mut cut =
                         |vertex: (f64, f64), u: Option<(f64, f64)>, w: Option<(f64, f64)>| {
@@ -19192,7 +19196,52 @@ mod tests {
         optional.extend_from_slice(&floats(&[0.0, 0.5]));
         let img = draw(0x408, 4.0, &optional, &arc).unwrap();
         assert_eq!(px(&img, 9, 8), red);
-        // A bevel/miter-clipped join on the inside ring
+        // MiterClipped on the inside ring within its
+        // limit (Microsoft Learn LineJoin: a sharp
+        // corner or a beveled corner, depending on
+        // whether the length of the miter exceeds the
+        // miter limit; Pen.MiterLimit: the maximum
+        // allowed ratio of miter length to stroke
+        // width): every vertex of this pie turns at a
+        // right angle (ratio sqrt(2), within the
+        // default limit 10), so no bevel fallback
+        // triggers and the sharp corner stands exactly
+        // as under a miter join -- Inset and Right
+        // (inside this clockwise pie) alike, and under
+        // a tip or a compound line, which do not move
+        // that boundary. Past the limit the bevel
+        // fallback on the inside ring is unpinned and
+        // still fails cleanly below.
+        for alignment in [1, 4] {
+            assert_eq!(
+                draw(0x208, 4.0, &dwords(&[3, alignment]), &pie).unwrap(),
+                draw(0x208, 4.0, &dwords(&[0, alignment]), &pie).unwrap()
+            );
+        }
+        let mut optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        optional.extend_from_slice(&dwords(&[3, 1]));
+        let mut miter_optional = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        miter_optional.extend_from_slice(&dwords(&[0, 1]));
+        assert_eq!(
+            draw(0x209, 2.0, &optional, &pie).unwrap(),
+            draw(0x209, 2.0, &miter_optional, &pie).unwrap()
+        );
+        // (Right, not Inset: an inset pen cannot draw
+        // compound lines, Microsoft Learn
+        // Pen.CompoundArray.)
+        let mut optional = dwords(&[3, 4, 2]);
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        let mut miter_optional = dwords(&[0, 4, 2]);
+        miter_optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        assert_eq!(
+            draw(0x608, 4.0, &optional, &pie).unwrap(),
+            draw(0x608, 4.0, &miter_optional, &pie).unwrap()
+        );
+        let mut optional = dwords(&[3]);
+        optional.extend_from_slice(&floats(&[1.2]));
+        optional.extend_from_slice(&dwords(&[1]));
+        assert!(draw(0x218, 4.0, &optional, &pie).is_none());
+        // A bevel join on the inside ring
         // (Inset here, or Right on this clockwise pie
         // under a compound line or under a tip), and a
         // miter join past its limit under Inset or under
@@ -19201,7 +19250,6 @@ mod tests {
         // direction-dependent) still fail cleanly
         // (DOC-20, see the arc outline).
         assert!(draw(0x208, 4.0, &dwords(&[1, 1]), &pie).is_none());
-        assert!(draw(0x208, 4.0, &dwords(&[3, 1]), &pie).is_none());
         let mut optional = dwords(&[1, 4, 2]);
         optional.extend_from_slice(&floats(&[0.0, 0.5]));
         assert!(draw(0x608, 4.0, &optional, &pie).is_none());
