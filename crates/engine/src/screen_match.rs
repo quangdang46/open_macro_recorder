@@ -5126,8 +5126,12 @@ impl MetafileArc {
 /// Build an arc/pie/chord geometry from the GDI radial start/end
 /// points (only the direction from the centre matters) and the
 /// DC arc direction. Returns the geometry plus the arc end
-/// point (the ArcTo current position). A radial point at the
-/// centre has no direction: fail rather than guess.
+/// point (the ArcTo current position). The outer `None` is a
+/// malformed record; an inner `None` is a failed GDI call -- a
+/// radial point at the centre has no direction, and a
+/// degenerate (zero-width/height) box has no ellipse -- which
+/// draws nothing, leaves the current position standing, and
+/// lets playback continue rather than failing the decode.
 fn metafile_arc_geom(
     rect: (i64, i64, i64, i64),
     start_pt: (i64, i64),
@@ -5135,7 +5139,7 @@ fn metafile_arc_geom(
     kind: MetafileArcKind,
     arc_direction: u32,
     connect: Option<(i64, i64)>,
-) -> Option<(MetafileGeom, (i64, i64))> {
+) -> Option<Option<(MetafileGeom, (i64, i64))>> {
     let counterclockwise = match arc_direction {
         1 => true,  // AD_COUNTERCLOCKWISE
         2 => false, // AD_CLOCKWISE
@@ -5150,8 +5154,8 @@ fn metafile_arc_geom(
     };
     let (cx, cy, rx, ry) = arc.centre_radii();
     if rx <= 0.0 || ry <= 0.0 {
-        // Degenerate ellipse: GDI draws nothing.
-        return Some((MetafileGeom::Arc(arc), end_pt));
+        // Degenerate ellipse: a failed call, draws nothing.
+        return Some(None);
     }
     let angle_of = |pt: (i64, i64)| {
         let dx = (pt.0 as f64 - cx) / rx;
@@ -5162,8 +5166,11 @@ fn metafile_arc_geom(
             Some(dy.atan2(dx))
         }
     };
-    arc.start = angle_of(start_pt)?;
-    let end = angle_of(end_pt)?;
+    let (Some(start), Some(end)) = (angle_of(start_pt), angle_of(end_pt)) else {
+        // A radial point at the centre: a failed call.
+        return Some(None);
+    };
+    arc.start = start;
     let tau = std::f64::consts::TAU;
     arc.sweep = if counterclockwise {
         let delta = (arc.start - end).rem_euclid(tau);
@@ -5181,21 +5188,25 @@ fn metafile_arc_geom(
         }
     };
     let end_px = arc.endpoint_px(arc.start + arc.sweep);
-    Some((MetafileGeom::Arc(arc), end_px))
+    Some(Some((MetafileGeom::Arc(arc), end_px)))
 }
 
 /// EMR_ANGLEARC geometry: centre + radius, start/sweep angles
 /// in degrees counterclockwise from the positive x-axis (the
 /// sweep sign picks the direction, not the DC arc direction).
+/// Radius is unsigned and must be positive (Win32 AngleArc);
+/// a zero radius or a non-finite angle is a failed call
+/// (inner `None`): nothing drawn, current position stands,
+/// playback continues.
 fn metafile_angle_arc_geom(
     centre: (i64, i64),
     radius: u32,
     start_deg: f32,
     sweep_deg: f32,
     connect: Option<(i64, i64)>,
-) -> Option<(MetafileGeom, (i64, i64))> {
+) -> Option<Option<(MetafileGeom, (i64, i64))>> {
     if radius == 0 || !start_deg.is_finite() || !sweep_deg.is_finite() {
-        return None;
+        return Some(None);
     }
     let r = radius as i64;
     // y-down parametric angle runs clockwise, hence the sign
@@ -5210,7 +5221,7 @@ fn metafile_angle_arc_geom(
         connect,
     };
     let end_px = arc.endpoint_px(arc.start + arc.sweep);
-    Some((MetafileGeom::Arc(arc), end_px))
+    Some(Some((MetafileGeom::Arc(arc), end_px)))
 }
 
 /// What a region record does with its rect list.
@@ -9983,9 +9994,11 @@ impl MetafileMapping {
 /// Polyline/PolylineTo, Rectangle/Ellipse/RoundRect, Polygon/
 /// PolyPolygon (ALTERNATE and WINDING), Arc/Pie/Chord (WMF and
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
-/// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
-/// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, flood fill (EMR_EXTFLOODFILL and WMF META_FLOODFILL/META_EXTFLOODFILL: border/surface fill with the current brush over the canvas as drawn so far, clip-bounded), gradient fill (EMR_GRADIENTFILL RECT_H/RECT_V/TRIANGLE: linear vertex-colour interpolation at pixel centres, TriVertex Alpha ignored, clip-bounded), WMF PatBlt and META_BITBLT/META_STRETCHBLT over an embedded Bitmap16 (mono 0/1 bits converting to the text/bk colours, signed Width/Height and the row stride computed from Width*BitsPixel per the MS-WMF 2.2.2.1 Bits length formula with WidthBytes ignored, palette-index depths still failing cleanly for want of a spec-pinned palette; the without-bitmap form self-blitting the playback DC, with a Reserved word after xSrc shifting the destination fields; the META_DIBBITBLT/META_DIBSTRETCHBLT without-DIB forms share that Reserved placement but fail processing for source-requiring ROPs), rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush (a negative frame stroke drawing no border, a zero stroke framing only the positive axis)), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union), and WMF RecordFunction playback rules (low-order byte identifies the record with the high-order byte ignored except for the seven records whose high byte carries meaning, undocumented record types ignored while playback continues, per MS-WMF 2.1.1.1/2.3). Vector rasterization uses pixel-centre sampling for
+/// the complete ellipse, a centre radial or degenerate box is
+/// a failed call drawing nothing), EMR_ARCTO and EMR_ANGLEARC
+/// (line from the current position to the arc start, current
+/// position left at the arc end; a zero radius or non-finite
+/// AngleArc angle is likewise a failed call), SetPixel, flood fill (EMR_EXTFLOODFILL and WMF META_FLOODFILL/META_EXTFLOODFILL: border/surface fill with the current brush over the canvas as drawn so far, clip-bounded), gradient fill (EMR_GRADIENTFILL RECT_H/RECT_V/TRIANGLE: linear vertex-colour interpolation at pixel centres, TriVertex Alpha ignored, clip-bounded), WMF PatBlt and META_BITBLT/META_STRETCHBLT over an embedded Bitmap16 (mono 0/1 bits converting to the text/bk colours, signed Width/Height and the row stride computed from Width*BitsPixel per the MS-WMF 2.2.2.1 Bits length formula with WidthBytes ignored, palette-index depths still failing cleanly for want of a spec-pinned palette; the without-bitmap form self-blitting the playback DC, with a Reserved word after xSrc shifting the destination fields; the META_DIBBITBLT/META_DIBSTRETCHBLT without-DIB forms share that Reserved placement but fail processing for source-requiring ROPs), rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush (a negative frame stroke drawing no border, a zero stroke framing only the positive axis)), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union), and WMF RecordFunction playback rules (low-order byte identifies the record with the high-order byte ignored except for the seven records whose high byte carries meaning, undocumented record types ignored while playback continues, per MS-WMF 2.1.1.1/2.3). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines and dash origin on a
@@ -15170,7 +15183,11 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     _ => MetafileArcKind::Arc,
                 };
                 let connect = if kind == 55 { Some(state.dc.cur) } else { None };
-                let (geom, end_px) = metafile_arc_geom(
+                // Inner None: failed call (centre radial /
+                // degenerate box) -- draw nothing, current
+                // position stands, playback continues. The
+                // field reads above still gate truncation.
+                let Some((geom, end_px)) = metafile_arc_geom(
                     (
                         rd_i32(rec, 8)? as i64,
                         rd_i32(rec, 12)? as i64,
@@ -15182,7 +15199,10 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     arc_kind,
                     state.dc.arc_direction,
                     connect,
-                )?;
+                )?
+                else {
+                    continue;
+                };
                 let xform = state.dc.mapping.xform()?;
                 if state.path_open() {
                     let points = match geom.transformed(xform)? {
@@ -15227,13 +15247,18 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // ArcTo, it connects from and updates the current
             // position.
             41 => {
-                let (geom, end_px) = metafile_angle_arc_geom(
+                // Inner None: failed call (zero radius /
+                // non-finite angle) -- as above.
+                let Some((geom, end_px)) = metafile_angle_arc_geom(
                     (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64),
                     rd_u32(rec, 16)?,
                     f32::from_bits(rd_u32(rec, 20)?),
                     f32::from_bits(rd_u32(rec, 24)?),
                     Some(state.dc.cur),
-                )?;
+                )?
+                else {
+                    continue;
+                };
                 let xform = state.dc.mapping.xform()?;
                 if state.path_open() {
                     let points = match geom.transformed(xform)? {
@@ -16700,16 +16725,21 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     0x0830 => MetafileArcKind::Chord,
                     _ => MetafileArcKind::Arc,
                 };
-                let (geom, _) = metafile_arc_geom(
+                // Inner None: failed call (centre radial /
+                // degenerate box) -- draw nothing, playback
+                // continues; the field reads still gate
+                // truncation.
+                if let Some((geom, _)) = metafile_arc_geom(
                     (p(7)?, p(6)?, p(5)?, p(4)?),
                     (p(3)?, p(2)?),
                     (p(1)?, p(0)?),
                     kind,
                     1,
                     None,
-                )?;
-                let xform = state.dc.mapping.xform()?;
-                draws.push(state.shape(geom, xform)?);
+                )? {
+                    let xform = state.dc.mapping.xform()?;
+                    draws.push(state.shape(geom, xform)?);
+                }
             }
             // META_POLYGON / META_POLYLINE: count, then (x, y)
             // point pairs.
@@ -33637,6 +33667,225 @@ mod tests {
             wmf[off..off + bytes.len()].copy_from_slice(&bytes);
             assert!(decode_to_rgb24(&wmf).is_none(), "off={off}");
         }
+    }
+
+    /// Arc radial-point / AngleArc radius edges (MS-EMF
+    /// EMR_ANGLEARC 2.3.5.1, EMR_ARC 2.3.5.2, EMR_ARCTO
+    /// 2.3.5.3, EMR_CHORD 2.3.5.4, EMR_PIE 2.3.5.15; MS-WMF
+    /// META_ARC 2.3.3.1, META_CHORD 2.3.3.2, META_PIE
+    /// 2.3.3.13): Start/End are radial-line endpoints (only
+    /// the direction from the centre matters) and AngleArc
+    /// Radius is an unsigned integer that Win32 AngleArc
+    /// requires to be positive. A radial point at the centre
+    /// defines no direction, a zero radius / non-finite angle
+    /// is a failed AngleArc, and a degenerate (zero-width or
+    /// zero-height) box draws nothing: all are failed GDI
+    /// calls -- no drawing, the current position stands, and
+    /// playback continues -- not malformed records. Truncated
+    /// bodies stay malformed. Whether real GDI instead
+    /// substitutes some direction for a centre radial is not
+    /// spec-pinned (DOC-20).
+    #[test]
+    fn decode_to_rgb24_metafile_arc_radial_edges() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let i32s = |ns: &[i32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let (red, green, black) = ([255, 0, 0], [0, 255, 0], [0, 0, 0]);
+        // CREATEPEN ih=1 solid green + select; red brush ih=2.
+        let mut green_pen = emf_rec(38, &i32s(&[1, 0, 1, 0, 0x0000_FF00]));
+        green_pen.extend_from_slice(&emf_rec(37, &i32s(&[1])));
+        let arc = |kind: u32, rect: [i32; 4], start: [i32; 2], end: [i32; 2]| {
+            let mut ns = rect.to_vec();
+            ns.extend_from_slice(&start);
+            ns.extend_from_slice(&end);
+            emf_rec(kind, &i32s(&ns))
+        };
+        let angle_arc = |centre: [i32; 2], radius: u32, start: f32, sweep: f32| {
+            let mut p = i32s(&centre);
+            p.extend_from_slice(&radius.to_le_bytes());
+            p.extend_from_slice(&start.to_le_bytes());
+            p.extend_from_slice(&sweep.to_le_bytes());
+            emf_rec(41, &p) // EMR_ANGLEARC
+        };
+        let moveto = |x: i32, y: i32| emf_rec(27, &i32s(&[x, y]));
+        let lineto = |x: i32, y: i32| emf_rec(54, &i32s(&[x, y]));
+
+        // Failed calls on the 4x3 canvas, ellipse (0,0)-(4,4)
+        // centre (2,2): centre radials (start, end, both),
+        // degenerate boxes, AngleArc radius 0 and NaN/inf
+        // angles draw nothing and leave the current position
+        // at (0,2), so the closing LINETO paints row 2 only.
+        let mut recs = green_pen.clone();
+        recs.extend_from_slice(&moveto(0, 2));
+        for (kind, rect, start, end) in [
+            (45, [0, 0, 4, 4], [2, 2], [2, 0]), // ARC start at centre
+            (47, [0, 0, 4, 4], [4, 2], [2, 2]), // PIE end at centre
+            (46, [0, 0, 4, 4], [2, 2], [2, 2]), // CHORD both at centre
+            (55, [0, 0, 4, 4], [2, 2], [2, 0]), // ARCTO start at centre
+            (47, [1, 0, 1, 3], [4, 1], [1, 0]), // PIE zero width
+            (46, [0, 1, 4, 1], [4, 1], [2, 0]), // CHORD zero height
+            (55, [2, 0, 2, 3], [4, 1], [2, 0]), // ARCTO zero width
+            (45, [3, 3, 3, 3], [4, 3], [3, 0]), // ARC a point
+        ] {
+            recs.extend_from_slice(&arc(kind, rect, start, end));
+        }
+        for (radius, start, sweep) in [
+            (0, 0.0, 90.0),
+            (2, f32::NAN, 90.0),
+            (2, 0.0, f32::INFINITY),
+            (2, f32::NEG_INFINITY, 90.0),
+            (2, 0.0, f32::NAN),
+        ] {
+            recs.extend_from_slice(&angle_arc([2, 2], radius, start, sweep));
+        }
+        recs.extend_from_slice(&lineto(4, 2));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black, black, black, black, //
+            black, black, black, black, //
+            green, green, green, green,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // The same failed calls inside a path bracket add no
+        // figure; the LINETO figure still strokes.
+        let mut recs = green_pen.clone();
+        recs.extend_from_slice(&emf_rec(59, &[])); // BEGINPATH
+        recs.extend_from_slice(&moveto(0, 2));
+        recs.extend_from_slice(&arc(47, [0, 0, 4, 4], [2, 2], [2, 0]));
+        recs.extend_from_slice(&angle_arc([2, 2], 0, 0.0, 90.0));
+        recs.extend_from_slice(&lineto(4, 2));
+        recs.extend_from_slice(&emf_rec(60, &[])); // ENDPATH
+        recs.extend_from_slice(&emf_rec(64, &[])); // STROKEPATH
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(img.rgb24, want);
+
+        // Valid edges keep drawing: an inverted box with far
+        // radial points (east/north) is the NE pie sector;
+        // negative sweep AngleArc and zero sweep with its
+        // connecting line update the current position.
+        let mut recs = emf_rec(39, &i32s(&[2, 0, 0x0000_00FF, 0])); // red brush
+        recs.extend_from_slice(&emf_rec(37, &i32s(&[2])));
+        recs.extend_from_slice(&emf_rec(37, &i32s(&[0x8000_0008u32 as i32]))); // NULL_PEN
+        recs.extend_from_slice(&arc(47, [4, 4, 0, 0], [100, 2], [2, -100]));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            black, black, red, black, //
+            black, black, red, red, //
+            black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        let mut recs = green_pen.clone();
+        recs.extend_from_slice(&moveto(0, 0));
+        // Start 180 (west), sweep -90: west -> north, then
+        // LINETO from the arc end (2,0) paints row 0's tail.
+        recs.extend_from_slice(&angle_arc([2, 2], 2, 180.0, -90.0));
+        recs.extend_from_slice(&lineto(4, 0));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            green, green, green, green, //
+            green, black, black, black, //
+            black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        let mut recs = green_pen.clone();
+        recs.extend_from_slice(&moveto(0, 0));
+        // Zero sweep: connecting line (0,0)->(0,1) only, the
+        // current position ends at the arc start (0,1).
+        recs.extend_from_slice(&angle_arc([2, 1], 2, 180.0, 0.0));
+        recs.extend_from_slice(&lineto(4, 1));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            green, black, black, black, //
+            green, green, green, green, //
+            black, black, black, black,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+
+        // Truncated bodies stay malformed, failed-call field
+        // values or not.
+        let mut bad = green_pen.clone();
+        bad.extend_from_slice(&emf_rec(45, &i32s(&[0, 0, 4, 4, 2, 2, 2])));
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        let mut bad = green_pen.clone();
+        bad.extend_from_slice(&emf_rec(41, &i32s(&[2, 2, 0, 0])));
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+
+        // WMF equivalents on a 4x3 frame: centre-radial and
+        // degenerate META_ARC/PIE/CHORD draw nothing; a valid
+        // META_PIE afterwards still fills the NE sector.
+        // Params: yEnd, xEnd, yStart, xStart, bottom, right,
+        // top, left.
+        let wmf_arc = |function: u16, ns: [i16; 8]| {
+            let mut p = Vec::new();
+            for n in ns {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            wmf_record(function, &p)
+        };
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF); // red
+        recs.extend_from_slice(&wmf_arc(0x0817, [0, 2, 2, 2, 4, 4, 0, 0]));
+        recs.extend_from_slice(&wmf_arc(0x081A, [2, 2, 2, 4, 4, 4, 0, 0]));
+        recs.extend_from_slice(&wmf_arc(0x0830, [2, 2, 2, 2, 4, 4, 0, 0]));
+        recs.extend_from_slice(&wmf_arc(0x081A, [0, 1, 1, 4, 3, 1, 0, 1]));
+        // Playback continues: a green META_LINETO (params
+        // y, x) after META_MOVETO paints row 2 only.
+        recs.extend_from_slice(&wmf_solid_pen(1, 1, 0x0000_FF00));
+        let mut p = Vec::new();
+        for n in [2i16, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x0214, &p)); // META_MOVETO
+        let mut p = Vec::new();
+        for n in [2i16, 4] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x0213, &p)); // META_LINETO
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        let want: Vec<u8> = [
+            black, black, black, black, //
+            black, black, black, black, //
+            green, green, green, green,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+        recs.extend_from_slice(&wmf_arc(0x081A, [-100, 2, 2, 100, 4, 4, 0, 0]));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        // The green pen outlines the sector (ring and both
+        // radials cover every sector pixel at this size, so
+        // no red fill shows); row 2 is still the earlier line.
+        let want: Vec<u8> = [
+            black, black, green, black, //
+            black, black, green, green, //
+            green, green, green, green,
+        ]
+        .concat();
+        assert_eq!(img.rgb24, want);
+        // Truncated WMF arc body stays malformed.
+        let mut bad = recs.clone();
+        let mut p = Vec::new();
+        for n in [0i16, 2, 2, 2, 4, 4, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        bad.extend_from_slice(&wmf_record(0x0817, &p));
+        assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &bad)).is_none());
     }
 
     /// Delete-object semantics (MS-EMF 2.3.8.3 + 3.1.1.1,
