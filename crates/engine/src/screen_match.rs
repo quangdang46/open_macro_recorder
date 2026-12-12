@@ -14300,6 +14300,11 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     }
     let mut draws: Vec<MetafileDraw> = Vec::new();
     let mut emf_plus = EmfPlusState::new(canvas);
+    // Open EMR_COMMENT_BEGINGROUP groups (MS-EMF
+    // 2.3.3.4.1): each MUST be closed by a corresponding
+    // EMR_COMMENT_ENDGROUP (2.3.3.4.2), groups nest, and
+    // neither draws.
+    let mut group_depth = 0usize;
     let mut off = header_size;
     while off + 8 <= encoded.len() {
         let kind = rd_u32(encoded, off)?;
@@ -15301,15 +15306,25 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // or more EMF+ records, MS-EMF 2.3.3.2) plays
             // through the EMF+ subset (see EmfPlusState);
             // of the public comments (CommentIdentifier
-            // 0x43494447) the
-            // grouping/unicode ones are skipped,
-            // EMR_COMMENT_MULTIFORMATS (0x40000004) plays its
-            // embedded-EMF definition into OutputRect (see
-            // emf_multiformats_draw), and a well-formed
-            // EMR_COMMENT_WINDOWS_METAFILE (0x80000001) is inert
-            // (see emf_windows_metafile_comment_valid); a
-            // malformed one and an unknown public identifier
-            // fail cleanly.
+            // 0x43494447, MS-EMF 2.3.3.4) the grouping ones
+            // are skipped once well-formed -- BEGINGROUP (2,
+            // 2.3.3.4.1) must hold its Rectangle,
+            // nDescription and the declared Description,
+            // ENDGROUP (3, 2.3.3.4.2) must close an open
+            // group, extra bytes past either body are
+            // ignored (2.3) -- EMR_COMMENT_MULTIFORMATS
+            // (0x40000004) plays its embedded-EMF definition
+            // into OutputRect (see emf_multiformats_draw),
+            // and a well-formed EMR_COMMENT_WINDOWS_METAFILE
+            // (0x80000001) is inert (see
+            // emf_windows_metafile_comment_valid). The
+            // reserved UNICODE_STRING/UNICODE_END types
+            // (0x40/0x80, 2.1.10: MUST NOT be used, no
+            // record definition in 2.3.3.4), a malformed
+            // public comment, and an unknown public
+            // identifier fail cleanly. A public comment is
+            // not an EMF+ record, so it neither marks EMF+
+            // seen nor ends GetDC GDI playback.
             70 => {
                 let data_len = rd_u32(rec, 8)? as usize;
                 let data = rec.get(12..12usize.checked_add(data_len)?)?;
@@ -15318,7 +15333,20 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
                 if rd_u32(data, 0) == Some(0x4349_4447) {
                     match rd_u32(data, 4) {
-                        Some(2 | 3 | 0x40 | 0x80) => {}
+                        Some(2) => {
+                            // Rectangle (16 bytes) and
+                            // nDescription follow the two
+                            // identifiers; the Description
+                            // is nDescription UTF-16 units.
+                            let n_desc = rd_u32(data, 24)? as usize;
+                            if data.len() < 28usize.checked_add(n_desc.checked_mul(2)?)? {
+                                return None;
+                            }
+                            group_depth += 1;
+                        }
+                        Some(3) => {
+                            group_depth = group_depth.checked_sub(1)?;
+                        }
                         Some(0x4000_0004) => {
                             if let Some(draw) = emf_multiformats_draw(data, &state)? {
                                 draws.push(draw);
@@ -15807,8 +15835,10 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             _ => return None,
         }
     }
-    if state.path_open() || emf_plus.pending.is_some() {
-        return None; // BeginPath / continued object without its end
+    if state.path_open() || emf_plus.pending.is_some() || group_depth != 0 {
+        // BeginPath / continued object / BEGINGROUP group
+        // without its end.
+        return None;
     }
     composite_metafile_draws(draws, Some(canvas), false)
 }
@@ -18405,13 +18435,19 @@ mod tests {
         let driver: Vec<u16> = "winspool\0".encode_utf16().collect();
         let mut records = emf_stretch_dibits(&dib_2x1());
         records.extend_from_slice(&emf_comment(b"plain comment\0\0\0"));
-        // BEGINGROUP / ENDGROUP / UNICODE_STRING public
-        // comments, inert EXTESCAPE/DRAWESCAPE/NAMEDESCAPE
+        // A well-formed BEGINGROUP / ENDGROUP public
+        // comment pair (Rectangle + nDescription 0, then
+        // the bare ENDGROUP), inert
+        // EXTESCAPE/DRAWESCAPE/NAMEDESCAPE
         // (QUERYESCSUPPORT) and empty GLS records are
-        // skipped; the surrounding blit still draws.
-        records.extend_from_slice(&public_comment(2));
+        // skipped; the surrounding blit still draws. (The
+        // reserved UNICODE_STRING/UNICODE_END public types
+        // fail instead; see the group/unicode fixture.)
+        let mut begin_group = 0x4349_4447u32.to_le_bytes().to_vec(); // "GDIC"
+        begin_group.extend_from_slice(&2u32.to_le_bytes());
+        begin_group.extend_from_slice(&[0u8; 20]); // Rectangle, nDescription
+        records.extend_from_slice(&emf_comment(&begin_group));
         records.extend_from_slice(&public_comment(3));
-        records.extend_from_slice(&public_comment(0x40));
         records.extend_from_slice(&emf_ext_escape(8, &[25, 0, 0, 0]));
         records.extend_from_slice(&emf_ext_escape(258, &[])); // GETPAIRKERNTABLE
                                                               // DOWNLOADHEADER
@@ -18449,6 +18485,9 @@ mod tests {
             public_comment(0x8000_0001), // WINDOWS_METAFILE
             public_comment(0x4000_0004), // MULTIFORMATS
             public_comment(0x1234_5678), // unknown public id
+            public_comment(0x40),        // UNICODE_STRING, reserved
+            public_comment(0x80),        // UNICODE_END, reserved
+            public_comment(2),           // BEGINGROUP, no Rectangle
             emf_ext_escape(25, &[0u8; 12]),
             emf_draw_escape(25, &[0u8; 12]), // DRAWPATTERNRECT
             emf_named_escape(19, &driver, b"raw\0"), // PASSTHROUGH
@@ -20054,6 +20093,237 @@ mod tests {
         bad.extend_from_slice(&8u32.to_le_bytes());
         assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
         assert!(decode_to_rgb24(&wrap_emf(&raw(b"EMF+", &stream))).is_none());
+    }
+
+    /// EMR_COMMENT_PUBLIC group/unicode records (ENG-4,
+    /// MS-EMF 2.3.3.4): CommentIdentifier 0x43494447
+    /// ("GDIC") then PublicCommentIdentifier from the
+    /// EmrComment enumeration (2.1.10). BEGINGROUP (2,
+    /// 2.3.3.4.1) carries a 16-byte Rectangle, nDescription
+    /// and an optional null-terminated Unicode Description,
+    /// and MUST be followed by a corresponding ENDGROUP
+    /// (3, 2.3.3.4.2, no parameters of its own); groups
+    /// nest. UNICODE_STRING (0x40) and UNICODE_END (0x80)
+    /// are reserved and MUST NOT be used (2.1.10) and have
+    /// no record definition in 2.3.3.4, so like the
+    /// reserved EMF+ MultiFormat records they fail
+    /// cleanly, as do an unknown public type and a GDIC
+    /// comment too short to hold the public identifier.
+    /// Extra bytes past a defined body are ignored
+    /// (2.3). A public comment is not an EMF+ record: it
+    /// neither marks EMF+ content seen nor ends GetDC
+    /// GDI playback, it may sit between continued-object
+    /// fragments and after EmfPlusEndOfFile, and one
+    /// after EMR_EOF is never read.
+    #[test]
+    fn decode_to_rgb24_metafile_comment_public_group_unicode() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        // EMR_GDICOMMENT whose DataSize is exactly the data
+        // given, padded to a multiple of 4.
+        let raw_comment = |data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + ((data.len() + 3) & !3)) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            while v.len() % 4 != 0 {
+                v.push(0xA5);
+            }
+            v
+        };
+        // Public comment: "GDIC", type, then the parameter
+        // bytes of that type.
+        let public = |kind: u32, parm: &[u8]| {
+            let mut data = 0x4349_4447u32.to_le_bytes().to_vec();
+            data.extend_from_slice(&kind.to_le_bytes());
+            data.extend_from_slice(parm);
+            raw_comment(&data)
+        };
+        // BEGINGROUP parm: Rectangle, nDescription, the
+        // UTF-16LE description units, then any extra bytes.
+        let begin_group = |desc: &[u16], extra: &[u8]| {
+            let mut parm = Vec::new();
+            for n in [0i32, 0, 4, 3] {
+                parm.extend_from_slice(&n.to_le_bytes());
+            }
+            parm.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+            for unit in desc {
+                parm.extend_from_slice(&unit.to_le_bytes());
+            }
+            parm.extend_from_slice(extra);
+            public(2, &parm)
+        };
+        let end_group = |extra: &[u8]| public(3, extra);
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            raw_comment(&data)
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let eof = plus(0x4002, 0, &[]);
+        // FillRects inline (17,34,51), compressed (1,0,2,2).
+        let mut fill_data = dwords(&[0xFF11_2233, 1]);
+        for n in [1i16, 0, 2, 2] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill = plus(0x400A, 0xC000, &fill_data);
+        let c = [17, 34, 51];
+        let bk = [0, 0, 0];
+        let want: Vec<u8> = [bk, c, c, bk, bk, c, c, bk, bk, bk, bk, bk].concat();
+        // GDI SETPIXELV red at (3,2).
+        let mut set_pixel = Vec::new();
+        for n in [15u32, 20, 3, 2, 0x0000_00FF] {
+            set_pixel.extend_from_slice(&n.to_le_bytes());
+        }
+        let mut want_red = want.clone();
+        want_red[33..36].copy_from_slice(&[255, 0, 0]);
+        // Nested well-formed groups (description with its
+        // null, no description, extra bytes past both
+        // bodies) around a GDI pixel and the EMF+ fill:
+        // the pixel still plays, so a public comment does
+        // not mark EMF+ seen, and the groups draw nothing.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&fill);
+        stream.extend_from_slice(&eof);
+        let mut records = begin_group(&[0x67, 0x72, 0x70, 0], &[]);
+        records.extend_from_slice(&begin_group(&[], &[0xFF; 4]));
+        records.extend_from_slice(&set_pixel);
+        records.extend_from_slice(&comment(&stream));
+        records.extend_from_slice(&end_group(&[0xFF; 8]));
+        records.extend_from_slice(&end_group(&[]));
+        let img = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.rgb24, want_red);
+        // Inside GetDC scope a group pair does not end GDI
+        // playback, and the outer ENDGROUP may follow
+        // EmfPlusEndOfFile: the GDI pixel paints.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&fill);
+        stream.extend_from_slice(&plus(0x4004, 0, &[])); // GetDC
+        let mut records = begin_group(&[], &[]);
+        records.extend_from_slice(&comment(&stream));
+        records.extend_from_slice(&begin_group(&[0x61, 0], &[]));
+        records.extend_from_slice(&end_group(&[]));
+        records.extend_from_slice(&set_pixel);
+        records.extend_from_slice(&comment(&eof));
+        records.extend_from_slice(&end_group(&[]));
+        assert_eq!(
+            decode_to_rgb24(&wrap_emf(&records)).unwrap().rgb24,
+            want_red
+        );
+        // A group pair between continued-object fragments
+        // does not break reassembly: brush object 0 in
+        // 4 + 8 byte fragments still paints the fill.
+        let brush_data = dwords(&[0xDBC0_1002, 0, 0xFF11_2233]);
+        let frag = |flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&0x4008u16.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((16 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&12u32.to_le_bytes()); // TotalObjectSize
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let mut object_fill = dwords(&[0, 1]);
+        for n in [1i16, 0, 2, 2] {
+            object_fill.extend_from_slice(&n.to_le_bytes());
+        }
+        let mut first = header.clone();
+        first.extend_from_slice(&frag(0x8100, &brush_data[..4]));
+        let mut second = frag(0x0100, &brush_data[4..]);
+        second.extend_from_slice(&plus(0x400A, 0x4000, &object_fill));
+        second.extend_from_slice(&eof);
+        let mut records = comment(&first);
+        records.extend_from_slice(&begin_group(&[], &[]));
+        records.extend_from_slice(&end_group(&[]));
+        records.extend_from_slice(&comment(&second));
+        assert_eq!(decode_to_rgb24(&wrap_emf(&records)).unwrap().rgb24, want);
+        // Malformed public comments fail cleanly wherever
+        // they sit, even with a drawing record after them:
+        // a BEGINGROUP short of its Rectangle/nDescription
+        // or of the description nDescription declares, the
+        // reserved unicode types, an unknown public type,
+        // and a GDIC comment too short for the public
+        // identifier.
+        let mut short_desc = Vec::new();
+        for n in [0i32, 0, 4, 3] {
+            short_desc.extend_from_slice(&n.to_le_bytes());
+        }
+        short_desc.extend_from_slice(&4u32.to_le_bytes()); // nDescription
+        short_desc.extend_from_slice(&[0x61, 0, 0, 0]); // 2 of 4 units
+        let mut huge_desc = short_desc.clone();
+        huge_desc[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        for bad in [
+            public(2, &[]),
+            public(2, &[0; 16]), // Rectangle, no nDescription
+            public(2, &short_desc),
+            public(2, &huge_desc),
+            public(0x40, &[]),        // UNICODE_STRING, reserved
+            public(0x80, &[]),        // UNICODE_END, reserved
+            public(0x40, &[0x61, 0]), // reserved, with a body
+            public(0x9999, &[]),      // unknown public type
+            raw_comment(&0x4349_4447u32.to_le_bytes()),
+            raw_comment(&[0x47, 0x44, 0x49, 0x43, 2, 0]),
+        ] {
+            let mut records = bad;
+            records.extend_from_slice(&set_pixel);
+            assert!(decode_to_rgb24(&wrap_emf(&records)).is_none());
+        }
+        // Group pairing is structural: an ENDGROUP with no
+        // open group, a group left open at EMR_EOF, one of
+        // two nested groups left open, and an ENDGROUP
+        // after EMR_EOF (never read) all fail.
+        let mut emf_eof = Vec::new();
+        for n in [14u32, 20, 0, 0, 20] {
+            emf_eof.extend_from_slice(&n.to_le_bytes());
+        }
+        for records in [
+            [end_group(&[]), set_pixel.clone()].concat(),
+            [begin_group(&[], &[]), set_pixel.clone()].concat(),
+            [
+                begin_group(&[], &[]),
+                begin_group(&[], &[]),
+                end_group(&[]),
+                set_pixel.clone(),
+            ]
+            .concat(),
+            [
+                begin_group(&[], &[]),
+                set_pixel.clone(),
+                emf_eof.clone(),
+                end_group(&[]),
+            ]
+            .concat(),
+        ] {
+            assert!(decode_to_rgb24(&wrap_emf(&records)).is_none());
+        }
+        // A reserved public comment after EMR_EOF is never
+        // read: the pixel before it stands.
+        let mut records = set_pixel.clone();
+        records.extend_from_slice(&emf_eof);
+        records.extend_from_slice(&public(0x40, &[]));
+        let mut only_red = vec![0u8; 4 * 3 * 3];
+        only_red[33..36].copy_from_slice(&[255, 0, 0]);
+        assert_eq!(
+            decode_to_rgb24(&wrap_emf(&records)).unwrap().rgb24,
+            only_red
+        );
     }
 
     /// EMF+ EmfPlusSerializableObject (ENG-4, MS-EMFPLUS
