@@ -6939,12 +6939,19 @@ fn rasterize_metafile_shape(
                 // angle 0 (the rightmost point) clockwise, as
                 // `flatten_ellipse` records the figure. A
                 // round/triangle dashed-line cap
-                // (DashedLineCapType) is reproduced on an
+                // (DashedLineCapType: the shape at both
+                // ends of each dash, Microsoft Learn
+                // Pen.DashCap) is reproduced on an
                 // outline narrower than the smaller
-                // diameter under Centre/Inset alignment:
-                // each dash boundary paints its cap shape
-                // centred on the ring's centreline ellipse
-                // along the parametric tangent (see
+                // diameter, and at any width on the
+                // outside ring: each dash boundary paints
+                // its cap shape centred on the ring's
+                // centreline ellipse — shrunk by half the
+                // width on the inside ring, grown by half
+                // the width where PenAlignment positions
+                // the pen outside/to the left of the
+                // theoretical line (Outset/Left) — along
+                // the parametric tangent (see
                 // `dash_plot_curved`), inside the compound
                 // line stripes when both are set. A
                 // compound line (fractions across the pen
@@ -6958,12 +6965,13 @@ fn rasterize_metafile_shape(
                 // GDI+ offset-curve edge is a residual,
                 // DOC-20). A pen at least the smaller
                 // diameter wide on the inside ring (the
-                // shrunk inner ellipse degenerates), or a
-                // dashed-line cap on the outside ring
-                // (Outset/Left), still fails cleanly; on
-                // the outside ring such a pen paints, its
+                // shrunk inner ellipse degenerates)
+                // still fails cleanly; on the outside
+                // ring such a pen paints, its compound
                 // fractions measuring across the full
-                // width grown outside the outline.
+                // width grown outside the outline and
+                // its dashed-line caps centring on the
+                // grown centreline.
                 // An anisotropic tip (flat/round caps and flat
                 // dashed-line cap, any alignment on this
                 // ring, solid or
@@ -6999,7 +7007,10 @@ fn rasterize_metafile_shape(
                 };
                 let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
                 if (dash_cap_on
-                    && (width >= (r - l).min(b - t) || matches!(paint.style.alignment, 2 | 3)))
+                    && width >= (r - l).min(b - t)
+                    // The outside ring's grown centreline
+                    // does not degenerate at this width.
+                    && !matches!(paint.style.alignment, 2 | 3))
                     || (tip_radii.is_none()
                         && !paint.style.compound.is_empty()
                         && width >= (r - l).min(b - t)
@@ -7100,13 +7111,25 @@ fn rasterize_metafile_shape(
                                         .traversed(0.0, theta.rem_euclid(std::f64::consts::TAU));
                                     if dash_cap_on {
                                         let (rx, ry) = ((r - l) as f64 / 2.0, (b - t) as f64 / 2.0);
+                                        // Centreline radii: grown
+                                        // on the outside ring
+                                        // (Left/Outset), shrunk
+                                        // on the inside ring.
+                                        let sign = if matches!(paint.style.alignment, 2 | 3) {
+                                            1.0
+                                        } else {
+                                            -1.0
+                                        };
                                         cv.dash_plot_curved(
                                             x,
                                             y,
                                             &paint,
                                             distance,
                                             (cx, cy),
-                                            (rx - width as f64 / 2.0, ry - width as f64 / 2.0),
+                                            (
+                                                rx + sign * width as f64 / 2.0,
+                                                ry + sign * width as f64 / 2.0,
+                                            ),
                                             (0.0, arc_len.perimeter()),
                                             1.0,
                                             |boundary| arc_len.angle_at(boundary),
@@ -7359,13 +7382,16 @@ fn rasterize_metafile_shape(
                 // A round/triangle dashed-line cap
                 // (DashedLineCapType) is reproduced on the
                 // arc portion narrower than the smaller
-                // diameter, as on the ellipse ring (see
-                // `dash_plot_curved`), for arc, pie and
-                // chord alike; the connecting/closing
+                // diameter, and at any width on the
+                // outside ring (its grown centreline does
+                // not degenerate), as on the ellipse ring
+                // (see `dash_plot_curved`), for arc, pie
+                // and chord alike; the connecting/closing
                 // straight segments paint their own dash
                 // caps through `segment`. A pen at least
-                // the smaller diameter wide, or a zero
-                // sweep, still fails cleanly. Non-flat line caps (MS-EMFPLUS
+                // the smaller diameter wide on the inside
+                // ring, or a zero sweep, still fails
+                // cleanly. Non-flat line caps (MS-EMFPLUS
                 // LineCapType: square centred on the last
                 // point with the line width, round disc of
                 // diameter the width, triangle of base the
@@ -7444,7 +7470,6 @@ fn rasterize_metafile_shape(
                     || (matches!(paint.style.alignment, 2 | 3 | 4)
                         && arc.kind != MetafileArcKind::Arc
                         && arc.sweep == 0.0)
-                    || (dash_cap_on && ring_outside)
                     || (paint.style.tip.is_none()
                         && !paint.style.compound.is_empty()
                         && paint.width >= (r - l).min(b - t)
@@ -7458,7 +7483,9 @@ fn rasterize_metafile_shape(
                             || paint.style.tip.is_some()
                             || !paint.style.compound.is_empty()
                             || arc.sweep == 0.0 && arc.kind != MetafileArcKind::Arc))
-                    || (dash_cap_on && (paint.width >= (r - l).min(b - t) || arc.sweep == 0.0))
+                    || (dash_cap_on
+                        && ((paint.width >= (r - l).min(b - t) && !ring_outside)
+                            || arc.sweep == 0.0))
                     || (caps
                         && (arc.connect.is_some()
                             || arc.sweep == 0.0
@@ -7658,13 +7685,20 @@ fn rasterize_metafile_shape(
                                         // distance along the arc.
                                         let start_cum =
                                             arc_len.at(arc.start.rem_euclid(std::f64::consts::TAU));
+                                        // Centreline radii: grown
+                                        // on the outside ring,
+                                        // shrunk on the inside.
+                                        let sign = if ring_outside { 1.0 } else { -1.0 };
                                         cv.dash_plot_curved(
                                             x,
                                             y,
                                             &paint,
                                             distance,
                                             (cx, cy),
-                                            (rx - width as f64 / 2.0, ry - width as f64 / 2.0),
+                                            (
+                                                rx + sign * width as f64 / 2.0,
+                                                ry + sign * width as f64 / 2.0,
+                                            ),
                                             (
                                                 phase,
                                                 phase + arc_len.traversed(arc.start, arc.sweep),
@@ -17924,9 +17958,16 @@ mod tests {
     /// the diameter, centred on the dash boundary point
     /// of the ring centreline along the tangent, under
     /// the dash pattern/offset and inside compound line
-    /// stripes. A pen at least the smaller diameter
-    /// wide, or Outset alignment, fails cleanly (AC27);
-    /// the non-circular outline is covered by
+    /// stripes. On the outside ring (Outset/Left on an
+    /// ellipse, the travel side that is outside on an
+    /// arc/pie) the pen is positioned outside/to the
+    /// left of the theoretical line (MS-EMFPLUS
+    /// PenAlignment), so the caps centre on the grown
+    /// centreline ellipse instead, at any width (the
+    /// grown centreline does not degenerate); a pen at
+    /// least the smaller diameter wide on the inside
+    /// ring fails cleanly (AC27). The non-circular
+    /// outline is covered by
     /// `decode_to_rgb24_metafile_emf_plus_pen_compound_dash_cap_elliptical`.
     /// Before this, every such outline decoded to
     /// `None`.
@@ -18101,9 +18142,98 @@ mod tests {
             ),
             (red, red, green, red)
         );
-        // Outside the subset, dashed-line caps fail
-        // cleanly: a pen as wide as the smaller
-        // diameter, and Outset alignment.
+        // Outside ring: PenAlignment after
+        // DashedLineData (flags add PenAlignment 0x200).
+        // The width-2 ring is radii 4..6 about (6,6),
+        // its centreline radius 5; the round/triangle
+        // cap disc/triangle of half-width 1 centred on
+        // each dash boundary of that centreline reaches
+        // (7,1), (2,2), (10,4), (0,6) and (4,10)/(8,10)
+        // in the gaps, while (8,1) and (5,10) stay
+        // green. Left (2) takes the same outside ring
+        // on the clockwise ellipse.
+        let aligned = |dash_cap: u32, alignment: u32, record: &[u8]| {
+            let mut optional = dwords(&[5, dash_cap, 2]);
+            optional.extend_from_slice(&floats(&[2.0, 2.0]));
+            optional.extend_from_slice(&dwords(&[alignment]));
+            draw(0x360, 2.0, &optional, record).unwrap()
+        };
+        for dash_cap in [2, 3] {
+            let img = aligned(dash_cap, 3, &ellipse);
+            assert_eq!(
+                (
+                    px(&img, 7, 1),
+                    px(&img, 8, 1),
+                    px(&img, 2, 2),
+                    px(&img, 10, 4),
+                    px(&img, 0, 6),
+                    px(&img, 4, 10),
+                    px(&img, 5, 10),
+                    px(&img, 8, 10)
+                ),
+                (red, green, red, red, red, red, green, red)
+            );
+        }
+        let img = aligned(2, 2, &ellipse);
+        assert_eq!(px(&img, 7, 1), red);
+        // A clockwise arc under Left and a pie under
+        // Outset share the outside ring's caps; a
+        // counterclockwise arc under Right is the
+        // outside ring too, its caps pointing against
+        // the reversed travel ((4,1)/(8,1)/(0,5) paint
+        // only with the round cap, not flat).
+        let img = aligned(2, 2, &arc);
+        assert_eq!(
+            (px(&img, 0, 6), px(&img, 4, 10), px(&img, 5, 10)),
+            (red, red, green)
+        );
+        let img = aligned(2, 3, &pie);
+        assert_eq!(
+            (px(&img, 4, 10), px(&img, 5, 10), px(&img, 8, 10)),
+            (red, green, red)
+        );
+        let img = aligned(2, 4, &arc_ccw);
+        assert_eq!(
+            (
+                px(&img, 4, 1),
+                px(&img, 5, 1),
+                px(&img, 8, 1),
+                px(&img, 0, 5)
+            ),
+            (red, green, red, red)
+        );
+        let img = aligned(0, 4, &arc_ccw);
+        assert_eq!((px(&img, 4, 1), px(&img, 0, 5)), (green, green));
+        // Compound {0, .5} at width 4 under Outset
+        // (flags add CompoundLine 0x400; alignment then
+        // compound count in optional-data order): the
+        // cap paints only in the outer line stripe —
+        // (0,0) and (11,2) red, (7,1) inside the cap
+        // disc but in the inner compound space green.
+        let mut optional = dwords(&[5, 2, 2]);
+        optional.extend_from_slice(&floats(&[1.0, 1.0]));
+        optional.extend_from_slice(&dwords(&[3, 2]));
+        optional.extend_from_slice(&floats(&[0.0, 0.5]));
+        let img = draw(0x760, 4.0, &optional, &ellipse).unwrap();
+        assert_eq!(
+            (px(&img, 0, 0), px(&img, 7, 1), px(&img, 11, 2)),
+            (red, green, red)
+        );
+        // A pen as wide as the smaller diameter on the
+        // outside ring paints (grown centreline radius
+        // 8, cap half-width 4): (1,0) and (3,2) are cap
+        // pixels in the gap, (6,0) stays green.
+        let mut optional = dwords(&[5, 2, 2]);
+        optional.extend_from_slice(&floats(&[2.0, 2.0]));
+        optional.extend_from_slice(&dwords(&[3]));
+        let img = draw(0x360, 8.0, &optional, &ellipse).unwrap();
+        assert_eq!(
+            (px(&img, 1, 0), px(&img, 6, 0), px(&img, 3, 2)),
+            (red, green, red)
+        );
+        // Outside the subset, dashed-line caps still
+        // fail cleanly: a pen as wide as the smaller
+        // diameter on the inside ring.
         let wide_ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
         let mut optional = dwords(&[5, 2, 2]);
         optional.extend_from_slice(&floats(&[2.0, 2.0]));
@@ -18111,11 +18241,6 @@ mod tests {
         let wide_arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
         assert!(draw(0x160, 8.0, &optional, &wide_arc).is_none());
         assert!(draw(0x160, 8.0, &optional, &ellipse).is_none());
-        // PenAlignment Outset (3) after DashedLineData.
-        let mut optional = dwords(&[5, 2, 2]);
-        optional.extend_from_slice(&floats(&[2.0, 2.0]));
-        optional.extend_from_slice(&dwords(&[3]));
-        assert!(draw(0x360, 2.0, &optional, &ellipse).is_none());
     }
 
     /// EMF+ compound line (ENG-4): EmfPlusCompoundLineData
@@ -18573,9 +18698,11 @@ mod tests {
     /// the shape at both ends of each dash) paints
     /// into each gap centred on the dash boundary
     /// point of the centreline ellipse along its
-    /// parametric tangent. A pen at least the smaller
-    /// diameter wide, or Outset alignment for a dash
-    /// cap, still fails cleanly (AC27). Before this,
+    /// parametric tangent — on the outside ring
+    /// (Outset) centred on the centreline ellipse
+    /// grown by half the width instead. A pen at
+    /// least the smaller diameter wide on the inside
+    /// ring still fails cleanly (AC27). Before this,
     /// every such outline decoded to `None`.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_compound_dash_cap_elliptical() {
@@ -18763,17 +18890,49 @@ mod tests {
             (px(&img, 6, 1), px(&img, 2, 5), px(&img, 9, 7)),
             (red, green, green)
         );
+        // Outset alignment: the ring is radii
+        // (6,4)..(8,6), its centreline (7,5); the round
+        // cap reaches (2,0)/(3,0), (0,5), (11,9) and
+        // (7,10) in the gaps, the triangle only (2,0)
+        // and (11,9) along the centreline.
+        let outset = |dash_cap: u32| {
+            let mut optional = dwords(&[5, dash_cap, 2]);
+            optional.extend_from_slice(&floats(&[2.0, 2.0]));
+            optional.extend_from_slice(&dwords(&[3])); // Outset
+            draw(0x360, 2.0, &optional, &ellipse).unwrap()
+        };
+        let img = outset(2);
+        assert_eq!(
+            (
+                px(&img, 2, 0),
+                px(&img, 3, 0),
+                px(&img, 4, 0),
+                px(&img, 0, 5),
+                px(&img, 11, 9),
+                px(&img, 10, 9),
+                px(&img, 7, 10)
+            ),
+            (red, red, green, red, red, green, red)
+        );
+        let img = outset(3);
+        assert_eq!(
+            (
+                px(&img, 2, 0),
+                px(&img, 3, 0),
+                px(&img, 0, 5),
+                px(&img, 11, 9)
+            ),
+            (red, green, green, red)
+        );
         // Outside the subset, compound/dash-cap outlines
         // fail cleanly: a pen as wide as the smaller
-        // diameter, and Outset alignment for a dash cap.
+        // diameter on the inside ring.
         assert!(draw(0x400, 8.0, &compound(&[0.0, 0.5]), &ellipse).is_none());
         assert!(draw(0x400, 8.0, &compound(&[0.0, 0.5]), &arc).is_none());
         let mut optional = dwords(&[5, 2, 2]);
         optional.extend_from_slice(&floats(&[2.0, 2.0]));
         assert!(draw(0x160, 8.0, &optional, &ellipse).is_none());
         assert!(draw(0x160, 8.0, &optional, &arc).is_none());
-        optional.extend_from_slice(&dwords(&[3])); // Outset
-        assert!(draw(0x360, 2.0, &optional, &ellipse).is_none());
     }
 
     /// EMF+ compound line + dashed-line cap on a
