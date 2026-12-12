@@ -3987,7 +3987,15 @@ impl MetafileState {
     /// ANIMATEPALETTE): `index` names the object (EMF), or
     /// `None` targets the DC palette (WMF). Animate only
     /// replaces entries flagged PC_RESERVED. The DC copy is
-    /// kept in sync when it shares the object.
+    /// kept in sync when it shares the object. Playback is
+    /// the GDI SetPaletteEntries/AnimatePalette call: a
+    /// range running past the end of the palette applies
+    /// only to the entries that exist, a start at or past
+    /// the end (or a zero count) sets nothing, and neither
+    /// fails playback; with no palette selected the WMF
+    /// records have no destination and leave the default
+    /// palette in place. Naming a nonexistent or
+    /// non-palette object (EMF) stays malformed.
     fn set_palette_entries(
         &mut self,
         index: Option<usize>,
@@ -4000,17 +4008,17 @@ impl MetafileState {
                 MetafileObject::Palette(palette) => palette.clone(),
                 _ => return None,
             },
-            None => self
-                .dc
-                .palette
-                .clone()
-                .unwrap_or_else(|| Arc::new(Vec::new())),
+            None => match self.dc.palette.clone() {
+                Some(palette) => palette,
+                None => return Some(()),
+            },
         };
         let mut next = (*current).clone();
-        if start.checked_add(entries.len())? > next.len() {
-            return None;
+        if start >= next.len() {
+            return Some(());
         }
-        for (i, entry) in entries.into_iter().enumerate() {
+        let count = entries.len().min(next.len() - start);
+        for (i, entry) in entries.into_iter().take(count).enumerate() {
             if !animate || next[start + i].1 & 1 != 0 {
                 next[start + i] = entry;
             }
@@ -9915,7 +9923,9 @@ impl MetafileMapping {
 /// RESIZEPALETTE/ANIMATEPALETTE in both formats, with the
 /// LogPalette version pinned to 0x0300, a zero-entry EMF
 /// palette failing, an out-of-range EMR_RESIZEPALETTE
-/// ignored as Windows playback does, and deleting the
+/// ignored as Windows playback does, entry ranges past
+/// the palette end applying partially as the GDI call
+/// does, and deleting the
 /// selected palette restoring the default; the default
 /// palette's static colours when none is selected), solid/null/
 /// dashed-cosmetic, PS_USERSTYLE, and wide geometric dashed pen and solid/null/hatched/pattern brush
@@ -32225,6 +32235,210 @@ mod tests {
         wmf.extend_from_slice(&wmf_record(0x041F, &p));
         let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 2), 96, &wmf)).unwrap();
         assert_eq!(&img.rgb24[6..9], [70, 80, 90]);
+    }
+
+    /// Palette-entry range semantics (MS-EMF 2.3.8.8
+    /// EMR_SETPALETTEENTRIES ihPal/Start/NumberofEntries +
+    /// LogPaletteEntry 2.2.18, whose Reserved byte MUST be
+    /// ignored; MS-WMF 2.3.5.19 META_SETPALENTRIES and
+    /// 2.3.5.1 META_ANIMATEPALETTE over the Palette Object
+    /// 2.2.1.3 Start/NumberOfEntries, PaletteEntry 2.2.2.13):
+    /// playback is the GDI SetPaletteEntries/AnimatePalette
+    /// call, which sets only the entries that exist — a
+    /// range running past the end of the palette applies
+    /// partially (the return value is the number set), a
+    /// start at or past the end or a zero count sets
+    /// nothing, and neither fails playback. ANIMATEPALETTE
+    /// still only touches PC_RESERVED destination entries
+    /// within the clamped range. With no palette selected
+    /// (WMF) the records have no destination and must not
+    /// replace the default palette with an empty one.
+    /// Naming a nonexistent or non-palette object (EMF) and
+    /// a body too short for the declared count stay
+    /// malformed. EMF has no ANIMATEPALETTE record.
+    #[test]
+    fn decode_to_rgb24_metafile_palette_entries_range() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let u32s = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * img.width as usize + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        // EMF palette ih=1, three entries, selected.
+        let emf_palette = |entries: &[[u8; 4]]| {
+            let mut p = u32s(&[1]);
+            p.extend_from_slice(&0x0300u16.to_le_bytes());
+            p.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in entries {
+                p.extend_from_slice(e);
+            }
+            let mut recs = emf_rec(49, &p); // CREATEPALETTE
+            recs.extend_from_slice(&emf_rec(48, &u32s(&[1]))); // SELECTPALETTE
+            recs
+        };
+        let emf_set = |ih: u32, start: u32, entries: &[[u8; 4]]| {
+            let mut p = u32s(&[ih, start, entries.len() as u32]);
+            for e in entries {
+                p.extend_from_slice(e);
+            }
+            emf_rec(50, &p) // SETPALETTEENTRIES
+        };
+        let emf_pixel = |index: u32, x: i32, y: i32| {
+            let mut p = Vec::new();
+            for n in [x, y] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p.extend_from_slice(&(0x0100_0000 | index).to_le_bytes());
+            emf_rec(15, &p) // SETPIXELV palette-index colour
+        };
+        let base = [[10, 20, 30, 0], [40, 50, 60, 0], [70, 80, 90, 0]];
+
+        // Partial apply: start 2 of 3 entries with 3 declared
+        // sets only entry 2 (its Reserved byte 0xFF is
+        // ignored); start at/past the end and count 0 (at 0,
+        // at the end, and with a trailing entry in the body)
+        // set nothing and playback continues.
+        let mut recs = emf_palette(&base);
+        recs.extend_from_slice(&emf_set(
+            1,
+            2,
+            &[[201, 202, 203, 0xFF], [1, 1, 1, 0], [2, 2, 2, 0]],
+        ));
+        recs.extend_from_slice(&emf_set(1, 3, &[[3, 3, 3, 0]]));
+        recs.extend_from_slice(&emf_set(1, 99, &[[4, 4, 4, 0], [5, 5, 5, 0]]));
+        recs.extend_from_slice(&emf_set(1, 0, &[]));
+        recs.extend_from_slice(&emf_set(1, 3, &[]));
+        let mut p = u32s(&[1, 0, 0]); // count 0, one trailing entry
+        p.extend_from_slice(&[6, 6, 6, 0]);
+        recs.extend_from_slice(&emf_rec(50, &p));
+        recs.extend_from_slice(&emf_pixel(0, 0, 1));
+        recs.extend_from_slice(&emf_pixel(1, 1, 0));
+        recs.extend_from_slice(&emf_pixel(2, 3, 2));
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(px(&img, 0, 1), [10, 20, 30]);
+        assert_eq!(px(&img, 1, 0), [40, 50, 60]);
+        assert_eq!(px(&img, 3, 2), [201, 202, 203]); // partial tail
+        assert_eq!(px(&img, 3, 0), [0, 0, 0]);
+
+        // Malformed EMF forms fail cleanly: ihPal naming no
+        // object, ihPal naming a brush, a body short of the
+        // declared count, and a truncated header.
+        let mut bad = emf_palette(&base);
+        bad.extend_from_slice(&emf_set(7, 0, &[[1, 2, 3, 0]]));
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        let mut bad = emf_palette(&base);
+        bad.extend_from_slice(&emf_rec(39, &u32s(&[2, 0, 0x0000_00FF, 0]))); // brush ih=2
+        bad.extend_from_slice(&emf_set(2, 0, &[[1, 2, 3, 0]]));
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        let mut bad = emf_palette(&base);
+        let mut p = u32s(&[1, 0, 2]); // declares 2, carries 1
+        p.extend_from_slice(&[1, 2, 3, 0]);
+        bad.extend_from_slice(&emf_rec(50, &p));
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        let mut bad = emf_palette(&base);
+        bad.extend_from_slice(&emf_rec(50, &u32s(&[1, 0]))); // no count
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+
+        // WMF: entry 1 is PC_RESERVED, entries 0/2 are not.
+        let wmf_palette = |entries: &[[u8; 4]]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0x0300u16.to_le_bytes());
+            p.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in entries {
+                p.extend_from_slice(e);
+            }
+            let mut recs = wmf_record(0x00F7, &p); // CREATEPALETTE slot 0
+            recs.extend_from_slice(&wmf_record(0x0234, &0u16.to_le_bytes()));
+            recs
+        };
+        let wmf_entries = |function: u16, start: u16, entries: &[[u8; 4]]| {
+            let mut p = Vec::new();
+            for n in [start, entries.len() as u16] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            for e in entries {
+                p.extend_from_slice(e);
+            }
+            wmf_record(function, &p)
+        };
+        let wmf_pixel = |index: u32, x: i16, y: i16| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&(0x0100_0000 | index).to_le_bytes());
+            for n in [y, x] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            wmf_record(0x041F, &p) // SETPIXEL
+        };
+        let wmf_base = [[10, 20, 30, 0], [40, 50, 60, 1], [70, 80, 90, 0]];
+        // ANIMATEPALETTE start 1 count 4: entry 1 (reserved)
+        // animates, entry 2 (not reserved) does not, and the
+        // two entries past the end clamp away.
+        // SETPALENTRIES start 2 count 3 then partially sets
+        // entry 2. Start at/past the end and count 0 are
+        // no-ops for both records.
+        let mut recs = wmf_palette(&wmf_base);
+        recs.extend_from_slice(&wmf_entries(
+            0x0436,
+            1,
+            &[[211, 212, 213, 1], [7, 7, 7, 0], [8, 8, 8, 0], [9, 9, 9, 0]],
+        ));
+        recs.extend_from_slice(&wmf_entries(
+            0x0037,
+            2,
+            &[[221, 222, 223, 0], [11, 11, 11, 0], [12, 12, 12, 0]],
+        ));
+        recs.extend_from_slice(&wmf_entries(0x0436, 3, &[[13, 13, 13, 1]]));
+        recs.extend_from_slice(&wmf_entries(0x0037, 99, &[[14, 14, 14, 0]]));
+        recs.extend_from_slice(&wmf_entries(0x0436, 0, &[]));
+        recs.extend_from_slice(&wmf_entries(0x0037, 3, &[]));
+        recs.extend_from_slice(&wmf_pixel(0, 0, 2));
+        recs.extend_from_slice(&wmf_pixel(1, 2, 0));
+        recs.extend_from_slice(&wmf_pixel(2, 3, 1));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 0, 2), [10, 20, 30]);
+        assert_eq!(px(&img, 2, 0), [211, 212, 213]); // animated
+        assert_eq!(px(&img, 3, 1), [221, 222, 223]); // partial tail
+        assert_eq!(px(&img, 3, 2), [0, 0, 0]);
+
+        // No palette selected: both records are no-ops and
+        // the default palette still resolves (index 1 dark
+        // red, index 249 static red), instead of an empty
+        // palette replacing it.
+        let mut recs = wmf_entries(0x0037, 0, &[[1, 2, 3, 0]]);
+        recs.extend_from_slice(&wmf_entries(0x0436, 0, &[[4, 5, 6, 1]]));
+        recs.extend_from_slice(&wmf_entries(0x0037, 0, &[]));
+        recs.extend_from_slice(&wmf_pixel(1, 1, 2));
+        recs.extend_from_slice(&wmf_pixel(249, 3, 0));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!(px(&img, 1, 2), [128, 0, 0]);
+        assert_eq!(px(&img, 3, 0), [255, 0, 0]);
+
+        // Malformed WMF bodies fail cleanly: declared count
+        // past the body, and a header with no count word.
+        let mut bad = wmf_palette(&wmf_base);
+        let mut p = Vec::new();
+        for n in [0u16, 2] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&[1, 2, 3, 0]);
+        bad.extend_from_slice(&wmf_record(0x0037, &p));
+        assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &bad)).is_none());
+        let mut bad = wmf_palette(&wmf_base);
+        bad.extend_from_slice(&wmf_record(0x0436, &0u16.to_le_bytes()));
+        assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &bad)).is_none());
     }
 
     /// Delete-object semantics (MS-EMF 2.3.8.3 + 3.1.1.1,
