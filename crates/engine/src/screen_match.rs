@@ -10517,6 +10517,13 @@ enum EmfPlusSaved {
 
 struct EmfPlusState {
     seen: bool,
+    /// An EMF+ record has been played: EmfPlusHeader
+    /// specifies the start of the EMF+ data
+    /// (MS-EMFPLUS 2.3.3.3), so it is only well-formed as
+    /// the first record, and EmfPlusEndOfFile (2.3.3.1)
+    /// is the last, so no record may follow it.
+    records_seen: bool,
+    ended: bool,
     /// GDI records are being played (after EmfPlusGetDC,
     /// until the next EMF+ comment); otherwise the GDI
     /// records of a dual metafile are the fallback rendering
@@ -10586,6 +10593,8 @@ impl EmfPlusState {
     fn new(canvas: (i64, i64, i64, i64)) -> Self {
         Self {
             seen: false,
+            records_seen: false,
+            ended: false,
             gdi_play: false,
             dpi: (96.0, 96.0),
             objects: vec![None; 64],
@@ -13293,20 +13302,39 @@ impl EmfPlusState {
                 return None;
             }
             let body = &body[..data_size];
+            if self.ended {
+                return None;
+            }
+            let first = !self.records_seen;
+            self.records_seen = true;
             match kind {
-                // EmfPlusHeader: version, flags, logical DPI.
-                // The dual bit (flags & 1) needs no action:
-                // EMF+ content plays either way and the GDI
-                // fallback is suppressed unless GetDC asks.
+                // EmfPlusHeader (MS-EMFPLUS 2.3.3.3):
+                // exactly Version, EmfPlusFlags, LogicalDpiX,
+                // LogicalDpiY (Size 0x1C, DataSize 0x10),
+                // first in the stream. Version is an
+                // EmfPlusGraphicsVersion (2.2.2.19), checked
+                // as in the graphics objects. The record
+                // Flags carry only the D (dual) bit and
+                // EmfPlusFlags only the V (display reference
+                // DC) bit, the rest reserved and MUST be
+                // ignored; neither changes EMF+ playback,
+                // which suppresses the GDI fallback unless
+                // EmfPlusGetDC asks for it, dual or not.
                 0x4001 => {
+                    if !first || body.len() != 16 || !emf_plus_version_ok(body, 0) {
+                        return None;
+                    }
                     let dpi_x = rd_u32(body, 8)?;
                     let dpi_y = rd_u32(body, 12)?;
                     if dpi_x > 0 && dpi_y > 0 && dpi_x <= 10000 && dpi_y <= 10000 {
                         self.dpi = (dpi_x as f64, dpi_y as f64);
                     }
                 }
-                // EmfPlusEndOfFile / EmfPlusComment: inert.
-                0x4002 | 0x4003 => {}
+                // EmfPlusEndOfFile: the last EMF+ record;
+                // anything after it is malformed framing.
+                0x4002 => self.ended = true,
+                // EmfPlusComment: inert.
+                0x4003 => {}
                 // EmfPlusGetDC: following GDI records play.
                 0x4004 => self.gdi_play = true,
                 // EmfPlusObject: flags hold the continue bit,
@@ -19000,6 +19028,140 @@ mod tests {
             stream.extend_from_slice(&bad_objects[index]);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
+    }
+
+    /// EMF+ EmfPlusHeader (ENG-4, MS-EMFPLUS 2.3.3.3): the
+    /// record is exactly 0x1C bytes (DataSize 0x10: Version,
+    /// EmfPlusFlags, LogicalDpiX, LogicalDpiY) and specifies
+    /// the start of the EMF+ data, embedded in the
+    /// EMR_COMMENT_EMFPLUS record (MS-EMF 2.3.3.2) right
+    /// after the EMF header. Version is an
+    /// EmfPlusGraphicsVersion (2.2.2.19): MetafileSignature
+    /// 0xDBC01 over a GraphicsVersion of 1 or 2 (2.1.1.12),
+    /// so a zeroed, unknown-version or wrong-signature
+    /// Version is malformed exactly as in the graphics
+    /// objects. The record Flags carry only the D (dual)
+    /// bit, the rest reserved and MUST be ignored; dual
+    /// changes nothing for EMF+ playback, which plays the
+    /// EMF+ records and suppresses the GDI fallback unless
+    /// an EmfPlusGetDC record (2.3.3.2) asks for it
+    /// (metafile structure, 1.3.1). EmfPlusFlags carry only
+    /// the V bit (recorded against a display rather than a
+    /// printer reference DC), the rest reserved and MUST be
+    /// ignored; neither bit changes the raster, the
+    /// LogicalDpi pair being what page units scale by. A
+    /// second header, a header after other EMF+ records, or
+    /// any EMF+ record after EmfPlusEndOfFile (2.3.3.1, the
+    /// last EMF+ record) is malformed framing and fails
+    /// cleanly rather than repainting under a new header.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_header() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = |flags: u16, version: u32, emf_plus_flags: u32| {
+            plus(0x4001, flags, &dwords(&[version, emf_plus_flags, 96, 96]))
+        };
+        // Inline FillRects of the compressed rect (0,0,1,1).
+        let mut fill_data = dwords(&[0xFF11_2233, 1]);
+        for n in [0i16, 0, 1, 1] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill = plus(0x400A, 0xC000, &fill_data);
+        let eof = plus(0x4002, 0, &[]);
+        let mut want = vec![0u8; 4 * 3 * 3];
+        want[0..3].copy_from_slice(&[17, 34, 51]);
+        // Both graphics versions, dual set or clear, reserved
+        // record-flag bits set, and every EmfPlusFlags
+        // combination of the V bit with reserved bits paint
+        // the same single pixel; a GDI fallback rectangle
+        // after the comment is suppressed either way.
+        let mut gdi_rect = Vec::new();
+        gdi_rect.extend_from_slice(&43u32.to_le_bytes());
+        gdi_rect.extend_from_slice(&40u32.to_le_bytes());
+        for n in [0i32, 0, 4, 3, 0, 0, 4, 3] {
+            gdi_rect.extend_from_slice(&n.to_le_bytes());
+        }
+        for version in [0xDBC0_1001, 0xDBC0_1002] {
+            for flags in [0u16, 1, 0xFFFE, 0xFFFF] {
+                for emf_plus_flags in [0, 1, 0xFFFF_FFFE, 0xFFFF_FFFF] {
+                    let mut stream = header(flags, version, emf_plus_flags);
+                    stream.extend_from_slice(&fill);
+                    stream.extend_from_slice(&eof);
+                    let mut records = comment(&stream);
+                    records.extend_from_slice(&gdi_rect);
+                    let img = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+                    assert_eq!((img.width, img.height), (4, 3));
+                    assert_eq!(img.rgb24, want);
+                }
+            }
+        }
+        // Malformed Version: zeroed, unknown graphics
+        // version, wrong signature, signature with no
+        // version.
+        for version in [0, 0xDBC0_1003, 0x1234_1002, 0xDBC0_1000] {
+            let mut stream = header(1, version, 1);
+            stream.extend_from_slice(&fill);
+            stream.extend_from_slice(&eof);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+        // Malformed size: DataSize short of the four dwords
+        // or carrying a fifth.
+        for data in [
+            dwords(&[0xDBC0_1002, 1, 96]),
+            dwords(&[0xDBC0_1002, 1, 96, 96, 0]),
+            Vec::new(),
+        ] {
+            let mut stream = plus(0x4001, 0, &data);
+            stream.extend_from_slice(&fill);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+        // Malformed framing: a second header mid-stream, a
+        // header that is not the first EMF+ record, and
+        // records after EmfPlusEndOfFile (in the same comment
+        // or a later one).
+        let good = header(0, 0xDBC0_1002, 1);
+        let mut second = good.clone();
+        second.extend_from_slice(&fill);
+        second.extend_from_slice(&good);
+        second.extend_from_slice(&eof);
+        let mut late = fill.clone();
+        late.extend_from_slice(&good);
+        let mut after_eof = good.clone();
+        after_eof.extend_from_slice(&eof);
+        after_eof.extend_from_slice(&fill);
+        for stream in [second, late, after_eof] {
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+        let mut stream = good.clone();
+        stream.extend_from_slice(&fill);
+        stream.extend_from_slice(&eof);
+        let mut records = comment(&stream);
+        records.extend_from_slice(&comment(&fill));
+        assert!(decode_to_rgb24(&wrap_emf(&records)).is_none());
     }
 
     /// EMF+ EmfPlusSerializableObject (ENG-4, MS-EMFPLUS
