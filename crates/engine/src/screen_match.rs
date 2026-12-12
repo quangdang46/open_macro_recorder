@@ -2843,19 +2843,28 @@ fn emf_pattern_brush(rec: &[u8], mono: bool, palette: Option<&MetafilePalette>) 
 /// (their offset depends on the carrying record: directly
 /// after the 10-byte header in a blit, after the partial
 /// Bitmap16 and Reserved fields in
-/// META_CREATEPATTERNBRUSH). Monochrome (1bpp, returned
-/// as a 0/255 mask with the flag set) and 24/32bpp colour
-/// bitmaps are reproduced; other depths are palette
-/// indices with no colour table in the record and return
-/// `None`.
+/// META_CREATEPATTERNBRUSH). Width and Height are signed
+/// 16-bit fields, so a negative value fails rather than
+/// decoding as a huge unsigned size. The row stride is
+/// computed from the spec's Bits length formula
+/// `(((Width * BitsPixel + 15) >> 4) << 1) * Height`
+/// (the same formula META_CREATEPATTERNBRUSH gives for
+/// its Pattern field); the WidthBytes field is not
+/// consulted, as GDI's CreateBitmapIndirect likewise
+/// recomputes the scan-line width from width and depth.
+/// Monochrome (1bpp, returned as a 0/255 mask with the
+/// flag set) and 24/32bpp colour bitmaps are reproduced;
+/// other depths are palette indices with no colour
+/// table in the record and no spec-pinned palette to
+/// resolve them against, and return `None`.
 fn wmf_bitmap16(bytes: &[u8], bits: &[u8]) -> Option<(Rgb24Image, bool)> {
-    let width = rd_u16(bytes, 2)? as i64;
-    let height = rd_u16(bytes, 4)? as i64;
-    let stride = rd_u16(bytes, 6)? as usize;
+    let width = rd_i16(bytes, 2)? as i64;
+    let height = rd_i16(bytes, 4)? as i64;
     let (planes, bpp) = (*bytes.get(8)?, *bytes.get(9)?);
     if planes != 1 || width <= 0 || height <= 0 || width * height > LENIENT_BMP_MAX_PIXELS {
         return None;
     }
+    let stride = (((width * bpp as i64 + 15) >> 4) << 1) as usize;
     if bpp == 1 {
         return mono_pattern_image(width, height, stride, bits, false).map(|img| (img, true));
     }
@@ -9740,7 +9749,7 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, flood fill (EMR_EXTFLOODFILL and WMF META_FLOODFILL/META_EXTFLOODFILL: border/surface fill with the current brush over the canvas as drawn so far, clip-bounded), gradient fill (EMR_GRADIENTFILL RECT_H/RECT_V/TRIANGLE: linear vertex-colour interpolation at pixel centres, TriVertex Alpha ignored, clip-bounded), WMF PatBlt and META_BITBLT/META_STRETCHBLT over an embedded Bitmap16 (mono 0/1 bits converting to the text/bk colours; the without-bitmap playback-DC form only for source-free ROPs), rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, flood fill (EMR_EXTFLOODFILL and WMF META_FLOODFILL/META_EXTFLOODFILL: border/surface fill with the current brush over the canvas as drawn so far, clip-bounded), gradient fill (EMR_GRADIENTFILL RECT_H/RECT_V/TRIANGLE: linear vertex-colour interpolation at pixel centres, TriVertex Alpha ignored, clip-bounded), WMF PatBlt and META_BITBLT/META_STRETCHBLT over an embedded Bitmap16 (mono 0/1 bits converting to the text/bk colours, signed Width/Height and the row stride computed from Width*BitsPixel per the MS-WMF 2.2.2.1 Bits length formula with WidthBytes ignored, palette-index depths still failing cleanly for want of a spec-pinned palette; the without-bitmap playback-DC form only for source-free ROPs), rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines and dash origin on a
@@ -27600,6 +27609,45 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
         assert_eq!(decoded.rgb24, [[0, 0, 255], [0, 0, 255]].concat());
 
+        // Bitmap16 row stride comes from the MS-WMF 2.2.2.1
+        // Bits length formula `(((Width * BitsPixel + 15)
+        // >> 4) << 1) * Height`, not the WidthBytes field:
+        // a 2x2 24bpp bitmap whose WidthBytes claims an
+        // 8-byte (DWORD-padded) stride but whose Bits are
+        // packed at the computed 6 bytes per row still
+        // blits both rows.
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+        for n in [0i16, 0, 2, 2, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        for n in [0u16, 2, 2, 8] {
+            p.extend_from_slice(&n.to_le_bytes()); // type, width, height, widthBytes
+        }
+        p.extend_from_slice(&[1, 24]); // planes, bitsPixel
+        p.extend_from_slice(&[30, 20, 10, 50, 100, 200]); // row 0: a, b
+        p.extend_from_slice(&[50, 100, 200, 30, 20, 10]); // row 1: b, a
+        let decoded = decode_to_rgb24(&wrap_wmf(&wmf_record(0x0922, &p))).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert_eq!(decoded.rgb24, [a, b, b, a].concat());
+
+        // Width/Height are signed 16-bit fields (MS-WMF
+        // 2.2.2.1): a mono Bitmap16 whose Width field is
+        // negative as an i16 (40000 as u16) fails cleanly
+        // instead of decoding as a 40000-pixel-wide bitmap
+        // cropped by the blit.
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00CC_0020u32.to_le_bytes()); // SRCCOPY
+        for n in [0i16, 0, 1, 2, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        for n in [0u16, 40000, 1, 5000] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&[1, 1]); // planes, bitsPixel
+        p.extend_from_slice(&vec![0b1000_0000; 5000]);
+        assert!(decode_to_rgb24(&wrap_wmf(&wmf_record(0x0922, &p))).is_none());
+
         // Fail-clean: an 8bpp device-dependent bitmap
         // (palette indices, no colour table), a truncated
         // bitmap, and an unknown ROP. The without-bitmap
@@ -29558,6 +29606,28 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (4, 2));
         let want: Vec<u8> = [a, b, a, b, a, b, a, b].concat();
         assert_eq!(decoded.rgb24, want);
+
+        // The Pattern length formula (MS-WMF 2.3.4.4) packs
+        // rows at `((Width * BitsPixel + 15) >> 4) << 1`
+        // bytes regardless of the WidthBytes field: a 2x2
+        // 24bpp pattern claiming WidthBytes 8 but packed
+        // at 6 bytes per row tiles both rows.
+        let mut recs = null_pen(0);
+        let mut p = Vec::new();
+        for n in [0u16, 2, 2, 8] {
+            p.extend_from_slice(&n.to_le_bytes()); // type, width, height, widthBytes
+        }
+        p.extend_from_slice(&[1, 24]); // planes, bitsPixel
+        p.extend_from_slice(&[0xFF; 4]); // Bits (ignored)
+        p.extend_from_slice(&[0xFF; 18]); // Reserved (ignored)
+        p.extend_from_slice(&[30, 20, 10, 50, 100, 200]); // row 0: a, b
+        p.extend_from_slice(&[50, 100, 200, 30, 20, 10]); // row 1: b, a
+        recs.extend_from_slice(&wmf_record(0x01F9, &p)); // META_CREATEPATTERNBRUSH
+        recs.extend_from_slice(&wmf_record(0x012D, &1u16.to_le_bytes()));
+        recs.extend_from_slice(&wmf_rect(2, 2));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert_eq!(decoded.rgb24, [a, b, b, a].concat());
 
         // WMF DIB pattern (dib_2x1 colours) as PatBlt PATCOPY
         // operand, 4x2: the 2x1 pattern tiles both ways.
