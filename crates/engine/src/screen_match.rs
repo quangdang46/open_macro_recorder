@@ -13362,6 +13362,12 @@ impl EmfPlusState {
     /// brush — returns `None`, stored unsupported and
     /// failing cleanly if the pen is used.
     fn pen_object(&self, data: &[u8]) -> Option<EmfPlusObject> {
+        // EmfPlusPen Type (MS-EMFPLUS 2.2.1.7) MUST be
+        // zero; any other value is unsupported, inert
+        // until used like the malformations below.
+        if rd_u32(data, 4)? != 0 {
+            return None;
+        }
         let flags = rd_u32(data, 8)?;
         let unit = rd_u32(data, 12)?;
         let mut width = emf_plus_f32(data, 16)?;
@@ -25621,6 +25627,206 @@ mod tests {
         assert!(draw(0x02, 1.0, &dwords(&[0x12]), &east).is_none());
         assert!(draw(0x60, 1.0, &dwords(&[1, 1]), &east).is_none());
         assert!(draw(0x01, 1.0, &floats(&[1.0, 0.0, 2.0, 0.0, 0.0, 0.0]), &east).is_none());
+    }
+
+    /// EMF+ pen-data exactness (ENG-4): MS-EMFPLUS
+    /// EmfPlusPen (2.2.1.7) Type MUST be zero, PenData
+    /// (2.2.2.33) is PenDataFlags/PenUnit/PenWidth then
+    /// OptionalData, and PenOptionalData (2.2.2.34)
+    /// fields are present exactly per PenData flags
+    /// (2.1.2.7) in fixed order/sizes (transform 24
+    /// bytes, the cap/join/miter/style/dash-cap/offset/
+    /// alignment fields 4 bytes each, dashed-line and
+    /// compound-line data count-prefixed, custom caps
+    /// size-prefixed by CustomStartCapSize /
+    /// CustomEndCapSize, 2.2.2.15 / 2.2.2.11, wrapping
+    /// an EmfPlusCustomLineCap, 2.2.1.2, whose filled
+    /// AdjustableArrow data, 2.2.2.12, is 52 bytes, so
+    /// the size dword is 60), followed by the embedded
+    /// solid brush ending the object. A pen that does
+    /// not parse exactly is unsupported: inert while
+    /// unused, failing cleanly when drawn with.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_data_exactness() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800]));
+        let line = {
+            let mut data = dwords(&[2]);
+            data.extend_from_slice(&floats(&[4.0, 6.0, 10.0, 6.0]));
+            plus(0x400D, 0, &data)
+        };
+        // Raw pen object data, Clear, and optionally a
+        // DrawLines with pen 0, on a 16x12 canvas.
+        let scene = |pen_data: &[u8], draw: bool| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, pen_data));
+            stream.extend_from_slice(&clear);
+            if draw {
+                stream.extend_from_slice(&line);
+            }
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        let pen = |pen_type: u32, flags: u32, optional: &[u8]| {
+            let mut v = dwords(&[0xDBC0_1002, pen_type, flags, 0]);
+            v.extend_from_slice(&floats(&[2.0]));
+            v.extend_from_slice(optional);
+            v.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            v
+        };
+        let arrow = |size: u32| {
+            let mut v = dwords(&[size, 0xDBC0_1002, 1]);
+            v.extend_from_slice(&floats(&[3.0, 2.0, 0.0]));
+            v.extend_from_slice(&dwords(&[1, 0, 0, 0]));
+            v.extend_from_slice(&floats(&[10.0, 1.0, 0.0, 0.0, 0.0, 0.0]));
+            v
+        };
+        // Valid baseline, asymmetric: a filled 3x2 arrow
+        // end cap at width 2 paints (11,4) and (13,6)
+        // but not (14,6) or the start side (3,6).
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&arrow(60));
+        let img = scene(&pen(0, 0x1004, &optional), true).unwrap();
+        assert_eq!(
+            (
+                px(&img, 11, 4),
+                px(&img, 13, 6),
+                px(&img, 14, 6),
+                px(&img, 3, 6)
+            ),
+            (red, red, green, green)
+        );
+        // Type MUST be zero (2.2.1.7): any other value
+        // is unsupported, inert unused, failing drawn.
+        for pen_type in [1, 2, u32::MAX] {
+            let data = pen(pen_type, 0x1004, &optional);
+            assert!(scene(&data, true).is_none(), "pen type {pen_type}");
+            let img = scene(&data, false).unwrap();
+            assert_eq!(px(&img, 11, 4), green, "pen type {pen_type} unused");
+        }
+        // Custom-cap size dword must describe the cap
+        // exactly: 60 for a filled arrow. A smaller or
+        // larger size (with the brush shifted to match
+        // the declared size where it grows) fails drawn
+        // and stays inert unused.
+        for size in [0, 56, 59, 61, 64, u32::MAX] {
+            let mut opt = dwords(&[0xFF]);
+            opt.extend_from_slice(&arrow(size));
+            if size == 64 {
+                opt.extend_from_slice(&dwords(&[0xA5A5_A5A5]));
+            }
+            let data = pen(0, 0x1004, &opt);
+            assert!(scene(&data, true).is_none(), "cap size {size}");
+            assert!(scene(&data, false).is_some(), "cap size {size} unused");
+        }
+        // Every optional field: the valid form draws,
+        // dropping its last dword (the embedded brush
+        // then shifts into the field) or inserting a
+        // stray dword before the brush fails drawn and
+        // stays inert unused.
+        let dashed = {
+            let mut v = dwords(&[2]);
+            v.extend_from_slice(&floats(&[1.0, 1.0]));
+            v
+        };
+        let compound = {
+            let mut v = dwords(&[2]);
+            v.extend_from_slice(&floats(&[0.0, 0.5]));
+            v
+        };
+        let start_arrow = {
+            let mut v = dwords(&[0xFF]);
+            v.extend_from_slice(&arrow(60));
+            v
+        };
+        let cases: [(u32, Vec<u8>); 13] = [
+            (0x01, floats(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0])),
+            (0x02, dwords(&[1])),
+            (0x04, dwords(&[1])),
+            (0x08, dwords(&[1])),
+            (0x10, floats(&[10.0])),
+            (0x20, dwords(&[1])),
+            (0x40, dwords(&[2])),
+            (0x80, floats(&[1.0])),
+            (0x100, dashed),
+            (0x200, dwords(&[0])),
+            (0x400, compound),
+            (0x802, start_arrow.clone()),
+            (0x1004, start_arrow),
+        ];
+        for (flags, optional) in &cases {
+            assert!(
+                scene(&pen(0, *flags, optional), true).is_some(),
+                "flags {flags:#x} valid"
+            );
+            let truncated = &optional[..optional.len() - 4];
+            let data = pen(0, *flags, truncated);
+            assert!(scene(&data, true).is_none(), "flags {flags:#x} truncated");
+            assert!(
+                scene(&data, false).is_some(),
+                "flags {flags:#x} truncated unused"
+            );
+            let mut extra = optional.clone();
+            extra.extend_from_slice(&dwords(&[0xA5A5_A5A5]));
+            let data = pen(0, *flags, &extra);
+            assert!(scene(&data, true).is_none(), "flags {flags:#x} extra");
+            assert!(
+                scene(&data, false).is_some(),
+                "flags {flags:#x} extra unused"
+            );
+        }
+        // An undefined PenData flag bit, and a stray
+        // dword after the embedded brush, likewise.
+        for data in [pen(0, 0x2000, &[]), {
+            let mut v = pen(0, 0, &[]);
+            v.extend_from_slice(&dwords(&[0xA5A5_A5A5]));
+            v
+        }] {
+            assert!(scene(&data, true).is_none());
+            assert!(scene(&data, false).is_some());
+        }
     }
 
     /// EMF+ pen caps (ENG-4): StartCap/EndCap
