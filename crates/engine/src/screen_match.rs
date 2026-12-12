@@ -10964,7 +10964,7 @@ impl Default for EmfPlusGraphics {
 }
 
 enum EmfPlusSaved {
-    Save(u16, Vec<EmfPlusGraphics>),
+    Save(u32, Vec<EmfPlusGraphics>),
     Container(u32, Vec<EmfPlusGraphics>),
 }
 
@@ -14331,8 +14331,9 @@ impl EmfPlusState {
                         emf_plus_f32(body, off)?;
                     }
                 }
-                // EmfPlusSetRenderingOrigin: X, Y (signed)
-                // anchor hatch patterns in device space.
+                // EmfPlusSetRenderingOrigin (2.3.6.6): X, Y
+                // (signed) anchor hatch patterns in device
+                // space; DataSize MUST be 8.
                 0x401D => {
                     if body.len() != 8 {
                         return None;
@@ -14342,8 +14343,11 @@ impl EmfPlusState {
                         rd_u32(body, 4)? as i32 as i64,
                     );
                 }
-                // Property records: anti-alias, text
-                // hint/contrast, pixel offset and
+                // Property records (MS-EMFPLUS 2.3.6.1-
+                // 2.3.6.5, 2.3.6.7-2.3.6.8): the mode rides
+                // in Flags and DataSize MUST be 0, so any
+                // body bytes are malformed. Anti-alias,
+                // text hint/contrast, pixel offset and
                 // compositing quality are accepted (see the
                 // subset note); compositing mode must be
                 // SourceOver (0) or SourceCopy (1) and is
@@ -14352,6 +14356,9 @@ impl EmfPlusState {
                 // interpolation mode is tracked, as
                 // DrawImage sampling is nearest only.
                 0x401E..=0x4024 => {
+                    if !body.is_empty() {
+                        return None;
+                    }
                     if kind == 0x4023 {
                         if flags & 0xFF > 1 {
                             return None;
@@ -14364,12 +14371,17 @@ impl EmfPlusState {
                         self.graphics_mut().interpolation = Some(flags as u32 & 0xFF);
                     }
                 }
-                // EmfPlusSave / EmfPlusRestore: the stack id is
-                // the low flag byte. Save and container blocks
+                // EmfPlusSave (2.3.7.5) / EmfPlusRestore
+                // (2.3.7.4): DataSize MUST be 4, the
+                // StackIndex alone; Flags are not used and
+                // MUST be ignored. Save and container blocks
                 // share the stack, so restoring either discards
                 // every block pushed after it.
                 0x4025 => {
-                    let id = flags & 0xFF;
+                    if body.len() != 4 {
+                        return None;
+                    }
+                    let id = rd_u32(body, 0)?;
                     if self.saved.len() >= 1024 {
                         return None;
                     }
@@ -14378,7 +14390,10 @@ impl EmfPlusState {
                     self.saved.push(EmfPlusSaved::Save(id, self.levels.clone()));
                 }
                 0x4026 => {
-                    let id = flags & 0xFF;
+                    if body.len() != 4 {
+                        return None;
+                    }
+                    let id = rd_u32(body, 0)?;
                     let pos = self.saved.iter().position(
                         |saved| matches!(saved, EmfPlusSaved::Save(saved_id, _) if *saved_id == id),
                     )?;
@@ -14387,8 +14402,9 @@ impl EmfPlusState {
                     }
                     self.saved.truncate(pos);
                 }
-                // EmfPlusBeginContainer: DestRect, SrcRect,
-                // StackIndex; the PageUnit is the low flag
+                // EmfPlusBeginContainer (2.3.7.1): DestRect,
+                // SrcRect, StackIndex (DataSize MUST be
+                // 0x24); the PageUnit is the low flag
                 // byte. The new level's world transform maps
                 // SrcRect onto DestRect (drawing in SrcRect
                 // coordinates lands in DestRect), in that page
@@ -14431,8 +14447,9 @@ impl EmfPlusState {
                     };
                     self.begin_container(rd_u32(body, 32)?, level)?;
                 }
-                // EmfPlusBeginContainerNoParams: StackIndex
-                // only; flags must be ignored. The new level
+                // EmfPlusBeginContainerNoParams (2.3.7.2):
+                // StackIndex only (DataSize MUST be 4);
+                // flags must be ignored. The new level
                 // starts at the identity world transform in
                 // pixel units, so the outer transform and page
                 // unit still apply to its coordinates.
@@ -14447,8 +14464,9 @@ impl EmfPlusState {
                     };
                     self.begin_container(rd_u32(body, 0)?, level)?;
                 }
-                // EmfPlusEndContainer: StackIndex of the
-                // container to close; flags must be ignored.
+                // EmfPlusEndContainer (2.3.7.3): StackIndex
+                // of the container to close (DataSize MUST
+                // be 4); flags must be ignored.
                 // Restores the levels from before it opened
                 // and discards blocks pushed inside it.
                 0x4029 => {
@@ -14464,18 +14482,40 @@ impl EmfPlusState {
                     }
                     self.saved.truncate(pos);
                 }
-                // World transform records. The A flag (0x2000)
+                // World transform records (MS-EMFPLUS
+                // 2.3.9.1-2.3.9.4, 2.3.9.6-2.3.9.7): DataSize
+                // is fixed per record -- Set/Multiply carry
+                // a 24-byte matrix, Reset is flag-only,
+                // Translate/Scale carry two floats and
+                // Rotate one -- so trailing or truncated
+                // bodies are malformed. The A flag (0x2000)
                 // post-multiplies; without it the new transform
                 // is pre-multiplied (applied to points first).
                 0x402A => {
+                    if body.len() != 24 {
+                        return None;
+                    }
                     let mut m = [0.0; 6];
                     for (i, slot) in m.iter_mut().enumerate() {
                         *slot = emf_plus_f32(body, i * 4)?;
                     }
                     self.graphics_mut().world = m;
                 }
-                0x402B => self.graphics_mut().world = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                0x402B => {
+                    if !body.is_empty() {
+                        return None;
+                    }
+                    self.graphics_mut().world = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                }
                 0x402C..=0x402F => {
+                    let exact = match kind {
+                        0x402C => 24,
+                        0x402F => 4,
+                        _ => 8,
+                    };
+                    if body.len() != exact {
+                        return None;
+                    }
                     let m = match kind {
                         0x402C => {
                             let mut m = [0.0; 6];
@@ -14523,9 +14563,13 @@ impl EmfPlusState {
                         compose(world, m)
                     };
                 }
-                // EmfPlusSetPageTransform: unit in the low flag
-                // byte, page scale in the body.
+                // EmfPlusSetPageTransform (2.3.9.5): unit in
+                // the low flag byte, page scale in the body;
+                // DataSize MUST be 4.
                 0x4030 => {
+                    if body.len() != 4 {
+                        return None;
+                    }
                     let unit = flags as u32 & 0xFF;
                     let scale = emf_plus_f32(body, 0)?;
                     if emf_plus_unit_scale(unit, self.dpi.0).is_none()
@@ -14537,11 +14581,21 @@ impl EmfPlusState {
                     self.graphics_mut().page_unit = unit;
                     self.graphics_mut().page_scale = scale;
                 }
-                // EmfPlusResetClip.
-                0x4031 => self.graphics_mut().clip = None,
-                // EmfPlusSetClipRect: combine mode in flag bits
-                // 8..11, then an EmfPlusRectF.
+                // EmfPlusResetClip (2.3.1.2): DataSize MUST
+                // be 0; Flags are reserved and ignored.
+                0x4031 => {
+                    if !body.is_empty() {
+                        return None;
+                    }
+                    self.graphics_mut().clip = None;
+                }
+                // EmfPlusSetClipRect (2.3.1.4): combine mode
+                // in flag bits 8..11, then an EmfPlusRectF;
+                // DataSize MUST be 0x10.
                 0x4032 => {
+                    if body.len() != 16 {
+                        return None;
+                    }
                     let mode = (flags >> 8) & 0xF;
                     let rect = (
                         emf_plus_f32(body, 0)?,
@@ -14557,13 +14611,17 @@ impl EmfPlusState {
                     };
                     self.combine_clip(mode, clip)?;
                 }
-                // EmfPlusSetClipPath: combine mode in flag bits
-                // 8..11, path object id in the low byte, no
-                // body. The clip is the path's filled area
+                // EmfPlusSetClipPath (2.3.1.3): combine mode
+                // in flag bits 8..11, path object id in the
+                // low byte, DataSize MUST be 0. The clip is
+                // the path's filled area
                 // (figures implicitly closed, the path's
                 // alternate/winding rule) under the current
                 // transform.
                 0x4033 => {
+                    if !body.is_empty() {
+                        return None;
+                    }
                     let mode = (flags >> 8) & 0xF;
                     let m = self.xform()?;
                     let (figures, winding) = self.path_figures(flags, m)?;
@@ -14577,9 +14635,10 @@ impl EmfPlusState {
                     }
                     self.combine_clip(mode, MetafileClip::Path { polys, winding })?;
                 }
-                // EmfPlusSetClipRegion: combine mode in flag
-                // bits 8..11, region object id in the low byte,
-                // no body. The region predicate under the
+                // EmfPlusSetClipRegion (2.3.1.5): combine
+                // mode in flag bits 8..11, region object id
+                // in the low byte, DataSize MUST be 0. The
+                // region predicate under the
                 // current transform combines with the current
                 // clip like SetClipPath's filled area.
                 0x4034 => {
@@ -14591,8 +14650,12 @@ impl EmfPlusState {
                     let region = self.region_clip(flags, m)?;
                     self.combine_clip(mode, region)?;
                 }
-                // EmfPlusOffsetClip: dx, dy in world units.
+                // EmfPlusOffsetClip (2.3.1.1): dx, dy in
+                // world units; DataSize MUST be 8.
                 0x4035 => {
+                    if body.len() != 8 {
+                        return None;
+                    }
                     let m = self.xform()?;
                     let (dx, dy) = (emf_plus_f32(body, 0)?, emf_plus_f32(body, 4)?);
                     let ox = (m[0] * dx + m[2] * dy).round() as i64;
@@ -33456,6 +33519,422 @@ mod tests {
         );
     }
 
+    /// Exact DataSize of the EMF+ property, state,
+    /// transform and clipping records (ENG-4):
+    /// MS-EMFPLUS fixes DataSize for every record from
+    /// EmfPlusSetRenderingOrigin through
+    /// EmfPlusOffsetClip -- property records 2.3.6.1-
+    /// 2.3.6.8 (8 for SetRenderingOrigin, 0 for the
+    /// flag-only modes), state records 2.3.7.1-2.3.7.5
+    /// (BeginContainer 0x24, BeginContainerNoParams /
+    /// EndContainer / Restore / Save 4), transform
+    /// records 2.3.9.1-2.3.9.7 (Multiply/SetWorld 0x18,
+    /// ResetWorld 0, Rotate/SetPage 4, Scale/Translate
+    /// 8) and clipping records 2.3.1.1-2.3.1.5
+    /// (OffsetClip 8, ResetClip/SetClipPath/
+    /// SetClipRegion 0, SetClipRect 0x10). Save and
+    /// Restore carry their StackIndex in that 4-byte
+    /// body and their Flags MUST be ignored. Bytes past
+    /// the fixed body, or a body cut short, are
+    /// malformed and fail the decode cleanly instead of
+    /// applying the state change and painting.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_state_datasize() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            // Size is 32-bit aligned; DataSize is the exact
+            // byte count handed to the record handler.
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize((v.len() + 3) & !3, 0xA5);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, blue, white) = ([200, 0, 0], [0, 0, 200], [255, 255, 255]);
+        // Path 2 is an asymmetric L (top strip plus left
+        // column); region 3 is the NE and SW corners.
+        let base = || {
+            let mut path_data = dwords(&[0xDBC0_1002, 6, 0]);
+            path_data.extend_from_slice(&floats(&[
+                0.0, 0.0, 3.0, 0.0, 3.0, 1.0, 1.0, 1.0, 1.0, 3.0, 0.0, 3.0,
+            ]));
+            path_data.extend_from_slice(&[0, 1, 1, 1, 1, 0x81, 0, 0]);
+            let rect_node = |x: f32, y: f32| {
+                let mut v = dwords(&[0x1000_0000]);
+                v.extend_from_slice(&floats(&[x, y, 1.0, 1.0]));
+                v
+            };
+            let mut region_data = dwords(&[0xDBC0_1002, 2, 2]);
+            region_data.extend_from_slice(&rect_node(3.0, 0.0));
+            region_data.extend_from_slice(&rect_node(0.0, 2.0));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&plus(0x4008, 0x0302, &path_data));
+            stream.extend_from_slice(&plus(0x4008, 0x0403, &region_data));
+            stream
+        };
+        // FillRects, inline ARGB, one compressed rect.
+        let fill = |color: u32, rect: [i16; 4]| {
+            let mut data = dwords(&[color, 1]);
+            for n in rect {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data)
+        };
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = base();
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let stack = 0x1234_5678u32;
+        let save = plus(0x4025, 0xBEEF, &dwords(&[stack]));
+        let restore = plus(0x4026, 0xCAFE, &dwords(&[stack]));
+        let translate = plus(0x402D, 0, &floats(&[2.0, 0.0]));
+        let begin = plus(0x4028, 0, &dwords(&[9]));
+        let end = plus(0x4029, 0, &dwords(&[9]));
+        let clip_left = plus(0x4032, 0, &floats(&[0.0, 0.0, 1.0, 3.0]));
+        let fill_all = fill(0xFFC8_0000, [0, 0, 4, 3]);
+        // (name, prefix, kind, flags, exact body, suffix,
+        // painted pixel). Every scene is asymmetric on the
+        // 4x3 canvas and leaves the south-east corner
+        // white; the state record under test is what puts
+        // red on the named pixel (or, for the flag-only
+        // property modes, what must be accepted for the
+        // fill after it to paint at all).
+        let cases: Vec<(
+            &str,
+            Vec<Vec<u8>>,
+            u16,
+            u16,
+            Vec<u8>,
+            Vec<Vec<u8>>,
+            (usize, usize),
+        )> = vec![
+            (
+                "SetRenderingOrigin",
+                vec![],
+                0x401D,
+                0,
+                dwords(&[1, 2]),
+                vec![fill(0xFFC8_0000, [2, 0, 1, 2])],
+                (2, 1),
+            ),
+            (
+                "SetAntiAliasMode",
+                vec![],
+                0x401E,
+                1,
+                vec![],
+                vec![fill(0xFFC8_0000, [2, 0, 1, 2])],
+                (2, 1),
+            ),
+            (
+                "SetTextRenderingHint",
+                vec![],
+                0x401F,
+                0,
+                vec![],
+                vec![fill(0xFFC8_0000, [2, 0, 1, 2])],
+                (2, 1),
+            ),
+            (
+                "SetTextContrast",
+                vec![],
+                0x4020,
+                1200,
+                vec![],
+                vec![fill(0xFFC8_0000, [2, 0, 1, 2])],
+                (2, 1),
+            ),
+            (
+                "SetInterpolationMode",
+                vec![],
+                0x4021,
+                5,
+                vec![],
+                vec![fill(0xFFC8_0000, [2, 0, 1, 2])],
+                (2, 1),
+            ),
+            (
+                "SetPixelOffsetMode",
+                vec![],
+                0x4022,
+                1,
+                vec![],
+                vec![fill(0xFFC8_0000, [2, 0, 1, 2])],
+                (2, 1),
+            ),
+            (
+                // SourceCopy: the half-alpha red overwrites
+                // white instead of blending towards pink.
+                "SetCompositingMode",
+                vec![],
+                0x4023,
+                1,
+                vec![],
+                vec![fill(0x80C8_0000, [2, 0, 1, 2])],
+                (2, 1),
+            ),
+            (
+                "SetCompositingQuality",
+                vec![],
+                0x4024,
+                0,
+                vec![],
+                vec![fill(0xFFC8_0000, [2, 0, 1, 2])],
+                (2, 1),
+            ),
+            (
+                "Save",
+                vec![],
+                0x4025,
+                0xBEEF,
+                dwords(&[stack]),
+                vec![
+                    translate.clone(),
+                    fill(0xFFC8_0000, [0, 1, 1, 1]),
+                    restore.clone(),
+                    fill(0xFF00_00C8, [0, 2, 1, 1]),
+                ],
+                (2, 1),
+            ),
+            (
+                "Restore",
+                vec![save.clone(), translate.clone()],
+                0x4026,
+                0xCAFE,
+                dwords(&[stack]),
+                vec![fill(0xFFC8_0000, [2, 1, 1, 1])],
+                (2, 1),
+            ),
+            (
+                "BeginContainer",
+                vec![],
+                0x4027,
+                2,
+                [
+                    floats(&[1.0, 0.0, 2.0, 3.0]),
+                    floats(&[0.0, 0.0, 1.0, 3.0]),
+                    dwords(&[9]),
+                ]
+                .concat(),
+                vec![fill(0xFFC8_0000, [0, 1, 1, 1]), end.clone()],
+                (2, 1),
+            ),
+            (
+                "BeginContainerNoParams",
+                vec![],
+                0x4028,
+                0,
+                dwords(&[9]),
+                vec![
+                    translate.clone(),
+                    fill(0xFFC8_0000, [0, 1, 1, 1]),
+                    end.clone(),
+                ],
+                (2, 1),
+            ),
+            (
+                "EndContainer",
+                vec![begin.clone(), translate.clone()],
+                0x4029,
+                0,
+                dwords(&[9]),
+                vec![fill(0xFFC8_0000, [2, 1, 1, 1])],
+                (2, 1),
+            ),
+            (
+                "SetWorldTransform",
+                vec![],
+                0x402A,
+                0,
+                floats(&[1.0, 0.0, 0.0, 1.0, 2.0, 0.0]),
+                vec![fill(0xFFC8_0000, [0, 1, 1, 1])],
+                (2, 1),
+            ),
+            (
+                "ResetWorldTransform",
+                vec![translate.clone()],
+                0x402B,
+                0,
+                vec![],
+                vec![fill(0xFFC8_0000, [2, 1, 1, 1])],
+                (2, 1),
+            ),
+            (
+                "MultiplyWorldTransform",
+                vec![],
+                0x402C,
+                0,
+                floats(&[1.0, 0.0, 0.0, 1.0, 2.0, 0.0]),
+                vec![fill(0xFFC8_0000, [0, 1, 1, 1])],
+                (2, 1),
+            ),
+            (
+                "TranslateWorldTransform",
+                vec![],
+                0x402D,
+                0,
+                floats(&[2.0, 0.0]),
+                vec![fill(0xFFC8_0000, [0, 1, 1, 1])],
+                (2, 1),
+            ),
+            (
+                "ScaleWorldTransform",
+                vec![],
+                0x402E,
+                0,
+                floats(&[2.0, 1.0]),
+                vec![fill(0xFFC8_0000, [1, 1, 1, 1])],
+                (2, 1),
+            ),
+            (
+                "RotateWorldTransform",
+                vec![],
+                0x402F,
+                0,
+                floats(&[90.0]),
+                vec![fill(0xFFC8_0000, [1, -2, 1, 1])],
+                (1, 1),
+            ),
+            (
+                "SetPageTransform",
+                vec![],
+                0x4030,
+                2,
+                floats(&[2.0]),
+                vec![fill(0xFFC8_0000, [1, 0, 1, 1])],
+                (2, 1),
+            ),
+            (
+                "ResetClip",
+                vec![clip_left.clone()],
+                0x4031,
+                0,
+                vec![],
+                vec![fill(0xFFC8_0000, [2, 1, 1, 1])],
+                (2, 1),
+            ),
+            (
+                "SetClipRect",
+                vec![],
+                0x4032,
+                0,
+                floats(&[2.0, 0.0, 1.0, 3.0]),
+                vec![fill_all.clone()],
+                (2, 1),
+            ),
+            (
+                "SetClipPath",
+                vec![],
+                0x4033,
+                2,
+                vec![],
+                vec![fill_all.clone()],
+                (2, 0),
+            ),
+            (
+                "SetClipRegion",
+                vec![],
+                0x4034,
+                3,
+                vec![],
+                vec![fill_all.clone()],
+                (3, 0),
+            ),
+            (
+                "OffsetClip",
+                vec![clip_left],
+                0x4035,
+                0,
+                floats(&[2.0, 0.0]),
+                vec![fill_all],
+                (2, 1),
+            ),
+        ];
+        for (name, prefix, kind, flags, data, suffix, (x, y)) in &cases {
+            let mut records = prefix.clone();
+            records.push(plus(*kind, *flags, data));
+            records.extend(suffix.iter().cloned());
+            let img = scene(&records).unwrap_or_else(|| panic!("{name} exact body"));
+            assert_eq!(px(&img, *x, *y), red, "{name} painted");
+            assert_eq!(px(&img, 3, 2), white, "{name} SE corner");
+            if *name == "Save" {
+                // Restore after the translated fill brings
+                // the identity transform back for blue.
+                assert_eq!(px(&img, 0, 2), blue, "Save/Restore round trip");
+            }
+            // Trailing bytes past the exact DataSize -- a
+            // single byte, a whole extra dword, or two --
+            // are malformed, never applied or painted.
+            for extra in [&[0xA5; 1][..], &[0xA5; 4][..], &[0xA5; 8][..]] {
+                let mut long = data.clone();
+                long.extend_from_slice(extra);
+                let mut records = prefix.clone();
+                records.push(plus(*kind, *flags, &long));
+                records.extend(suffix.iter().cloned());
+                assert!(
+                    scene(&records).is_none(),
+                    "{name} trailing {} bytes",
+                    extra.len()
+                );
+            }
+            // A body cut short of the fixed fields fails
+            // too (the flag-only records have no shorter
+            // body than the exact empty one).
+            if !data.is_empty() {
+                let mut records = prefix.clone();
+                records.push(plus(*kind, *flags, &data[..data.len() - 1]));
+                records.extend(suffix.iter().cloned());
+                assert!(scene(&records).is_none(), "{name} truncated");
+            }
+        }
+        // A malformed state record after valid drawing
+        // leaves no partial image.
+        let mut long = floats(&[2.0, 0.0]);
+        long.extend_from_slice(&[0xA5; 4]);
+        assert!(scene(&[
+            fill(0xFFC8_0000, [0, 0, 1, 1]),
+            plus(0x402D, 0, &long),
+            fill(0xFF00_00C8, [1, 1, 1, 1]),
+        ])
+        .is_none());
+    }
+
     /// EMF+ graphics containers (ENG-4): BeginContainer
     /// (DestRect/SrcRect/PageUnit), BeginContainerNoParams and
     /// EndContainer nest a fresh world transform and clip
@@ -33602,9 +34081,9 @@ mod tests {
         // save that EndContainer discarded.
         let mut discarded_save = base();
         discarded_save.extend_from_slice(&begin_no_params(9));
-        discarded_save.extend_from_slice(&plus(0x4025, 2, &[])); // Save id 2
+        discarded_save.extend_from_slice(&plus(0x4025, 0, &dwords(&[2]))); // Save id 2
         discarded_save.extend_from_slice(&end(9));
-        discarded_save.extend_from_slice(&plus(0x4026, 2, &[])); // Restore id 2
+        discarded_save.extend_from_slice(&plus(0x4026, 0, &dwords(&[2]))); // Restore id 2
         for bad in [
             end(1),
             begin(2, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0], 5),
