@@ -14730,8 +14730,10 @@ impl EmfPlusState {
                     }
                 }
                 // EmfPlusSerializableObject (2.3.5.2):
-                // ObjectGUID, BufferSize, Buffer. The record
-                // only defines a serialized image effects
+                // ObjectGUID, BufferSize, Buffer, with
+                // Size = BufferSize + 0x20 and DataSize =
+                // BufferSize + 0x14. The record only
+                // defines a serialized image effects
                 // parameter block; it paints nothing, and
                 // its one consumer (DrawImagePoints with
                 // the E flag) fails cleanly in draw_image,
@@ -14739,9 +14741,15 @@ impl EmfPlusState {
                 // MUST be ignored. The GUID must be one of
                 // the ImageEffects identifiers (2.1.3.1), in
                 // [MS-DTYP] packet form (Data1/Data2/Data3
-                // little-endian, Data4 as written), and
+                // little-endian, Data4 as written),
                 // BufferSize must account for the whole
-                // 32-bit-aligned Buffer.
+                // 32-bit-aligned Buffer, and Buffer MUST be
+                // the Image Effects object (2.2.3) matching
+                // the GUID: exact size per effect and the
+                // MUST field ranges/enums of
+                // 2.2.3.1-2.2.3.11 (ColorMatrix entries
+                // finite with Matrix_4_0..Matrix_4_3 zero;
+                // Matrix_4_4 is only SHOULD 1.0).
                 0x4038 => {
                     const EFFECT_GUIDS: [[u8; 16]; 11] = [
                         // BlurEffectGuid
@@ -14812,10 +14820,88 @@ impl EmfPlusState {
                         ],
                     ];
                     let buffer_size = rd_u32(body, 16)? as usize;
-                    if buffer_size % 4 != 0
-                        || body.len() != 20usize.checked_add(buffer_size)?
-                        || !EFFECT_GUIDS.iter().any(|guid| guid == &body[..16])
-                    {
+                    if buffer_size % 4 != 0 || body.len() != 20usize.checked_add(buffer_size)? {
+                        return None;
+                    }
+                    let effect = EFFECT_GUIDS.iter().position(|guid| guid == &body[..16])?;
+                    let buf = &body[20..];
+                    let int = |off: usize| rd_i32(buf, off);
+                    let range = |off: usize, lo: i32, hi: i32| {
+                        int(off).is_some_and(|v| (lo..=hi).contains(&v))
+                    };
+                    let valid = match effect {
+                        // BlurEffect (2.2.3.1): radius
+                        // 0.0..=255.0, ExpandEdge boolean.
+                        0 => {
+                            buf.len() == 8
+                                && emf_plus_f32(buf, 0).is_some_and(|r| (0.0..=255.0).contains(&r))
+                                && rd_u32(buf, 4).is_some_and(|v| v <= 1)
+                        }
+                        // BrightnessContrastEffect (2.2.3.2).
+                        1 => buf.len() == 8 && range(0, -255, 255) && range(4, -100, 100),
+                        // ColorBalanceEffect (2.2.3.3).
+                        2 => {
+                            buf.len() == 12
+                                && range(0, -100, 100)
+                                && range(4, -100, 100)
+                                && range(8, -100, 100)
+                        }
+                        // ColorCurveEffect (2.2.3.4):
+                        // CurveAdjustments 0..=7 (2.1.1.7),
+                        // CurveChannel 0..=3 (2.1.1.8),
+                        // intensity range per adjustment.
+                        3 => {
+                            buf.len() == 12
+                                && rd_u32(buf, 4).is_some_and(|v| v <= 3)
+                                && match rd_u32(buf, 0) {
+                                    Some(0 | 1) => range(8, -255, 255),
+                                    Some(2..=5) => range(8, -100, 100),
+                                    Some(6 | 7) => range(8, 0, 255),
+                                    _ => false,
+                                }
+                        }
+                        // ColorLookupTableEffect (2.2.3.5):
+                        // four 256-byte tables, any values.
+                        4 => buf.len() == 1024,
+                        // ColorMatrixEffect (2.2.3.6): 5x5
+                        // floats, Matrix_4_0..Matrix_4_3
+                        // (offsets 16/36/56/76) MUST be 0.0.
+                        5 => {
+                            buf.len() == 100
+                                && (0..25).all(|i| emf_plus_f32(buf, i * 4).is_some())
+                                && [16, 36, 56, 76]
+                                    .iter()
+                                    .all(|&off| emf_plus_f32(buf, off) == Some(0.0))
+                        }
+                        // HueSaturationLightnessEffect
+                        // (2.2.3.7).
+                        6 => {
+                            buf.len() == 12
+                                && range(0, -180, 180)
+                                && range(4, -100, 100)
+                                && range(8, -100, 100)
+                        }
+                        // LevelsEffect (2.2.3.8).
+                        7 => {
+                            buf.len() == 12
+                                && range(0, 0, 100)
+                                && range(4, -100, 100)
+                                && range(8, 0, 100)
+                        }
+                        // RedEyeCorrectionEffect (2.2.3.9):
+                        // NumberOfAreas RectL areas.
+                        8 => int(0).is_some_and(|n| n >= 0 && buf.len() == 4 + 16 * n as usize),
+                        // SharpenEffect (2.2.3.10): finite
+                        // radius, amount 0.0..=100.0.
+                        9 => {
+                            buf.len() == 8
+                                && emf_plus_f32(buf, 0).is_some()
+                                && emf_plus_f32(buf, 4).is_some_and(|a| (0.0..=100.0).contains(&a))
+                        }
+                        // TintEffect (2.2.3.11).
+                        _ => buf.len() == 8 && range(0, -180, 180) && range(4, -100, 100),
+                    };
+                    if !valid {
                         return None;
                     }
                 }
@@ -22855,7 +22941,8 @@ mod tests {
         };
         let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
         // BlurEffectGuid {633C80A4-1843-482B-9EF2-BE2834C5FDD4}
-        // in packet form, an 8-byte parameter buffer.
+        // in packet form, BlurEffect radius 2.5 with
+        // ExpandEdge TRUE (2.2.3.1).
         let blur: [u8; 16] = [
             0xA4, 0x80, 0x3C, 0x63, 0x43, 0x18, 0x2B, 0x48, 0x9E, 0xF2, 0xBE, 0x28, 0x34, 0xC5,
             0xFD, 0xD4,
@@ -22874,16 +22961,20 @@ mod tests {
             fill_data.extend_from_slice(&n.to_le_bytes());
         }
         let mut stream = header.clone();
-        stream.extend_from_slice(&serializable(&blur, 8, &[1, 2, 3, 4, 5, 6, 7, 8]));
+        let mut blur_params = 2.5f32.to_le_bytes().to_vec();
+        blur_params.extend_from_slice(&1u32.to_le_bytes());
+        stream.extend_from_slice(&serializable(&blur, 8, &blur_params));
         stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])));
         stream.extend_from_slice(&plus(0x400A, 0xC000, &fill_data));
         // TintEffectGuid {1077AF00-2848-4441-9489-44AD4C2D7A2C}
-        // with an empty buffer.
+        // with Hue 30, Amount -20 (2.2.3.11).
         let tint: [u8; 16] = [
             0x00, 0xAF, 0x77, 0x10, 0x48, 0x28, 0x41, 0x44, 0x94, 0x89, 0x44, 0xAD, 0x4C, 0x2D,
             0x7A, 0x2C,
         ];
-        stream.extend_from_slice(&serializable(&tint, 0, &[]));
+        let mut tint_params = 30i32.to_le_bytes().to_vec();
+        tint_params.extend_from_slice(&(-20i32).to_le_bytes());
+        stream.extend_from_slice(&serializable(&tint, 8, &tint_params));
         stream.extend_from_slice(&plus(0x4002, 0, &[]));
         let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
         assert_eq!((decoded.width, decoded.height), (4, 3));
@@ -22924,6 +23015,215 @@ mod tests {
         stream.extend_from_slice(&bad);
         stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])));
         assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+    }
+
+    /// EMF+ EmfPlusSerializableObject effect buffer (ENG-4,
+    /// MS-EMFPLUS 2.3.5.2 + 2.2.3): Buffer MUST be the
+    /// Image Effects object matching ObjectGUID, so its
+    /// size is exact per effect (Blur/BrightnessContrast/
+    /// Sharpen/Tint 8, ColorBalance/ColorCurve/HSL/Levels
+    /// 12, ColorLookupTable 1024, ColorMatrix 100,
+    /// RedEyeCorrection 4 + 16 per area) and its fields
+    /// obey the MUST ranges/enums of 2.2.3.1-2.2.3.11.
+    /// A well-formed record stays inert; any other buffer
+    /// fails cleanly, even after a valid draw.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_serializable_effect_buffer() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // The eleven ImageEffects GUIDs (2.1.3.1) in packet
+        // form, in the order Blur, BrightnessContrast,
+        // ColorBalance, ColorCurve, ColorLookupTable,
+        // ColorMatrix, HueSaturationLightness, Levels,
+        // RedEyeCorrection, Sharpen, Tint.
+        let guids: [[u8; 16]; 11] = [
+            [
+                0xA4, 0x80, 0x3C, 0x63, 0x43, 0x18, 0x2B, 0x48, 0x9E, 0xF2, 0xBE, 0x28, 0x34, 0xC5,
+                0xFD, 0xD4,
+            ],
+            [
+                0xE1, 0xDB, 0xA1, 0xD3, 0xC4, 0x8E, 0x17, 0x4C, 0x9F, 0x4C, 0xEA, 0x97, 0xAD, 0x1C,
+                0x34, 0x3D,
+            ],
+            [
+                0x7D, 0x59, 0x7E, 0x53, 0x1E, 0x25, 0xDA, 0x48, 0x96, 0x64, 0x29, 0xCA, 0x49, 0x6B,
+                0x70, 0xF8,
+            ],
+            [
+                0x22, 0x00, 0x6A, 0xDD, 0xE4, 0x58, 0x67, 0x4A, 0x9D, 0x9B, 0xD4, 0x8E, 0xB8, 0x81,
+                0xA5, 0x3D,
+            ],
+            [
+                0xA9, 0x72, 0xCE, 0xA7, 0x7F, 0x0F, 0xD7, 0x40, 0xB3, 0xCC, 0xD0, 0xC0, 0x2D, 0x5C,
+                0x32, 0x12,
+            ],
+            [
+                0x15, 0x26, 0x8F, 0x71, 0x33, 0x79, 0xE3, 0x40, 0xA5, 0x11, 0x5F, 0x68, 0xFE, 0x14,
+                0xDD, 0x74,
+            ],
+            [
+                0xC3, 0xD6, 0x2D, 0x8B, 0x07, 0xEB, 0x87, 0x4D, 0xA5, 0xF0, 0x71, 0x08, 0xE2, 0x6A,
+                0x9C, 0x5F,
+            ],
+            [
+                0xEC, 0x54, 0xC3, 0x99, 0x31, 0x2A, 0x3A, 0x4F, 0x8C, 0x34, 0x17, 0xA8, 0x03, 0xB3,
+                0x3A, 0x25,
+            ],
+            [
+                0x05, 0x9D, 0xD2, 0x74, 0xA4, 0x69, 0x66, 0x42, 0x95, 0x49, 0x3C, 0xC5, 0x28, 0x36,
+                0xB6, 0x32,
+            ],
+            [
+                0xEE, 0xF3, 0xCB, 0x63, 0x26, 0xC5, 0x2C, 0x40, 0x8F, 0x71, 0x62, 0xC5, 0x40, 0xBF,
+                0x51, 0x42,
+            ],
+            [
+                0x00, 0xAF, 0x77, 0x10, 0x48, 0x28, 0x41, 0x44, 0x94, 0x89, 0x44, 0xAD, 0x4C, 0x2D,
+                0x7A, 0x2C,
+            ],
+        ];
+        let ints = |ns: &[i32]| dwords(&ns.iter().map(|n| *n as u32).collect::<Vec<_>>());
+        let floats = |ns: &[f32]| dwords(&ns.iter().map(|n| n.to_bits()).collect::<Vec<_>>());
+        let mut matrix = vec![0f32; 25];
+        for i in 0..5 {
+            matrix[i * 5 + i] = 1.0;
+        }
+        // Boundary-valid parameter block per effect.
+        let valid: [Vec<u8>; 11] = [
+            [floats(&[255.0]), dwords(&[1])].concat(),
+            ints(&[-255, 100]),
+            ints(&[-100, 0, 100]),
+            dwords(&[6, 3, 255]),
+            (0..1024).map(|i| (i % 256) as u8).collect(),
+            floats(&matrix),
+            ints(&[-180, 100, -100]),
+            ints(&[100, -100, 100]),
+            ints(&[2, 0, 0, 2, 2, 1, 1, 3, 3]),
+            floats(&[2.0, 100.0]),
+            ints(&[180, -100]),
+        ];
+        let serializable = |guid: &[u8; 16], buffer: &[u8]| {
+            let mut data = guid.to_vec();
+            data.extend_from_slice(&(buffer.len() as u32).to_le_bytes());
+            data.extend_from_slice(buffer);
+            plus(0x4038, 0xFFFF, &data)
+        };
+        // Clear white, FillRects inline (17,34,51) over the
+        // compressed rect (1,0,2,2): every valid effect
+        // record around the fill is inert, pixel-exact.
+        let mut fill_data = dwords(&[0xFF11_2233, 1]);
+        for n in [1i16, 0, 2, 2] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let mut want = vec![255u8; 4 * 3 * 3];
+        for y in 0..2 {
+            for x in 1..3 {
+                let i = (y * 4 + x) * 3;
+                want[i..i + 3].copy_from_slice(&[17, 34, 51]);
+            }
+        }
+        for (guid, buffer) in guids.iter().zip(&valid) {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&serializable(guid, buffer));
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])));
+            stream.extend_from_slice(&plus(0x400A, 0xC000, &fill_data));
+            stream.extend_from_slice(&plus(0x4002, 0, &[]));
+            let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+            assert_eq!((decoded.width, decoded.height), (4, 3));
+            assert_eq!(decoded.rgb24, want);
+        }
+        // RedEyeCorrection with zero areas is exactly the
+        // 4-byte count.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&serializable(&guids[8], &ints(&[0])));
+        stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])));
+        stream.extend_from_slice(&plus(0x400A, 0xC000, &fill_data));
+        assert_eq!(
+            decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap().rgb24,
+            want
+        );
+        // Malformed buffers fail cleanly even after the
+        // valid fill: no partial image.
+        let mut bad: Vec<(usize, Vec<u8>)> = Vec::new();
+        for (i, buffer) in valid.iter().enumerate() {
+            // One dword short and one dword past exact.
+            bad.push((i, buffer[..buffer.len() - 4].to_vec()));
+            let mut long = buffer.clone();
+            long.extend_from_slice(&[0; 4]);
+            bad.push((i, long));
+            bad.push((i, Vec::new()));
+        }
+        bad.extend([
+            (0, [floats(&[256.0]), dwords(&[0])].concat()),
+            (0, [floats(&[-1.0]), dwords(&[0])].concat()),
+            (0, [floats(&[f32::NAN]), dwords(&[0])].concat()),
+            (0, [floats(&[1.0]), dwords(&[2])].concat()),
+            (1, ints(&[256, 0])),
+            (1, ints(&[0, -101])),
+            (2, ints(&[0, 101, 0])),
+            (3, dwords(&[8, 0, 0])),
+            (3, dwords(&[0, 4, 0])),
+            (3, ints(&[0, 0, 256])),
+            (3, ints(&[2, 0, 101])),
+            (3, ints(&[6, 0, -1])),
+            (6, ints(&[181, 0, 0])),
+            (6, ints(&[0, 0, -101])),
+            (7, ints(&[-1, 0, 0])),
+            (7, ints(&[0, 101, 0])),
+            (7, ints(&[0, 0, -1])),
+            (8, ints(&[-1])),
+            (8, ints(&[1])),
+            (8, ints(&[0, 0, 0, 1, 1])),
+            (9, floats(&[f32::INFINITY, 50.0])),
+            (9, floats(&[2.0, 101.0])),
+            (9, floats(&[2.0, -1.0])),
+            (10, ints(&[-181, 0])),
+            (10, ints(&[0, 101])),
+        ]);
+        // ColorMatrix: Matrix_4_0 MUST be 0.0, entries
+        // finite (Matrix_4_4 SHOULD be 1.0 is not gated).
+        let mut m = matrix.clone();
+        m[4] = 1.0;
+        bad.push((5, floats(&m)));
+        let mut m = matrix.clone();
+        m[0] = f32::NAN;
+        bad.push((5, floats(&m)));
+        for (i, buffer) in bad {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])));
+            stream.extend_from_slice(&plus(0x400A, 0xC000, &fill_data));
+            stream.extend_from_slice(&serializable(&guids[i], &buffer));
+            assert!(
+                decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none(),
+                "effect {i} buffer {} bytes must fail",
+                buffer.len()
+            );
+        }
     }
 
     /// EMF+ alpha compositing (ENG-4): a solid brush/pen
@@ -33505,8 +33805,9 @@ mod tests {
         ])
         .is_none());
         // The E flag: an effect object (BlurEffectGuid
-        // {633C80A4-1843-482B-9EF2-BE2834C5FDD4}, empty
-        // buffer) is inert by itself and the same draw
+        // {633C80A4-1843-482B-9EF2-BE2834C5FDD4}, radius
+        // 2.5 / ExpandEdge TRUE) is inert by itself and
+        // the same draw
         // without E paints, but with E the effect would
         // have to apply, so the decode fails cleanly
         // whether or not the object was specified.
@@ -33515,7 +33816,7 @@ mod tests {
             0xFD, 0xD4,
         ];
         let mut effect = blur.to_vec();
-        effect.extend_from_slice(&dwords(&[0]));
+        effect.extend_from_slice(&dwords(&[8, 2.5f32.to_bits(), 1]));
         let effect = plus(0x4038, 0, &effect);
         let draw = image_points(&floats(&[0.0, 0.0, 2.0, 0.0, 1.0, 2.0]));
         let img = scene(&[effect.clone(), plus(0x401B, 0x0002, &draw)]).unwrap();
