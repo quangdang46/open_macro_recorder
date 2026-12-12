@@ -19918,6 +19918,144 @@ mod tests {
         assert!(decode_to_rgb24(&wrap_emf(&raw_comment(&data))).is_none());
     }
 
+    /// EMR_GDICOMMENT DataSize-vs-Size framing (ENG-4,
+    /// MS-EMF 2.3.3): DataSize covers the identifier and
+    /// parameters only and MUST NOT include itself or the
+    /// AlignmentPadding (up to 3 bytes, contents MUST be
+    /// ignored); MS-EMF 2.3 adds that extra data at the end
+    /// of a record MUST be ignored. So bytes past DataSize
+    /// -- padding or a longer undocumented tail -- never
+    /// dispatch: an "EMF+"/GDIC identifier or a GetDC
+    /// record sitting only in the tail is inert, does not
+    /// mark EMF+ seen and does not end GetDC GDI playback,
+    /// while a DataSize running past Size, or a Size too
+    /// small to hold DataSize, is malformed.
+    #[test]
+    fn decode_to_rgb24_metafile_gdicomment_datasize_trailing() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        // EMR_GDICOMMENT with an explicit DataSize and an
+        // explicit tail past it (padding and/or extra data);
+        // Size covers both, rounded up to a multiple of 4
+        // with 0xA5 filler.
+        let raw = |data: &[u8], tail: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v.extend_from_slice(tail);
+            while v.len() % 4 != 0 {
+                v.push(0xA5);
+            }
+            let size = v.len() as u32;
+            v[4..8].copy_from_slice(&size.to_le_bytes());
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let eof = plus(0x4002, 0, &[]);
+        // FillRects inline (17,34,51), compressed (1,0,2,2).
+        let mut fill_data = dwords(&[0xFF11_2233, 1]);
+        for n in [1i16, 0, 2, 2] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill = plus(0x400A, 0xC000, &fill_data);
+        let c = [17, 34, 51];
+        let bk = [0, 0, 0];
+        let want: Vec<u8> = [bk, c, c, bk, bk, c, c, bk, bk, bk, bk, bk].concat();
+        let mut stream = header.clone();
+        stream.extend_from_slice(&fill);
+        let mut emf_plus_data = b"EMF+".to_vec();
+        emf_plus_data.extend_from_slice(&stream);
+        // Extra tail past DataSize (8 bytes, not just
+        // padding) is ignored; the fill paints pixel-exact.
+        // The same stream with its EndOfFile only in the
+        // tail paints identically: DataSize bounds the
+        // EMF+ stream.
+        let img = decode_to_rgb24(&wrap_emf(&raw(&emf_plus_data, &[0xFF; 8]))).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.rgb24, want);
+        assert_eq!(
+            decode_to_rgb24(&wrap_emf(&raw(&emf_plus_data, &eof)))
+                .unwrap()
+                .rgb24,
+            want
+        );
+        // Identifiers only in the tail never dispatch: a
+        // tail "EMF+" stream and a tail GDIC unknown public
+        // type leave the canvas untouched (and EMF+ unseen,
+        // so the GDI pixel after them still plays).
+        let mut set_pixel = Vec::new();
+        for n in [15u32, 20, 3, 2, 0x0000_00FF] {
+            set_pixel.extend_from_slice(&n.to_le_bytes());
+        }
+        let mut want_red = vec![0u8; 4 * 3 * 3];
+        want_red[33..36].copy_from_slice(&[255, 0, 0]);
+        let mut gdics_tail = 0x4349_4447u32.to_le_bytes().to_vec();
+        gdics_tail.extend_from_slice(&0x9999u32.to_le_bytes());
+        for tail in [&emf_plus_data[..], &gdics_tail[..]] {
+            let mut records = raw(&[], tail);
+            records.extend_from_slice(&set_pixel);
+            assert_eq!(
+                decode_to_rgb24(&wrap_emf(&records)).unwrap().rgb24,
+                want_red
+            );
+        }
+        // Inside GetDC scope, an empty comment whose tail
+        // holds "EMF+" + EndOfFile does not end GDI
+        // playback, and a 1-byte plain comment with nonzero
+        // AlignmentPadding is inert: the GDI pixel paints.
+        let mut getdc_data = b"EMF+".to_vec();
+        getdc_data.extend_from_slice(&stream);
+        getdc_data.extend_from_slice(&plus(0x4004, 0, &[]));
+        let mut eof_tail = b"EMF+".to_vec();
+        eof_tail.extend_from_slice(&eof);
+        let mut records = raw(&getdc_data, &[]);
+        records.extend_from_slice(&raw(&[], &eof_tail));
+        records.extend_from_slice(&raw(b"a", &[0xFF, 0xFF, 0xFF]));
+        records.extend_from_slice(&set_pixel);
+        records.extend_from_slice(&raw(
+            &{
+                let mut d = b"EMF+".to_vec();
+                d.extend_from_slice(&eof);
+                d
+            },
+            &[],
+        ));
+        let mut want_fill_red = want.clone();
+        want_fill_red[33..36].copy_from_slice(&[255, 0, 0]);
+        assert_eq!(
+            decode_to_rgb24(&wrap_emf(&records)).unwrap().rgb24,
+            want_fill_red
+        );
+        // Malformed framing fails cleanly: DataSize past
+        // Size, Size 8 (no room for DataSize), and an
+        // identifier-only "EMF+" DataSize whose records sit
+        // only in the tail (empty EMF+ payload).
+        let mut bad = raw(b"abcd", &[]);
+        bad[8..12].copy_from_slice(&100u32.to_le_bytes());
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&70u32.to_le_bytes());
+        bad.extend_from_slice(&8u32.to_le_bytes());
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        assert!(decode_to_rgb24(&wrap_emf(&raw(b"EMF+", &stream))).is_none());
+    }
+
     /// EMF+ EmfPlusSerializableObject (ENG-4, MS-EMFPLUS
     /// 2.3.5.2): the record only defines a serialized image
     /// effects parameter block (ObjectGUID from the
