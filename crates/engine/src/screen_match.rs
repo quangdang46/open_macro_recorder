@@ -2458,10 +2458,12 @@ fn brush_pixel(
                 return None;
             }
             // Piecewise-linear segment of a (position,
-            // value) table at t; tables span 0..=1 with
-            // non-decreasing positions, so t outside a
-            // segment clamps to its end values and a
-            // zero-width segment takes the later value.
+            // value) table at t: the first segment whose
+            // end reaches t, clamped to its end values
+            // (a zero-width segment takes the later
+            // value); t past every segment takes the last
+            // value. Blend tables span 0..=1; a preset
+            // table may not, and clamps the same way.
             let segment = |table: &[(f64, f64)]| -> f64 {
                 let mut prev = table[0];
                 for &next in &table[1..] {
@@ -12511,23 +12513,36 @@ impl EmfPlusState {
     /// floats m11/m12/m21/m22/dx/dy), then the blend
     /// pattern — EmfPlusBlendColors (preset colours,
     /// 0x04) or EmfPlusBlendFactors (blend factors H 0x08
-    /// / V 0x10), each PositionCount, positions, then
-    /// colours/factors — with gamma correction (0x80)
-    /// carrying no data. Blend factors are the percentage
-    /// of the ending colour, as SetBlend defines them and
-    /// GDI+ records them (the MS-EMFPLUS BlendFactors
-    /// wording states the inverse). Preset colours and
-    /// blend factors together, H and V together (two
-    /// tables, semantics unverified), an unknown flag or
-    /// WrapMode, a degenerate rect, a singular transform,
-    /// a malformed table (count outside 2..=1024,
-    /// positions not spanning 0..=1 non-decreasing,
-    /// factors outside 0..=1), or trailing optional bytes
-    /// returns `None`, stored unsupported
-    /// and failing cleanly if the brush is used.
+    /// / V 0x10; both together carry two tables, the
+    /// vertical one first, MS-EMFPLUS 2.2.2.25), each
+    /// PositionCount, positions, then colours/factors —
+    /// with gamma correction (0x80) carrying no data.
+    /// Blend factors are the percentage of the ending
+    /// colour, as SetBlend defines them and GDI+ records
+    /// them (the MS-EMFPLUS BlendFactors wording states
+    /// the inverse). H+V applies the matching axis table
+    /// on an axis-aligned rect and the shared table when
+    /// both tables are identical; differing tables on a
+    /// diagonal rect (how the axis tables combine is
+    /// unverified, DOC-20), preset colours with blend
+    /// factors (MUST NOT, 2.2.2.25), an unknown or
+    /// irrelevant flag or WrapMode, a degenerate rect, a
+    /// singular transform, a malformed table, or trailing
+    /// optional bytes returns `None`, stored unsupported
+    /// and failing cleanly if the brush is used. Table
+    /// validation follows the spec's MUSTs: blend-factor
+    /// positions/factors lie in [0, 1] with at least two
+    /// positions spanning 0..=1 (2.2.2.5), while preset
+    /// positions only lie in [0, 1] (2.2.2.4 — a table
+    /// not spanning the gradient clamps to its end
+    /// colours and one colour is solid); neither table
+    /// has a monotonic MUST, so a decreasing table
+    /// resolves through its first matching segment
+    /// (DOC-20). Counts cap at 1024 against hostile
+    /// allocations.
     fn linear_gradient_brush(data: &[u8]) -> Option<EmfPlusBrush> {
         let flags = rd_u32(data, 8)?;
-        if flags & !0x9E != 0 || (flags & 0x04 != 0 && flags & 0x18 != 0) || flags & 0x18 == 0x18 {
+        if flags & !0x9E != 0 || (flags & 0x04 != 0 && flags & 0x18 != 0) {
             return None;
         }
         let wrap = rd_u32(data, 12)?;
@@ -12566,43 +12581,70 @@ impl EmfPlusState {
         };
         let mut stops = vec![(0.0, start), (1.0, end)];
         let mut blend = None;
-        if flags & 0x1C != 0 {
-            let count = rd_u32(data, off)? as usize;
-            if !(2..=1024).contains(&count) {
+        // One blend table at `off`: PositionCount,
+        // positions, then colours (preset) or factors.
+        // Returns the positions and advances `off` past
+        // the positions; the caller reads the values.
+        fn positions(data: &[u8], off: &mut usize, preset: bool) -> Option<Vec<f64>> {
+            let count = rd_u32(data, *off)? as usize;
+            let min = if preset { 1 } else { 2 };
+            if !(min..=1024).contains(&count) {
                 return None;
             }
-            off += 4;
+            *off += 4;
             let mut positions = Vec::with_capacity(count);
             for i in 0..count {
-                positions.push(emf_plus_f32(data, off + i * 4)?);
+                let position = emf_plus_f32(data, *off + i * 4)?;
+                if !(0.0..=1.0).contains(&position) {
+                    return None;
+                }
+                positions.push(position);
             }
-            off += count * 4;
-            if positions[0] != 0.0
-                || positions[count - 1] != 1.0
-                || positions
-                    .windows(2)
-                    .any(|pair| pair[0] > pair[1] || !(0.0..=1.0).contains(&pair[0]))
-            {
+            *off += count * 4;
+            if !preset && (positions[0] != 0.0 || positions[count - 1] != 1.0) {
                 return None;
             }
-            if flags & 0x04 != 0 {
-                let mut preset = Vec::with_capacity(count);
-                for (i, &position) in positions.iter().enumerate() {
-                    preset.push((position, emf_plus_argb(rd_u32(data, off + i * 4)?)));
+            Some(positions)
+        }
+        fn factors(data: &[u8], off: &mut usize) -> Option<Vec<(f64, f64)>> {
+            let positions = positions(data, off, false)?;
+            let mut table = Vec::with_capacity(positions.len());
+            for (i, &position) in positions.iter().enumerate() {
+                let factor = emf_plus_f32(data, *off + i * 4)?;
+                if !(0.0..=1.0).contains(&factor) {
+                    return None;
                 }
-                stops = preset;
-            } else {
-                let mut factors = Vec::with_capacity(count);
-                for (i, &position) in positions.iter().enumerate() {
-                    let factor = emf_plus_f32(data, off + i * 4)?;
-                    if !(0.0..=1.0).contains(&factor) {
-                        return None;
-                    }
-                    factors.push((position, factor));
-                }
-                blend = Some(Arc::new(factors));
+                table.push((position, factor));
             }
-            off += count * 4;
+            *off += positions.len() * 4;
+            Some(table)
+        }
+        if flags & 0x04 != 0 {
+            let positions = positions(data, &mut off, true)?;
+            let mut preset = Vec::with_capacity(positions.len());
+            for (i, &position) in positions.iter().enumerate() {
+                preset.push((position, emf_plus_argb(rd_u32(data, off + i * 4)?)));
+            }
+            off += positions.len() * 4;
+            stops = preset;
+        } else if flags & 0x18 == 0x18 {
+            // H+V: the vertical table precedes the
+            // horizontal one (2.2.2.25 names them in that
+            // order). Both tables are validated even when
+            // only one axis can apply.
+            let vertical = factors(data, &mut off)?;
+            let horizontal = factors(data, &mut off)?;
+            blend = Some(Arc::new(if vertical == horizontal {
+                vertical
+            } else if rect.3 == 0.0 {
+                horizontal
+            } else if rect.2 == 0.0 {
+                vertical
+            } else {
+                return None;
+            }));
+        } else if flags & 0x18 != 0 {
+            blend = Some(Arc::new(factors(data, &mut off)?));
         }
         if off != data.len() {
             return None;
@@ -12641,10 +12683,13 @@ impl EmfPlusState {
         // Relevant flags (MS-EMFPLUS 2.2.2.45):
         // BrushDataTransform 0x02, BrushDataIsGammaCorrected
         // 0x80 and BrushDataDoNotTransform 0x100. The gamma
-        // flag's playback effect on texels is unpinned
-        // (DOC-20), so it stays unsupported; DoNotTransform
-        // drops the world transform at resolve time.
-        if flags & !0x102 != 0 {
+        // flag carries no data and means the brush MUST
+        // already be gamma corrected (2.1.2.1), so texels
+        // paint unchanged under nearest sampling (a
+        // bilinear gamma-space resample is DOC-20);
+        // DoNotTransform drops the world transform at
+        // resolve time.
+        if flags & !0x182 != 0 {
             return None;
         }
         let wrap = rd_u32(data, 12)?;
@@ -30605,9 +30650,10 @@ mod tests {
     /// percentage of the ending colour, as
     /// LinearGradientBrush::SetBlend defines them and
     /// GDI+ records them. Preset+blend together, H+V
-    /// together, unknown flags, malformed tables, alpha
-    /// preset colours, and a singular transform stay
-    /// unsupported and fail cleanly if used (AC27).
+    /// with one table, unknown flags, malformed tables,
+    /// and a singular transform stay unsupported and
+    /// fail cleanly if used (AC27); H+V exactness has
+    /// its own fixture below.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_linear_gradient_optional() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -30694,15 +30740,11 @@ mod tests {
         assert_eq!(row(&gradient(0x02 | 0x04 | 0x80, &both)), [0, 0, 212, 212]);
         // Unsupported / malformed optional data fails
         // cleanly when the brush is used.
-        let mut unsorted = dwords(&[3]);
-        unsorted.extend_from_slice(&floats(&[0.0, 1.0, 0.5]));
-        unsorted.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0xFF00_0000]));
         for bad in [
             gradient(0x04 | 0x08, &preset),              // preset + blend
-            gradient(0x08 | 0x10, &blend),               // H + V blend
+            gradient(0x08 | 0x10, &blend),               // H + V, one table only
             gradient(0x20, &[]),                         // unknown flag
             gradient(0x04, &preset[..preset.len() - 4]), // truncated
-            gradient(0x04, &unsorted),                   // positions unsorted
             gradient(0x02, &floats(&[0.0; 6])),          // singular transform
             gradient(0x80, &dwords(&[0])),               // trailing data
         ] {
@@ -30710,6 +30752,281 @@ mod tests {
             stream.extend_from_slice(&bad);
             stream.extend_from_slice(&fill);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ texture-brush gamma / linear-gradient H+V
+    /// blend exactness (ENG-4). Spec (MS-EMFPLUS):
+    /// BrushData flags 2.1.2.1 — BrushDataIsGammaCorrected
+    /// (0x80) is meaningful for texture and both gradient
+    /// brushes and means the brush MUST *already* be gamma
+    /// corrected, so a texture's texels paint unchanged
+    /// (nearest sampling interpolates nothing; a bilinear
+    /// gamma-space resample is DOC-20). It carries no
+    /// optional data (TextureBrushData 2.2.2.45 /
+    /// TextureBrushOptionalData 2.2.2.46: transform matrix
+    /// then image only). LinearGradientBrushOptionalData
+    /// 2.2.2.25: BlendPattern MUST NOT contain both
+    /// BlendColors and BlendFactors; H+V together is a
+    /// valid combination carrying two BlendFactors
+    /// objects, the vertical one named first. BlendColors
+    /// 2.2.2.4 positions MUST lie in [0, 1] (no count,
+    /// span, or monotonic MUST); BlendFactors 2.2.2.5
+    /// positions/factors MUST lie in [0, 1], at least two
+    /// positions, first always 0 and last always 1, each
+    /// position only *generally* greater than the last.
+    /// WrapMode 2.1.1.33 is 0..=4. Leniency where the
+    /// spec states no MUST (DOC-20): a preset table not
+    /// spanning 0..=1 clamps to its end colours, a
+    /// one-colour preset is solid, and a decreasing
+    /// position table resolves through its first matching
+    /// segment. H+V with differing tables on a diagonal
+    /// rect stays unsupported (how the two axis tables
+    /// combine is unverified, DOC-20); on an axis-aligned
+    /// rect the matching axis table applies, and
+    /// identical tables apply through the projection.
+    /// Malformed optional data is inert until used.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_texture_gamma_linear_blend_exactness() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Linear gradient object 0, Clamp, black -> white,
+        // over `rect`, with optional data appended.
+        let gradient = |flags: u32, rect: [f32; 4], optional: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 4, flags, 4]);
+            data.extend_from_slice(&floats(&rect));
+            data.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0, 0]));
+            data.extend_from_slice(optional);
+            plus(0x4008, 0x0100, &data)
+        };
+        let fill = |id: u32, rect: [f32; 4]| {
+            let mut data = dwords(&[id, 1]);
+            data.extend_from_slice(&floats(&rect));
+            plus(0x400A, 0, &data)
+        };
+        let table = |positions: &[f32], values: &[f32]| {
+            let mut data = dwords(&[positions.len() as u32]);
+            data.extend_from_slice(&floats(positions));
+            data.extend_from_slice(&floats(values));
+            data
+        };
+        let preset_table = |positions: &[f32], colors: &[u32]| {
+            let mut data = dwords(&[positions.len() as u32]);
+            data.extend_from_slice(&floats(positions));
+            data.extend_from_slice(&dwords(colors));
+            data
+        };
+        let scene = |brush: &[u8], rect: [f32; 4]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(brush);
+            stream.extend_from_slice(&fill(0, rect));
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let row = |brush: &[u8]| {
+            let img = scene(brush, [0.0, 0.0, 4.0, 1.0]).unwrap();
+            [0usize, 1, 2, 3].map(|x| img.rgb24[x * 3])
+        };
+        let horiz = [0.5, 0.0, 3.0, 0.0];
+        // H+V, vertical table first: V holds the ending
+        // colour then drops to the start, H is the
+        // identity. A horizontal rect (centres on
+        // t = 0, 1/3, 2/3, 1) follows H; a vertical rect
+        // (centres on r = 0, 1/2, 1) follows V. Reading
+        // the tables in the other order swaps both rows.
+        let v_table = table(&[0.0, 0.5, 1.0], &[1.0, 1.0, 0.0]);
+        let h_table = table(&[0.0, 1.0], &[0.0, 1.0]);
+        let mut hv = v_table.clone();
+        hv.extend_from_slice(&h_table);
+        assert_eq!(row(&gradient(0x18, horiz, &hv)), [0, 85, 170, 255]);
+        let img = scene(
+            &gradient(0x18, [0.0, 0.5, 0.0, 2.0], &hv),
+            [0.0, 0.0, 1.0, 3.0],
+        )
+        .unwrap();
+        assert_eq!([img.rgb24[0], img.rgb24[12], img.rgb24[24]], [255, 255, 0]);
+        // H+V with identical tables on a diagonal rect
+        // (w=3, h=2): t = (9s + 4r)/13 at r = 1/4, the
+        // shared factor held at 0 until t = 1/2.
+        let same = table(&[0.0, 0.5, 1.0], &[0.0, 0.0, 1.0]);
+        let mut hv_same = same.clone();
+        hv_same.extend_from_slice(&same);
+        assert_eq!(
+            row(&gradient(0x18, [0.5, 0.0, 3.0, 2.0], &hv_same)),
+            [0, 0, 20, 137]
+        );
+        // H+V plus gamma on a horizontal rect: the H
+        // factor 1/3 at t = 2/3 interpolates in gamma
+        // space, 255 * (1/3)^(1/2.2) = 155.
+        let mut hv_gamma = h_table.clone();
+        hv_gamma.extend_from_slice(&same);
+        assert_eq!(row(&gradient(0x98, horiz, &hv_gamma)), [0, 0, 155, 255]);
+        // Preset colours need not span 0..=1 (2.2.2.4
+        // states no span MUST): outside the table the end
+        // colours hold, inside it interpolates.
+        let span = preset_table(&[0.25, 0.75], &[0xFF00_0000, 0xFFFF_FFFF]);
+        assert_eq!(row(&gradient(0x04, horiz, &span)), [0, 43, 212, 255]);
+        // A one-colour preset table is solid; a decreasing
+        // preset or blend table (no monotonic MUST)
+        // resolves through its first segment, so the
+        // trailing red / zero factor never paints.
+        let one = preset_table(&[0.5], &[0xFF80_4020]);
+        let img = scene(&gradient(0x04, horiz, &one), [0.0, 0.0, 4.0, 1.0]).unwrap();
+        assert_eq!(&img.rgb24[..3], &[0x80, 0x40, 0x20]);
+        assert_eq!(&img.rgb24[9..12], &[0x80, 0x40, 0x20]);
+        let decreasing = preset_table(&[0.0, 1.0, 0.5], &[0xFF00_0000, 0xFFFF_FFFF, 0xFFFF_0000]);
+        assert_eq!(row(&gradient(0x04, horiz, &decreasing)), [0, 85, 170, 255]);
+        // The blend table still spans 0..=1 (a MUST,
+        // 2.2.2.5) but dips in between: t = 1/3 is 2/3
+        // along the first segment, t = 2/3 is 5/9 along
+        // the last.
+        let decreasing = table(&[0.0, 0.5, 0.25, 1.0], &[0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(row(&gradient(0x08, horiz, &decreasing)), [0, 170, 142, 255]);
+        // Equal blend positions are a zero-width segment:
+        // the later factor wins past it.
+        let step = table(&[0.0, 0.5, 0.5, 1.0], &[0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(row(&gradient(0x08, horiz, &step)), [0, 0, 255, 255]);
+        // Texture brush object 0 over a 2x2 32bppARGB
+        // image (red, green / blue, half-alpha white) on a
+        // black ground, as in the texture fixture.
+        let argb = dwords(&[0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0x80FF_FFFF]);
+        let texture = |flags: u32, transform: Option<[f32; 6]>| {
+            let mut data = dwords(&[0xDBC0_1002, 2, flags, 0]);
+            if let Some(matrix) = transform {
+                data.extend_from_slice(&floats(&matrix));
+            }
+            data.extend_from_slice(&dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]));
+            data.extend_from_slice(&argb);
+            plus(0x4008, 0x0100, &data)
+        };
+        let tex_scene = |brush: &[u8], world_shift: bool| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0100,
+                &dwords(&[0xDBC0_1002, 0, 0xFF00_0000]),
+            ));
+            stream.extend_from_slice(&fill(0, [0.0, 0.0, 4.0, 3.0]));
+            stream.extend_from_slice(brush);
+            if world_shift {
+                stream.extend_from_slice(&plus(
+                    0x402A,
+                    0,
+                    &floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0]),
+                ));
+                stream.extend_from_slice(&fill(0, [-1.0, 0.0, 4.0, 3.0]));
+            } else {
+                stream.extend_from_slice(&fill(0, [0.0, 0.0, 4.0, 3.0]));
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        // Gamma-corrected texture: texels (alpha included)
+        // paint exactly as without the flag, alone, with a
+        // brush transform, and with DoNotTransform under a
+        // world shift.
+        let img = tex_scene(&texture(0x80, None), false).unwrap();
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 1, 0),
+                px(&img, 0, 1),
+                px(&img, 1, 1)
+            ],
+            [[255, 0, 0], [0, 255, 0], [0, 0, 255], [128, 128, 128]]
+        );
+        let img = tex_scene(&texture(0x82, Some([1.0, 0.0, 0.0, 1.0, 1.0, 0.0])), false).unwrap();
+        assert_eq!([px(&img, 0, 0), px(&img, 1, 0)], [[0, 255, 0], [255, 0, 0]]);
+        let img = tex_scene(&texture(0x180, None), true).unwrap();
+        assert_eq!([px(&img, 0, 0), px(&img, 1, 0)], [[255, 0, 0], [0, 255, 0]]);
+        // Malformed / unsupported optional data: inert
+        // while unused (a solid brush in object 1 paints),
+        // failing cleanly when the brush is used.
+        let nan = f32::NAN;
+        let mut preset_and_blend = span.clone();
+        preset_and_blend.extend_from_slice(&h_table);
+        let mut hv_truncated = hv.clone();
+        hv_truncated.truncate(hv.len() - 4);
+        let mut trailing = hv.clone();
+        trailing.extend_from_slice(&dwords(&[0]));
+        for bad in [
+            gradient(0x0C, horiz, &preset_and_blend), // preset + H (MUST NOT)
+            gradient(0x1C, horiz, &preset_and_blend), // preset + H + V
+            gradient(0x18, [0.5, 0.0, 3.0, 2.0], &hv), // H+V differing, diagonal
+            gradient(0x18, horiz, &v_table),          // H+V, one table missing
+            gradient(0x18, horiz, &hv_truncated),     // second table truncated
+            gradient(0x18, horiz, &trailing),         // trailing optional bytes
+            gradient(0x08, horiz, &table(&[0.0, 1.0], &[0.0, 1.5])),
+            gradient(0x08, horiz, &table(&[0.0, 1.0], &[-0.5, 1.0])),
+            gradient(0x08, horiz, &table(&[0.0, 1.0], &[0.0, nan])),
+            gradient(0x08, horiz, &table(&[0.25, 1.0], &[0.0, 1.0])),
+            gradient(0x08, horiz, &table(&[0.0, 0.75], &[0.0, 1.0])),
+            gradient(0x08, horiz, &table(&[0.0], &[0.0])),
+            gradient(0x08, horiz, &table(&[], &[])),
+            gradient(
+                0x04,
+                horiz,
+                &preset_table(&[0.0, 1.5], &[0xFF00_0000, 0xFFFF_FFFF]),
+            ),
+            gradient(
+                0x04,
+                horiz,
+                &preset_table(&[-0.5, 1.0], &[0xFF00_0000, 0xFFFF_FFFF]),
+            ),
+            gradient(0x04, horiz, &preset_table(&[nan], &[0xFF00_0000])),
+            gradient(0x04, horiz, &preset_table(&[], &[])),
+            gradient(0x01, horiz, &[]),  // BrushDataPath, not linear
+            gradient(0x20, horiz, &[]),  // undefined flag
+            gradient(0x40, horiz, &[]),  // BrushDataFocusScales, not linear
+            gradient(0x100, horiz, &[]), // BrushDataDoNotTransform, not linear
+            texture(0x84, None),         // preset flag on a texture
+            texture(0x88, None),         // blend flag on a texture
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&bad);
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0101,
+                &dwords(&[0xDBC0_1002, 0, 0xFF11_2233]),
+            ));
+            stream.extend_from_slice(&fill(1, [0.0, 0.0, 4.0, 3.0]));
+            let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+            assert_eq!(&img.rgb24[..3], &[0x11, 0x22, 0x33]);
+            assert!(scene(&bad, [0.0, 0.0, 4.0, 1.0]).is_none());
         }
     }
 
@@ -31103,12 +31420,7 @@ mod tests {
         // Unsupported forms fail cleanly when used.
         for bad in [
             texture(5, 0, None, 1, 0x0026_200A, 0, 8, &argb), // WrapMode
-            texture(0, 0x04, None, 1, 0x0026_200A, 0, 8, &argb), // flag
-            // BrushDataIsGammaCorrected (0x80) is a defined
-            // texture flag (MS-EMFPLUS 2.2.2.45) but its
-            // playback effect on texels is unpinned, so it
-            // stays unsupported rather than silently ignored.
-            texture(0, 0x80, None, 1, 0x0026_200A, 0, 8, &argb),
+            texture(0, 0x04, None, 1, 0x0026_200A, 0, 8, &argb), // preset flag
             texture(0, 0, None, 2, 0x0026_200A, 0, 8, &argb), // metafile image, malformed size
             texture(0, 0, None, 1, 0x0026_200A, 1, 8, &argb), // compressed, undecodable
             texture(0, 0, None, 1, 0x0003_0101, 0, 8, &argb), // 1bpp, malformed palette
