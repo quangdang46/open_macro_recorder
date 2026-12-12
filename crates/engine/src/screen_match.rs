@@ -15491,6 +15491,10 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
             }
             62 | 63 | 64 => {
+                // Bounds (2.3.5.9/38/39) is a hint with no
+                // clip-intersection sentence: never read,
+                // and a truncated/over-long tail is covered
+                // by the 2.3 unused-end-field allowance.
                 let figures = state.take_completed_path()?;
                 if !figures.is_empty() {
                     let xform = state.dc.mapping.xform();
@@ -36014,7 +36018,9 @@ mod tests {
     /// empty in itself. EMR_FILLPATH/STROKEPATH/
     /// STROKEANDFILLPATH (2.3.5.9/39/38) and
     /// EMR_GRADIENTFILL (2.3.5.12) Bounds carry no such
-    /// sentence and stay hints, as do the poly records.
+    /// sentence and stay hints, as do the poly records
+    /// (pinned in
+    /// decode_to_rgb24_metafile_path_gradient_bounds).
     /// WMF bitmap/region records carry no Bounds field.
     #[test]
     fn decode_to_rgb24_metafile_bitmap_region_bounds() {
@@ -36616,6 +36622,232 @@ mod tests {
             let recs = [setup.clone(), rec].concat();
             assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
         }
+    }
+
+    /// Path/gradient-record Bounds (MS-EMF 2.3.5.9
+    /// EMR_FILLPATH 0x3E, 2.3.5.38 EMR_STROKEANDFILLPATH
+    /// 0x3F, 2.3.5.39 EMR_STROKEPATH 0x40, 2.3.5.12
+    /// EMR_GRADIENTFILL 0x76): each carries a Bounds RectL
+    /// that only "specifies the bounding rectangle in
+    /// logical units" (GRADIENTFILL: "inclusive-inclusive").
+    /// None carries the clip-intersection no-effect
+    /// sentence of the bitmap records (2.3.1) and region
+    /// records (2.3.5.10/11/14), so Bounds is a hint like
+    /// the poly records: the recorded path / vertexes draw
+    /// whatever Bounds says -- disjoint from the canvas or
+    /// the clip, negative, inverted, a single point, or
+    /// spanning the i32 extremes -- while the DC clip still
+    /// bounds the drawing itself and a Bounds covering the
+    /// canvas does not resurrect geometry the clip
+    /// excludes. For the three path records Bounds is the
+    /// only field, at the end of the record, so the 2.3
+    /// truncation allowance for unused end fields (and
+    /// ignoring extra trailing data) covers a partial,
+    /// absent, or over-long Bounds; the path is still
+    /// drawn and discarded. GRADIENTFILL Bounds is not at
+    /// the end, so a record ending inside it is malformed,
+    /// and Bounds suppresses no failure: a bad vertex
+    /// index, an out-of-enumeration mode (failed call), or
+    /// a gradient inside a path bracket behaves exactly as
+    /// with covering Bounds. Whether real GDI culls these
+    /// records whose Bounds misses the clip as an
+    /// optimisation is not spec-pinned (DOC-20).
+    #[test]
+    fn decode_to_rgb24_metafile_path_gradient_bounds() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        fn i32s(ns: &[i32]) -> Vec<u8> {
+            ns.iter().flat_map(|n| n.to_le_bytes()).collect()
+        }
+        let (red, green, black) = ([255, 0, 0], [0, 255, 0], [0, 0, 0]);
+        // Green pen ih=1 + red brush ih=2, both selected.
+        let mut setup = emf_rec(38, &i32s(&[1, 0, 1, 0, 0x0000_FF00]));
+        setup.extend_from_slice(&emf_rec(37, &i32s(&[1])));
+        setup.extend_from_slice(&emf_rec(39, &i32s(&[2, 0, 0x0000_00FF, 0])));
+        setup.extend_from_slice(&emf_rec(37, &i32s(&[2])));
+        // Closed figure (1,0)-(4,0)-(4,2)-(1,2): the right
+        // edge sits on the canvas edge, so fill, stroke, and
+        // both are asymmetric on the 4x3 canvas.
+        let mut path = emf_rec(59, &[]); // BEGINPATH
+        path.extend_from_slice(&emf_rec(27, &i32s(&[1, 0]))); // MOVETOEX
+        for pt in [[4, 0], [4, 2], [1, 2]] {
+            path.extend_from_slice(&emf_rec(54, &i32s(&pt))); // LINETO
+        }
+        path.extend_from_slice(&emf_rec(61, &[])); // CLOSEFIGURE
+        path.extend_from_slice(&emf_rec(60, &[])); // ENDPATH
+        let fill_want: Vec<u8> = [[black, red, red, red], [black, red, red, red], [black; 4]]
+            .concat()
+            .concat();
+        let stroke_want: Vec<u8> = [
+            [black, green, green, green],
+            [black, green, black, black],
+            [black, green, green, green],
+        ]
+        .concat()
+        .concat();
+        let both_want: Vec<u8> = [
+            [black, green, green, green],
+            [black, green, red, red],
+            [black, green, green, green],
+        ]
+        .concat()
+        .concat();
+        // RECT_H black -> white over x 1..4, y 0..2:
+        // t = (x - 0.5) / 3 at pixel centres.
+        let gradient = |bounds: [i32; 4]| {
+            let mut p = i32s(&bounds);
+            p.extend_from_slice(&i32s(&[2, 1, 0])); // nVer, nTri, RECT_H
+            for (x, y, c) in [(1, 0, 0u16), (4, 2, 0xFFFF)] {
+                p.extend_from_slice(&i32s(&[x, y]));
+                p.extend_from_slice(&[c, c, c, 0].map(u16::to_le_bytes).concat());
+            }
+            p.extend_from_slice(&i32s(&[0, 1, 0])); // indexes + padding
+            emf_rec(118, &p)
+        };
+        let grad_row = [black, [43, 43, 43], [128, 128, 128], [213, 213, 213]];
+        let gradient_want: Vec<u8> = [grad_row, grad_row, [black; 4]].concat().concat();
+        let bounds_variants: [[i32; 4]; 7] = [
+            [10, 10, 12, 11],                         // disjoint, past the canvas
+            [-12, -11, -10, -10],                     // disjoint, negative
+            [3, 2, 0, 0],                             // inverted
+            [2, 2, 2, 2],                             // a single point
+            [0, 0, 0, 0],                             // empty corner
+            [3, 2, 9, 9],                             // touches only the corner
+            [i32::MIN, i32::MIN, i32::MAX, i32::MAX], // i32 extremes
+        ];
+        for bounds in bounds_variants {
+            for (kind, want) in [(62, &fill_want), (63, &both_want), (64, &stroke_want)] {
+                let recs = [setup.clone(), path.clone(), emf_rec(kind, &i32s(&bounds))].concat();
+                let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+                assert_eq!((img.width, img.height), (4, 3), "kind {kind} {bounds:?}");
+                assert_eq!(&img.rgb24, want, "kind {kind} bounds {bounds:?}");
+            }
+            let recs = [setup.clone(), gradient(bounds)].concat();
+            let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+            assert_eq!(img.rgb24, gradient_want, "gradient bounds {bounds:?}");
+        }
+        // Truncated (0/4/8/12-byte) and over-long Bounds on
+        // the path records draw and discard the path alike:
+        // a second draw record then has no path and fails.
+        for tail in [0usize, 4, 8, 12, 16, 20] {
+            for (kind, want) in [(62, &fill_want), (63, &both_want), (64, &stroke_want)] {
+                let params = vec![0x7Fi32; tail / 4];
+                let recs = [setup.clone(), path.clone(), emf_rec(kind, &i32s(&params))].concat();
+                let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+                assert_eq!(&img.rgb24, want, "kind {kind} tail {tail}");
+                let recs = [recs, emf_rec(62, &i32s(&[0, 0, 3, 2]))].concat();
+                assert!(
+                    decode_to_rgb24(&wrap_emf(&recs)).is_none(),
+                    "kind {kind} tail {tail}: path must be discarded"
+                );
+            }
+        }
+        // The DC clip still bounds the drawing: clip to the
+        // right half with Bounds disjoint on the left.
+        let clip = emf_rec(30, &i32s(&[2, 0, 4, 3])); // INTERSECTCLIPRECT
+        let clipped: [(Vec<u8>, Vec<u8>); 4] = [
+            (
+                emf_rec(62, &i32s(&[-9, 0, -5, 2])),
+                [
+                    [black, black, red, red],
+                    [black, black, red, red],
+                    [black; 4],
+                ]
+                .concat()
+                .concat(),
+            ),
+            (
+                emf_rec(63, &i32s(&[-9, 0, -5, 2])),
+                [
+                    [black, black, green, green],
+                    [black, black, red, red],
+                    [black, black, green, green],
+                ]
+                .concat()
+                .concat(),
+            ),
+            (
+                emf_rec(64, &i32s(&[-9, 0, -5, 2])),
+                [
+                    [black, black, green, green],
+                    [black; 4],
+                    [black, black, green, green],
+                ]
+                .concat()
+                .concat(),
+            ),
+            (
+                gradient([-9, 0, -5, 2]),
+                [
+                    [black, black, [128, 128, 128], [213, 213, 213]],
+                    [black, black, [128, 128, 128], [213, 213, 213]],
+                    [black; 4],
+                ]
+                .concat()
+                .concat(),
+            ),
+        ];
+        for (rec, want) in clipped {
+            let is_gradient = rec[0] == 118;
+            let mut recs = [setup.clone(), clip.clone()].concat();
+            if !is_gradient {
+                recs.extend_from_slice(&path);
+            }
+            recs.extend_from_slice(&rec);
+            assert_eq!(decode_to_rgb24(&wrap_emf(&recs)).unwrap().rgb24, want);
+        }
+        // Clip excluding the geometry: covering Bounds does
+        // not resurrect it.
+        let clip_left = emf_rec(30, &i32s(&[0, 0, 1, 3]));
+        for rec in [
+            emf_rec(62, &i32s(&[0, 0, 3, 2])),
+            emf_rec(63, &i32s(&[0, 0, 3, 2])),
+            emf_rec(64, &i32s(&[0, 0, 3, 2])),
+            gradient([0, 0, 3, 2]),
+        ] {
+            let is_gradient = rec[0] == 118;
+            let mut recs = [setup.clone(), clip_left.clone()].concat();
+            if !is_gradient {
+                recs.extend_from_slice(&path);
+            }
+            recs.extend_from_slice(&rec);
+            let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+            assert_eq!(img.rgb24, [black; 12].concat());
+        }
+        // Bounds suppresses no failure: no path, a gradient
+        // inside a bracket, a bad vertex index, and a record
+        // ending inside GRADIENTFILL Bounds all fail with
+        // disjoint Bounds; an out-of-enumeration mode is a
+        // failed call (marker pixel still draws).
+        for kind in [62, 63, 64] {
+            let recs = [setup.clone(), emf_rec(kind, &i32s(&[10, 10, 12, 11]))].concat();
+            assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none(), "kind {kind}");
+        }
+        let mut recs = [setup.clone(), emf_rec(59, &[])].concat();
+        recs.extend_from_slice(&gradient([10, 10, 12, 11]));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut bad_index = gradient([10, 10, 12, 11]);
+        let n = bad_index.len();
+        bad_index[n - 8..n - 4].copy_from_slice(&7i32.to_le_bytes());
+        let recs = [setup.clone(), bad_index].concat();
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        for tail in [0usize, 4, 12] {
+            let recs = [setup.clone(), emf_rec(118, &vec![0x7Fu8; tail])].concat();
+            assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none(), "tail {tail}");
+        }
+        let mut bad_mode = gradient([10, 10, 12, 11]);
+        bad_mode[32..36].copy_from_slice(&3i32.to_le_bytes()); // ulMode
+        let mut recs = [setup.clone(), bad_mode].concat();
+        recs.extend_from_slice(&emf_rec(15, &i32s(&[0, 2, 0x0000_00FF]))); // SETPIXELV
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let mut marker = [black; 12].concat();
+        marker[24..27].copy_from_slice(&red);
+        assert_eq!(img.rgb24, marker);
     }
 
     /// SaveDC/RestoreDC semantics (MS-EMF 2.3.11 + 2.3.11.6,
