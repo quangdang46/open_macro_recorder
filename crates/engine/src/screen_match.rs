@@ -10294,6 +10294,10 @@ enum EmfPlusBrush {
     Texture {
         wrap: u32,
         transform: Option<[f64; 6]>,
+        /// BrushDataDoNotTransform (0x100): the world
+        /// transform is not applied to the texture, only
+        /// the brush's own transform.
+        do_not_transform: bool,
         pixels: Arc<Vec<u8>>,
         width: i64,
         height: i64,
@@ -10663,6 +10667,7 @@ impl EmfPlusState {
             Some(EmfPlusObject::Brush(EmfPlusBrush::Texture {
                 wrap,
                 transform,
+                do_not_transform,
                 pixels,
                 width,
                 height,
@@ -10671,6 +10676,15 @@ impl EmfPlusState {
                 // image coordinates into world space, inside
                 // the fill's world/page transform; a device
                 // point samples the image at M^-1 (p - d).
+                // BrushDataDoNotTransform (MS-EMFPLUS
+                // 2.1.2.1) drops the world transform, leaving
+                // the texture anchored to the device under
+                // only its own brush transform.
+                let m = if *do_not_transform {
+                    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+                } else {
+                    m
+                };
                 let m = match transform {
                     Some(t) => Self::compose(m, *t),
                     None => m,
@@ -11867,7 +11881,13 @@ impl EmfPlusState {
     /// unsupported and failing cleanly if the brush is used.
     fn texture_brush(data: &[u8]) -> Option<EmfPlusBrush> {
         let flags = rd_u32(data, 8)?;
-        if flags & !0x02 != 0 {
+        // Relevant flags (MS-EMFPLUS 2.2.2.45):
+        // BrushDataTransform 0x02, BrushDataIsGammaCorrected
+        // 0x80 and BrushDataDoNotTransform 0x100. The gamma
+        // flag's playback effect on texels is unpinned
+        // (DOC-20), so it stays unsupported; DoNotTransform
+        // drops the world transform at resolve time.
+        if flags & !0x102 != 0 {
             return None;
         }
         let wrap = rd_u32(data, 12)?;
@@ -11893,6 +11913,7 @@ impl EmfPlusState {
         Some(EmfPlusBrush::Texture {
             wrap,
             transform,
+            do_not_transform: flags & 0x100 != 0,
             pixels,
             width,
             height,
@@ -12995,7 +13016,7 @@ impl EmfPlusState {
             7 => {
                 let dword = |off: usize| rd_u32(data, off);
                 let well_formed = data.len() >= 60
-                    && dword(4).is_some_and(|flags| flags & !0x7C27 == 0)
+                    && dword(4).is_some_and(|flags| flags & !0x8000_7C27 == 0)
                     && dword(12).is_some_and(|align| align <= 2)
                     && dword(16).is_some_and(|align| align <= 2)
                     && dword(20).is_some_and(|digit| digit <= 3)
@@ -24560,6 +24581,44 @@ mod tests {
         assert_eq!(row(&img, 0), [green, red, green, red]);
         let img = scene(&good(0, Some([2.0, 0.0, 0.0, 1.0, 0.0, 0.0]))).unwrap();
         assert_eq!(row(&img, 0), [red, red, green, green]);
+        // BrushDataDoNotTransform (0x100, MS-EMFPLUS
+        // 2.1.2.1 / 2.2.2.45): the world transform must not
+        // be applied to the texture. Under a world
+        // translate of x+1 (the fill rect shifted back so
+        // it still covers the canvas) a plain texture
+        // follows the world and its tile flips, while a
+        // DoNotTransform texture stays anchored to the
+        // device; its own brush transform still applies.
+        let shifted = |brush: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0100,
+                &dwords(&[0xDBC0_1002, 0, 0xFF00_0000]),
+            ));
+            stream.extend_from_slice(&fill([0.0, 0.0, 4.0, 3.0]));
+            stream.extend_from_slice(brush);
+            stream.extend_from_slice(&plus(0x402A, 0, &floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0])));
+            stream.extend_from_slice(&fill([-1.0, 0.0, 4.0, 3.0]));
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let img = shifted(&good(0, None)).unwrap();
+        assert_eq!(row(&img, 0), [green, red, green, red]);
+        let img = shifted(&texture(0, 0x100, None, 1, 0x0026_200A, 0, 8, &argb)).unwrap();
+        assert_eq!(row(&img, 0), [red, green, red, green]);
+        assert_eq!(row(&img, 1), [blue, half, blue, half]);
+        let img = shifted(&texture(
+            0,
+            0x102,
+            Some([1.0, 0.0, 0.0, 1.0, 1.0, 0.0]),
+            1,
+            0x0026_200A,
+            0,
+            8,
+            &argb,
+        ))
+        .unwrap();
+        assert_eq!(row(&img, 0), [green, red, green, red]);
         // 24bppRGB (BGR rows padded to stride 8) and
         // 32bppRGB (fourth byte unused, opaque even at 0).
         let bgr = [0, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0];
@@ -24615,6 +24674,11 @@ mod tests {
         for bad in [
             texture(5, 0, None, 1, 0x0026_200A, 0, 8, &argb), // WrapMode
             texture(0, 0x04, None, 1, 0x0026_200A, 0, 8, &argb), // flag
+            // BrushDataIsGammaCorrected (0x80) is a defined
+            // texture flag (MS-EMFPLUS 2.2.2.45) but its
+            // playback effect on texels is unpinned, so it
+            // stays unsupported rather than silently ignored.
+            texture(0, 0x80, None, 1, 0x0026_200A, 0, 8, &argb),
             texture(0, 0, None, 2, 0x0026_200A, 0, 8, &argb), // metafile image, malformed size
             texture(0, 0, None, 1, 0x0026_200A, 1, 8, &argb), // compressed, undecodable
             texture(0, 0, None, 1, 0x0003_0101, 0, 8, &argb), // 1bpp, malformed palette
@@ -27524,6 +27588,21 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (4, 3));
         assert_eq!(&decoded.rgb24[0..3], &[200, 0, 0]);
         assert!(decoded.rgb24[3..].iter().all(|&b| b == 255));
+        // Every defined StringFormat flag together
+        // (MS-EMFPLUS 2.1.2.8), including
+        // StringFormatBypassGDI 0x80000000, is well-formed.
+        let mut all_flags_data = format_data.clone();
+        all_flags_data[4..8].copy_from_slice(&0x8000_7C27u32.to_le_bytes());
+        let all_flags_format = plus(0x4008, 0x0702, &all_flags_data);
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&brush);
+        stream.extend_from_slice(&font);
+        stream.extend_from_slice(&all_flags_format);
+        stream.extend_from_slice(&draw_string);
+        stream.extend_from_slice(&fill);
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(&decoded.rgb24[0..3], &[200, 0, 0]);
         // Characters still fail, in both records.
         let mut chars_data = dwords(&[0, 2, 1]);
         chars_data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
