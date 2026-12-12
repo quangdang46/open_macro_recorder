@@ -2774,50 +2774,37 @@ fn emf_pattern_brush(rec: &[u8], mono: bool, palette: Option<&MetafilePalette>) 
     }
 }
 
-/// Pattern brush from a WMF META_CREATEPATTERNBRUSH Bitmap16:
-/// type, width, height, widthBytes, planes, bitsPixel, then
-/// top-down device-dependent bits. Monochrome (1bpp) and
-/// 24/32bpp colour bitmaps are reproduced; other depths stay
-/// `Unsupported`.
-fn wmf_pattern_brush(rec: &[u8]) -> MetafileBrush {
-    let unsupported = MetafileBrush::Unsupported;
-    let (Some(width), Some(height), Some(stride)) = (
-        rd_u16(rec, 8).map(|v| v as i64),
-        rd_u16(rec, 10).map(|v| v as i64),
-        rd_u16(rec, 12).map(|v| v as usize),
-    ) else {
-        return unsupported;
-    };
-    let (Some(&planes), Some(&bpp)) = (rec.get(14), rec.get(15)) else {
-        return unsupported;
-    };
+/// WMF Bitmap16 object (MS-WMF 2.2.2.1): type, width,
+/// height, widthBytes, planes, bitsPixel, then top-down
+/// device-dependent bits. Monochrome (1bpp, returned as a
+/// 0/255 mask with the flag set) and 24/32bpp colour
+/// bitmaps are reproduced; other depths are palette
+/// indices with no colour table in the record and return
+/// `None`.
+fn wmf_bitmap16(bytes: &[u8]) -> Option<(Rgb24Image, bool)> {
+    let width = rd_u16(bytes, 2)? as i64;
+    let height = rd_u16(bytes, 4)? as i64;
+    let stride = rd_u16(bytes, 6)? as usize;
+    let (planes, bpp) = (*bytes.get(8)?, *bytes.get(9)?);
     if planes != 1 || width <= 0 || height <= 0 || width * height > LENIENT_BMP_MAX_PIXELS {
-        return unsupported;
+        return None;
     }
-    let bits = &rec[16.min(rec.len())..];
+    let bits = &bytes[10.min(bytes.len())..];
     if bpp == 1 {
-        return match mono_pattern_image(width, height, stride, bits, false) {
-            Some(img) => MetafileBrush::Pattern {
-                img: Arc::new(img),
-                mono: true,
-            },
-            None => unsupported,
-        };
+        return mono_pattern_image(width, height, stride, bits, false).map(|img| (img, true));
     }
     if !matches!(bpp, 24 | 32) {
-        return unsupported;
+        return None;
     }
-    let bytes = (bpp / 8) as usize;
-    if stride < width as usize * bytes {
-        return unsupported;
+    let bytes_per_pixel = (bpp / 8) as usize;
+    if stride < width as usize * bytes_per_pixel {
+        return None;
     }
     let mut rgb24 = vec![0u8; (width * height * 3) as usize];
     for row in 0..height as usize {
-        let Some(line) = bits.get(row * stride..row * stride + stride) else {
-            return unsupported;
-        };
+        let line = bits.get(row * stride..row * stride + stride)?;
         for col in 0..width as usize {
-            let src = col * bytes;
+            let src = col * bytes_per_pixel;
             let dst = (row * width as usize + col) * 3;
             // Device-dependent bits are BGR(A), top-down.
             rgb24[dst] = line[src + 2];
@@ -2825,14 +2812,44 @@ fn wmf_pattern_brush(rec: &[u8]) -> MetafileBrush {
             rgb24[dst + 2] = line[src];
         }
     }
-    MetafileBrush::Pattern {
-        img: Arc::new(Rgb24Image {
+    Some((
+        Rgb24Image {
             width: width as i32,
             height: height as i32,
             rgb24,
-        }),
-        mono: false,
+        },
+        false,
+    ))
+}
+
+/// Pattern brush from a WMF META_CREATEPATTERNBRUSH record,
+/// whose parameter is a Bitmap16.
+fn wmf_pattern_brush(rec: &[u8]) -> MetafileBrush {
+    match rec.get(6..).and_then(wmf_bitmap16) {
+        Some((img, mono)) => MetafileBrush::Pattern {
+            img: Arc::new(img),
+            mono,
+        },
+        None => MetafileBrush::Unsupported,
     }
+}
+
+/// Blit source image from a decoded Bitmap16: a mono mask
+/// recolours 0 bits to the DC text colour and 1 bits to
+/// the bk colour (GDI mono-to-colour conversion, applied
+/// before the ternary ROP); a colour bitmap passes through.
+fn wmf_blit_image(mut img: Rgb24Image, mono: bool, state: &MetafileState) -> Rgb24Image {
+    if mono {
+        for pixel in img.rgb24.chunks_exact_mut(3) {
+            let color = if pixel[0] == 0 {
+                state.dc.text_color
+            } else {
+                state.dc.bk_color
+            };
+            pixel.copy_from_slice(&color);
+        }
+    }
+    img
 }
 
 /// Whether a dashed pen is in an "on" run at `distance` device
@@ -9331,7 +9348,7 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, flood fill (EMR_EXTFLOODFILL and WMF META_FLOODFILL/META_EXTFLOODFILL: border/surface fill with the current brush over the canvas as drawn so far, clip-bounded), gradient fill (EMR_GRADIENTFILL RECT_H/RECT_V/TRIANGLE: linear vertex-colour interpolation at pixel centres, TriVertex Alpha ignored, clip-bounded), WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, flood fill (EMR_EXTFLOODFILL and WMF META_FLOODFILL/META_EXTFLOODFILL: border/surface fill with the current brush over the canvas as drawn so far, clip-bounded), gradient fill (EMR_GRADIENTFILL RECT_H/RECT_V/TRIANGLE: linear vertex-colour interpolation at pixel centres, TriVertex Alpha ignored, clip-bounded), WMF PatBlt and META_BITBLT/META_STRETCHBLT over an embedded Bitmap16 (mono 0/1 bits converting to the text/bk colours; the without-bitmap playback-DC form only for source-free ROPs), rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines and dash origin on a
@@ -15362,7 +15379,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // META_PATBLT: rop, height, width, y, x. Only the
             // PatBlt ROP set (PATCOPY/PATINVERT/DSTINVERT/
             // BLACKNESS/WHITENESS) is valid here.
-            0x0225 => {
+            0x061D => {
                 let rop = rd_u32(rec, 6)?;
                 if !matches!(
                     rop,
@@ -15530,6 +15547,81 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (p(3)?, p(2)?, p(5)?, p(4)?),
+                    dest,
+                    op: MetafileOp::Rop(rop),
+                    mask: None,
+                    alpha: None,
+                    affine,
+                    pattern: state.pattern_for(rop, xform)?,
+                    stretch_mode: state.dc.stretch_mode,
+                    clip: state.effective_clip()?,
+                }));
+            }
+            // META_BITBLT (MS-WMF 2.3.1.1): rop, ySrc, xSrc,
+            // height, width, yDest, xDest, then optionally a
+            // Bitmap16 source. The without-bitmap form
+            // (RecordSize == (0x09 + 3) WORDs, one reserved
+            // word past xDest) reads the playback DC itself,
+            // so only source-free ROPs are reproduced there;
+            // a source-needing ROP fails cleanly, as does a
+            // Bitmap16 at a palette-index depth. A mono
+            // Bitmap16 converts 0 bits to the DC text colour
+            // and 1 bits to the bk colour before the ROP, as
+            // GDI's mono-to-colour conversion does.
+            0x0922 => {
+                if rec.len() < 22 {
+                    return None;
+                }
+                let rop = rd_u32(rec, 6)?;
+                if !metafile_rop_supported(rop) {
+                    return None;
+                }
+                let bitmap = (rec.len() > 24).then(|| &rec[22..]);
+                let img = match bitmap.and_then(wmf_bitmap16) {
+                    Some((img, mono)) => wmf_blit_image(img, mono, &state),
+                    None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
+                    None => return None,
+                };
+                let xform = state.dc.mapping.xform()?;
+                let (dest, affine) = xform.blit_dest((p(7)?, p(6)?, p(5)?, p(4)?), true)?;
+                draws.push(MetafileDraw::Blit(MetafileBlit {
+                    img,
+                    src: (p(3)?, p(2)?, p(5)?, p(4)?),
+                    dest,
+                    op: MetafileOp::Rop(rop),
+                    mask: None,
+                    alpha: None,
+                    affine,
+                    pattern: state.pattern_for(rop, xform)?,
+                    stretch_mode: state.dc.stretch_mode,
+                    clip: state.effective_clip()?,
+                }));
+            }
+            // META_STRETCHBLT (MS-WMF 2.3.1.5): rop, srcHeight,
+            // srcWidth, ySrc, xSrc, reserved (ignored),
+            // destHeight, destWidth, yDest, xDest, then
+            // optionally a Bitmap16 source; the
+            // without-bitmap form is exactly (0x0B + 3) WORDs.
+            // Same source rules as META_BITBLT.
+            0x0B23 => {
+                if rec.len() < 28 {
+                    return None;
+                }
+                let rop = rd_u32(rec, 6)?;
+                if !metafile_rop_supported(rop) {
+                    return None;
+                }
+                let bitmap = (rec.len() > 28).then(|| &rec[28..]);
+                let img = match bitmap.and_then(wmf_bitmap16) {
+                    Some((img, mono)) => wmf_blit_image(img, mono, &state),
+                    None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
+                    None => return None,
+                };
+                let xform = state.dc.mapping.xform()?;
+                let (dest, affine) = xform.blit_dest((p(10)?, p(9)?, p(8)?, p(7)?), true)?;
+                draws.push(MetafileDraw::Blit(MetafileBlit {
+                    img,
+                    src: (p(5)?, p(4)?, p(3)?, p(2)?),
                     dest,
                     op: MetafileOp::Rop(rop),
                     mask: None,
@@ -26359,6 +26451,117 @@ mod tests {
         assert_eq!(decoded.rgb24[15..21], [10, 20, 30, 200, 100, 50]);
     }
 
+    /// WMF META_BITBLT / META_STRETCHBLT (MS-WMF 2.3.1.1 /
+    /// 2.3.1.5): the with-Bitmap16 form blits the embedded
+    /// device-dependent bitmap (24bpp BGR top-down; mono
+    /// 1bpp converts 0 bits to the text colour and 1 bits to
+    /// the bk colour, as GDI's mono-to-colour conversion),
+    /// and the without-bitmap form (RecordSize ==
+    /// (RecordFunction >> 8) + 3 words) reproduces only
+    /// source-free ROPs — a source-needing ROP there reads
+    /// the playback DC itself and fails cleanly. Also pins
+    /// META_PATBLT at its MS-WMF RecordType value 0x061D.
+    #[test]
+    fn decode_to_rgb24_wmf_bitblt_stretchblt_bitmap16() {
+        let a = [10, 20, 30];
+        let b = [200, 100, 50];
+        // Bitmap16 2x1: type, width, height, widthBytes,
+        // planes, bitsPixel, bits.
+        let bitmap16 = |bpp: u8, stride: u16, bits: &[u8]| {
+            let mut v = Vec::new();
+            for n in [0u16, 2, 1, stride] {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v.extend_from_slice(&[1, bpp]);
+            v.extend_from_slice(bits);
+            v
+        };
+        let color24 = bitmap16(24, 8, &[30, 20, 10, 50, 100, 200, 0, 0]);
+        // META_BITBLT SRCCOPY, ySrc/xSrc/height/width/yDest/
+        // xDest, then the Bitmap16.
+        let bitblt = |rop: u32, bitmap: Option<&[u8]>| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&rop.to_le_bytes());
+            for n in [0i16, 0, 1, 2, 0, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            match bitmap {
+                Some(bitmap) => p.extend_from_slice(bitmap),
+                // Without-bitmap form: one reserved word
+                // pads the record to (0x09 + 3) WORDs.
+                None => p.extend_from_slice(&0u16.to_le_bytes()),
+            }
+            wmf_record(0x0922, &p)
+        };
+        let decoded = decode_to_rgb24(&wrap_wmf(&bitblt(0x00CC_0020, Some(&color24)))).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.rgb24, [a, b].concat());
+
+        // Mono Bitmap16, bits 10: 1 bit = bk green, 0 bit =
+        // text red.
+        let mut recs = wmf_record(0x0209, &0x0000_00FFu32.to_le_bytes()); // SETTEXTCOLOR red
+        recs.extend_from_slice(&wmf_record(0x0201, &0x0000_FF00u32.to_le_bytes())); // SETBKCOLOR green
+        let mono = bitmap16(1, 2, &[0b1000_0000, 0]);
+        recs.extend_from_slice(&bitblt(0x00CC_0020, Some(&mono)));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(decoded.rgb24, [[0, 255, 0], [255, 0, 0]].concat());
+
+        // META_STRETCHBLT SRCCOPY: srcHeight/srcWidth/ySrc/
+        // xSrc/reserved/destHeight/destWidth/yDest/xDest,
+        // then the Bitmap16. Crop src (1,0,1,1) stretched
+        // to dest 2x1 duplicates pixel b.
+        let stretchblt = |rop: u32, bitmap: Option<&[u8]>| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&rop.to_le_bytes());
+            for n in [1i16, 1, 0, 1, 0, 1, 2, 0, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            if let Some(bitmap) = bitmap {
+                p.extend_from_slice(bitmap);
+            }
+            wmf_record(0x0B23, &p)
+        };
+        let decoded = decode_to_rgb24(&wrap_wmf(&stretchblt(0x00CC_0020, Some(&color24)))).unwrap();
+        assert_eq!(decoded.rgb24, [b, b].concat());
+
+        // Without-bitmap source-free ROPs paint without a
+        // source: DSTINVERT over the black canvas, and
+        // WHITENESS.
+        let decoded = decode_to_rgb24(&wrap_wmf(&bitblt(0x0055_0009, None))).unwrap();
+        assert_eq!(decoded.rgb24, vec![255; 6]);
+        let decoded = decode_to_rgb24(&wrap_wmf(&stretchblt(0x00FF_0062, None))).unwrap();
+        assert_eq!(decoded.rgb24, vec![255; 6]);
+
+        // META_PATBLT at 0x061D (MS-WMF RecordType) with a
+        // solid blue brush: PATCOPY 2x1.
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u16.to_le_bytes()); // BS_SOLID
+        p.extend_from_slice(&0x00FF_0000u32.to_le_bytes()); // blue
+        p.extend_from_slice(&0u16.to_le_bytes()); // hatch
+        let mut recs = wmf_record(0x02FC, &p); // META_CREATEBRUSHINDIRECT
+        recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes())); // SELECTOBJECT
+        let mut p = Vec::new();
+        p.extend_from_slice(&0x00F0_0021u32.to_le_bytes()); // PATCOPY
+        for n in [1i16, 2, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes()); // height, width, y, x
+        }
+        recs.extend_from_slice(&wmf_record(0x061D, &p)); // META_PATBLT
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(decoded.rgb24, [[0, 0, 255], [0, 0, 255]].concat());
+
+        // Fail-clean: source-needing ROP without a bitmap
+        // (playback-DC self-blit), an 8bpp device-dependent
+        // bitmap (palette indices, no colour table), a
+        // truncated bitmap, and an unknown ROP.
+        assert!(decode_to_rgb24(&wrap_wmf(&bitblt(0x00CC_0020, None))).is_none());
+        assert!(decode_to_rgb24(&wrap_wmf(&stretchblt(0x00CC_0020, None))).is_none());
+        let indexed = bitmap16(8, 2, &[0, 1]);
+        assert!(decode_to_rgb24(&wrap_wmf(&bitblt(0x00CC_0020, Some(&indexed)))).is_none());
+        let truncated = bitmap16(24, 8, &[30, 20, 10]);
+        assert!(decode_to_rgb24(&wrap_wmf(&bitblt(0x00CC_0020, Some(&truncated)))).is_none());
+        assert!(decode_to_rgb24(&wrap_wmf(&bitblt(0x1234_5678, Some(&color24)))).is_none());
+    }
+
     /// META_STRETCHDIB with an arbitrary ROP over the 2x1 DIB.
     fn wmf_stretch_dib_rop(rop: u32) -> Vec<u8> {
         let mut p = Vec::new();
@@ -27167,7 +27370,7 @@ mod tests {
         for n in [2i16, 2, 0, 0] {
             p.extend_from_slice(&n.to_le_bytes()); // height, width, y, x
         }
-        recs.extend_from_slice(&wmf_record(0x0225, &p)); // META_PATBLT
+        recs.extend_from_slice(&wmf_record(0x061D, &p)); // META_PATBLT
         let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
         assert_eq!((decoded.width, decoded.height), (2, 2));
         assert!(decoded.rgb24.chunks_exact(3).all(|px| px == [0, 0, 255]));
@@ -27188,7 +27391,7 @@ mod tests {
             for n in [3i16, w, 0, x] {
                 p.extend_from_slice(&n.to_le_bytes()); // height, width, y, x
             }
-            recs.extend_from_slice(&wmf_record(0x0225, &p)); // META_PATBLT
+            recs.extend_from_slice(&wmf_record(0x061D, &p)); // META_PATBLT
         };
         let w = [255, 255, 255];
         let g = [0, 255, 0];
@@ -27994,7 +28197,7 @@ mod tests {
         for n in [1i16, 8, 0, 0] {
             p.extend_from_slice(&n.to_le_bytes()); // height, width, y, x
         }
-        recs.extend_from_slice(&wmf_record(0x0225, &p)); // META_PATBLT
+        recs.extend_from_slice(&wmf_record(0x061D, &p)); // META_PATBLT
         let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
         assert_eq!((decoded.width, decoded.height), (8, 1));
         let want: Vec<u8> = [green, green, green, green, red, green, green, green].concat();
@@ -28194,7 +28397,7 @@ mod tests {
             for n in [2i16, 4, 0, 0] {
                 p.extend_from_slice(&n.to_le_bytes()); // height, width, y, x
             }
-            recs.extend_from_slice(&wmf_record(0x0225, &p)); // META_PATBLT
+            recs.extend_from_slice(&wmf_record(0x061D, &p)); // META_PATBLT
             recs
         };
         let decoded = decode_to_rgb24(&wrap_wmf(&dib_patblt(0))).unwrap();
@@ -29078,7 +29281,7 @@ mod tests {
         for n in [1i16, 4, 0, 0] {
             p.extend_from_slice(&n.to_le_bytes()); // height, width, y, x
         }
-        recs.extend_from_slice(&wmf_record(0x0225, &p)); // PATBLT
+        recs.extend_from_slice(&wmf_record(0x061D, &p)); // PATBLT
         let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
         assert_eq!(decoded.rgb24, [blue, blue, red, red].concat());
 
