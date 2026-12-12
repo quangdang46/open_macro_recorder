@@ -9744,9 +9744,12 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// DrawString/DrawDriverString records naming a
 /// well-formed font (and, for DrawString, string-format)
 /// object — no glyphs, so nothing paints, as with the
-/// GDI zero-character text records — and the inert
+/// GDI zero-character text records — the inert
 /// property records (including text-rendering hint and
-/// text contrast). Anything
+/// text contrast) and a well-formed
+/// EmfPlusSerializableObject image-effects parameter
+/// block (it paints nothing; applying the effect in
+/// DrawImagePoints still fails cleanly). Anything
 /// else — text with characters, a malformed
 /// image-attributes object,
 /// path-gradient brushes outside that subset (tiling
@@ -9762,8 +9765,12 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// curved outline at least the smaller diameter wide or
 /// with Inset alignment, EMF+ caps on a
 /// connecting-line arc outline or under a pen at least
-/// the smaller diameter wide, or the reserved
-/// MultiFormat records (0x4005..0x4007) —
+/// the smaller diameter wide, the reserved
+/// MultiFormat records (0x4005..0x4007),
+/// EmfPlusStrokeFillPath (0x4037, no record definition
+/// in MS-EMFPLUS 2.3.4) or the terminal-server
+/// EmfPlusSetTSGraphics/EmfPlusSetTSClip records
+/// (0x4039/0x403A) —
 /// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
 /// and pixel-offset modes are accepted but not reproduced:
@@ -13381,8 +13388,107 @@ impl EmfPlusState {
                         }
                     }
                 }
+                // EmfPlusSerializableObject (2.3.5.2):
+                // ObjectGUID, BufferSize, Buffer. The record
+                // only defines a serialized image effects
+                // parameter block; it paints nothing, and
+                // its one consumer (DrawImagePoints with
+                // the E flag) fails cleanly in draw_image,
+                // so a well-formed record is inert. Flags
+                // MUST be ignored. The GUID must be one of
+                // the ImageEffects identifiers (2.1.3.1), in
+                // [MS-DTYP] packet form (Data1/Data2/Data3
+                // little-endian, Data4 as written), and
+                // BufferSize must account for the whole
+                // 32-bit-aligned Buffer.
+                0x4038 => {
+                    const EFFECT_GUIDS: [[u8; 16]; 11] = [
+                        // BlurEffectGuid
+                        // {633C80A4-1843-482B-9EF2-BE2834C5FDD4}
+                        [
+                            0xA4, 0x80, 0x3C, 0x63, 0x43, 0x18, 0x2B, 0x48, 0x9E, 0xF2, 0xBE, 0x28,
+                            0x34, 0xC5, 0xFD, 0xD4,
+                        ],
+                        // BrightnessContrastEffectGuid
+                        // {D3A1DBE1-8EC4-4C17-9F4C-EA97AD1C343D}
+                        [
+                            0xE1, 0xDB, 0xA1, 0xD3, 0xC4, 0x8E, 0x17, 0x4C, 0x9F, 0x4C, 0xEA, 0x97,
+                            0xAD, 0x1C, 0x34, 0x3D,
+                        ],
+                        // ColorBalanceEffectGuid
+                        // {537E597D-251E-48DA-9664-29CA496B70F8}
+                        [
+                            0x7D, 0x59, 0x7E, 0x53, 0x1E, 0x25, 0xDA, 0x48, 0x96, 0x64, 0x29, 0xCA,
+                            0x49, 0x6B, 0x70, 0xF8,
+                        ],
+                        // ColorCurveEffectGuid
+                        // {DD6A0022-58E4-4A67-9D9B-D48EB881A53D}
+                        [
+                            0x22, 0x00, 0x6A, 0xDD, 0xE4, 0x58, 0x67, 0x4A, 0x9D, 0x9B, 0xD4, 0x8E,
+                            0xB8, 0x81, 0xA5, 0x3D,
+                        ],
+                        // ColorLookupTableEffectGuid
+                        // {A7CE72A9-0F7F-40D7-B3CC-D0C02D5C3212}
+                        [
+                            0xA9, 0x72, 0xCE, 0xA7, 0x7F, 0x0F, 0xD7, 0x40, 0xB3, 0xCC, 0xD0, 0xC0,
+                            0x2D, 0x5C, 0x32, 0x12,
+                        ],
+                        // ColorMatrixEffectGuid
+                        // {718F2615-7933-40E3-A511-5F68FE14DD74}
+                        [
+                            0x15, 0x26, 0x8F, 0x71, 0x33, 0x79, 0xE3, 0x40, 0xA5, 0x11, 0x5F, 0x68,
+                            0xFE, 0x14, 0xDD, 0x74,
+                        ],
+                        // HueSaturationLightnessEffectGuid
+                        // {8B2DD6C3-EB07-4D87-A5F0-7108E26A9C5F}
+                        [
+                            0xC3, 0xD6, 0x2D, 0x8B, 0x07, 0xEB, 0x87, 0x4D, 0xA5, 0xF0, 0x71, 0x08,
+                            0xE2, 0x6A, 0x9C, 0x5F,
+                        ],
+                        // LevelsEffectGuid
+                        // {99C354EC-2A31-4F3A-8C34-17A803B33A25}
+                        [
+                            0xEC, 0x54, 0xC3, 0x99, 0x31, 0x2A, 0x3A, 0x4F, 0x8C, 0x34, 0x17, 0xA8,
+                            0x03, 0xB3, 0x3A, 0x25,
+                        ],
+                        // RedEyeCorrectionEffectGuid
+                        // {74D29D05-69A4-4266-9549-3CC52836B632}
+                        [
+                            0x05, 0x9D, 0xD2, 0x74, 0xA4, 0x69, 0x66, 0x42, 0x95, 0x49, 0x3C, 0xC5,
+                            0x28, 0x36, 0xB6, 0x32,
+                        ],
+                        // SharpenEffectGuid
+                        // {63CBF3EE-C526-402C-8F71-62C540BF5142}
+                        [
+                            0xEE, 0xF3, 0xCB, 0x63, 0x26, 0xC5, 0x2C, 0x40, 0x8F, 0x71, 0x62, 0xC5,
+                            0x40, 0xBF, 0x51, 0x42,
+                        ],
+                        // TintEffectGuid
+                        // {1077AF00-2848-4441-9489-44AD4C2D7A2C}
+                        [
+                            0x00, 0xAF, 0x77, 0x10, 0x48, 0x28, 0x41, 0x44, 0x94, 0x89, 0x44, 0xAD,
+                            0x4C, 0x2D, 0x7A, 0x2C,
+                        ],
+                    ];
+                    let buffer_size = rd_u32(body, 16)? as usize;
+                    if buffer_size % 4 != 0
+                        || body.len() != 20usize.checked_add(buffer_size)?
+                        || !EFFECT_GUIDS.iter().any(|guid| guid == &body[..16])
+                    {
+                        return None;
+                    }
+                }
                 // Everything else draws or states in ways this
-                // subset does not reproduce.
+                // subset does not reproduce: the reserved
+                // MultiFormat records (0x4005..0x4007),
+                // EmfPlusStrokeFillPath (0x4037, named in the
+                // RecordType enumeration with no record
+                // definition in 2.3.4, so its layout is
+                // unpinned) and the terminal-server records
+                // EmfPlusSetTSGraphics / EmfPlusSetTSClip
+                // (0x4039/0x403A, 2.3.8: the rect layout and
+                // the graphics-state mapping onto page/world
+                // state are not pinned by the spec).
                 _ => return None,
             }
         }
@@ -17743,6 +17849,119 @@ mod tests {
             stream.extend_from_slice(&bad);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
+    }
+
+    /// EMF+ EmfPlusSerializableObject (ENG-4, MS-EMFPLUS
+    /// 2.3.5.2): the record only defines a serialized image
+    /// effects parameter block (ObjectGUID from the
+    /// ImageEffects identifiers, 2.1.3.1, in [MS-DTYP]
+    /// packet form, then BufferSize + Buffer); it paints
+    /// nothing by itself, and the one consumer, an
+    /// EmfPlusDrawImagePoints with the E flag, still fails
+    /// cleanly in draw_image. A well-formed record is
+    /// therefore inert (Flags MUST be ignored), while an
+    /// unknown GUID, a BufferSize disagreeing with the
+    /// record, an unaligned BufferSize or a truncated body
+    /// fails cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_serializable_object() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // BlurEffectGuid {633C80A4-1843-482B-9EF2-BE2834C5FDD4}
+        // in packet form, an 8-byte parameter buffer.
+        let blur: [u8; 16] = [
+            0xA4, 0x80, 0x3C, 0x63, 0x43, 0x18, 0x2B, 0x48, 0x9E, 0xF2, 0xBE, 0x28, 0x34, 0xC5,
+            0xFD, 0xD4,
+        ];
+        let serializable = |guid: &[u8], declared: u32, buffer: &[u8]| {
+            let mut data = guid.to_vec();
+            data.extend_from_slice(&declared.to_le_bytes());
+            data.extend_from_slice(buffer);
+            plus(0x4038, 0xFFFF, &data)
+        };
+        // Clear white, then FillRects inline (17,34,51) over
+        // the compressed rect (1,0,2,2): the serializable
+        // records before and after the fill change no pixel.
+        let mut fill_data = dwords(&[0xFF11_2233, 1]);
+        for n in [1i16, 0, 2, 2] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let mut stream = header.clone();
+        stream.extend_from_slice(&serializable(&blur, 8, &[1, 2, 3, 4, 5, 6, 7, 8]));
+        stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])));
+        stream.extend_from_slice(&plus(0x400A, 0xC000, &fill_data));
+        // TintEffectGuid {1077AF00-2848-4441-9489-44AD4C2D7A2C}
+        // with an empty buffer.
+        let tint: [u8; 16] = [
+            0x00, 0xAF, 0x77, 0x10, 0x48, 0x28, 0x41, 0x44, 0x94, 0x89, 0x44, 0xAD, 0x4C, 0x2D,
+            0x7A, 0x2C,
+        ];
+        stream.extend_from_slice(&serializable(&tint, 0, &[]));
+        stream.extend_from_slice(&plus(0x4002, 0, &[]));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let mut want = vec![255u8; 4 * 3 * 3];
+        for y in 0..2 {
+            for x in 1..3 {
+                let i = (y * 4 + x) * 3;
+                want[i..i + 3].copy_from_slice(&[17, 34, 51]);
+            }
+        }
+        assert_eq!(decoded.rgb24, want);
+        // Malformed: unknown GUID, BufferSize past the
+        // record, BufferSize short of the record, and a
+        // body truncated inside the GUID/BufferSize fields.
+        for bad in [
+            serializable(&[0u8; 16], 0, &[]),
+            serializable(&blur, 12, &[0; 8]),
+            serializable(&blur, 4, &[0; 8]),
+            plus(0x4038, 0, &blur),
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&bad);
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])));
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+        // An unaligned BufferSize (6) with alignment padding
+        // past DataSize also fails: Buffer is 32-bit aligned.
+        let mut data = blur.to_vec();
+        data.extend_from_slice(&6u32.to_le_bytes());
+        data.extend_from_slice(&[0; 8]);
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&0x4038u16.to_le_bytes());
+        bad.extend_from_slice(&0u16.to_le_bytes());
+        bad.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+        bad.extend_from_slice(&26u32.to_le_bytes());
+        bad.extend_from_slice(&data);
+        let mut stream = header.clone();
+        stream.extend_from_slice(&bad);
+        stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])));
+        assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
     }
 
     /// EMF+ alpha compositing (ENG-4): a solid brush/pen
