@@ -13346,6 +13346,15 @@ impl EmfPlusState {
             }
             let first = !self.records_seen;
             self.records_seen = true;
+            // EmfPlusHeader is the first EMF+ record in the
+            // metafile (MS-EMFPLUS 1.3.1, RecordType
+            // 2.1.1.1), so a stream opening with anything
+            // else -- a comment, a drawing record, GetDC --
+            // is malformed framing even if no header ever
+            // follows to be caught out of place.
+            if first && kind != 0x4001 {
+                return None;
+            }
             // EmfPlusGetDC (2.3.3.2) enables playback of the
             // EMF records that follow it; EMF records cease
             // being processed when the next EMF+ record is
@@ -13387,8 +13396,14 @@ impl EmfPlusState {
                     }
                     self.ended = true;
                 }
-                // EmfPlusComment: inert arbitrary private
-                // data.
+                // EmfPlusComment (2.3.2.1): arbitrary
+                // private data, never played even when it
+                // holds a nested EMF+ stream; Flags are not
+                // used and MUST be ignored. It still counts
+                // as the next EMF+ record for GetDC scope
+                // above, and the framing checks keep it from
+                // preceding the header or following
+                // EndOfFile.
                 0x4003 => {}
                 // EmfPlusGetDC (2.3.3.2): following GDI
                 // records play, dual or EMF+-only, until the
@@ -14209,7 +14224,10 @@ impl EmfPlusState {
                 }
                 // Everything else draws or states in ways this
                 // subset does not reproduce: the reserved
-                // MultiFormat records (0x4005..0x4007),
+                // MultiFormat records (0x4005..0x4007,
+                // RecordType 2.1.1.1: reserved and MUST NOT
+                // be used, with no record definition in
+                // 2.3, so there is no layout to skip by),
                 // EmfPlusStrokeFillPath (0x4037, named in the
                 // RecordType enumeration with no record
                 // definition in 2.3.4, so its layout is
@@ -19456,6 +19474,171 @@ mod tests {
             stream.extend_from_slice(&header(0));
             stream.extend_from_slice(&fill);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ EmfPlusComment (ENG-4, MS-EMFPLUS 2.3.2.1)
+    /// and the reserved MultiFormat records (RecordType
+    /// 2.1.1.1): a comment specifies arbitrary private
+    /// data, its Flags are not used and MUST be ignored,
+    /// and the PrivateData is never played -- even when it
+    /// happens to hold a well-formed nested EMF+ stream.
+    /// It is still an EMF+ record, so it ends GetDC GDI
+    /// playback (2.3.3.2) like any other, it may not
+    /// precede the EmfPlusHeader (the first EMF+ record,
+    /// 1.3.1 / 2.1.1.1) or follow EmfPlusEndOfFile (the
+    /// last, 2.3.3.1), and a stream with no header at all
+    /// is malformed framing rather than a headerless
+    /// drawing. EmfPlusMultiFormatStart/Section/End
+    /// (0x4005..0x4007) are reserved and MUST NOT be
+    /// used and have no record definition, so any of them
+    /// -- whatever Flags or body it carries, wherever it
+    /// sits -- fails cleanly instead of being skipped
+    /// while the rest draws. A comment whose PrivateData
+    /// length is not dword-aligned (DataSize short of the
+    /// aligned Size, as AddMetafileComment byte arrays
+    /// produce) stays inert; whether GDI+ pads DataSize
+    /// itself is unverified (DOC-20).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_comment_multiformat() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            while v.len() % 4 != 0 {
+                v.push(0);
+            }
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let eof = plus(0x4002, 0, &[]);
+        // Inline FillRects of the compressed rect (1,0,2,2).
+        let fill_rect = |argb: u32, rect: [i16; 4]| {
+            let mut data = dwords(&[argb, 1]);
+            for n in rect {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data)
+        };
+        let fill = fill_rect(0xFF11_2233, [1, 0, 2, 2]);
+        let c = [17, 34, 51];
+        let bk = [0, 0, 0];
+        let want: Vec<u8> = [bk, c, c, bk, bk, c, c, bk, bk, bk, bk, bk].concat();
+        // Private data holding a whole nested EMF+ stream
+        // that would paint (3,2) red if it were played.
+        let mut nested = header.clone();
+        nested.extend_from_slice(&fill_rect(0xFFFF_0000, [3, 2, 1, 1]));
+        nested.extend_from_slice(&eof);
+        // Comments before and after the fill, in the same
+        // and in a later EMR comment, with any Flags, an
+        // empty body, and an unaligned 5-byte body: the
+        // fill alone paints, pixel-exact.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&plus(0x4003, 0xFFFF, &nested));
+        stream.extend_from_slice(&fill);
+        stream.extend_from_slice(&plus(0x4003, 0, &[]));
+        stream.extend_from_slice(&plus(0x4003, 0x8000, &[1, 2, 3, 4, 5]));
+        let mut records = comment(&stream);
+        records.extend_from_slice(&comment(&plus(0x4003, 0x1234, &dwords(&[0xDEAD_BEEF]))));
+        records.extend_from_slice(&comment(&eof));
+        let img = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.rgb24, want);
+        // A comment in its own EMR comment after GetDC is
+        // the next EMF+ record, so the GDI record after it
+        // is suppressed fallback again.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&fill);
+        stream.extend_from_slice(&plus(0x4004, 0, &[]));
+        let mut records = comment(&stream);
+        records.extend_from_slice(&comment(&plus(0x4003, 0, &dwords(&[7]))));
+        let mut set_pixel = Vec::new();
+        for n in [15u32, 20, 3, 2, 0x0000_00FF] {
+            set_pixel.extend_from_slice(&n.to_le_bytes());
+        }
+        records.extend_from_slice(&set_pixel);
+        records.extend_from_slice(&comment(&eof));
+        assert_eq!(decode_to_rgb24(&wrap_emf(&records)).unwrap().rgb24, want);
+        // Malformed framing: a comment (or the fill)
+        // before any header, a header arriving after a
+        // comment, and a comment after EndOfFile.
+        let mut stream = plus(0x4003, 0, &dwords(&[1]));
+        stream.extend_from_slice(&fill);
+        stream.extend_from_slice(&eof);
+        assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        let mut stream = fill.clone();
+        stream.extend_from_slice(&eof);
+        assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        let mut stream = plus(0x4003, 0, &[]);
+        stream.extend_from_slice(&header);
+        stream.extend_from_slice(&fill);
+        assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        let mut stream = header.clone();
+        stream.extend_from_slice(&fill);
+        stream.extend_from_slice(&eof);
+        stream.extend_from_slice(&plus(0x4003, 0, &dwords(&[1])));
+        assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        let mut stream = header.clone();
+        stream.extend_from_slice(&fill);
+        stream.extend_from_slice(&eof);
+        let mut records = comment(&stream);
+        records.extend_from_slice(&comment(&plus(0x4003, 0, &[])));
+        assert!(decode_to_rgb24(&wrap_emf(&records)).is_none());
+        // Reserved MultiFormat records fail wherever they
+        // sit and whatever they carry: after the fill,
+        // before the header, after GetDC, after EndOfFile,
+        // and as the only record.
+        for kind in [0x4005u16, 0x4006, 0x4007] {
+            for flags in [0u16, 0xFFFF] {
+                for body in [&[][..], &dwords(&[1, 2, 3])[..]] {
+                    let bad = plus(kind, flags, body);
+                    let mut stream = header.clone();
+                    stream.extend_from_slice(&fill);
+                    stream.extend_from_slice(&bad);
+                    stream.extend_from_slice(&eof);
+                    assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+                    let mut stream = bad.clone();
+                    stream.extend_from_slice(&header);
+                    stream.extend_from_slice(&fill);
+                    assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+                    let mut stream = header.clone();
+                    stream.extend_from_slice(&fill);
+                    stream.extend_from_slice(&plus(0x4004, 0, &[]));
+                    stream.extend_from_slice(&bad);
+                    let mut records = comment(&stream);
+                    records.extend_from_slice(&set_pixel);
+                    assert!(decode_to_rgb24(&wrap_emf(&records)).is_none());
+                    let mut stream = header.clone();
+                    stream.extend_from_slice(&fill);
+                    stream.extend_from_slice(&eof);
+                    stream.extend_from_slice(&bad);
+                    assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+                    assert!(decode_to_rgb24(&wrap_emf(&comment(&bad))).is_none());
+                }
+            }
         }
     }
 
