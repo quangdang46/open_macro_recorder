@@ -18512,6 +18512,169 @@ mod tests {
         }
     }
 
+    /// EMR_GLSRECORD / EMR_GLSBOUNDEDRECORD and escape
+    /// cjIn-vs-Size framing (ENG-4, MS-EMF 2.3.9.1,
+    /// 2.3.9.2, 2.3.6.1-2.3.6.3): cbData is the size of
+    /// the GLS Data field and zero means no data is
+    /// attached; cjIn bytes of escape Data MUST be
+    /// available (cjDriver even, DriverName null-
+    /// terminated Unicode for NAMEDESCAPE). MS-EMF 2.3
+    /// adds that AlignmentPadding (up to 3 bytes) and
+    /// extra data at the end of a record MUST be
+    /// ignored, and Size is a multiple of 4. So only
+    /// the cjIn/cbData-bounded bytes dispatch: padding
+    /// and longer tails never turn an inert record
+    /// into a drawing one, while a length running past
+    /// Size or a Size too small for the fixed fields
+    /// is malformed. GLS Bounds are not validated
+    /// when no OpenGL data is attached.
+    #[test]
+    fn decode_to_rgb24_metafile_gls_escape_trailing() {
+        // Record with explicit body, then tail, padded
+        // to a multiple of 4 with 0xA5 filler.
+        let raw = |kind: u32, body: &[u8], tail: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(body);
+            v.extend_from_slice(tail);
+            while v.len() % 4 != 0 {
+                v.push(0xA5);
+            }
+            let size = v.len() as u32;
+            v[4..8].copy_from_slice(&size.to_le_bytes());
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        // DRAWESCAPE/EXTESCAPE body: iEscape, cjIn, Data.
+        let escape = |kind: u32, function: u32, data: &[u8], tail: &[u8]| {
+            let mut body = dwords(&[function, data.len() as u32]);
+            body.extend_from_slice(data);
+            raw(kind, &body, tail)
+        };
+        // NAMEDESCAPE body: iEscape, cjDriver, cjIn,
+        // DriverName, Data.
+        let named = |function: u32, driver: &[u16], data: &[u8], tail: &[u8]| {
+            let mut body = dwords(&[function, (driver.len() * 2) as u32, data.len() as u32]);
+            for unit in driver {
+                body.extend_from_slice(&unit.to_le_bytes());
+            }
+            body.extend_from_slice(data);
+            raw(110, &body, tail)
+        };
+        // GLS body: [Bounds], cbData, Data.
+        let gls = |bounded: bool, bounds: [i32; 4], data: &[u8], tail: &[u8]| {
+            let mut body = Vec::new();
+            if bounded {
+                for n in bounds {
+                    body.extend_from_slice(&n.to_le_bytes());
+                }
+            }
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+            raw(if bounded { 103 } else { 102 }, &body, tail)
+        };
+        let driver: Vec<u16> = "a\0".encode_utf16().collect();
+        let bk = [0, 0, 0];
+        let want: Vec<u8> = [
+            bk,
+            bk,
+            bk,
+            bk,
+            bk,
+            [10, 20, 30],
+            [200, 100, 50],
+            bk,
+            bk,
+            bk,
+            bk,
+            bk,
+        ]
+        .concat();
+        // Inert records whose Size carries nonzero
+        // AlignmentPadding (cjIn 1/2/3) or a longer
+        // undocumented tail past cjIn/cbData: QUERYESC-
+        // SUPPORT in all three escape forms, an
+        // MFCOMMENT whose embedded-metafile identifier
+        // would only complete in the tail, SETMITER-
+        // LIMIT with a tail, and empty GLS records
+        // (bounded with inverted Bounds) with tails.
+        // None of the tail bytes dispatch; the blit
+        // paints pixel-exact.
+        let mut mfcomment_tail = b"FC".to_vec();
+        mfcomment_tail.extend_from_slice(&[0xFF; 6]);
+        let mut records = emf_stretch_dibits(&dib_2x1());
+        for rec in [
+            escape(106, 8, &[25], &[0xFF; 8]),
+            escape(105, 8, &[25, 0], &[]),
+            escape(106, 8, &[25, 0, 0], &[]),
+            named(8, &driver, &[25], &[0xFF; 8]),
+            escape(106, 15, b"WM", &mfcomment_tail),
+            escape(106, 23, &1i32.to_le_bytes(), &[0xFF; 8]),
+            gls(false, [0; 4], &[], &[0xFF; 8]),
+            gls(true, [3, 2, 0, 0], &[], &[0xFF; 4]),
+        ] {
+            records.extend_from_slice(&rec);
+        }
+        let img = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.rgb24, want);
+        // Malformed framing fails cleanly: cjIn/cjDriver
+        // past Size, SETMITERLIMIT cjIn other than 4
+        // even with padding present, GLS cbData naming
+        // data past Size, and Sizes too small for the
+        // fixed fields of each form.
+        let mut bad_escape = escape(106, 8, &[25, 0, 0, 0], &[]);
+        bad_escape[12..16].copy_from_slice(&5u32.to_le_bytes());
+        let mut huge_escape = escape(105, 8, &[], &[]);
+        huge_escape[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut bad_named_driver = named(8, &driver, &[], &[]);
+        bad_named_driver[12..16].copy_from_slice(&100u32.to_le_bytes());
+        let mut bad_named_data = named(8, &driver, &[25, 0, 0, 0], &[]);
+        bad_named_data[16..20].copy_from_slice(&5u32.to_le_bytes());
+        let mut bad_gls = gls(false, [0; 4], &[1, 2, 3, 4], &[]);
+        bad_gls[8..12].copy_from_slice(&8u32.to_le_bytes());
+        let mut bad_gls_bounded = gls(true, [0, 0, 3, 2], &[1, 2, 3, 4], &[]);
+        bad_gls_bounded[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        let short = |kind: u32, size: u32| {
+            let mut v = vec![0u8; size as usize];
+            v[0..4].copy_from_slice(&kind.to_le_bytes());
+            v[4..8].copy_from_slice(&size.to_le_bytes());
+            v
+        };
+        for rec in [
+            bad_escape,
+            huge_escape,
+            bad_named_driver,
+            bad_named_data,
+            bad_gls,
+            bad_gls_bounded,
+            escape(106, 23, &[1, 0, 0, 0, 0], &[]),
+            escape(105, 23, &[1, 0, 0], &[]),
+            short(106, 8),
+            short(105, 12),
+            short(110, 16),
+            short(102, 8),
+            short(103, 24),
+        ] {
+            let mut mixed = emf_stretch_dibits(&dib_2x1());
+            mixed.extend_from_slice(&rec);
+            assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+        }
+        // cjDriver 0 cannot hold the null terminator.
+        let mut zero_driver = named(8, &driver, &[], &[]);
+        zero_driver[12..16].copy_from_slice(&0u32.to_le_bytes());
+        let mut mixed = emf_stretch_dibits(&dib_2x1());
+        mixed.extend_from_slice(&zero_driver);
+        assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+    }
+
     /// Colour-space records (ENG-4): EMR_CREATECOLORSPACEW
     /// (122, MS-EMF 2.3.7.3) creates the object-table slot
     /// SETCOLORSPACE names; EMR_COLORMATCHTOTARGETW (121,
