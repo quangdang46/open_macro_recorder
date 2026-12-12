@@ -13484,6 +13484,43 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // mapping state only matters for text, which fails
             // below when it has characters.)
             16 | 22 | 23 | 52 | 98 | 100 | 101 | 104 | 109 | 112 | 113 | 119 | 120 => {}
+            // EMR_COLORMATCHTOTARGETW (121, MS-EMF 2.3.11.1):
+            // dwAction, dwFlags, cbName, cbData, then the
+            // UTF16-LE profile name and raw profile data
+            // (cbName + cbData bytes). Colour-proofing state,
+            // inert here like the other ICM state records
+            // above; it is NOT an object-creation record, so
+            // dwAction must not be read as an object index.
+            121 => {
+                let cb_name = rd_u32(rec, 16)? as usize;
+                let cb_data = rd_u32(rec, 20)? as usize;
+                if cb_name % 2 != 0
+                    || cb_name
+                        .checked_add(cb_data)
+                        .is_none_or(|total| total > rec.len().saturating_sub(24))
+                {
+                    return None;
+                }
+            }
+            // EMR_COLORCORRECTPALETTE (111, MS-EMF 2.3.8.1):
+            // ihPalette, nFirstEntry, nPalEntries, nReserved;
+            // Size is 0x18. Correcting entries applies WCS
+            // values, which this decoder does not reproduce,
+            // so only the zero-entry form (nothing to
+            // correct, whatever the WCS state) is inert; a
+            // nonzero count still fails cleanly.
+            111 => {
+                if rec.len() != 24 || rd_u32(rec, 16)? != 0 {
+                    return None;
+                }
+                let index = rd_u32(rec, 8)? as usize;
+                if !matches!(
+                    state.objects.get(index).and_then(|slot| slot.as_ref()),
+                    Some(MetafileObject::Palette(_))
+                ) {
+                    return None;
+                }
+            }
             // EMR_SETSTRETCHBLTMODE: iMode. An out-of-range
             // mode is a failed SetStretchBltMode call and
             // leaves the mode unchanged.
@@ -13539,9 +13576,23 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 state.resize_palette(Some(rd_u32(rec, 8)? as usize), rd_u32(rec, 12)? as usize)?;
             }
             // Object creation that cannot affect the reproduced
-            // records: EXTCREATEFONTINDIRECTW,
-            // CREATECOLORSPACE, CREATECOLORSPACEW.
-            82 | 99 | 121 => {
+            // records: EXTCREATEFONTINDIRECTW (82),
+            // CREATECOLORSPACE (99, MS-EMF 2.3.7.2) and
+            // CREATECOLORSPACEW (122, MS-EMF 2.3.7.3: ihCS,
+            // a LogColorSpaceW object ([MS-WMF] 2.2.2.12,
+            // 588 bytes with its 260-WCHAR filename), dwFlags,
+            // cbData, then cbData bytes of profile Data). The
+            // colour-space object only matters through ICM
+            // state, which is inert above, but its object
+            // table slot must exist for SETCOLORSPACE /
+            // DELETECOLORSPACE and later indices.
+            82 | 99 | 122 => {
+                if kind == 122 {
+                    let cb_data = rd_u32(rec, 604)? as usize;
+                    if cb_data > rec.len().saturating_sub(608) {
+                        return None;
+                    }
+                }
                 state.set(rd_u32(rec, 8)? as usize, MetafileObject::Other)?;
             }
             // EMR_CREATEMONOBRUSH / EMR_CREATEDIBPATTERNBRUSHPT:
@@ -17169,6 +17220,117 @@ mod tests {
         ] {
             let mut mixed = emf_stretch_dibits(&dib_2x1());
             mixed.extend_from_slice(&escape);
+            assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+        }
+    }
+
+    /// Colour-space records (ENG-4): EMR_CREATECOLORSPACEW
+    /// (122, MS-EMF 2.3.7.3) creates the object-table slot
+    /// SETCOLORSPACE names; EMR_COLORMATCHTOTARGETW (121,
+    /// MS-EMF 2.3.11.1) is ICM proofing state, not object
+    /// creation, so its dwAction must not clobber the object
+    /// slot of the same index; EMR_COLORCORRECTPALETTE (111,
+    /// MS-EMF 2.3.8.1) is inert only with nPalEntries == 0
+    /// (WCS correction of real entries is not reproduced).
+    #[test]
+    fn decode_to_rgb24_emf_color_space_records() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        // CREATECOLORSPACEW at ihCS: LogColorSpaceW (588
+        // bytes), dwFlags, cbData, profile Data.
+        let create_cs_w = |ih: u32, data: &[u8]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&ih.to_le_bytes());
+            p.resize(4 + 588, 0);
+            p.extend_from_slice(&0u32.to_le_bytes()); // dwFlags
+            p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            p.extend_from_slice(data);
+            emf_rec(122, &p)
+        };
+        // COLORMATCHTOTARGETW: dwAction, dwFlags, cbName,
+        // cbData, name + data.
+        let color_match = |action: u32, name: &[u16], data: &[u8]| {
+            let mut p = Vec::new();
+            for n in [action, 0, (name.len() * 2) as u32, data.len() as u32] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            for unit in name {
+                p.extend_from_slice(&unit.to_le_bytes());
+            }
+            p.extend_from_slice(data);
+            emf_rec(121, &p)
+        };
+        let name: Vec<u16> = "proof.icm\0".encode_utf16().collect();
+        let mut recs = Vec::new();
+        recs.extend_from_slice(&create_cs_w(2, &[1, 2, 3, 4]));
+        recs.extend_from_slice(&emf_rec(100, &2u32.to_le_bytes())); // SETCOLORSPACE
+                                                                    // Red brush at index 1, then COLORMATCHTOTARGETW with
+                                                                    // dwAction == 1: the brush slot must survive.
+        let mut p = Vec::new();
+        for n in [1u32, 0, 0x0000_00FF, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(39, &p)); // CREATEBRUSHINDIRECT
+        recs.extend_from_slice(&color_match(1, &name, &[]));
+        // Palette at index 3, zero-entry colour correction.
+        let mut p = Vec::new();
+        p.extend_from_slice(&3u32.to_le_bytes());
+        p.extend_from_slice(&0x0300u16.to_le_bytes()); // version
+        p.extend_from_slice(&1u16.to_le_bytes()); // entries
+        p.extend_from_slice(&[255, 0, 0, 0]);
+        recs.extend_from_slice(&emf_rec(49, &p)); // CREATEPALETTE
+        let mut p = Vec::new();
+        for n in [3u32, 0, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(111, &p)); // COLORCORRECTPALETTE
+        recs.extend_from_slice(&emf_rec(37, &1u32.to_le_bytes())); // SELECTOBJECT brush
+        recs.extend_from_slice(&emf_rec(37, &0x8000_0008u32.to_le_bytes())); // NULL_PEN
+        let mut p = Vec::new();
+        for n in [0i32, 0, 4, 3] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(43, &p)); // RECTANGLE
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        assert!(decoded.rgb24.chunks_exact(3).all(|px| px == [255, 0, 0]));
+        // Malformed forms fail cleanly: truncated
+        // CREATECOLORSPACEW, cbData past the record, odd or
+        // overrunning cbName, and COLORCORRECTPALETTE with
+        // entries to correct, a non-palette ihPalette, or a
+        // truncated record.
+        let mut truncated_cs = create_cs_w(2, &[]);
+        truncated_cs.truncate(100);
+        truncated_cs[4..8].copy_from_slice(&100u32.to_le_bytes());
+        let mut overrun_cs = create_cs_w(2, &[1, 2, 3, 4]);
+        overrun_cs[604..608].copy_from_slice(&100u32.to_le_bytes());
+        let mut odd_name = color_match(1, &name, &[]);
+        odd_name[16..20].copy_from_slice(&3u32.to_le_bytes());
+        let mut overrun_name = color_match(1, &name, &[]);
+        overrun_name[16..20].copy_from_slice(&100u32.to_le_bytes());
+        let correct = |ih: u32, count: u32| {
+            let mut p = Vec::new();
+            for n in [ih, 0, count, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            emf_rec(111, &p)
+        };
+        for bad in [
+            truncated_cs,
+            overrun_cs,
+            odd_name,
+            overrun_name,
+            correct(3, 1),
+            correct(1, 0),
+            emf_rec(111, &[3, 0, 0, 0]),
+        ] {
+            let mut mixed = recs.clone();
+            mixed.extend_from_slice(&bad);
             assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
         }
     }
