@@ -10767,8 +10767,11 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// Inset alignment, EMF+ caps on a
 /// connecting-line arc outline, the reserved
 /// MultiFormat records (0x4005..0x4007),
-/// EmfPlusStrokeFillPath (0x4037, no record definition
-/// in MS-EMFPLUS 2.3.4) or the terminal-server
+/// EmfPlusStrokeFillPath (0x4037, named in the
+/// MS-EMFPLUS 2.1.1.1 RecordType enumeration but with
+/// no record definition among the 21 drawing records
+/// of 2.3.4, so no layout is defined for it) or the
+/// terminal-server
 /// EmfPlusSetTSGraphics/EmfPlusSetTSClip records
 /// (0x4039/0x403A) —
 /// fails the decode cleanly rather
@@ -14668,9 +14671,13 @@ impl EmfPlusState {
                 // be used, with no record definition in
                 // 2.3, so there is no layout to skip by),
                 // EmfPlusStrokeFillPath (0x4037, named in the
-                // RecordType enumeration with no record
-                // definition in 2.3.4, so its layout is
-                // unpinned) and the terminal-server records
+                // RecordType enumeration 2.1.1.1 but absent
+                // from the 21 drawing records 2.3.4 defines
+                // in 2.3.4.1..=2.3.4.21, so no Flags /
+                // BrushId / PenId / ObjectId layout exists
+                // to decode; the defined fill/stroke pair
+                // is FillPath 2.3.4.17 + DrawPath 2.3.4.11)
+                // and the terminal-server records
                 // EmfPlusSetTSGraphics / EmfPlusSetTSClip
                 // (0x4039/0x403A, 2.3.8: the rect layout and
                 // the graphics-state mapping onto page/world
@@ -31264,6 +31271,145 @@ mod tests {
                 "kind {kind:#x}"
             );
         }
+    }
+
+    /// EMF+ StrokeFillPath (ENG-4): MS-EMFPLUS 2.1.1.1
+    /// names EmfPlusStrokeFillPath = 0x4037 in the
+    /// RecordType enumeration, but 2.3.4 defines only 21
+    /// drawing records (2.3.4.1..=2.3.4.21) and none of
+    /// them is StrokeFillPath: there is no Flags /
+    /// BrushId / PenId / ObjectId layout to decode, and
+    /// the GDI+ Graphics class has no such method (the
+    /// defined fill/stroke pair is EmfPlusFillPath
+    /// 2.3.4.17, S bit + BrushId with the path ObjectId
+    /// in the low flag byte, and EmfPlusDrawPath
+    /// 2.3.4.11, PenId in the body with the path
+    /// ObjectId likewise). Guessing a layout could draw
+    /// the wrong brush/pen/path, so every plausible
+    /// 0x4037 form fails the whole decode cleanly, even
+    /// with valid brush/pen/path objects defined and
+    /// even after supported drawing; the FillPath then
+    /// DrawPath sequence a recorder actually emits
+    /// paints fill first and stroke over it.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_stroke_fill_path() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, fill, white) = ([200, 0, 0], [17, 34, 51], [255, 255, 255]);
+        // Brush object 0 (solid green), pen object 1 (red,
+        // width 2, so the stroke overlaps the fill), path
+        // object 2: the 2x2 square at the
+        // origin, closed.
+        let base = || {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+            pen_data.extend_from_slice(&floats(&[2.0]));
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut path_data = dwords(&[0xDBC0_1002, 4, 0]);
+            path_data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 0.0, 2.0, 2.0, 0.0, 2.0]));
+            path_data.extend_from_slice(&[0, 1, 1, 0x81]);
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0100,
+                &dwords(&[0xDBC0_1002, 0, 0xFF00_C800]),
+            ));
+            stream.extend_from_slice(&plus(0x4008, 0x0201, &pen_data));
+            stream.extend_from_slice(&plus(0x4008, 0x0302, &path_data));
+            stream
+        };
+        let fill_path = plus(0x4014, 0x8002, &dwords(&[0xFF11_2233]));
+        let draw_path = plus(0x4015, 2, &dwords(&[1]));
+        // Fill then stroke: the width-2 stroke covers the
+        // filled square and its south-east halo (column 2
+        // and row 2); column 3 stays white.
+        let mut stream = base();
+        stream.extend_from_slice(&fill_path);
+        stream.extend_from_slice(&draw_path);
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 1, 1), red);
+        assert_eq!(px(&img, 2, 0), red);
+        assert_eq!(px(&img, 0, 2), red);
+        assert_eq!(px(&img, 3, 1), white);
+        assert_eq!(px(&img, 1, 2), red);
+        // Stroke then fill: the fill covers the stroke
+        // inside the square, the halo outside it stays
+        // red, so the order above is really fill-first.
+        let mut stream = base();
+        stream.extend_from_slice(&draw_path);
+        stream.extend_from_slice(&fill_path);
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&img, 0, 0), fill);
+        assert_eq!(px(&img, 1, 1), fill);
+        assert_eq!(px(&img, 2, 0), red);
+        assert_eq!(px(&img, 0, 2), red);
+        assert_eq!(px(&img, 3, 1), white);
+        // Every plausible 0x4037 layout fails the whole
+        // decode, with valid objects defined: S + inline
+        // brush then pen, brush object then pen, pen then
+        // brush object, pen alone, empty body, and
+        // all-ones flags over zero data.
+        for record in [
+            plus(0x4037, 0x8002, &dwords(&[0xFF11_2233, 1])),
+            plus(0x4037, 2, &dwords(&[0, 1])),
+            plus(0x4037, 2, &dwords(&[1, 0])),
+            plus(0x4037, 2, &dwords(&[1])),
+            plus(0x4037, 0, &[]),
+            plus(0x4037, 0xFFFF, &dwords(&[0, 0, 0, 0])),
+        ] {
+            let mut stream = base();
+            stream.extend_from_slice(&record);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+        // It also fails with no objects defined, and after
+        // a supported fill+stroke: no partial image.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&plus(0x4037, 0x8002, &dwords(&[0xFF11_2233, 1])));
+        assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        let mut stream = base();
+        stream.extend_from_slice(&fill_path);
+        stream.extend_from_slice(&draw_path);
+        stream.extend_from_slice(&plus(0x4037, 2, &dwords(&[0, 1])));
+        assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
     }
 
     /// WMF RecordType inventory (ENG-4): MS-WMF 2.1.1.1
