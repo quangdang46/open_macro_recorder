@@ -1382,6 +1382,81 @@ fn metafile_affine_stretch_pixel(
     })
 }
 
+/// EMR_EXTFLOODFILL over the canvas as composited so far:
+/// the 4-connected area containing the start pixel, bounded
+/// by the named colour (FLOODFILLBORDER: pixels of that
+/// colour are the boundary and stay unpainted) or defined
+/// by it (FLOODFILLSURFACE: only pixels of that colour
+/// fill), confined to the clip snapshot and the canvas. A
+/// start outside the canvas/clip, on the boundary colour,
+/// or off the surface colour fills nothing. Eligibility is
+/// judged on the pre-fill canvas, then the area paints
+/// with the brush snapshot (hatched/pattern phase from the
+/// brush origin, as shape fills do).
+fn flood_fill_metafile(
+    flood: &MetafileFlood,
+    rgb24: &mut [u8],
+    (cx, cy, cw, ch): (i64, i64, i64, i64),
+) {
+    let inside = |x: i64, y: i64| x >= cx && y >= cy && x < cx + cw && y < cy + ch;
+    let eligible = |rgb24: &[u8], x: i64, y: i64| {
+        if !inside(x, y) {
+            return false;
+        }
+        if let Some(clip) = &flood.clip {
+            if !clip_contains(clip, x, y) {
+                return false;
+            }
+        }
+        let d = (((y - cy) * cw + (x - cx)) * 3) as usize;
+        let px = [rgb24[d], rgb24[d + 1], rgb24[d + 2]];
+        if flood.surface {
+            px == flood.color
+        } else {
+            px != flood.color
+        }
+    };
+    if !eligible(rgb24, flood.start.0, flood.start.1) {
+        return;
+    }
+    let mut visited = vec![false; (cw * ch) as usize];
+    let mut stack = vec![flood.start];
+    visited[((flood.start.1 - cy) * cw + (flood.start.0 - cx)) as usize] = true;
+    while let Some((x, y)) = stack.pop() {
+        for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+            if inside(nx, ny) {
+                let i = ((ny - cy) * cw + (nx - cx)) as usize;
+                if !visited[i] && eligible(rgb24, nx, ny) {
+                    visited[i] = true;
+                    stack.push((nx, ny));
+                }
+            }
+        }
+    }
+    for (i, &hit) in visited.iter().enumerate() {
+        if !hit {
+            continue;
+        }
+        let (x, y) = (cx + i as i64 % cw, cy + i as i64 / cw);
+        if let Some((color, alpha)) = brush_pixel(
+            &flood.brush,
+            flood.bk_color,
+            flood.text_color,
+            flood.bk_mode,
+            flood.brush_org,
+            x,
+            y,
+        ) {
+            let d = i * 3;
+            if alpha == 255 {
+                rgb24[d..d + 3].copy_from_slice(&color);
+            } else if alpha > 0 {
+                blend_over(&mut rgb24[d..d + 3], color, alpha);
+            }
+        }
+    }
+}
+
 /// Composite drawing operations, in record order, onto a black
 /// canvas. `canvas` is (x, y, w, h) in destination coordinates
 /// (EMF header bounds, WMF placeable frame); without it the
@@ -1462,6 +1537,10 @@ fn composite_metafile_draws(
         let b = match draw {
             MetafileDraw::Shape(shape) => {
                 rasterize_metafile_shape(shape, &mut rgb24, (cx, cy, cw, ch))?;
+                continue;
+            }
+            MetafileDraw::Flood(flood) => {
+                flood_fill_metafile(flood, &mut rgb24, (cx, cy, cw, ch));
                 continue;
             }
             MetafileDraw::Blit(b) => b,
@@ -4396,6 +4475,42 @@ impl MetafileState {
     }
 }
 
+impl MetafileState {
+    /// Build an EMR_EXTFLOODFILL draw from the current DC:
+    /// logical start point converted by the mapping, the
+    /// boundary/surface colour already resolved, and the
+    /// FloodFill mode (0 border, 1 surface; anything else
+    /// is outside the enumeration and fails cleanly).
+    fn flood_draw(
+        &self,
+        start: (i64, i64),
+        color: [u8; 3],
+        mode: u32,
+        xform: MetafileXform,
+    ) -> Option<MetafileDraw> {
+        self.ensure_drawable()?;
+        if mode > 1 || matches!(self.dc.brush, MetafileBrush::Unsupported) {
+            return None;
+        }
+        if matches!(self.dc.brush, MetafileBrush::Hatched { .. })
+            && !matches!(self.dc.bk_mode, 1 | 2)
+        {
+            return None;
+        }
+        Some(MetafileDraw::Flood(MetafileFlood {
+            start: xform.point(start)?,
+            color,
+            surface: mode == 1,
+            brush_org: self.brush_org_device(&self.dc.brush, Some(xform))?,
+            brush: self.dc.brush.clone(),
+            bk_color: self.dc.bk_color,
+            text_color: self.dc.text_color,
+            bk_mode: self.dc.bk_mode,
+            clip: self.effective_clip()?,
+        }))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum MetafileArcKind {
     Arc,
@@ -4850,11 +4965,31 @@ struct MetafileShape {
     clip: Option<MetafileClip>,
 }
 
-/// One drawing operation, in record order: DIB blits and vector
-/// shapes composite interleaved exactly as recorded.
+/// EMR_EXTFLOODFILL snapshot: flood fill from a device
+/// point with the current brush, bounded by `color`
+/// (FLOODFILLBORDER) or filling its connected area
+/// (FLOODFILLSURFACE, `surface`). The area is determined
+/// from the canvas as composited so far, so it composites
+/// in record order like every other draw.
+struct MetafileFlood {
+    start: (i64, i64),
+    color: [u8; 3],
+    surface: bool,
+    brush: MetafileBrush,
+    bk_color: [u8; 3],
+    text_color: [u8; 3],
+    bk_mode: u32,
+    brush_org: (i64, i64),
+    clip: Option<MetafileClip>,
+}
+
+/// One drawing operation, in record order: DIB blits, vector
+/// shapes, and flood fills composite interleaved exactly as
+/// recorded.
 enum MetafileDraw {
     Blit(MetafileBlit),
     Shape(MetafileShape),
+    Flood(MetafileFlood),
 }
 
 impl MetafileDraw {
@@ -4866,6 +5001,7 @@ impl MetafileDraw {
         let clip = match self {
             Self::Blit(b) => &b.clip,
             Self::Shape(s) => &s.clip,
+            Self::Flood(f) => &f.clip,
         };
         let Some(clip) = clip else { return base };
         if clip.is_empty() || base.2 <= 0 || base.3 <= 0 {
@@ -4882,6 +5018,10 @@ impl MetafileDraw {
 
     fn unclipped_bounds(&self) -> (i64, i64, i64, i64) {
         match self {
+            // A flood fill can paint anywhere inside the
+            // (fixed EMF header) canvas; its bounds only
+            // seed the canvas union with the start pixel.
+            Self::Flood(f) => (f.start.0, f.start.1, 1, 1),
             Self::Blit(b) => {
                 let (x, y, w, h) = b.dest;
                 (
@@ -8981,7 +9121,7 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, EMR_EXTFLOODFILL (border/surface flood fill with the current brush over the canvas as drawn so far, clip-bounded), WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw/PolyDraw16 figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw/PolyDraw16 also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes incl. rotated/sheared world transforms (vector geometry converts through the full affine, rect-like shapes as polygons and curved outlines sampled; a blit dest rect becomes an inverse-mapped parallelogram with ROP/mask/alpha and stretch-mode footprint filtering, clip/region rect lists become device polygons combined as a predicate tree, and a frame stroke erodes along the transformed logical axes), mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths (uniform-scale transforms) convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines and dash origin on a
@@ -13475,6 +13615,24 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 let xform = state.dc.mapping.xform()?;
                 draws.push(state.shape(
                     MetafileGeom::Pixel(rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64, color),
+                    xform,
+                )?);
+            }
+            // EMR_EXTFLOODFILL (53): Start PointL, Color
+            // ColorRef, FloodFillMode (MS-EMF 2.3.5.6, FloodFill
+            // enumeration 2.1.13). Fills with the current brush
+            // over the canvas as drawn so far; inside a path
+            // bracket it is not a path figure and fails cleanly.
+            53 => {
+                if state.path_open() {
+                    return None;
+                }
+                let color = metafile_color(rd_u32(rec, 16)?, state.dc.palette.as_deref())?;
+                let xform = state.dc.mapping.xform()?;
+                draws.push(state.flood_draw(
+                    (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64),
+                    color,
+                    rd_u32(rec, 20)?,
                     xform,
                 )?);
             }
@@ -26487,6 +26645,127 @@ mod tests {
             recs.extend_from_slice(&emf_rec(92, &p));
             assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
         }
+
+        // EMR_EXTFLOODFILL (53, MS-EMF 2.3.5.6): Start PointL,
+        // Color ColorRef, FloodFillMode (FloodFill enumeration
+        // 2.1.13: FLOODFILLBORDER 0 fills up to the boundary
+        // colour, FLOODFILLSURFACE 1 fills the connected area
+        // of the named colour), with the current brush.
+        let brush = |recs: &mut Vec<u8>, colorref: u32| {
+            let mut p = Vec::new();
+            for n in [1u32, 0, colorref, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            recs.extend_from_slice(&emf_rec(39, &p)); // CREATEBRUSHINDIRECT
+            recs.extend_from_slice(&emf_rec(37, &1u32.to_le_bytes()));
+            recs.extend_from_slice(&emf_rec(37, &0x8000_0008u32.to_le_bytes()));
+            // NULL_PEN
+        };
+        let fill_rect = |recs: &mut Vec<u8>, l: i32, t: i32, r: i32, b: i32| {
+            let mut p = Vec::new();
+            for n in [l, t, r, b] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            recs.extend_from_slice(&emf_rec(43, &p)); // RECTANGLE
+        };
+        let flood = |recs: &mut Vec<u8>, x: i32, y: i32, colorref: u32, mode: u32| {
+            let mut p = Vec::new();
+            for n in [x, y] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p.extend_from_slice(&colorref.to_le_bytes());
+            p.extend_from_slice(&mode.to_le_bytes());
+            recs.extend_from_slice(&emf_rec(53, &p)); // EMR_EXTFLOODFILL
+        };
+        let w = [255, 255, 255];
+        let g = [0, 255, 0];
+        // BORDER: white ground, green barrier column x=2; a blue
+        // flood from (0,0) bounded by green fills x=0..2 only.
+        let mut recs = Vec::new();
+        brush(&mut recs, 0x00FF_FFFF);
+        fill_rect(&mut recs, 0, 0, 4, 3);
+        brush(&mut recs, 0x0000_FF00);
+        fill_rect(&mut recs, 2, 0, 3, 3);
+        brush(&mut recs, 0x00FF_0000);
+        flood(&mut recs, 0, 0, 0x0000_FF00, 0);
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [bl, bl, g, w, bl, bl, g, w, bl, bl, g, w].concat();
+        assert_eq!(decoded.rgb24, want);
+        // Starting on the boundary colour fills nothing.
+        let mut recs = Vec::new();
+        brush(&mut recs, 0x00FF_FFFF);
+        fill_rect(&mut recs, 0, 0, 4, 3);
+        brush(&mut recs, 0x00FF_0000);
+        flood(&mut recs, 0, 0, 0x00FF_FFFF, 0);
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert!(decoded.rgb24.chunks_exact(3).all(|px| px == w));
+        // SURFACE: red left half, black column x=2, green column
+        // x=3; a blue flood naming red recolours the red area
+        // only, and naming a colour absent at the start is a
+        // no-op.
+        let mut recs = Vec::new();
+        brush(&mut recs, 0x0000_00FF);
+        fill_rect(&mut recs, 0, 0, 2, 3);
+        brush(&mut recs, 0x0000_FF00);
+        fill_rect(&mut recs, 3, 0, 4, 3);
+        brush(&mut recs, 0x00FF_0000);
+        flood(&mut recs, 0, 1, 0x0000_FF00, 1); // start is red, not green
+        flood(&mut recs, 0, 1, 0x0000_00FF, 1);
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [bl, bl, bk, g, bl, bl, bk, g, bl, bl, bk, g].concat();
+        assert_eq!(decoded.rgb24, want);
+        // The fill spreads 4-connectedly: red pixels at (1,0)
+        // and (0,1) wall off the black start pixel (0,0) from
+        // the rest of the black canvas.
+        let mut recs = Vec::new();
+        for (x, y) in [(1i32, 0i32), (0, 1)] {
+            let mut p = Vec::new();
+            for n in [x, y] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+            recs.extend_from_slice(&emf_rec(15, &p)); // SETPIXELV red
+        }
+        brush(&mut recs, 0x00FF_0000);
+        flood(&mut recs, 0, 0, 0x0000_0000, 1);
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [bl, r, bk, bk, r, bk, bk, bk, bk, bk, bk, bk].concat();
+        assert_eq!(decoded.rgb24, want);
+        // The clip region bounds the fill: clipped to x<2, an
+        // unbounded blue flood over white stops at the clip
+        // edge, and a start outside the clip fills nothing.
+        for (start_x, want) in [
+            (0, [bl, bl, w, w, bl, bl, w, w, bl, bl, w, w].concat()),
+            (3, [w; 12].concat()),
+        ] {
+            let mut recs = Vec::new();
+            brush(&mut recs, 0x00FF_FFFF);
+            fill_rect(&mut recs, 0, 0, 4, 3);
+            let mut p = Vec::new();
+            for n in [0i32, 0, 2, 3] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            recs.extend_from_slice(&emf_rec(30, &p)); // INTERSECTCLIPRECT
+            brush(&mut recs, 0x00FF_0000);
+            flood(&mut recs, start_x, 0, 0x0000_FF00, 0);
+            let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+            assert_eq!(decoded.rgb24, want, "clip start x={start_x}");
+        }
+        // Malformed records fail cleanly: a FloodFillMode
+        // outside the enumeration, and a truncated record.
+        let mut recs = Vec::new();
+        brush(&mut recs, 0x00FF_0000);
+        flood(&mut recs, 0, 0, 0x0000_0000, 2);
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut recs = Vec::new();
+        brush(&mut recs, 0x00FF_0000);
+        let mut p = Vec::new();
+        for n in [0i32, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&0u32.to_le_bytes()); // colour, mode missing
+        recs.extend_from_slice(&emf_rec(53, &p));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
     }
 
     /// Stock DC_BRUSH (18) / DC_PEN (19) paint with the DC
