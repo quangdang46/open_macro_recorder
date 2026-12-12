@@ -31024,6 +31024,288 @@ mod tests {
         assert_eq!((px(&img, 10, 5), px(&img, 10, 7)), (red, green));
     }
 
+    /// EMF+ anisotropic pen tip with a compound line, a
+    /// non-centre alignment and an embedded non-solid
+    /// brush together (ENG-4): the compound values are
+    /// fractions of the distance across the pen width
+    /// (Microsoft Learn Pen.CompoundArray; MS-EMFPLUS
+    /// EmfPlusPenOptionalData CompoundLineData), the
+    /// alignment distributes that width with respect to
+    /// the line being drawn (MS-EMFPLUS PenAlignment;
+    /// Microsoft Learn Pen.Alignment, whose Inset value
+    /// cannot draw compound lines), and Pen.Transform
+    /// defines the elliptical tip, translation ignored,
+    /// so the width across a segment is the tip's
+    /// support width perpendicular to travel. The
+    /// embedded brush keeps its own coordinates: only
+    /// the compound stripes that paint sample it, per
+    /// device pixel, and a compound space leaves the
+    /// ground untouched. Width 2, tip diag(2, 1):
+    /// east/west segments stroke 2 thick, north/south 4.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic_compound_alignment_brush() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+                                                              // Pen width 2, tip diag(2, 1) with a translation
+                                                              // that must be ignored, the given alignment and
+                                                              // compound fractions, embedding `brush`.
+        let draw_styled =
+            |alignment: u32, fractions: &[f32], brush: &[u8], record: &[u8], style: Option<u32>| {
+                let flags = if style.is_some() { 0x621 } else { 0x601 };
+                let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+                pen_data.extend_from_slice(&floats(&[2.0]));
+                pen_data.extend_from_slice(&floats(&[2.0, 0.0, 0.0, 1.0, 100.0, -50.0]));
+                if let Some(style) = style {
+                    pen_data.extend_from_slice(&dwords(&[style]));
+                }
+                pen_data.extend_from_slice(&dwords(&[alignment, fractions.len() as u32]));
+                pen_data.extend_from_slice(&floats(fractions));
+                pen_data.extend_from_slice(brush);
+                let mut stream = header.clone();
+                stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+                stream.extend_from_slice(&clear);
+                stream.extend_from_slice(record);
+                let mut img = wrap_emf(&comment(&stream));
+                img[16..20].copy_from_slice(&15i32.to_le_bytes());
+                img[20..24].copy_from_slice(&11i32.to_le_bytes());
+                let decoded = decode_to_rgb24(&img)?;
+                assert_eq!((decoded.width, decoded.height), (16, 12));
+                Some(decoded)
+            };
+        let draw = |alignment: u32, fractions: &[f32], brush: &[u8], record: &[u8]| {
+            draw_styled(alignment, fractions, brush, record, None)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let ground = [0, 200, 0];
+        let grey = |v: u8| [v, v, v];
+        let lines = |points: &[(f32, f32)]| {
+            let mut data = dwords(&[points.len() as u32]);
+            for (x, y) in points {
+                data.extend_from_slice(&floats(&[*x, *y]));
+            }
+            plus(0x400D, 0, &data)
+        };
+        let east = lines(&[(1.0, 6.0), (15.0, 6.0)]);
+        // Linear gradient (BrushType 4), Clamp, black to
+        // white along the given axis endpoints.
+        let linear = |axis: [f32; 4]| {
+            let mut v = dwords(&[4, 0, 4]);
+            v.extend_from_slice(&floats(&axis));
+            v.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0, 0]));
+            v
+        };
+        let vertical = linear([0.0, 0.0, 0.0, 12.0]);
+        let horizontal = linear([0.0, 0.0, 16.0, 0.0]);
+        let half = [0.0, 0.5];
+        // Left alignment, eastbound: the body shifts
+        // north by half the support width 2 (rows 4..5)
+        // and the left compound half is row 4, sampling
+        // the vertical gradient at t = 4.5/12; row 5 is
+        // the compound space and rows 3/6 are outside
+        // the shifted body.
+        let img = draw(2, &half, &vertical, &east).unwrap();
+        assert_eq!(
+            [
+                px(&img, 4, 4),
+                px(&img, 12, 4),
+                px(&img, 4, 5),
+                px(&img, 4, 3),
+                px(&img, 4, 6)
+            ],
+            [grey(96), grey(96), ground, ground, ground]
+        );
+        // Left alignment, southbound: the body shifts
+        // east by half the support width 4 (cols 8..11)
+        // and the left compound half is the east half,
+        // cols 10..11 sampling the horizontal gradient
+        // at t = 10.5/16 and 11.5/16; cols 8..9 are the
+        // space, cols 7/12 outside the shifted body.
+        let south = lines(&[(8.0, 1.0), (8.0, 11.0)]);
+        let img = draw(2, &half, &horizontal, &south).unwrap();
+        assert_eq!(
+            [
+                px(&img, 10, 5),
+                px(&img, 11, 5),
+                px(&img, 8, 5),
+                px(&img, 9, 5),
+                px(&img, 7, 5),
+                px(&img, 12, 5)
+            ],
+            [grey(167), grey(183), ground, ground, ground, ground]
+        );
+        // Right alignment, eastbound: the body shifts
+        // south (rows 6..7), the left compound half is
+        // still row 6 (fraction 0 at the left of travel,
+        // not at the aligned edge), sampling t = 6.5/12.
+        let img = draw(4, &half, &vertical, &east).unwrap();
+        assert_eq!(
+            [px(&img, 4, 6), px(&img, 4, 7), px(&img, 4, 5)],
+            [grey(138), ground, ground]
+        );
+        // A hatch brush (Percent50, black on white)
+        // paints per device pixel inside the stripe
+        // only: row 4 alternates with x + y parity and
+        // the compound space row 5 stays ground.
+        let hatch = dwords(&[1, 12, 0xFF00_0000, 0xFFFF_FFFF]);
+        let img = draw(2, &half, &hatch, &east).unwrap();
+        assert_eq!(
+            [px(&img, 4, 4), px(&img, 5, 4), px(&img, 4, 5)],
+            [grey(0), grey(255), ground]
+        );
+        // Outset alignment on the closed rect (2,2,12,8):
+        // every wall lies outside the outline and the
+        // compound half nearest the left of travel
+        // paints. Top wall rows 0..1 (row 0 paints),
+        // bottom rows 9..10 (row 10 paints), right wall
+        // cols 13..16 at support width 4 (only col 15
+        // visible in the painting half, cols 13..14 the
+        // space), left wall cols -2..1 (its painting
+        // half off-canvas, cols 0..1 the space). The
+        // gradient samples the device pixel, unshifted
+        // by the alignment.
+        let rect = {
+            let mut data = dwords(&[1]);
+            data.extend_from_slice(&floats(&[2.0, 2.0, 12.0, 8.0]));
+            plus(0x400B, 0, &data)
+        };
+        let img = draw(3, &half, &horizontal, &rect).unwrap();
+        assert_eq!(
+            [
+                px(&img, 7, 0),
+                px(&img, 7, 1),
+                px(&img, 7, 2),
+                px(&img, 7, 9),
+                px(&img, 7, 10),
+                px(&img, 15, 5),
+                px(&img, 14, 5),
+                px(&img, 12, 5),
+                px(&img, 0, 5),
+                px(&img, 1, 5)
+            ],
+            [
+                grey(120),
+                ground,
+                ground,
+                ground,
+                grey(120),
+                grey(247),
+                ground,
+                ground,
+                ground,
+                ground
+            ]
+        );
+        // Outset alignment on the ellipse (2,2,10,8):
+        // the ring lies outside the outline (outer radii
+        // (9, 6), inner the outline (5, 4)) and the
+        // compound fraction runs from the outer edge,
+        // so the outer half paints: row 0 and row 11 at
+        // the top/bottom (rows 1/10 the space), col 14
+        // on the right (col 12 the space, col 11 inside
+        // the outline), while on the left the painting
+        // half is off-canvas and col 0 is the space.
+        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
+        let img = draw(3, &half, &vertical, &ellipse).unwrap();
+        assert_eq!(
+            [
+                px(&img, 7, 0),
+                px(&img, 7, 1),
+                px(&img, 7, 10),
+                px(&img, 7, 11),
+                px(&img, 14, 6),
+                px(&img, 12, 6),
+                px(&img, 11, 6),
+                px(&img, 0, 6)
+            ],
+            [
+                grey(11),
+                ground,
+                ground,
+                grey(244),
+                grey(138),
+                ground,
+                ground,
+                ground
+            ]
+        );
+        // Left alignment on a clockwise arc (0..180,
+        // the lower half): the ring lies outside the
+        // outline as on the ellipse, fraction 0 at the
+        // outer edge, restricted to the sweep — row 11
+        // paints at the bottom, row 10 is the space,
+        // col 14 paints on the right, col 0 is the
+        // space on the left and nothing paints above
+        // the sweep.
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
+        let img = draw(2, &half, &vertical, &arc).unwrap();
+        assert_eq!(
+            [
+                px(&img, 7, 11),
+                px(&img, 7, 10),
+                px(&img, 14, 6),
+                px(&img, 0, 6),
+                px(&img, 7, 0)
+            ],
+            [grey(244), ground, grey(138), ground, ground]
+        );
+        // Dashed (LineStyle Dash: runs of two pen widths
+        // on, one off, measured at the nominal width)
+        // with the compound line and Left alignment:
+        // row 4 paints inside a dash run, the dash gap
+        // and the compound space row 5 stay ground.
+        let img = draw_styled(2, &half, &vertical, &east, Some(1)).unwrap();
+        assert_eq!(
+            [
+                px(&img, 4, 4),
+                px(&img, 5, 4),
+                px(&img, 7, 4),
+                px(&img, 7, 5)
+            ],
+            [grey(96), ground, grey(96), ground]
+        );
+        // Inset with a compound line cannot draw
+        // (Microsoft Learn Pen.Alignment /
+        // Pen.CompoundArray) and fails cleanly, brush
+        // or not.
+        assert!(draw(1, &half, &vertical, &rect).is_none());
+    }
+
     /// EMF+ anisotropic pen tip with bevel and round
     /// joins (ENG-4): Microsoft Learn LineJoin.Bevel
     /// produces a diagonal corner and LineJoin.Round a
