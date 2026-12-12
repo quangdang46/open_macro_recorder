@@ -3729,9 +3729,28 @@ struct MetafileDc {
     /// units (EMF EMR_SETBRUSHORGEX, WMF META_SETBRUSHORG);
     /// saved/restored with the DC.
     brush_org: (i64, i64),
-    /// A bitmap is selected: drawing would go somewhere other
-    /// than the canvas.
+    /// A bitmap (or other unsupported object) is selected:
+    /// drawing would go somewhere other than the canvas.
+    /// Saved/restored with the DC, like the selected bitmap
+    /// in MS-EMF 2.3.11's saved state.
     blocked: bool,
+    /// Object-table index `blocked` was selected from, so
+    /// deleting that object restores the default and
+    /// unblocks the DC (MS-EMF 2.3.8.3) in the current DC
+    /// and in every saved state holding it. Selecting an
+    /// object of another type (font, pen, brush, palette)
+    /// replaces only that type (MS-WMF RecordType:
+    /// META_SELECTOBJECT) and leaves this selection alone.
+    blocked_index: Option<usize>,
+    /// Object-table index of the selected font / colour
+    /// space (`MetafileObject::Other`), tracked for the
+    /// same deletion/replacement identity as the other
+    /// selections even though neither can change how the
+    /// reproduced records rasterize (glyph text fails, ICM
+    /// state is inert). Font and colour space share this
+    /// slot; distinguishing them is deferred (see internal
+    /// notes AC27). `None` for a stock font / default.
+    other_index: Option<usize>,
     /// Current clip region in device coordinates (see
     /// [`MetafileClip`]); saved/restored with the DC.
     clip: Option<MetafileClip>,
@@ -3779,6 +3798,8 @@ impl Default for MetafileDc {
             cur: (0, 0),
             brush_org: (0, 0),
             blocked: false,
+            blocked_index: None,
+            other_index: None,
             clip: None,
             palette: None,
             palette_index: None,
@@ -3877,6 +3898,12 @@ impl MetafileState {
             if dc.palette_index == Some(index) {
                 dc.palette_index = None;
             }
+            if dc.blocked_index == Some(index) {
+                dc.blocked_index = None;
+            }
+            if dc.other_index == Some(index) {
+                dc.other_index = None;
+            }
         });
         self.objects[index] = Some(object);
     }
@@ -3905,8 +3932,11 @@ impl MetafileState {
                 self.dc.palette = Some(palette.clone());
                 self.dc.palette_index = Some(index);
             }
-            MetafileObject::Other => {}
-            MetafileObject::Unsupported => self.dc.blocked = true,
+            MetafileObject::Other => self.dc.other_index = Some(index),
+            MetafileObject::Unsupported => {
+                self.dc.blocked = true;
+                self.dc.blocked_index = Some(index);
+            }
         }
         Some(())
     }
@@ -4079,9 +4109,11 @@ impl MetafileState {
                 self.dc.pen = MetafilePen::Null;
                 self.dc.pen_index = None;
             }
-            // Fonts cannot affect the reproduced records.
-            // (9 is not a stock object; 17 is DEFAULT_GUI_FONT.)
-            10..=14 | 16 | 17 => {}
+            // Fonts cannot affect the reproduced records,
+            // but a stock font still replaces the selected
+            // font object. (9 is not a stock object; 17 is
+            // DEFAULT_GUI_FONT.)
+            10..=14 | 16 | 17 => self.dc.other_index = None,
             15 => {
                 self.dc.palette = None; // DEFAULT_PALETTE
                 self.dc.palette_index = None;
@@ -4127,6 +4159,13 @@ impl MetafileState {
             if dc.palette_index == Some(index) {
                 dc.palette = None;
                 dc.palette_index = None;
+            }
+            if dc.blocked_index == Some(index) {
+                dc.blocked = false;
+                dc.blocked_index = None;
+            }
+            if dc.other_index == Some(index) {
+                dc.other_index = None;
             }
         });
     }
@@ -14249,12 +14288,51 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // State records that cannot draw on their own:
             // SETMAPPERFLAGS, SETTEXTALIGN,
             // SETCOLORADJUSTMENT, REALIZEPALETTE, SETICMMODE,
-            // SETCOLORSPACE, DELETECOLORSPACE, PIXELFORMAT,
-            // FORCEUFIMAPPING, SETICMPROFILEA/W, SETLINKEDUFIS,
-            // SETTEXTJUSTIFICATION, COLORMATCHTOTARGETW. (Font
-            // mapping state only matters for text, which fails
-            // below when it has characters.)
-            16 | 22 | 23 | 52 | 98 | 100 | 101 | 104 | 109 | 112 | 113 | 119 | 120 => {}
+            // PIXELFORMAT, FORCEUFIMAPPING, SETICMPROFILEA/W,
+            // SETLINKEDUFIS, SETTEXTJUSTIFICATION,
+            // COLORMATCHTOTARGETW. (Font mapping state only
+            // matters for text, which fails below when it has
+            // characters.)
+            16 | 22 | 23 | 52 | 98 | 104 | 109 | 112 | 113 | 119 | 120 => {}
+            // EMR_SETCOLORSPACE (100, MS-EMF 2.3.8.7): ihCS
+            // either carries the stock flag with a ColorSpace
+            // enumeration value (inert ICM state) or names a
+            // logical colour space object in the object
+            // table; naming any other object, or a missing
+            // index, is malformed. Font objects share the
+            // `Other` slot with colour spaces, so naming one
+            // cannot be told apart here (deferred, AC27).
+            100 => {
+                let index = rd_u32(rec, 8)?;
+                if index & 0x8000_0000 == 0 {
+                    if !matches!(
+                        state
+                            .objects
+                            .get(index as usize)
+                            .and_then(|slot| slot.as_ref()),
+                        Some(MetafileObject::Other)
+                    ) {
+                        return None;
+                    }
+                    state.dc.other_index = Some(index as usize);
+                }
+            }
+            // EMR_DELETECOLORSPACE (101, MS-EMF 2.3.8.2):
+            // deletes the logical colour space object at
+            // ihCS from the object table, so the index is
+            // cleared exactly as EMR_DELETEOBJECT clears it;
+            // a stock-flag value or a non-colour-space object
+            // deletes nothing and is malformed.
+            101 => {
+                let index = rd_u32(rec, 8)? as usize;
+                if !matches!(
+                    state.objects.get(index).and_then(|slot| slot.as_ref()),
+                    Some(MetafileObject::Other)
+                ) {
+                    return None;
+                }
+                state.delete(index);
+            }
             // EMR_COLORMATCHTOTARGETW (121, MS-EMF 2.3.11.1):
             // dwAction, dwFlags, cbName, cbData, then the
             // UTF16-LE profile name and raw profile data
@@ -14275,11 +14353,14 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             }
             // EMR_COLORCORRECTPALETTE (111, MS-EMF 2.3.8.1):
             // ihPalette, nFirstEntry, nPalEntries, nReserved;
-            // Size is 0x18. Correcting entries applies WCS
-            // values, which this decoder does not reproduce,
-            // so only the zero-entry form (nothing to
-            // correct, whatever the WCS state) is inert; a
-            // nonzero count still fails cleanly.
+            // Size is 0x18. ihPalette is an object-table
+            // index of a logical palette (no stock-flag form).
+            // Correcting entries applies WCS values, which
+            // this decoder does not reproduce, so only the
+            // zero-entry form (nothing to correct, whatever
+            // nFirstEntry, the undefined-and-unused nReserved,
+            // or the WCS state) is inert; a nonzero count
+            // still fails cleanly.
             111 => {
                 if rec.len() != 24 || rd_u32(rec, 16)? != 0 {
                     return None;
@@ -18380,8 +18461,15 @@ mod tests {
         p.extend_from_slice(&1u16.to_le_bytes()); // entries
         p.extend_from_slice(&[255, 0, 0, 0]);
         recs.extend_from_slice(&emf_rec(49, &p)); // CREATEPALETTE
+                                                  // nFirstEntry names the first entry to correct and
+                                                  // nReserved is undefined and unused (MS-EMF 2.3.8.1),
+                                                  // so with nPalEntries == 0 neither can change the
+                                                  // outcome, whatever nonzero values they carry. The
+                                                  // stock-flag SETCOLORSPACE form (ihCS 0x80000014, a
+                                                  // ColorSpace enumeration value) is likewise inert.
+        recs.extend_from_slice(&emf_rec(100, &0x8000_0014u32.to_le_bytes()));
         let mut p = Vec::new();
-        for n in [3u32, 0, 0, 0] {
+        for n in [3u32, 7, 0, 0xDEAD_BEEF] {
             p.extend_from_slice(&n.to_le_bytes());
         }
         recs.extend_from_slice(&emf_rec(111, &p)); // COLORCORRECTPALETTE
@@ -18416,6 +18504,18 @@ mod tests {
             }
             emf_rec(111, &p)
         };
+        // Object-identity forms: ihPalette is an object-table
+        // index, so the stock-flag form names no palette;
+        // SETCOLORSPACE must name a colour-space object (not
+        // the brush at 1, not a missing index);
+        // DELETECOLORSPACE (101, MS-EMF 2.3.8.2) deletes the
+        // object-table slot, so the index can neither be
+        // selected nor set afterwards, and naming a brush or
+        // a stock-flag value deletes nothing.
+        let mut deleted_cs_select = emf_rec(101, &2u32.to_le_bytes());
+        deleted_cs_select.extend_from_slice(&emf_rec(37, &2u32.to_le_bytes()));
+        let mut deleted_cs_set = emf_rec(101, &2u32.to_le_bytes());
+        deleted_cs_set.extend_from_slice(&emf_rec(100, &2u32.to_le_bytes()));
         for bad in [
             truncated_cs,
             overrun_cs,
@@ -18423,7 +18523,14 @@ mod tests {
             overrun_name,
             correct(3, 1),
             correct(1, 0),
+            correct(0x8000_000F, 0),
             emf_rec(111, &[3, 0, 0, 0]),
+            emf_rec(100, &1u32.to_le_bytes()),
+            emf_rec(100, &9u32.to_le_bytes()),
+            emf_rec(101, &1u32.to_le_bytes()),
+            emf_rec(101, &0x8000_0014u32.to_le_bytes()),
+            deleted_cs_select,
+            deleted_cs_set,
         ] {
             let mut mixed = recs.clone();
             mixed.extend_from_slice(&bad);
@@ -30058,6 +30165,117 @@ mod tests {
         recs.extend_from_slice(&blit);
         let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
         assert_eq!(img.rgb24[..6], [128, 0, 0, 0, 0, 0]); // default palette
+    }
+
+    /// Blocked-object (bitmap / unsupported) and font
+    /// identity in the current and saved DC. SaveDC copies
+    /// the selected bitmap, brush, palette, font, pen and
+    /// region (MS-EMF 2.3.11; MS-WMF META_SAVEDC likewise),
+    /// SELECTOBJECT replaces only the previous object of
+    /// the same type (MS-WMF RecordType), and deleting the
+    /// selected object restores the default for that
+    /// property (MS-EMF 2.3.8.3). So selecting a font or
+    /// deleting it cannot unblock a DC whose bitmap
+    /// selection blocks drawing, deleting that bitmap
+    /// object unblocks the current DC and every saved state
+    /// holding it, and a second blocked selection replaces
+    /// the first one's identity.
+    #[test]
+    fn decode_to_rgb24_metafile_blocked_object_identity() {
+        let patblt = |x: i16| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0x00F0_0021u32.to_le_bytes()); // PATCOPY
+            for n in [1i16, 1, 0, x] {
+                p.extend_from_slice(&n.to_le_bytes()); // height, width, y, x
+            }
+            wmf_record(0x061D, &p)
+        };
+        let select = |slot: u16| wmf_record(0x012D, &slot.to_le_bytes());
+        let delete = |slot: u16| wmf_record(0x01F0, &slot.to_le_bytes());
+        let bitmap = || wmf_record(0x06FE, &[]); // CREATEBITMAPINDIRECT
+        let font = || wmf_record(0x02FB, &[]); // CREATEFONTINDIRECT
+        let px = |img: &Rgb24Image, x: usize| {
+            let i = x * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let red = [255, 0, 0];
+
+        // Current DC: bitmap selected (slot 1), font selected
+        // and deleted (slot 2) without unblocking, then the
+        // bitmap object deleted: drawing resumes in red.
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF); // red, slot 0
+        recs.extend_from_slice(&bitmap()); // slot 1
+        recs.extend_from_slice(&select(1));
+        recs.extend_from_slice(&font()); // slot 2
+        recs.extend_from_slice(&select(2));
+        recs.extend_from_slice(&delete(2)); // font: still blocked
+        let mut blocked = recs.clone();
+        blocked.extend_from_slice(&patblt(0));
+        assert!(decode_to_rgb24(&wrap_wmf(&blocked)).is_none());
+        recs.extend_from_slice(&delete(1)); // bitmap: default restored
+        recs.extend_from_slice(&patblt(0));
+        let img = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(px(&img, 0), red);
+
+        // Saved state: bitmap selected and saved, deleted
+        // while saved, then restored: the restored state
+        // must not resurrect the deleted bitmap selection.
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF);
+        recs.extend_from_slice(&bitmap()); // slot 1
+        recs.extend_from_slice(&select(1));
+        recs.extend_from_slice(&wmf_record(0x001E, &[])); // SAVEDC
+        recs.extend_from_slice(&delete(1));
+        recs.extend_from_slice(&wmf_record(0x0127, &(-1i16).to_le_bytes()));
+        recs.extend_from_slice(&patblt(0));
+        let img = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(px(&img, 0), red);
+
+        // Slot reuse after the delete: an unselected blue
+        // brush reusing slot 1 must neither alias the saved
+        // bitmap selection nor replace the saved red brush.
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF);
+        recs.extend_from_slice(&bitmap()); // slot 1
+        recs.extend_from_slice(&select(1));
+        recs.extend_from_slice(&wmf_record(0x001E, &[])); // SAVEDC
+        recs.extend_from_slice(&delete(1));
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u16.to_le_bytes()); // BS_SOLID
+        p.extend_from_slice(&0x00FF_0000u32.to_le_bytes()); // blue
+        p.extend_from_slice(&0u16.to_le_bytes());
+        recs.extend_from_slice(&wmf_record(0x02FC, &p)); // reuses slot 1
+        recs.extend_from_slice(&wmf_record(0x0127, &(-1i16).to_le_bytes()));
+        recs.extend_from_slice(&patblt(0));
+        let img = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(px(&img, 0), red);
+
+        // A second blocked selection replaces the first:
+        // deleting the first bitmap leaves the DC blocked,
+        // deleting the second unblocks it.
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF);
+        recs.extend_from_slice(&bitmap()); // slot 1
+        recs.extend_from_slice(&select(1));
+        recs.extend_from_slice(&wmf_record(0x02FD, &[])); // slot 2
+        recs.extend_from_slice(&select(2));
+        recs.extend_from_slice(&delete(1));
+        let mut blocked = recs.clone();
+        blocked.extend_from_slice(&patblt(0));
+        assert!(decode_to_rgb24(&wrap_wmf(&blocked)).is_none());
+        recs.extend_from_slice(&delete(2));
+        recs.extend_from_slice(&patblt(0));
+        let img = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(px(&img, 0), red);
+
+        // Restoring a state saved before the bitmap was
+        // selected unblocks, as the saved selection set is
+        // restored with the DC.
+        let mut recs = wmf_solid_brush(0, 0x0000_00FF);
+        recs.extend_from_slice(&wmf_record(0x001E, &[])); // SAVEDC
+        recs.extend_from_slice(&bitmap()); // slot 1
+        recs.extend_from_slice(&select(1));
+        recs.extend_from_slice(&wmf_record(0x0127, &(-1i16).to_le_bytes()));
+        recs.extend_from_slice(&patblt(0));
+        let img = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!(px(&img, 0), red);
     }
 
     #[test]
