@@ -2177,15 +2177,21 @@ enum MetafileBrush {
     /// ray from `center_point` through the pixel to
     /// where it leaves the boundary (position 0 at
     /// that exit crossing, 1 at the centre, which may
-    /// sit on or outside the boundary; past the far
-    /// boundary Clamp holds the boundary colour, while
-    /// a tiling WrapMode first
-    /// maps the brush-space point into the boundary's
-    /// bounding rectangle — the smallest rectangle
-    /// enclosing the boundary path, Microsoft Learn
-    /// PathGradientBrush.GetRectangle — repeating it
-    /// per axis, TileFlipX/Y reversing alternate tiles
-    /// horizontally/vertically, MS-EMFPLUS WrapMode).
+    /// sit on or outside the boundary). A point outside
+    /// the boundary paints nothing under Clamp -- a path
+    /// gradient paints only inside its path (Microsoft
+    /// Learn, Creating a Path Gradient; MS-EMFPLUS
+    /// 2.2.2.29's WrapMode field decides whether to
+    /// paint outside the boundary at all) -- while a
+    /// tiling WrapMode first maps the brush-space point
+    /// into the boundary's bounding rectangle — the
+    /// smallest rectangle enclosing the boundary path,
+    /// Microsoft Learn PathGradientBrush.GetRectangle —
+    /// repeating it per axis, TileFlipX/Y reversing
+    /// alternate tiles horizontally/vertically
+    /// (MS-EMFPLUS WrapMode 2.1.1.33), and a mapped
+    /// point in a tile's gap outside the boundary
+    /// likewise paints nothing.
     /// When `boundary_colors` is
     /// present it holds one surrounding colour per
     /// boundary vertex (a straight-edged boundary), and
@@ -2617,6 +2623,43 @@ fn brush_pixel(
             if !point.0.is_finite() || !point.1.is_finite() {
                 return None;
             }
+            // Outside the boundary nothing paints (see
+            // the variant doc): under Clamp the point is
+            // the pixel's own brush-space position, under
+            // a tiling WrapMode its mapped position in
+            // the tile, whose gaps outside the boundary
+            // stay unpainted. The boundary itself paints.
+            // The interior is the winding-number interior,
+            // so a self-intersecting boundary paints the
+            // regions it winds around (its exact GDI+
+            // interior rule is unpinned, DOC-20).
+            let mut winding = 0i32;
+            let mut on_boundary = false;
+            for i in 0..boundary.len() {
+                let a = boundary[i];
+                let b = boundary[(i + 1) % boundary.len()];
+                let edge = (b.0 - a.0, b.1 - a.1);
+                let rel = (point.0 - a.0, point.1 - a.1);
+                let cross = edge.0 * rel.1 - edge.1 * rel.0;
+                let along = rel.0 * edge.0 + rel.1 * edge.1;
+                if cross == 0.0
+                    && edge != (0.0, 0.0)
+                    && (0.0..=edge.0 * edge.0 + edge.1 * edge.1).contains(&along)
+                {
+                    on_boundary = true;
+                    break;
+                }
+                if a.1 <= point.1 {
+                    if b.1 > point.1 && cross > 0.0 {
+                        winding += 1;
+                    }
+                } else if b.1 <= point.1 && cross < 0.0 {
+                    winding -= 1;
+                }
+            }
+            if !on_boundary && winding == 0 {
+                return None;
+            }
             // Where center + s*dir meets the boundary
             // polygon (the pixel itself is s = 1 for
             // dir = point - center), with the edge met
@@ -2665,8 +2708,7 @@ fn brush_pixel(
             };
             let dir = (point.0 - center_point.0, point.1 - center_point.1);
             let hit = if dir == (0.0, 0.0) { None } else { ray(dir) };
-            // Position 0 at the boundary, 1 at the centre;
-            // Clamp holds 0 outside the boundary.
+            // Position 0 at the boundary, 1 at the centre.
             let u = if dir == (0.0, 0.0) {
                 1.0
             } else {
@@ -13027,9 +13069,11 @@ impl EmfPlusState {
     /// single-figure boundary path, each naming its
     /// vertex in order, the boundary colour along an
     /// edge interpolating linearly between its vertex
-    /// colours. Every WrapMode (0..=4; the tiling modes
+    /// colours. Every WrapMode (0..=4; Clamp paints
+    /// only inside the boundary, the tiling modes
     /// repeat the gradient over the boundary's bounding
-    /// rectangle) and a centre on or outside the
+    /// rectangle with the gaps outside the boundary
+    /// unpainted) and a centre on or outside the
     /// boundary (CenterPointF may be any location) are
     /// reproduced; an unknown WrapMode, differing
     /// surrounding colours on a
@@ -31674,8 +31718,9 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(row(&img, 1), [gray(64), gray(191), gray(191), gray(64)]);
-        // Brush transform: translate x by 1 (Clamp keeps
-        // the uncovered left column at the boundary colour).
+        // Brush transform: translate x by 1 (Clamp leaves
+        // the uncovered left column unpainted; the black
+        // ground shows).
         let img = scene(&good(0x02, &floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0]))).unwrap();
         assert_eq!(row(&img, 1), [gray(0), gray(64), gray(191), gray(191)]);
         // Preset colours: black at the boundary, red
@@ -32493,12 +32538,10 @@ mod tests {
     /// scales scale the boundary about the centre
     /// point wherever it sits, the scaled (inner)
     /// boundary's exit crossing remapping the position
-    /// the same way. Not pinned (DOC-20): painting
-    /// outside the boundary under Clamp (the existing
-    /// boundary-colour model is unchanged by this
-    /// fixture, whose fills stay inside the boundary
-    /// or tile), a non-convex boundary whose ray
-    /// crosses it more than twice, and focus scales
+    /// the same way. Painting outside the boundary is
+    /// pinned by the outside-boundary fixture below.
+    /// Not pinned (DOC-20): a non-convex boundary whose
+    /// ray crosses it more than twice, and focus scales
     /// with an outside centre on a real GDI+ surface.
     /// Centre coordinates cap at 1e7 in magnitude, like
     /// the boundary points, against hostile values;
@@ -32922,6 +32965,467 @@ mod tests {
             assert_eq!(px(&img, 0, 1), [0x11, 0x22, 0x33], "unused");
             assert!(scene(brush_data, true).is_none(), "used");
         }
+    }
+
+    /// EMF+ path-gradient outside-boundary painting
+    /// (ENG-4). Spec: MS-EMFPLUS
+    /// PathGradientBrushData 2.2.2.29 -- the WrapMode
+    /// field specifies whether to paint the area outside
+    /// the boundary, and when painting there how the
+    /// gradient repeats; WrapMode 2.1.1.33 -- Tile /
+    /// TileFlipX / TileFlipY / TileFlipXY tile the
+    /// gradient, Clamp fixes it to the object boundary.
+    /// Microsoft Learn (Creating a Path Gradient): by
+    /// default a path gradient brush does not extend
+    /// outside the boundary of the path -- filling a
+    /// larger shape leaves the area outside the path
+    /// unfilled, and a centre point outside the path is
+    /// never reached because the brush paints only
+    /// inside its path; the default WrapMode is Clamp
+    /// (the parameterless-wrap PathGradientBrush
+    /// constructors). So under Clamp a pixel of the
+    /// filled shape outside the boundary polygon keeps
+    /// whatever was under it (no boundary colour, no
+    /// alpha composite, no SourceCopy overwrite), the
+    /// boundary itself paints, and under a tiling
+    /// WrapMode the repeated boundary paints while the
+    /// gaps between repeats (inside the bounding
+    /// rectangle but outside the boundary) stay
+    /// unpainted. The filled shape's own alternate /
+    /// winding rule decides which pixels are attempted;
+    /// the brush then paints only the boundary interior
+    /// among them. A pen whose embedded brush is a path
+    /// gradient stays unsupported (only a solid embedded
+    /// brush is reproduced), inert until used. By
+    /// contrast a linear gradient's Clamp holds its
+    /// start/end colours outside its boundary lines
+    /// (2.2.2.24, the same WrapMode field): its boundary
+    /// is two infinite lines, not a closed path. Not
+    /// pinned (DOC-20): a self-intersecting boundary's
+    /// interior rule (the winding-number interior is
+    /// painted here), and exact GDI+ edge coverage.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_path_gradient_outside_boundary() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Straight-edged boundary path from its vertices.
+        let boundary = |points: &[f32]| {
+            let n = points.len() / 2;
+            let mut path = dwords(&[0xDBC0_1002, n as u32, 0]);
+            path.extend_from_slice(&floats(points));
+            let mut types = vec![1u8; n];
+            types[0] = 0;
+            *types.last_mut().unwrap() |= 0x80;
+            path.extend_from_slice(&types);
+            while path.len() % 4 != 0 {
+                path.push(0);
+            }
+            let mut v = dwords(&[path.len() as u32]);
+            v.extend_from_slice(&path);
+            v
+        };
+        // Brush object data: white centre, red surrounding
+        // colour unless overridden.
+        let brush = |flags: u32,
+                     wrap: u32,
+                     center: u32,
+                     center_point: [f32; 2],
+                     surround: &[u32],
+                     boundary: &[u8],
+                     optional: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 3, flags, wrap, center]);
+            data.extend_from_slice(&floats(&center_point));
+            data.extend_from_slice(&dwords(&[surround.len() as u32]));
+            data.extend_from_slice(&dwords(surround));
+            data.extend_from_slice(boundary);
+            data.extend_from_slice(optional);
+            data
+        };
+        let good = |wrap: u32, center_point: [f32; 2], boundary: &[u8]| {
+            brush(
+                0x01,
+                wrap,
+                0xFFFF_FFFF,
+                center_point,
+                &[0xFFFF_0000],
+                boundary,
+                &[],
+            )
+        };
+        let fill_rect = |id: u32, rect: [f32; 4]| {
+            let mut data = dwords(&[id, 1]);
+            data.extend_from_slice(&floats(&rect));
+            plus(0x400A, 0, &data)
+        };
+        let fill_canvas = fill_rect(0, [0.0, 0.0, 4.0, 3.0]);
+        // The brush under test is object 0 over a ground
+        // (object 1) no gradient colour matches; `extra`
+        // records sit between the brush and the draw.
+        let scene = |brush_data: &[u8], extra: &[u8], draw: &[u8]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0101,
+                &dwords(&[0xDBC0_1002, 0, 0xFF11_2233]),
+            ));
+            stream.extend_from_slice(&fill_rect(1, [0.0, 0.0, 4.0, 3.0]));
+            stream.extend_from_slice(&plus(0x4008, 0x0100, brush_data));
+            stream.extend_from_slice(extra);
+            stream.extend_from_slice(draw);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let rows = |brush_data: &[u8], extra: &[u8], draw: &[u8]| {
+            let img = scene(brush_data, extra, draw).unwrap();
+            [0usize, 1, 2].map(|y| {
+                [0usize, 1, 2, 3].map(|x| {
+                    let i = (y * 4 + x) * 3;
+                    [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+                })
+            })
+        };
+        let (g, red) = ([0x11, 0x22, 0x33], [255, 0, 0]);
+        let tint = |v: u8| [255, v, v]; // red -> white
+                                        // Clamp, boundary rect (1,0)-(3,2), centre (2,1),
+                                        // shape larger than the boundary: the four inside
+                                        // pixels sit halfway to the centre, everything
+                                        // else keeps the ground (not the red boundary
+                                        // colour).
+        let rect = boundary(&[1.0, 0.0, 3.0, 0.0, 3.0, 2.0, 1.0, 2.0]);
+        let pink = tint(128);
+        assert_eq!(
+            rows(&good(4, [2.0, 1.0], &rect), &[], &fill_canvas),
+            [[g, pink, pink, g], [g, pink, pink, g], [g, g, g, g]]
+        );
+        // Shape smaller than the boundary paints only
+        // itself, still from the same gradient.
+        assert_eq!(
+            rows(
+                &good(4, [2.0, 1.0], &rect),
+                &[],
+                &fill_rect(0, [1.0, 0.0, 1.0, 1.0])
+            ),
+            [[g, pink, g, g], [g, g, g, g], [g, g, g, g]]
+        );
+        // Centre outside to the right (5,1) and on the
+        // right edge (3,1): the strip between boundary
+        // and centre stays ground, the inside brightens
+        // toward the centre without reaching white.
+        assert_eq!(
+            rows(&good(4, [5.0, 1.0], &rect), &[], &fill_canvas),
+            [
+                [g, tint(32), tint(96), g],
+                [g, tint(32), tint(96), g],
+                [g, g, g, g]
+            ]
+        );
+        assert_eq!(
+            rows(&good(4, [3.0, 1.0], &rect), &[], &fill_canvas),
+            [
+                [g, tint(64), tint(128), g],
+                [g, tint(64), tint(128), g],
+                [g, g, g, g]
+            ]
+        );
+        // Centre outside exactly on a filled pixel
+        // (0.5,1.5): that pixel is outside the boundary
+        // and stays ground, not pure centre colour.
+        assert_eq!(
+            rows(&good(4, [0.5, 1.5], &rect), &[], &fill_canvas),
+            [
+                [g, tint(85), tint(51), g],
+                [g, tint(153), tint(51), g],
+                [g, g, g, g]
+            ]
+        );
+        // Differing per-vertex surrounding colours: the
+        // inside pixels name their exit vertex, the
+        // outside keeps the ground instead of any edge
+        // colour.
+        let corners = [0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FF00];
+        assert_eq!(
+            rows(
+                &brush(0x01, 4, 0xFFFF_FFFF, [2.0, 1.0], &corners, &rect, &[]),
+                &[],
+                &fill_canvas
+            ),
+            [
+                [g, [255, 128, 128], [128, 255, 128], g],
+                [g, [255, 255, 128], [128, 128, 255], g],
+                [g, g, g, g]
+            ]
+        );
+        // Preset colours, blend factors, gamma, focus
+        // scales and a brush transform all leave the
+        // outside ground; alpha does not composite there,
+        // and SourceCopy does not overwrite there.
+        let mut preset = dwords(&[2]);
+        preset.extend_from_slice(&floats(&[0.0, 1.0]));
+        preset.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF]));
+        let gray = [128, 128, 128];
+        assert_eq!(
+            rows(
+                &brush(
+                    0x01 | 0x04,
+                    4,
+                    0xFFFF_FFFF,
+                    [2.0, 1.0],
+                    &[0xFFFF_0000],
+                    &rect,
+                    &preset
+                ),
+                &[],
+                &fill_canvas
+            ),
+            [[g, gray, gray, g], [g, gray, gray, g], [g, g, g, g]]
+        );
+        let mut blend = dwords(&[2]);
+        blend.extend_from_slice(&floats(&[0.0, 1.0, 0.0, 1.0]));
+        assert_eq!(
+            rows(
+                &brush(
+                    0x01 | 0x08,
+                    4,
+                    0xFFFF_FFFF,
+                    [2.0, 1.0],
+                    &[0xFFFF_0000],
+                    &rect,
+                    &blend
+                ),
+                &[],
+                &fill_canvas
+            )[0],
+            [g, pink, pink, g]
+        );
+        assert_eq!(
+            rows(
+                &brush(
+                    0x01 | 0x80,
+                    4,
+                    0xFFFF_FFFF,
+                    [2.0, 1.0],
+                    &[0xFFFF_0000],
+                    &rect,
+                    &[]
+                ),
+                &[],
+                &fill_canvas
+            )[0],
+            [g, tint(186), tint(186), g]
+        );
+        let mut focus = dwords(&[2]);
+        focus.extend_from_slice(&floats(&[0.5, 0.5]));
+        assert_eq!(
+            rows(
+                &brush(
+                    0x01 | 0x40,
+                    4,
+                    0xFFFF_FFFF,
+                    [2.0, 1.0],
+                    &[0xFFFF_0000],
+                    &rect,
+                    &focus
+                ),
+                &[],
+                &fill_canvas
+            ),
+            [
+                [g, [255, 255, 255], [255, 255, 255], g],
+                [g, [255, 255, 255], [255, 255, 255], g],
+                [g, g, g, g]
+            ]
+        );
+        assert_eq!(
+            rows(
+                &brush(
+                    0x01 | 0x02,
+                    4,
+                    0xFFFF_FFFF,
+                    [2.0, 1.0],
+                    &[0xFFFF_0000],
+                    &rect,
+                    &floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0])
+                ),
+                &[],
+                &fill_canvas
+            ),
+            [[g, g, pink, pink], [g, g, pink, pink], [g, g, g, g]]
+        );
+        let alpha = brush(0x01, 4, 0x80FF_FFFF, [2.0, 1.0], &[0xFFFF_0000], &rect, &[]);
+        assert_eq!(
+            rows(&alpha, &[], &fill_canvas),
+            [
+                [g, [196, 105, 109], [196, 105, 109], g],
+                [g, [196, 105, 109], [196, 105, 109], g],
+                [g, g, g, g]
+            ]
+        );
+        assert_eq!(
+            rows(&alpha, &plus(0x4023, 1, &[]), &fill_canvas)[0],
+            [g, pink, pink, g]
+        );
+        // Boundary through pixel centres paints (the
+        // boundary itself is inside): edge pixels take
+        // the boundary colour, the middle row's inside
+        // pixels sit 2/3 toward the centre.
+        let edge = boundary(&[0.5, 0.5, 3.5, 0.5, 3.5, 2.5, 0.5, 2.5]);
+        assert_eq!(
+            rows(&good(4, [2.0, 1.5], &edge), &[], &fill_canvas),
+            [
+                [red, red, red, red],
+                [red, tint(170), tint(170), red],
+                [red, red, red, red]
+            ]
+        );
+        // Triangle boundary (0,0)-(2,0)-(0,2), centre on
+        // pixel (0,0): Clamp paints the triangle only;
+        // the tiling modes repeat it over its 2x2
+        // bounding rectangle, the gap pixel of each tile
+        // (and its flips) staying ground.
+        let tri = boundary(&[0.0, 0.0, 2.0, 0.0, 0.0, 2.0]);
+        let white = [255, 255, 255];
+        assert_eq!(
+            rows(&good(4, [0.5, 0.5], &tri), &[], &fill_canvas),
+            [[white, red, g, g], [red, g, g, g], [g, g, g, g]]
+        );
+        assert_eq!(
+            rows(&good(0, [0.5, 0.5], &tri), &[], &fill_canvas),
+            [
+                [white, red, white, red],
+                [red, g, red, g],
+                [white, red, white, red]
+            ]
+        );
+        assert_eq!(
+            rows(&good(1, [0.5, 0.5], &tri), &[], &fill_canvas),
+            [
+                [white, red, red, white],
+                [red, g, g, red],
+                [white, red, red, white]
+            ]
+        );
+        assert_eq!(
+            rows(&good(2, [0.5, 0.5], &tri), &[], &fill_canvas)[2],
+            [red, g, red, g]
+        );
+        assert_eq!(
+            rows(&good(3, [0.5, 0.5], &tri), &[], &fill_canvas)[2],
+            [red, g, g, red]
+        );
+        // Cardinal-spline diamond boundary: the bbox
+        // corners outside the spline stay ground, the
+        // middle row reads the gradient.
+        let diamond = {
+            let mut v = dwords(&[4]);
+            v.extend_from_slice(&floats(&[2.0, 0.0, 4.0, 1.5, 2.0, 3.0, 0.0, 1.5]));
+            v
+        };
+        let img = rows(
+            &brush(0, 4, 0xFFFF_FFFF, [2.0, 1.5], &[0xFFFF_0000], &diamond, &[]),
+            &[],
+            &fill_canvas,
+        );
+        assert_eq!([img[0][0], img[0][3], img[2][0], img[2][3]], [g, g, g, g]);
+        assert_eq!(img[1], [tint(64), tint(191), tint(191), tint(64)]);
+        // Bezier boundary bulging right: pixels past the
+        // curve stay ground.
+        let bezier = {
+            let mut path = dwords(&[0xDBC0_1002, 4, 0]);
+            path.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 4.0, 3.0, 0.0, 3.0]));
+            path.extend_from_slice(&[0, 3, 3, 0x83]);
+            let mut v = dwords(&[path.len() as u32]);
+            v.extend_from_slice(&path);
+            v
+        };
+        let img = rows(&good(4, [1.0, 1.5], &bezier), &[], &fill_canvas);
+        assert_eq!([img[0][2], img[0][3], img[1][3]], [g, g, g]);
+        assert_eq!([img[1][0], img[1][1]], [pink, tint(191)]);
+        // The filled shape's own fill rule: a square
+        // wound twice as the shape -- alternate attempts
+        // no pixel, winding attempts the square, and the
+        // brush still paints only its boundary interior
+        // among the attempted pixels.
+        let twice = floats(&[
+            0.0, 0.0, 3.0, 0.0, 3.0, 3.0, 0.0, 3.0, 0.0, 0.0, 3.0, 0.0, 3.0, 3.0, 0.0, 3.0, 0.0,
+            0.0,
+        ]);
+        for (flags, want) in [
+            (0u32, [[g; 4]; 3]),
+            (
+                0x2000,
+                [[g, pink, pink, g], [g, pink, pink, g], [g, g, g, g]],
+            ),
+        ] {
+            let mut path = dwords(&[0xDBC0_1002, 9, flags]);
+            path.extend_from_slice(&twice);
+            path.extend_from_slice(&[0, 1, 1, 1, 1, 1, 1, 1, 0x81, 0, 0, 0]);
+            let extra = plus(0x4008, 0x0302, &path);
+            let draw = plus(0x4014, 2, &dwords(&[0]));
+            assert_eq!(
+                rows(&good(4, [2.0, 1.0], &rect), &extra, &draw),
+                want,
+                "shape flags {flags:#x}"
+            );
+        }
+        // A pen embedding this brush is unsupported:
+        // inert while unused, failing cleanly when a
+        // stroke names it.
+        let mut pen = dwords(&[0xDBC0_1002, 0, 0, 0]);
+        pen.extend_from_slice(&floats(&[1.0]));
+        pen.extend_from_slice(&good(4, [2.0, 1.0], &rect)[4..]);
+        let extra = plus(0x4008, 0x0202, &pen);
+        assert_eq!(
+            rows(
+                &good(4, [2.0, 1.0], &rect),
+                &extra,
+                &fill_rect(1, [0.0, 0.0, 4.0, 3.0])
+            ),
+            [[g; 4]; 3]
+        );
+        let mut line = dwords(&[2]);
+        line.extend_from_slice(&floats(&[0.0, 1.0, 4.0, 1.0]));
+        assert!(scene(&good(4, [2.0, 1.0], &rect), &extra, &plus(0x400D, 2, &line)).is_none());
+        // Contrast: a linear gradient under Clamp holds
+        // its start/end colours outside its boundary
+        // lines (rect x 1.5..2.5, black -> white).
+        let mut linear = dwords(&[0xDBC0_1002, 4, 0, 4]);
+        linear.extend_from_slice(&floats(&[1.5, 0.0, 1.0, 0.0]));
+        linear.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0, 0xFFFF_FFFF]));
+        assert_eq!(
+            rows(&linear, &[], &fill_canvas)[0],
+            [[0, 0, 0], [0, 0, 0], white, white]
+        );
     }
 
     /// EMF+ DrawImage / DrawImagePoints (ENG-4): an
