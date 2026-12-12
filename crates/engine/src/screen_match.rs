@@ -22991,6 +22991,364 @@ mod tests {
         assert!(decode_to_rgb24(&wrap_emf(&raw(b"EMF+", &stream))).is_none());
     }
 
+    /// EMF record trailing-dword framing across the record
+    /// groups (ENG-4, MS-EMF 2.3): every record Size MUST be
+    /// a multiple of 4 (pinned in
+    /// decode_to_rgb24_metafile_record_size_poly_counts),
+    /// AlignmentPadding contents MUST be ignored, and extra
+    /// data at the end of a record undocumented by the
+    /// specification MUST be ignored -- unlike EMF+, where
+    /// Size must equal the aligned header + DataSize. The
+    /// comment group is pinned separately
+    /// (decode_to_rgb24_metafile_gdicomment_datasize_trailing:
+    /// DataSize excludes itself and AlignmentPadding,
+    /// 2.3.3). So a whole trailing dword (or more) past the
+    /// defined body of a drawing/state/object/clipping/
+    /// bitmap/text/escape/path record never dispatches, even
+    /// when the tail bytes would paint, clip, select, or
+    /// fail if read as a second body; an inner length or
+    /// count (cbRgnData, cjIn, cStrings, palette entries)
+    /// running past Size, or naming bytes that sit only in
+    /// the tail past that inner length, is malformed. The
+    /// header record buffer past the fixed 88 bytes and
+    /// bytes past EMR_EOF (2.3.4.1, the last record) are
+    /// likewise never read as records.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_record_trailing_dword() {
+        fn emf_rec(kind: u32, params: &[u32]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len() * 4) as u32).to_le_bytes());
+            for n in params {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        }
+        fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
+            parts.concat()
+        }
+        let (red, green, blue, bk) = ([255, 0, 0], [0, 255, 0], [0, 0, 255], [0, 0, 0]);
+        // Asymmetric scene on the 4x3 canvas: red brush,
+        // null pen, rect (1,0)-(3,2) paints cols 1-2 of
+        // rows 0-1 only.
+        let mut setup = emf_rec(39, &[2, 0, 0x0000_00FF, 0]); // CREATEBRUSHINDIRECT red
+        setup.extend_from_slice(&emf_rec(37, &[2])); // SELECTOBJECT
+        setup.extend_from_slice(&emf_rec(37, &[0x8000_0008])); // NULL_PEN
+        let rect_asym = emf_rec(43, &[1, 0, 3, 2]); // RECTANGLE
+        let rect_full = emf_rec(43, &[0, 0, 4, 3]);
+        let want: Vec<u8> = [
+            bk, red, red, bk, //
+            bk, red, red, bk, //
+            bk, bk, bk, bk,
+        ]
+        .concat();
+        let want_all: Vec<u8> = [red; 12].concat();
+        // RGNDATA (32-byte header + one RECT) for (1,0)-(3,2),
+        // and a second one for (0,0)-(1,1) used only as tail.
+        let rgn_asym: Vec<u32> = vec![32, 1, 1, 16, 1, 0, 3, 2, 1, 0, 3, 2];
+        let rgn_tail: Vec<u32> = vec![32, 1, 1, 16, 0, 0, 1, 1, 0, 0, 1, 1];
+        // Zero-character opaque EmrText over (1,0)-(3,2), and
+        // a glyph-bearing one over the whole canvas as tail.
+        let text_asym: Vec<u32> = vec![1, 0, 0, 0, 2, 1, 0, 3, 2, 0];
+        let text_tail: Vec<u32> = vec![0, 0, 5, 0, 2, 0, 0, 4, 3, 0];
+
+        let mut scenes: Vec<(&str, Vec<u8>)> = Vec::new();
+        // Drawing: RECTANGLE tail is a second, full rect.
+        scenes.push((
+            "rectangle tail",
+            cat(&[setup.clone(), emf_rec(43, &[1, 0, 3, 2, 0, 0, 4, 3])]),
+        ));
+        // Drawing: POLYGON count 4, tail point would extend
+        // the fill to col 0 of row 2 if counted.
+        scenes.push((
+            "polygon tail point",
+            cat(&[
+                setup.clone(),
+                emf_rec(3, &[0, 0, 4, 3, 4, 1, 0, 3, 0, 3, 2, 1, 2, 0, 2, 4, 2]),
+            ]),
+        ));
+        // Clipping/state: INTERSECTCLIPRECT tail is a second,
+        // smaller clip rect; the full rect stays clipped to
+        // the asymmetric rect only.
+        scenes.push((
+            "intersectclip tail",
+            cat(&[
+                setup.clone(),
+                emf_rec(30, &[1, 0, 3, 2, 0, 0, 1, 1]),
+                rect_full.clone(),
+            ]),
+        ));
+        // Clipping: EXTSELECTCLIPRGN cbRgnData bounds the
+        // region; the tail RGNDATA never clips further.
+        let mut params = vec![48, 5];
+        params.extend_from_slice(&rgn_asym);
+        params.extend_from_slice(&rgn_tail);
+        scenes.push((
+            "extselectcliprgn tail",
+            cat(&[setup.clone(), emf_rec(75, &params), rect_full.clone()]),
+        ));
+        // Drawing/region: FILLRGN tail rect past cbRgnData.
+        let mut params = vec![0, 0, 4, 3, 48, 2];
+        params.extend_from_slice(&rgn_asym);
+        params.extend_from_slice(&[0, 2, 4, 3]);
+        scenes.push(("fillrgn tail", cat(&[setup.clone(), emf_rec(71, &params)])));
+        // Object creation/manipulation: CREATEBRUSHINDIRECT
+        // tail redefines the brush green and SELECTOBJECT
+        // tail selects the green brush object 3; red paints.
+        scenes.push((
+            "brush/select tail",
+            cat(&[
+                emf_rec(39, &[3, 0, 0x0000_FF00, 0]),
+                emf_rec(39, &[2, 0, 0x0000_00FF, 0, 3, 0, 0x0000_FF00, 0]),
+                emf_rec(37, &[2, 3]),
+                emf_rec(37, &[0x8000_0008]),
+                rect_asym.clone(),
+            ]),
+        ));
+        // State: SAVEDC/RESTOREDC tails; the clip saved away
+        // is restored before the rect paints.
+        scenes.push((
+            "savedc/restoredc tail",
+            cat(&[
+                setup.clone(),
+                emf_rec(33, &[0xA5A5_A5A5]),
+                emf_rec(30, &[0, 0, 1, 1]),
+                emf_rec(34, &[(-1i32) as u32, 0]),
+                rect_asym.clone(),
+            ]),
+        ));
+        // Transform: SETWORLDTRANSFORM identity matrix, tail
+        // is a scale-by-2 matrix; SETMAPMODE tail is
+        // MM_ANISOTROPIC. Neither applies.
+        let ident: Vec<u32> = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0]
+            .iter()
+            .map(|f| f.to_bits())
+            .collect();
+        let scale2: Vec<u32> = [2.0f32, 0.0, 0.0, 2.0, 0.0, 0.0]
+            .iter()
+            .map(|f| f.to_bits())
+            .collect();
+        let mut params = ident.clone();
+        params.extend_from_slice(&scale2);
+        scenes.push((
+            "worldtransform tail",
+            cat(&[
+                setup.clone(),
+                emf_rec(17, &[1, 8]),
+                emf_rec(35, &params),
+                rect_asym.clone(),
+            ]),
+        ));
+        // Transform extents under MM_ANISOTROPIC: window and
+        // viewport extent tails would rescale the rect.
+        scenes.push((
+            "extent tails",
+            cat(&[
+                setup.clone(),
+                emf_rec(17, &[8]),
+                emf_rec(9, &[4, 3, 1, 1]),
+                emf_rec(11, &[4, 3, 8, 6]),
+                rect_asym.clone(),
+            ]),
+        ));
+        // Text: POLYTEXTOUTA / EXTTEXTOUTA / SMALLTEXTOUT
+        // zero-character opaque rect in the red bk colour;
+        // the glyph-bearing tail text never fails the decode.
+        let bk_red = emf_rec(25, &[0x0000_00FF]); // SETBKCOLOR
+        let mut params = vec![0, 0, 4, 3, 1, 0, 0, 1];
+        params.extend_from_slice(&text_asym);
+        params.extend_from_slice(&text_tail);
+        scenes.push((
+            "polytext tail",
+            cat(&[bk_red.clone(), emf_rec(96, &params)]),
+        ));
+        let mut params = vec![0, 0, 4, 3, 1, 0, 0];
+        params.extend_from_slice(&text_asym);
+        params.extend_from_slice(&text_tail);
+        scenes.push(("exttext tail", cat(&[bk_red.clone(), emf_rec(83, &params)])));
+        scenes.push((
+            "smalltext tail",
+            cat(&[
+                bk_red,
+                emf_rec(108, &[1, 0, 0, 2, 1, 0, 0, 1, 0, 3, 2, 5, 0, 0, 4, 3]),
+            ]),
+        ));
+        // Escape: DRAWESCAPE MFCOMMENT with cjIn 0; the WMFC
+        // embedded-EMF magic sits only in the tail. A
+        // NAMEDESCAPE with cjIn 0 likewise.
+        scenes.push((
+            "drawescape tail",
+            cat(&[
+                setup.clone(),
+                emf_rec(105, &[15, 0, 0x4346_4D57]),
+                rect_asym.clone(),
+            ]),
+        ));
+        let mut named = emf_rec(110, &[8, 4, 0]);
+        named.extend_from_slice(&[0x41, 0x00, 0x00, 0x00]); // "A\0" UTF16-LE
+        named.extend_from_slice(&0x4346_4D57u32.to_le_bytes());
+        let size = named.len() as u32;
+        named[4..8].copy_from_slice(&size.to_le_bytes());
+        scenes.push((
+            "namedescape tail",
+            cat(&[setup.clone(), named, rect_asym.clone()]),
+        ));
+        // Bitmap: BITBLT PATCOPY with no source DIB
+        // (cbBmi/cbBits 0); tail bytes are not a DIB.
+        let mut params = vec![0, 0, 4, 3, 1, 0, 2, 2, 0x00F0_0021, 0, 0];
+        params.extend_from_slice(&ident);
+        params.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0xA5A5_A5A5, 0xA5A5_A5A5]);
+        scenes.push((
+            "bitblt patcopy tail",
+            cat(&[setup.clone(), emf_rec(76, &params)]),
+        ));
+        for (name, recs) in &scenes {
+            let img =
+                decode_to_rgb24(&wrap_emf(recs)).unwrap_or_else(|| panic!("{name} must decode"));
+            assert_eq!((img.width, img.height), (4, 3), "{name}");
+            assert_eq!(img.rgb24, want, "{name}");
+        }
+
+        // EXTSELECTCLIPRGN with omitted data (cbRgnData 0)
+        // under RGN_COPY removes the clip; the tail RGNDATA
+        // does not re-clip, so the full rect paints all red.
+        let mut params = vec![0, 5];
+        params.extend_from_slice(&rgn_tail);
+        let recs = cat(&[
+            setup.clone(),
+            emf_rec(30, &[1, 0, 3, 2]),
+            emf_rec(75, &params),
+            rect_full.clone(),
+        ]);
+        assert_eq!(decode_to_rgb24(&wrap_emf(&recs)).unwrap().rgb24, want_all);
+
+        // SETPIXELV tail is a second pixel; only the defined
+        // blue pixel at (3,2) paints.
+        let recs = emf_rec(15, &[3, 2, 0x00FF_0000, 0, 0, 0x0000_00FF]);
+        let mut want_pixel = vec![0u8; 36];
+        want_pixel[33..36].copy_from_slice(&blue);
+        assert_eq!(decode_to_rgb24(&wrap_emf(&recs)).unwrap().rgb24, want_pixel);
+
+        // Path bracket: BEGINPATH/ENDPATH/STROKEPATH tails
+        // and MOVETO/LINETO tail points never move the
+        // figure; the green segment (1,0)-(3,0) paints
+        // cols 1-2 of row 0.
+        let mut pen = emf_rec(38, &[1, 0, 1, 0, 0x0000_FF00]); // CREATEPEN green
+        pen.extend_from_slice(&emf_rec(37, &[1]));
+        let want_line: Vec<u8> = [
+            bk, green, green, bk, //
+            bk, bk, bk, bk, //
+            bk, bk, bk, bk,
+        ]
+        .concat();
+        let recs = cat(&[
+            pen.clone(),
+            emf_rec(59, &[0xA5A5_A5A5]),            // BEGINPATH
+            emf_rec(27, &[1, 0, 1, 2]),             // MOVETO
+            emf_rec(54, &[3, 0, 3, 2]),             // LINETO
+            emf_rec(60, &[0xA5A5_A5A5]),            // ENDPATH
+            emf_rec(64, &[0, 0, 4, 3, 0, 0, 1, 1]), // STROKEPATH
+        ]);
+        assert_eq!(decode_to_rgb24(&wrap_emf(&recs)).unwrap().rgb24, want_line);
+
+        // Palette counts bound the entries: CREATEPALETTE
+        // declares one red entry (tail green entry is extra
+        // data), SETPALETTEENTRIES rewrites entry 0 green
+        // (tail blue entry likewise), so palette index 0
+        // paints green at (3,2) and index 1 names no entry.
+        let mut palette = emf_rec(49, &[4]);
+        palette.extend_from_slice(&0x0300u16.to_le_bytes());
+        palette.extend_from_slice(&1u16.to_le_bytes());
+        palette.extend_from_slice(&[255, 0, 0, 0]); // red entry
+        palette.extend_from_slice(&[0, 255, 0, 0]); // tail green
+        let size = palette.len() as u32;
+        palette[4..8].copy_from_slice(&size.to_le_bytes());
+        let mut set_entries = emf_rec(50, &[4, 0, 1]);
+        set_entries.extend_from_slice(&[0, 255, 0, 0]); // green entry
+        set_entries.extend_from_slice(&[0, 0, 255, 0]); // tail blue
+        let size = set_entries.len() as u32;
+        set_entries[4..8].copy_from_slice(&size.to_le_bytes());
+        let recs = cat(&[
+            palette.clone(),
+            emf_rec(48, &[4, 2]), // SELECTPALETTE, tail index
+            set_entries.clone(),
+            emf_rec(15, &[3, 2, 0x0100_0000]), // palette index 0
+        ]);
+        let mut want_green_pixel = vec![0u8; 36];
+        want_green_pixel[33..36].copy_from_slice(&green);
+        assert_eq!(
+            decode_to_rgb24(&wrap_emf(&recs)).unwrap().rgb24,
+            want_green_pixel
+        );
+        let mut recs_bad = recs.clone();
+        recs_bad.extend_from_slice(&emf_rec(15, &[0, 2, 0x0100_0001])); // index 1
+        assert!(decode_to_rgb24(&wrap_emf(&recs_bad)).is_none());
+
+        // Header record buffer past the fixed 88 bytes is
+        // never a record, and EMR_EOF with a trailing dword
+        // still ends playback: the pixel after it never
+        // paints.
+        let mut emf = wrap_emf(&cat(&[setup.clone(), rect_asym.clone()]));
+        emf.splice(88..88, [0xA5; 4]);
+        emf[4..8].copy_from_slice(&92u32.to_le_bytes());
+        assert_eq!(decode_to_rgb24(&emf).unwrap().rgb24, want);
+        let mut emf = wrap_emf(&cat(&[setup.clone(), rect_asym.clone()]));
+        emf.truncate(emf.len() - 20);
+        emf.extend_from_slice(&emf_rec(14, &[0, 16, 24, 0xA5A5_A5A5]));
+        emf.extend_from_slice(&emf_rec(15, &[3, 2, 0x00FF_0000]));
+        assert_eq!(decode_to_rgb24(&emf).unwrap().rgb24, want);
+
+        // Inner lengths/counts past Size, or naming bytes
+        // only in the tail past the inner length, fail
+        // cleanly even after a valid draw.
+        let mut bad: Vec<(&str, Vec<u8>)> = Vec::new();
+        let mut params = vec![100, 5];
+        params.extend_from_slice(&rgn_asym);
+        bad.push(("extselect cb past size", emf_rec(75, &params)));
+        let mut params = vec![32, 5];
+        params.extend_from_slice(&rgn_asym);
+        bad.push(("extselect rect only in tail", emf_rec(75, &params)));
+        let mut params = vec![0, 0, 4, 3, 100, 2];
+        params.extend_from_slice(&rgn_asym);
+        bad.push(("fillrgn cb past size", emf_rec(71, &params)));
+        let mut params = vec![0, 0, 4, 3, 32, 2];
+        params.extend_from_slice(&rgn_asym);
+        bad.push(("fillrgn rect only in tail", emf_rec(71, &params)));
+        bad.push(("drawescape cjIn past size", emf_rec(105, &[15, 100, 0])));
+        let mut named = emf_rec(110, &[8, 4, 100]);
+        named.extend_from_slice(&[0x41, 0x00, 0x00, 0x00]);
+        let size = named.len() as u32;
+        named[4..8].copy_from_slice(&size.to_le_bytes());
+        bad.push(("namedescape cjIn past size", named));
+        let mut params = vec![0, 0, 4, 3, 1, 0, 0, 2];
+        params.extend_from_slice(&text_asym);
+        bad.push(("polytext second string missing", emf_rec(96, &params)));
+        // GRADIENTFILL RECT_H declaring two rects, one index
+        // pair present.
+        let mut params = vec![1, 0, 3, 2, 2, 2, 0, 1, 0];
+        params.extend_from_slice(&[0xFFFF_0000, 0, 3, 2, 0xFFFF_0000, 0, 0, 1, 0]);
+        bad.push(("gradient second rect missing", emf_rec(118, &params)));
+        for (name, rec) in &bad {
+            let recs = cat(&[setup.clone(), rect_asym.clone(), rec.clone()]);
+            assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none(), "{name}");
+        }
+        // CREATEPALETTE / SETPALETTEENTRIES counts past the
+        // entries the record holds.
+        let mut palette2 = emf_rec(49, &[4]);
+        palette2.extend_from_slice(&0x0300u16.to_le_bytes());
+        palette2.extend_from_slice(&2u16.to_le_bytes());
+        palette2.extend_from_slice(&[255, 0, 0, 0]);
+        let size = palette2.len() as u32;
+        palette2[4..8].copy_from_slice(&size.to_le_bytes());
+        assert!(decode_to_rgb24(&wrap_emf(&palette2)).is_none());
+        let mut set2 = emf_rec(50, &[4, 0, 2]);
+        set2.extend_from_slice(&[0, 255, 0, 0]);
+        let size = set2.len() as u32;
+        set2[4..8].copy_from_slice(&size.to_le_bytes());
+        let recs = cat(&[palette, set2]);
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+    }
+
     /// EMR_COMMENT_PUBLIC group/unicode records (ENG-4,
     /// MS-EMF 2.3.3.4): CommentIdentifier 0x43494447
     /// ("GDIC") then PublicCommentIdentifier from the
