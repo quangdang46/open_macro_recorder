@@ -13966,23 +13966,47 @@ impl EmfPlusState {
                     draws.push(self.shape(MetafileGeom::Polygons(vec![poly]), Some(brush), None));
                 }
                 // EmfPlusDrawLines (MS-EMFPLUS 2.3.4.10):
-                // Count, PointData; pen in the low flag
-                // byte, C/P point form. The X bits MUST be
-                // ignored; the L bit (0x2000, close the
-                // shape) is semantics this subset does not
-                // reproduce, so it fails cleanly.
+                // Count (at least 2), PointData; pen in the
+                // low flag byte, C/P point form. The X bits
+                // MUST be ignored. The L bit (0x2000) draws
+                // an extra line between the last point and
+                // the first, closing the shape: stroke it
+                // as a closed figure, like DrawClosedCurve,
+                // so the seam vertex takes a join rather
+                // than two line caps, the dash phase runs
+                // through the closing segment, and
+                // PenAlignment Inset/Outset measure against
+                // the interior. A repeated first point at
+                // the end is the seam itself, so it is
+                // dropped rather than stroked as a
+                // zero-length segment that would suppress
+                // the seam join.
                 0x400D => {
                     let count = rd_u32(body, 0)? as usize;
-                    if count < 2 || flags & 0x2000 != 0 {
+                    if count < 2 {
                         return None;
                     }
                     let m = self.xform()?;
                     let pen = self.pen(flags, m)?;
-                    let line = Self::points(flags, body.get(4..)?, count)?
+                    let mut line = Self::points(flags, body.get(4..)?, count)?
                         .into_iter()
                         .map(|(x, y)| Self::point(m, x, y))
                         .collect::<Option<Vec<_>>>()?;
-                    draws.push(self.shape(MetafileGeom::Lines(vec![line]), None, Some(pen)));
+                    if flags & 0x2000 != 0 {
+                        if line.len() > 2 && line.first() == line.last() {
+                            line.pop();
+                        }
+                        draws.push(self.shape(
+                            MetafileGeom::Path(vec![MetafilePathFigure {
+                                points: line,
+                                closed: true,
+                            }]),
+                            None,
+                            Some(pen),
+                        ));
+                    } else {
+                        draws.push(self.shape(MetafileGeom::Lines(vec![line]), None, Some(pen)));
+                    }
                 }
                 // EmfPlusFillEllipse (2.3.4.16) /
                 // EmfPlusDrawEllipse (2.3.4.7): one rect
@@ -31640,9 +31664,9 @@ mod tests {
     /// The semantic bits keep their meaning with X set:
     /// S/C/P/W still select the brush/point/winding form,
     /// an ObjectId or BrushId past 63 still fails, the
-    /// DrawLines L (close) and DrawImagePoints E
-    /// (effect) bits are not X and still fail cleanly
-    /// (neither is reproduced), and a C bit that
+    /// DrawImagePoints E (effect) bit is not X and still
+    /// fails cleanly (it is not reproduced; the DrawLines
+    /// L close bit is, in its own fixture), and a C bit that
     /// disagrees with the body size still fails.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_reserved_x_bits_pie_points() {
@@ -31944,8 +31968,8 @@ mod tests {
         assert_eq!(scene(&closed_w(0xB7FF)).unwrap().rgb24, baseline.rgb24);
         // Semantic fields still bite with X set: pen,
         // image and brush ids past 63, a wrong-type pen
-        // (brush 0), the DrawLines L bit and the
-        // DrawImagePoints E bit (semantics, not X), a
+        // (brush 0), the DrawImagePoints E bit
+        // (semantics, not X), a
         // FillPie C bit over a float-sized body, and
         // DrawCurve relative-sized points (it has no P
         // form, so the size cannot agree) all fail
@@ -31970,7 +31994,6 @@ mod tests {
             plus(0x4012, 0xB700, &draw_pie_bad),
             plus(0x4010, 0x3FFF, &fill_pie_bad_brush),
             plus(0x400D, 0x9740, &lines),
-            plus(0x400D, 0x2701, &lines),
             plus(0x401B, 0xB702, &image_points),
             plus(0x401B, 0x9740, &image_points),
             plus(0x401A, 0xB740, &image),
@@ -31983,6 +32006,259 @@ mod tests {
         ] {
             assert!(scene(&bad).is_none());
         }
+    }
+
+    /// EMF+ DrawLines L bit (ENG-4): MS-EMFPLUS
+    /// EmfPlusDrawLines (2.3.4.10) Flags are X/C/L/X/P,
+    /// three X bits, pen ObjectId; L (0x2000) "indicates
+    /// whether to draw an extra line between the last
+    /// point and the first point, to close the shape",
+    /// Count MUST be at least 2, C is undefined under P,
+    /// and X MUST be ignored. No other drawing record
+    /// has an L bit: DrawClosedCurve (2.3.4.4) has X in
+    /// that position and is closed by definition, and
+    /// FillPolygon/DrawRects/DrawEllipse (2.3.4.19/.13/
+    /// .7) have no such bit. The closed shape strokes as
+    /// a closed figure, as DrawClosedCurve already does:
+    /// a join (not two line caps) at the seam vertex,
+    /// one dash phase continuing through the closing
+    /// segment, and PenAlignment Inset/Outset measured
+    /// against the figure interior. A repeated first
+    /// point at the end is the seam itself, not an extra
+    /// zero-length segment, so the seam join still
+    /// applies; two points close back over themselves.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_draw_lines_close() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+                                                              // Pen object 0 (flags/width/optional data/ARGB),
+                                                              // Clear, then one record, on a 16x12 canvas.
+        let draw = |flags: u32, width: f32, optional: &[u8], argb: u32, record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[width]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, argb]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        let lines = |flags: u16, points: &[(f32, f32)]| {
+            let mut data = dwords(&[points.len() as u32]);
+            for (x, y) in points {
+                data.extend_from_slice(&floats(&[*x, *y]));
+            }
+            plus(0x400D, flags, &data)
+        };
+        let plain = |record: &[u8]| draw(0, 1.0, &[], 0xFFC8_0000, record);
+        // Asymmetric triangle (2,2) -> (13,2) -> (13,9):
+        // only the closing segment (13,9) -> (2,2) reaches
+        // (8,6); the interior (8,7) stays green either way.
+        let tri = [(2.0, 2.0), (13.0, 2.0), (13.0, 9.0)];
+        let closed = plain(&lines(0x2000, &tri)).unwrap();
+        assert_eq!((px(&closed, 8, 6), px(&closed, 8, 7)), (red, green));
+        let open = plain(&lines(0, &tri)).unwrap();
+        assert_eq!(px(&open, 8, 6), green);
+        assert_ne!(closed.rgb24, open.rgb24);
+        // Every X subset paints the L baseline, as do the
+        // compressed (C) and relative (P, C undefined)
+        // point forms of the same triangle.
+        for x in [0x8000u16, 0x1000, 0x0400, 0x0200, 0x0100, 0x9700] {
+            let img = plain(&lines(0x2000 | x, &tri)).unwrap();
+            assert_eq!(img.rgb24, closed.rgb24, "X {x:#06x} with L");
+        }
+        let mut data = dwords(&[3]);
+        for n in [2i16, 2, 13, 2, 13, 9] {
+            data.extend_from_slice(&n.to_le_bytes());
+        }
+        assert_eq!(
+            plain(&plus(0x400D, 0x6000, &data)).unwrap().rgb24,
+            closed.rgb24,
+            "compressed points with L"
+        );
+        let mut data = dwords(&[3]);
+        data.extend_from_slice(&[2u8, 2, 11, 0, 0, 7, 0, 0]);
+        for flags in [0x2800u16, 0x6800] {
+            assert_eq!(
+                plain(&plus(0x400D, flags, &data)).unwrap().rgb24,
+                closed.rgb24,
+                "relative points flags {flags:#06x} with L"
+            );
+        }
+        // Join at the seam: (5,5) -> (11,5) -> (5,11)
+        // closes northbound into (5,5), the same vertex
+        // the pen-optional-data fixture turns at, so a
+        // width-7 pen cuts its top-left corner exactly as
+        // there (Miter keeps it, Bevel cuts (2,2)/(2,3)/
+        // (3,2), Round keeps only the disc).
+        let seam = [(5.0, 5.0), (11.0, 5.0), (5.0, 11.0)];
+        let joined = |join: u32, record: &[u8]| {
+            draw(0x08, 7.0, &dwords(&[join]), 0xFFC8_0000, record).unwrap()
+        };
+        let img = joined(0, &lines(0x2000, &seam));
+        assert_eq!((px(&img, 2, 2), px(&img, 2, 3)), (red, red));
+        let img = joined(1, &lines(0x2000, &seam));
+        assert_eq!(
+            (px(&img, 2, 2), px(&img, 2, 3), px(&img, 3, 2)),
+            (green, green, green)
+        );
+        let img = joined(2, &lines(0x2000, &seam));
+        assert_eq!(
+            (px(&img, 2, 2), px(&img, 2, 3), px(&img, 3, 2)),
+            (green, red, red)
+        );
+        // A repeated first point is the seam, not a
+        // zero-length segment: the bevel still cuts.
+        let repeated = [(5.0, 5.0), (11.0, 5.0), (5.0, 11.0), (5.0, 5.0)];
+        let img = joined(1, &lines(0x2000, &repeated));
+        assert_eq!(px(&img, 2, 2), green);
+        assert_eq!(
+            img.rgb24,
+            joined(1, &lines(0x2000, &seam)).rgb24,
+            "repeated seam point"
+        );
+        // No line caps at the seam: square caps plus a
+        // bevel join on a width-7 pen paint the seam
+        // corner (2,2) through the start cap when open,
+        // and the bevel join cuts it when the figure
+        // closes through that vertex.
+        let img = draw(
+            0x0E,
+            7.0,
+            &dwords(&[1, 1, 1]),
+            0xFFC8_0000,
+            &lines(0, &seam),
+        )
+        .unwrap();
+        assert_eq!(px(&img, 2, 2), red);
+        let img = draw(
+            0x0E,
+            7.0,
+            &dwords(&[1, 1, 1]),
+            0xFFC8_0000,
+            &lines(0x2000, &seam),
+        )
+        .unwrap();
+        assert_eq!(px(&img, 2, 2), green);
+        // One dash phase through the closing segment:
+        // Dash (2 on, 1 gap) at width 1 over
+        // (1,1) -> (6,1) -> (6,6) reaches the closing
+        // diagonal at distance 10, so its pixels at
+        // 10, 10+sqrt(2), ... alternate
+        // on/gap/on/gap/on from (6,6) to (2,2); a phase
+        // restarted at the closing segment would invert
+        // every one of (5,5)/(4,4)/(3,3)/(2,2).
+        let dash_tri = [(1.0, 1.0), (6.0, 1.0), (6.0, 6.0)];
+        let img = draw(
+            0x20,
+            1.0,
+            &dwords(&[1]),
+            0xFFC8_0000,
+            &lines(0x2000, &dash_tri),
+        )
+        .unwrap();
+        assert_eq!(
+            [
+                px(&img, 6, 6),
+                px(&img, 5, 5),
+                px(&img, 4, 4),
+                px(&img, 3, 3),
+                px(&img, 2, 2)
+            ],
+            [red, green, red, green, red]
+        );
+        // PenAlignment Inset measures against the closed
+        // interior: width 3 over (2,2) -> (13,2) -> (2,10)
+        // shifts the top edge's centreline to y=3, reaching
+        // (7,4); open (no interior) and Centre stay at y=2.
+        let inset_tri = [(2.0, 2.0), (13.0, 2.0), (2.0, 10.0)];
+        let inset = |record: &[u8]| draw(0x200, 3.0, &dwords(&[1]), 0xFFC8_0000, record).unwrap();
+        assert_eq!(px(&inset(&lines(0x2000, &inset_tri)), 7, 4), red);
+        assert_eq!(px(&inset(&lines(0, &inset_tri)), 7, 4), green);
+        assert_eq!(
+            px(
+                &draw(0, 3.0, &[], 0xFFC8_0000, &lines(0x2000, &inset_tri)).unwrap(),
+                7,
+                4
+            ),
+            green
+        );
+        // Degenerate counts and forms: two points close
+        // back over themselves (an alpha pen blends once
+        // per pixel; the closing segment also covers the
+        // far endpoint the open form excludes), a
+        // repeated point draws
+        // nothing, three points ending at the start close
+        // like the two-point form, and Count below the
+        // spec minimum of 2, a pen id past 63, or a C bit
+        // disagreeing with the body size still fail with
+        // L set.
+        let two = [(2.0, 6.0), (13.0, 6.0)];
+        let alpha = |record: &[u8]| draw(0, 1.0, &[], 0x80C8_0000, record).unwrap();
+        let img = alpha(&lines(0x2000, &two));
+        let img_open = alpha(&lines(0, &two));
+        assert_eq!(px(&img, 7, 6), px(&img_open, 7, 6));
+        assert_ne!(px(&img, 7, 6), green);
+        assert_ne!(px(&img, 7, 6), red);
+        assert_eq!(px(&img, 13, 6), px(&img, 7, 6));
+        assert_eq!(px(&img_open, 13, 6), green);
+        let same = [(6.0, 6.0), (6.0, 6.0)];
+        let img = plain(&lines(0x2000, &same)).unwrap();
+        assert_eq!(img.rgb24, plain(&lines(0, &same)).unwrap().rgb24);
+        assert_eq!(px(&img, 6, 6), green);
+        let back = [(2.0, 6.0), (13.0, 6.0), (2.0, 6.0)];
+        assert_eq!(
+            plain(&lines(0x2000, &back)).unwrap().rgb24,
+            plain(&lines(0x2000, &two)).unwrap().rgb24
+        );
+        assert!(plain(&lines(0x2000, &[(2.0, 2.0)])).is_none());
+        assert!(plain(&lines(0x2000, &[])).is_none());
+        assert!(plain(&lines(0x2040, &tri)).is_none());
+        assert!(plain(&lines(0x6000, &tri)).is_none());
     }
 
     /// EMF+ reserved X flag bits, remaining drawing
