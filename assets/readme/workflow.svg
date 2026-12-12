@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="340" viewBox="0 0 1280 340" role="img" aria-label="How OpenMacroRecorder works: record, edit, then play, schedule, or compile to EXE">
+  <defs>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#16233d"/>
+      <stop offset="1" stop-color="#101a2e"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f43f5e"/>
+      <stop offset="1" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1280" height="340" fill="#0b1220"/>
+
+  <g font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
+    <!-- Step 1: Record -->
+    <g transform="translate(50,60)">
+      <rect width="260" height="220" rx="20" fill="url(#card)" stroke="#ffffff" stroke-opacity="0.14"/>
+      <circle cx="52" cy="58" r="26" fill="url(#accent)"/>
+      <text x="52" y="132" font-size="30" font-weight="700" fill="#ffffff">1 · Record</text>
+      <text x="52" y="168" font-size="20" fill="#a9bad6">Mouse, keyboard,</text>
+      <text x="52" y="196" font-size="20" fill="#a9bad6">delays — one hotkey</text>
+    </g>
+
+    <path d="M 330 170 L 382 170 M 368 154 L 386 170 L 368 186" stroke="#f59e0b" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Step 2: Edit -->
+    <g transform="translate(410,60)">
+      <rect width="260" height="220" rx="20" fill="url(#card)" stroke="#ffffff" stroke-opacity="0.14"/>
+      <g fill="#ffffff" fill-opacity="0.9">
+        <rect x="34" y="38" width="150" height="14" rx="7"/>
+        <rect x="58" y="64" width="118" height="14" rx="7" fill-opacity="0.55"/>
+        <rect x="58" y="90" width="134" height="14" rx="7" fill-opacity="0.35"/>
+      </g>
+      <text x="52" y="152" font-size="30" font-weight="700" fill="#ffffff">2 · Edit</text>
+      <text x="52" y="188" font-size="20" fill="#a9bad6">48 commands, loops,</text>
+      <text x="52" y="214" font-size="20" fill="#a9bad6">conditions, variables</text>
+    </g>
+
+    <path d="M 690 170 L 742 170 M 728 154 L 746 170 L 728 186" stroke="#f59e0b" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Step 3: Play -->
+    <g transform="translate(770,60)">
+      <rect width="460" height="220" rx="20" fill="url(#card)" stroke="#ffffff" stroke-opacity="0.14"/>
+      <path d="M 44 40 L 44 96 L 92 68 Z" fill="#ffffff" fill-opacity="0.92"/>
+      <text x="52" y="152" font-size="30" font-weight="700" fill="#ffffff">3 · Play anywhere</text>
+      <text x="52" y="188" font-size="20" fill="#a9bad6">Hotkeys &amp; launcher · scheduler ·</text>
+      <text x="52" y="214" font-size="20" fill="#a9bad6">standalone compiled EXE · .mcr files</text>
+    </g>
+  </g>
+</svg>

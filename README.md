@@ -1,3 +1,15 @@
+<p align="center">
+  <img src="assets/readme/banner.svg" alt="OpenMacroRecorder — free, open-source macro recorder and desktop automation in Rust" width="100%">
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/Rust-stable-orange.svg" alt="Rust">
+  <img src="https://img.shields.io/badge/UI-Slint-2379f4.svg" alt="Slint UI">
+  <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg" alt="Windows, macOS, Linux">
+  <a href="https://github.com/quangdang46/open-macro-recorder/stargazers"><img src="https://img.shields.io/github/stars/quangdang46/open-macro-recorder?style=social" alt="GitHub stars"></a>
+</p>
+
 # OpenMacroRecorder
 
 **Free, open-source macro recorder and desktop automation tool, written in Rust.**
@@ -16,6 +28,10 @@ and Linux.
 > features work today (900+ automated tests). The UI is feature-complete in
 > code; final real-desktop verification on Windows/macOS is still in
 > progress. See [Project status](#project-status) for an honest breakdown.
+
+<p align="center">
+  <img src="assets/readme/workflow.svg" alt="How it works: record mouse and keyboard, edit 48 commands, then play anywhere — hotkeys, scheduler, or a standalone compiled EXE" width="100%">
+</p>
 
 ## Features
 

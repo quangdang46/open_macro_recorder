@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="400" viewBox="0 0 1280 400" role="img" aria-label="OpenMacroRecorder — free, open-source macro recorder and desktop automation in Rust">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="0.55" stop-color="#101c33"/>
+      <stop offset="1" stop-color="#14264a"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f43f5e"/>
+      <stop offset="1" stop-color="#f59e0b"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#f43f5e" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#f43f5e" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="1280" height="400" fill="url(#bg)"/>
+  <circle cx="1080" cy="200" r="300" fill="url(#glow)"/>
+
+  <!-- record / play motif -->
+  <g transform="translate(1030,200)">
+    <circle r="118" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="2"/>
+    <circle r="88" fill="none" stroke="#ffffff" stroke-opacity="0.10" stroke-width="2"/>
+    <circle cx="-38" cy="0" r="34" fill="url(#accent)"/>
+    <path d="M 28 -40 L 96 0 L 28 40 Z" fill="#ffffff" fill-opacity="0.92"/>
+  </g>
+
+  <text x="80" y="150" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="72" font-weight="800" fill="#ffffff">Open<tspan fill="url(#accent)">Macro</tspan>Recorder</text>
+  <text x="82" y="205" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="30" fill="#c7d2e8">Free, open-source macro recorder &amp; desktop automation</text>
+  <text x="82" y="248" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="24" fill="#8fa3c4">Record mouse &amp; keyboard · 48 commands · find image/pixel · compile to EXE</text>
+
+  <g font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="600">
+    <g transform="translate(82,292)">
+      <rect width="118" height="42" rx="21" fill="#ffffff" fill-opacity="0.08" stroke="#ffffff" stroke-opacity="0.22"/>
+      <text x="59" y="28" text-anchor="middle" fill="#ffffff">Rust</text>
+    </g>
+    <g transform="translate(216,292)">
+      <rect width="118" height="42" rx="21" fill="#ffffff" fill-opacity="0.08" stroke="#ffffff" stroke-opacity="0.22"/>
+      <text x="59" y="28" text-anchor="middle" fill="#ffffff">Slint</text>
+    </g>
+    <g transform="translate(350,292)">
+      <rect width="268" height="42" rx="21" fill="#ffffff" fill-opacity="0.08" stroke="#ffffff" stroke-opacity="0.22"/>
+      <text x="134" y="28" text-anchor="middle" fill="#ffffff">Windows · macOS · Linux</text>
+    </g>
+    <g transform="translate(634,292)">
+      <rect width="150" height="42" rx="21" fill="#ffffff" fill-opacity="0.08" stroke="#ffffff" stroke-opacity="0.22"/>
+      <text x="75" y="28" text-anchor="middle" fill="#ffffff">MIT License</text>
+    </g>
+  </g>
+</svg>
