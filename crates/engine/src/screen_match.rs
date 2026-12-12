@@ -1867,6 +1867,15 @@ fn composite_metafile_draws(
 enum MetafilePen {
     Solid {
         color: [u8; 3],
+        /// Geometric ExtCreatePen brush attributes
+        /// (BS_HATCHED / pattern styles, or a cosmetic
+        /// BS_HATCHED HS_SOLIDTEXTCLR/HS_SOLIDBKCLR solid):
+        /// the stroke paints this brush per device pixel
+        /// instead of `color`, resolved with the DC bk/text
+        /// colours, bk mode, and brush origin at draw time,
+        /// as a hatched/pattern fill does. `None` for every
+        /// solid-colour pen.
+        brush: Option<Box<MetafileBrush>>,
         /// Source-over alpha (EMF+ pen colour); 255 for
         /// every GDI pen, which is always opaque.
         alpha: u8,
@@ -2009,6 +2018,12 @@ enum MetafileBrush {
         color: [u8; 3],
         hatch: u32,
     },
+    /// Cosmetic EXTCREATEPEN BS_HATCHED with BrushHatch
+    /// HS_SOLIDTEXTCLR (8) / HS_SOLIDBKCLR (10) (MS-EMF
+    /// LogPenEx 2.2.20): a solid pen in the DC text / bk
+    /// colour at draw time. Only ever a pen brush.
+    SolidText,
+    SolidBk,
     /// Pattern brush (WMF META_CREATEPATTERNBRUSH /
     /// META_DIBCREATEPATTERNBRUSH, EMF EMR_CREATEMONOBRUSH /
     /// EMR_CREATEDIBPATTERNBRUSHPT): the bitmap tiled from the
@@ -2308,6 +2323,8 @@ fn brush_pixel(
 ) -> Option<([u8; 3], u8)> {
     match brush {
         MetafileBrush::Solid { color, alpha } => Some((*color, *alpha)),
+        MetafileBrush::SolidText => Some((text_color, 255)),
+        MetafileBrush::SolidBk => Some((bk_color, 255)),
         MetafileBrush::Hatched { color, hatch } => {
             if hatch_on(*hatch, org, x, y) {
                 Some((*color, 255))
@@ -2813,6 +2830,14 @@ fn emf_pattern_brush(rec: &[u8], mono: bool, palette: Option<&MetafilePalette>) 
     ) else {
         return unsupported;
     };
+    mono_dib_pattern(bmi, bits)
+}
+
+/// Monochrome DIB as a pattern brush (0/255 mask; the DC
+/// text/bk colours paint it): a 1bpp core/info header and
+/// its bits, anything else unsupported.
+fn mono_dib_pattern(bmi: &[u8], bits: &[u8]) -> MetafileBrush {
+    let unsupported = MetafileBrush::Unsupported;
     let (width, height, bottom_up) = match rd_u32(bmi, 0) {
         Some(12) if rd_u16(bmi, 10) == Some(1) => (
             rd_u16(bmi, 4).map(|v| v as i64),
@@ -2839,6 +2864,75 @@ fn emf_pattern_brush(rec: &[u8], mono: bool, palette: Option<&MetafilePalette>) 
             mono: true,
         },
         None => unsupported,
+    }
+}
+
+/// Pattern brush of a geometric EMR_EXTCREATEPEN pen
+/// (BS_PATTERN 3 / BS_DIBPATTERN 5 / BS_DIBPATTERNPT 6 /
+/// BS_PATTERN8X8 7 / BS_DIBPATTERN8X8 8 / BS_MONOPATTERN 9):
+/// the packed DIB the record's off/cb Bmi/Bits name, with
+/// ColorRef's low word as the ColorUsage (MS-EMF LogPenEx
+/// 2.2.20; Microsoft Learn LOGBRUSH: BS_PATTERN's lbColor is
+/// ignored, so its usage is forced DIB_RGB_COLORS, as for
+/// the WMF DIB pattern brush; BS_DIBPATTERN/PT's low word
+/// must be DIB_RGB_COLORS or DIB_PAL_COLORS). The 8X8 styles
+/// tile only the bitmap's top-left 8x8 (LOGBRUSH: "See
+/// BS_PATTERN / BS_DIBPATTERN"); BS_MONOPATTERN is the
+/// monochrome form, painted with the DC text/bk colours. A
+/// missing or undecodable DIB, or an out-of-range usage,
+/// stays unsupported, failing only if drawn with.
+fn ext_pen_pattern_brush(
+    rec: &[u8],
+    brush_style: u32,
+    colorref: u32,
+    palette: Option<&MetafilePalette>,
+) -> MetafileBrush {
+    let unsupported = MetafileBrush::Unsupported;
+    let (Some(off_bmi), Some(cb_bmi), Some(off_bits), Some(cb_bits)) = (
+        rd_u32(rec, 12),
+        rd_u32(rec, 16),
+        rd_u32(rec, 20),
+        rd_u32(rec, 24),
+    ) else {
+        return unsupported;
+    };
+    if brush_style == 9 {
+        let (Some(bmi), Some(bits)) = (
+            rec.get(off_bmi as usize..(off_bmi as usize).saturating_add(cb_bmi as usize)),
+            rec.get(off_bits as usize..(off_bits as usize).saturating_add(cb_bits as usize)),
+        ) else {
+            return unsupported;
+        };
+        return mono_dib_pattern(bmi, bits);
+    }
+    let usage = if matches!(brush_style, 3 | 7) {
+        0
+    } else {
+        colorref & 0xFFFF
+    };
+    if usage > 1 {
+        return unsupported;
+    }
+    let pal = if usage == 1 { Some(palette) } else { None };
+    let Some(mut img) = decode_emf_dib(rec, off_bmi, cb_bmi, off_bits, cb_bits, pal) else {
+        return unsupported;
+    };
+    if matches!(brush_style, 7 | 8) && (img.width > 8 || img.height > 8) {
+        let (w, h) = (img.width.min(8), img.height.min(8));
+        let mut rgb24 = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            let row = (y * img.width * 3) as usize;
+            rgb24.extend_from_slice(&img.rgb24[row..row + (w * 3) as usize]);
+        }
+        img = Rgb24Image {
+            width: w,
+            height: h,
+            rgb24,
+        };
+    }
+    MetafileBrush::Pattern {
+        img: Arc::new(img),
+        mono: false,
     }
 }
 
@@ -3253,6 +3347,54 @@ fn metafile_pen(
     user_style: &[u32],
     palette: Option<&MetafilePalette>,
 ) -> MetafilePen {
+    metafile_pen_brush(
+        style,
+        width,
+        colorref,
+        geometric,
+        device_width,
+        user_style,
+        palette,
+        None,
+    )
+}
+
+/// [`metafile_pen`] with ExtCreatePen brush attributes: a
+/// hatched/pattern brush is geometric-only (Microsoft Learn
+/// ExtCreatePen: a cosmetic pen's brush style must be
+/// BS_SOLID; the HS_SOLIDTEXTCLR/HS_SOLIDBKCLR cosmetic
+/// solid is the one exception MS-EMF LogPenEx records), and
+/// a pattern brush's ColorRef is a ColorUsage, not a colour,
+/// so it is not resolved. The line-style rules (dash,
+/// PS_NULL, PS_ALTERNATE, caps/joins, style entries) are the
+/// solid pen's.
+#[allow(clippy::too_many_arguments)]
+fn metafile_pen_brush(
+    style: u32,
+    width: i64,
+    colorref: u32,
+    geometric: bool,
+    device_width: bool,
+    user_style: &[u32],
+    palette: Option<&MetafilePalette>,
+    brush: Option<MetafileBrush>,
+) -> MetafilePen {
+    if matches!(
+        brush,
+        Some(MetafileBrush::Hatched { .. } | MetafileBrush::Pattern { .. })
+    ) && !geometric
+    {
+        return MetafilePen::Unsupported;
+    }
+    let brush = brush.map(Box::new);
+    let resolved = if matches!(
+        brush.as_deref(),
+        Some(MetafileBrush::Pattern { .. } | MetafileBrush::SolidText | MetafileBrush::SolidBk)
+    ) {
+        Some([0, 0, 0])
+    } else {
+        metafile_color(colorref, palette)
+    };
     // Low nibble is the line style. End-cap/join bits only
     // exist on geometric pens and only change WIDENPATH's
     // outline; an out-of-range value is a pen ExtCreatePen
@@ -3311,9 +3453,10 @@ fn metafile_pen(
     match style & 0xF {
         // PS_SOLID, PS_INSIDEFRAME (solid; the frame placement
         // difference only matters for wide pens on closed shapes).
-        0 | 6 => match metafile_color(colorref, palette) {
+        0 | 6 => match resolved {
             Some(color) => MetafilePen::Solid {
                 color,
+                brush: brush.clone(),
                 alpha: 255,
                 width: width.max(1),
                 dash: Arc::default(),
@@ -3324,12 +3467,13 @@ fn metafile_pen(
         },
         // PS_ALTERNATE is cosmetic-only.
         8 if geometric => MetafilePen::Unsupported,
-        1..=4 | 7 | 8 => match metafile_color(colorref, palette) {
+        1..=4 | 7 | 8 => match resolved {
             // Geometric: dash at any width (logical units).
             // Cosmetic ExtCreatePen: width must be 1.
             // CreatePen: width <= 1 keeps the dash.
             Some(color) if geometric || width <= 1 => MetafilePen::Solid {
                 color,
+                brush: brush.clone(),
                 alpha: 255,
                 width: width.max(1),
                 dash,
@@ -3340,6 +3484,7 @@ fn metafile_pen(
             // a wide cosmetic ExtCreatePen pen is invalid.
             Some(color) if !device_width => MetafilePen::Solid {
                 color,
+                brush: brush.clone(),
                 alpha: 255,
                 width,
                 dash: Arc::default(),
@@ -3773,6 +3918,7 @@ impl Default for MetafileDc {
         Self {
             pen: MetafilePen::Solid {
                 color: [0, 0, 0],
+                brush: None,
                 alpha: 255,
                 width: 1,
                 dash: Arc::default(),
@@ -4119,6 +4265,7 @@ impl MetafileState {
                 self.dc.pen_index = None;
                 self.dc.pen = MetafilePen::Solid {
                     color: self.dc.dc_pen_color,
+                    brush: None,
                     alpha: 255,
                     width: 1,
                     dash: Arc::default(),
@@ -4130,6 +4277,7 @@ impl MetafileState {
                 self.dc.pen_index = None;
                 self.dc.pen = MetafilePen::Solid {
                     color: [255, 255, 255],
+                    brush: None,
                     alpha: 255,
                     width: 1,
                     dash: Arc::default(),
@@ -4141,6 +4289,7 @@ impl MetafileState {
                 self.dc.pen_index = None;
                 self.dc.pen = MetafilePen::Solid {
                     color: [0, 0, 0],
+                    brush: None,
                     alpha: 255,
                     width: 1,
                     dash: Arc::default(),
@@ -4694,11 +4843,15 @@ impl MetafileState {
         if self.dc.pen == MetafilePen::Unsupported {
             return None;
         }
-        if let MetafilePen::Solid { dash, .. } = &self.dc.pen {
+        if let MetafilePen::Solid { dash, brush, .. } = &self.dc.pen {
             if !(1..=16).contains(&self.dc.rop2) {
                 return None;
             }
-            if !dash.is_empty() && !matches!(self.dc.bk_mode, 1 | 2) {
+            // Dash gaps and a hatched pen brush's background
+            // both consult the bk mode.
+            if (!dash.is_empty() || matches!(brush.as_deref(), Some(MetafileBrush::Hatched { .. })))
+                && !matches!(self.dc.bk_mode, 1 | 2)
+            {
                 return None;
             }
         }
@@ -4706,18 +4859,29 @@ impl MetafileState {
     }
 
     /// Brush origin in device coordinates. Only a hatched or
-    /// pattern brush reads it, so an unreproduced mapping
-    /// (`None`) passes for solid/null fills.
+    /// pattern brush reads it -- the fill's, or the pen's
+    /// geometric brush attributes -- so an unreproduced
+    /// mapping (`None`) passes for solid/null fills with a
+    /// solid pen.
     fn brush_org_device(
         &self,
         brush: &MetafileBrush,
         xform: Option<MetafileXform>,
     ) -> Option<(i64, i64)> {
-        match brush {
-            MetafileBrush::Hatched { .. } | MetafileBrush::Pattern { .. } => {
-                xform?.point(self.dc.brush_org)
-            }
-            _ => Some(xform.map_or((0, 0), |x| x.point(self.dc.brush_org).unwrap_or((0, 0)))),
+        let pen_brush = match &self.dc.pen {
+            MetafilePen::Solid { brush, .. } => brush.as_deref(),
+            _ => None,
+        };
+        let reads_org = |b: Option<&MetafileBrush>| {
+            matches!(
+                b,
+                Some(MetafileBrush::Hatched { .. } | MetafileBrush::Pattern { .. })
+            )
+        };
+        if reads_org(Some(brush)) || reads_org(pen_brush) {
+            xform?.point(self.dc.brush_org)
+        } else {
+            Some(xform.map_or((0, 0), |x| x.point(self.dc.brush_org).unwrap_or((0, 0))))
         }
     }
 
@@ -4730,6 +4894,7 @@ impl MetafileState {
         Some(match &self.dc.pen {
             MetafilePen::Solid {
                 color,
+                brush,
                 alpha,
                 width,
                 dash,
@@ -4761,6 +4926,7 @@ impl MetafileState {
                 };
                 MetafilePen::Solid {
                     color: *color,
+                    brush: brush.clone(),
                     alpha: *alpha,
                     width: device_width,
                     dash,
@@ -5844,6 +6010,12 @@ fn apply_rop2(rop2: u32, pen: u8, dest: u8) -> u8 {
 #[derive(Clone)]
 struct MetafilePenPaint<'a> {
     color: [u8; 3],
+    /// Geometric pen brush attributes, resolved per pixel
+    /// with `bk_color`/`text_color`/`bk_mode`/`org` exactly
+    /// as a fill brush is; `None` paints `color`/`alpha`.
+    brush: Option<&'a MetafileBrush>,
+    text_color: [u8; 3],
+    org: (i64, i64),
     alpha: u8,
     width: i64,
     dash: &'a [i64],
@@ -6359,7 +6531,49 @@ fn blend_over(dst: &mut [u8], color: [u8; 3], alpha: u8) {
     }
 }
 
+impl MetafilePenPaint<'_> {
+    /// Colour this pen paints at device pixel (x, y), or
+    /// `None` where a hatched brush's background is
+    /// transparent (bk mode TRANSPARENT), leaving the canvas
+    /// untouched there.
+    fn color_at(&self, x: i64, y: i64) -> Option<([u8; 3], u8)> {
+        match self.brush {
+            Some(brush) => brush_pixel(
+                brush,
+                self.bk_color,
+                self.text_color,
+                self.bk_mode,
+                self.org,
+                x,
+                y,
+            ),
+            None => Some((self.color, self.alpha)),
+        }
+    }
+}
+
 impl MetafileCanvas<'_> {
+    /// One pen pixel: the pen's colour at (x, y) (its brush
+    /// attributes when it has them), nothing where a hatched
+    /// pen brush is transparent there.
+    fn plot_pen(&mut self, x: i64, y: i64, paint: &MetafilePenPaint<'_>) {
+        if let Some((color, alpha)) = paint.color_at(x, y) {
+            self.plot_alpha(x, y, color, alpha, paint.rop2);
+        }
+    }
+
+    /// Square pen stamp centred on (x, y), painting the
+    /// pen's per-pixel colour.
+    fn stamp_pen(&mut self, x: i64, y: i64, width: i64, paint: &MetafilePenPaint<'_>) {
+        let lo = -(width / 2);
+        let hi = lo + width;
+        for sy in (y + lo).max(self.cy)..(y + hi).min(self.cy + self.ch) {
+            for sx in (x + lo).max(self.cx)..(x + hi).min(self.cx + self.cw) {
+                self.plot_pen(sx, sy, paint);
+            }
+        }
+    }
+
     fn plot(&mut self, x: i64, y: i64, color: [u8; 3], rop2: u32) {
         self.plot_alpha(x, y, color, 255, rop2);
     }
@@ -6449,7 +6663,7 @@ impl MetafileCanvas<'_> {
         include_end: bool,
         phase: &mut f64,
     ) {
-        let (mut width, color, rop2) = (paint.width, paint.color, paint.rop2);
+        let (mut width, rop2) = (paint.width, paint.rop2);
         let (mut x0, mut y0) = (a.0 as f64, a.1 as f64);
         let (mut x1, mut y1) = (b.0 as f64, b.1 as f64);
         let (dx, dy) = (x1 - x0, y1 - y0);
@@ -6475,7 +6689,7 @@ impl MetafileCanvas<'_> {
         *phase += seg_len;
         let stamp_at = |cv: &mut Self, x: i64, y: i64, distance: f64| {
             if paint.dash.is_empty() && paint.style.compound.is_empty() {
-                cv.stamp(x, y, width, color, paint.alpha, rop2);
+                cv.stamp_pen(x, y, width, paint);
                 return;
             }
             if seg_len == 0.0 {
@@ -6486,7 +6700,7 @@ impl MetafileCanvas<'_> {
                     return;
                 }
                 if dash_on(paint.dash, distance - paint.style.dash_offset as f64) {
-                    cv.stamp(x, y, width, color, paint.alpha, rop2);
+                    cv.stamp_pen(x, y, width, paint);
                 } else if paint.bk_mode == 2 {
                     cv.stamp(x, y, width, paint.bk_color, 255, rop2);
                 }
@@ -6563,7 +6777,7 @@ impl MetafileCanvas<'_> {
                         }
                     };
                     if compound_on && (dash_on(paint.dash, at) || dash_cap) {
-                        cv.plot_alpha(sx, sy, color, paint.alpha, rop2);
+                        cv.plot_pen(sx, sy, paint);
                     } else if paint.bk_mode == 2 && !paint.dash.is_empty() {
                         cv.plot(sx, sy, paint.bk_color, rop2);
                     }
@@ -7039,7 +7253,7 @@ impl MetafileCanvas<'_> {
                         compound_on(&paint.style.compound, (t + cut.width / 2.0) / cut.width)
                     };
                     if compound_on && cut.contains(dx, dy) {
-                        self.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
+                        self.plot_pen(x, y, paint);
                     }
                 }
             }
@@ -7059,7 +7273,7 @@ impl MetafileCanvas<'_> {
     /// not square-stamp shaped.
     fn dash_plot(&mut self, x: i64, y: i64, paint: &MetafilePenPaint<'_>, distance: f64) {
         if dash_on(paint.dash, distance - paint.style.dash_offset as f64) {
-            self.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
+            self.plot_pen(x, y, paint);
         } else if paint.bk_mode == 2 {
             self.plot(x, y, paint.bk_color, paint.rop2);
         }
@@ -7106,7 +7320,7 @@ impl MetafileCanvas<'_> {
     ) {
         let at = distance - paint.style.dash_offset as f64;
         if dash_on(paint.dash, at) {
-            self.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
+            self.plot_pen(x, y, paint);
             return;
         }
         let period: i64 = paint.dash.iter().sum();
@@ -7161,7 +7375,7 @@ impl MetafileCanvas<'_> {
                 })
         });
         if cap_on {
-            self.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
+            self.plot_pen(x, y, paint);
         } else if paint.bk_mode == 2 {
             self.plot(x, y, paint.bk_color, paint.rop2);
         }
@@ -7902,6 +8116,7 @@ fn rasterize_metafile_shape(
     let pen = match &shape.pen {
         MetafilePen::Solid {
             color,
+            brush,
             alpha,
             width,
             dash,
@@ -7920,6 +8135,9 @@ fn rasterize_metafile_shape(
             }
             MetafilePenPaint {
                 color: *color,
+                brush: brush.as_deref(),
+                text_color: shape.text_color,
+                org: shape.brush_org,
                 alpha: *alpha,
                 width: *width,
                 dash,
@@ -8155,7 +8373,7 @@ fn rasterize_metafile_shape(
                                 continue;
                             }
                             match &arc_len {
-                                None => cv.plot_alpha(x, y, paint.color, paint.alpha, shape.rop2),
+                                None => cv.plot_pen(x, y, &paint),
                                 Some(arc_len) => {
                                     let (cx, cy) = ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0);
                                     let theta = ((y as f64 + 0.5 - cy) / ((b - t) as f64 / 2.0))
@@ -8266,7 +8484,7 @@ fn rasterize_metafile_shape(
                             inner.0, inner.1, inner.2, inner.3, inner.4, inner.5, x, y,
                         ) {
                             match &corner {
-                                None => cv.plot_alpha(x, y, paint.color, paint.alpha, shape.rop2),
+                                None => cv.plot_pen(x, y, &paint),
                                 Some(corner) => {
                                     let distance =
                                         roundrect_dash_distance(corner, l, t, r, b, *cx, *cy, x, y);
@@ -9136,7 +9354,7 @@ fn rasterize_metafile_shape(
                                 continue;
                             }
                             match &arc_len {
-                                None => cv.plot_alpha(x, y, paint.color, paint.alpha, shape.rop2),
+                                None => cv.plot_pen(x, y, &paint),
                                 Some(arc_len) => {
                                     let theta = arc.pixel_angle(x, y);
                                     let delta = if arc.sweep >= 0.0 {
@@ -9353,7 +9571,7 @@ fn rasterize_metafile_shape(
                             let (dx, dy) =
                                 ((x - cut.endpoint.0) as f64, (y - cut.endpoint.1) as f64);
                             if cut.contains(dx, dy) {
-                                cv.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
+                                cv.plot_pen(x, y, &paint);
                             }
                         }
                     }
@@ -9490,7 +9708,7 @@ fn rasterize_metafile_shape(
                                     )
                                 };
                                 if compound_on && cut.contains(dx, dy) {
-                                    cv.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
+                                    cv.plot_pen(x, y, &paint);
                                 }
                             }
                         }
@@ -10911,6 +11129,7 @@ impl EmfPlusState {
             pen: match pen {
                 Some(((color, alpha), width, dash, style)) => MetafilePen::Solid {
                     color,
+                    brush: None,
                     alpha,
                     width,
                     dash,
@@ -14916,10 +15135,23 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // Bmi, off/cb Bits, then the LogPenEx (2.2.20)
             // style, width, brush style, colour, hatch,
             // NumStyleEntries, and that many StyleEntry words,
-            // then the optional BitmapBuffer. Only a solid
-            // brush style (and BS_NULL with PS_NULL) is
-            // reproduced; a hatched/pattern pen brush stays
-            // unsupported. A NumStyleEntries whose
+            // then the optional BitmapBuffer. The brush
+            // attributes are reproduced as a fill brush is:
+            // BS_SOLID, BS_NULL with PS_NULL, a geometric
+            // BS_HATCHED (LogPenEx 2.2.20: geometric is
+            // BS_SOLID or BS_HATCHED, ColorRef the hatch
+            // foreground, BrushHatch the HS_* style) or
+            // pattern style (Microsoft Learn ExtCreatePen:
+            // a geometric pen can have any brush attributes,
+            // patterns included, the BitmapBuffer carrying
+            // the packed DIB), and a cosmetic BS_HATCHED
+            // whose BrushHatch is HS_SOLIDTEXTCLR (8) or
+            // HS_SOLIDBKCLR (10), the only cosmetic forms
+            // LogPenEx records. Anything else (BS_INDEXED,
+            // a cosmetic hatched/pattern pen ExtCreatePen
+            // would refuse, an out-of-range hatch, a pattern
+            // DIB that does not decode) is an unsupported
+            // pen object. A NumStyleEntries whose
             // StyleEntry array runs past the record body is
             // structurally malformed -- the declared LogPenEx
             // is not in the record -- whatever the pen style,
@@ -14967,20 +15199,48 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 let entries: Vec<u32> = (0..count.min(17))
                     .map(|i| rd_u32(rec, 52 + i * 4))
                     .collect::<Option<Vec<u32>>>()?;
-                let pen = if brush_style == 0 {
-                    metafile_pen(
-                        style,
-                        rd_i32(rec, 32)? as i64,
-                        rd_u32(rec, 40)?,
-                        style & 0x1_0000 != 0, // PS_GEOMETRIC
-                        style & 0x1_0000 == 0, // PS_COSMETIC: device width
-                        &entries,
-                        state.dc.palette.as_deref(),
-                    )
-                } else if brush_style == 1 && style & 0xF == 5 && entries.is_empty() {
+                let geometric = style & 0x1_0000 != 0; // PS_GEOMETRIC
+                let colorref = rd_u32(rec, 40)?;
+                let hatch = rd_u32(rec, 44)?;
+                let palette = state.dc.palette.as_deref();
+                // The pen's brush attributes, or `None` for a
+                // plain solid pen; an unsupported brush makes
+                // an unsupported pen.
+                let brush = match brush_style {
+                    0 => Some(None), // BS_SOLID
+                    2 if geometric && hatch <= 5 => {
+                        // BS_HATCHED geometric: foreground
+                        // colour + HS_* hatch.
+                        match metafile_brush(2, colorref, hatch, palette) {
+                            MetafileBrush::Unsupported => None,
+                            brush => Some(Some(brush)),
+                        }
+                    }
+                    2 if !geometric && hatch == 8 => Some(Some(MetafileBrush::SolidText)),
+                    2 if !geometric && hatch == 10 => Some(Some(MetafileBrush::SolidBk)),
+                    3 | 5 | 6 | 7 | 8 | 9 if geometric => {
+                        match ext_pen_pattern_brush(rec, brush_style, colorref, palette) {
+                            MetafileBrush::Unsupported => None,
+                            brush => Some(Some(brush)),
+                        }
+                    }
+                    _ => None,
+                };
+                let pen = if brush_style == 1 && style & 0xF == 5 && entries.is_empty() {
                     // BS_NULL with PS_NULL (LogPenEx 2.2.20:
                     // BS_NULL only with a PS_NULL line style).
                     MetafilePen::Null
+                } else if let Some(brush) = brush {
+                    metafile_pen_brush(
+                        style,
+                        rd_i32(rec, 32)? as i64,
+                        colorref,
+                        geometric,
+                        !geometric, // PS_COSMETIC: device width
+                        &entries,
+                        palette,
+                        brush,
+                    )
                 } else {
                     MetafilePen::Unsupported
                 };
@@ -34907,11 +35167,11 @@ mod tests {
     /// not consulted, and a range that lies inside the
     /// record (even overlapping the fixed portion/elp,
     /// which the non-contiguity wording does not forbid)
-    /// is held by the body: a solid pen then draws
-    /// ignoring the DIB, while a pattern/hatched pen
-    /// stays an unsupported object (pattern pen brushes
-    /// are not reproduced yet), playing on undrawn and
-    /// failing cleanly only when drawn with. Whether
+    /// is held by the body: a solid or hatched pen then
+    /// draws ignoring the DIB, while a pattern pen whose
+    /// DIB does not decode stays an unsupported object,
+    /// playing on undrawn and failing cleanly only when
+    /// drawn with. Whether
     /// real GDI tolerates a past-the-record range on a
     /// pen whose brush needs no DIB is not spec-pinned
     /// (DOC-20).
@@ -35015,7 +35275,6 @@ mod tests {
             ext_pen(1, 0x1_0000, 6, [52, 40, 1000, 0], &[], &[0; 40]),
             ext_pen(1, 0x1_0000, 4, dib_at_52, &[], &dib_tail), // BS_INDEXED
             ext_pen(1, 0x1_0000, 9, dib_at_52, &[], &dib_tail), // BS_MONOPATTERN
-            ext_pen(1, 0x1_0000, 2, [0, 0, 0, 0], &[], &[]),    // hatched
         ] {
             let img = decode_to_rgb24(&wrap_emf(&interleaved(&unsupported))).unwrap();
             assert_eq!((img.width, img.height), (4, 3));
@@ -35049,6 +35308,10 @@ mod tests {
                 [red, red, red, green],
             ),
             (ext_pen(1, 5, 1, [1000, 0, 2000, 0], &[], &[]), [black; 4]), // PS_NULL/BS_NULL draws nothing
+            // Geometric BS_HATCHED (HS_HORIZONTAL, red): the
+            // hatch line is at y == 4 (mod 8), so row 1 is
+            // the bk colour under OPAQUE bk mode.
+            (ext_pen(1, 0x1_0000, 2, [0, 0, 0, 0], &[], &[]), [green; 4]),
         ]
         .into_iter()
         .enumerate()
@@ -35079,6 +35342,253 @@ mod tests {
         let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
         assert_eq!((img.width, img.height), (4, 3));
         assert_eq!(img.rgb24, want);
+    }
+
+    /// EMR_EXTCREATEPEN brush attributes (MS-EMF 2.3.7.9 /
+    /// LogPenEx 2.2.20: a geometric pen's BrushStyle is
+    /// BS_SOLID or BS_HATCHED, ColorRef the hatch foreground
+    /// and BrushHatch the HS_* style, a cosmetic BS_HATCHED
+    /// BrushHatch MUST be HS_SOLIDTEXTCLR 8 or
+    /// HS_SOLIDBKCLR 10, BS_NULL only with PS_NULL;
+    /// Microsoft Learn ExtCreatePen: a geometric pen can
+    /// have any brush attributes, patterns included, while
+    /// a cosmetic pen's brush style must be BS_SOLID, and
+    /// LOGBRUSH: BS_PATTERN's lbColor is ignored, the
+    /// DIBPATTERN forms' low word is the ColorUsage, a
+    /// hatched brush's background is the bk colour/mode):
+    /// the stroke paints the pen brush per device pixel,
+    /// tiled from the brush origin like a fill, dash gaps
+    /// keeping the bk rule. WMF has no such pen:
+    /// META_CREATEPENINDIRECT's LogPen is style/width/colour
+    /// only. A brush ExtCreatePen would refuse (cosmetic
+    /// hatched/pattern, hatch past HS_DIAGCROSS, BS_INDEXED,
+    /// an out-of-range ColorUsage, a pattern DIB that does
+    /// not decode) is an unsupported pen object, playing on
+    /// undrawn and failing cleanly only when drawn with.
+    /// Whether real GDI records a pattern geometric pen as
+    /// BS_DIBPATTERNPT with a BitmapBuffer (the MS-EMF table
+    /// lists only the solid/null/hatched styles) is not
+    /// spec-pinned (DOC-20).
+    #[test]
+    fn decode_to_rgb24_metafile_extcreatepen_brush() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let u32s = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let i32s = |ns: &[i32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let (red, green, blue, black) = ([255, 0, 0], [0, 255, 0], [0, 0, 255], [0, 0, 0]);
+        let (a, b) = ([10, 20, 30], [200, 100, 50]); // dib_2x1 pixels
+                                                     // EXTCREATEPEN with an optional packed DIB tail
+                                                     // (40-byte header + bits) after the style entries.
+        let ext_pen = |style: u32,
+                       width: u32,
+                       brush_style: u32,
+                       colorref: u32,
+                       hatch: u32,
+                       entries: &[u32],
+                       dib: Option<&[u8]>| {
+            let (off_bmi, cb_bmi, off_bits, cb_bits) = match dib {
+                Some(dib) => {
+                    let off = 52 + entries.len() as u32 * 4;
+                    (off, 40, off + 40, dib.len() as u32 - 40)
+                }
+                None => (0, 0, 0, 0),
+            };
+            let mut p = u32s(&[
+                1,
+                off_bmi,
+                cb_bmi,
+                off_bits,
+                cb_bits,
+                style,
+                width,
+                brush_style,
+                colorref,
+                hatch,
+                entries.len() as u32,
+            ]);
+            p.extend_from_slice(&u32s(entries));
+            if let Some(dib) = dib {
+                p.extend_from_slice(dib);
+            }
+            emf_rec(95, &p)
+        };
+        // Setup records + pen + MOVETOEX (0,1) / LINETO (4,1)
+        // on the 4x3 canvas.
+        let line = |setup: &[u8], pen: Vec<u8>| {
+            let mut recs = setup.to_vec();
+            recs.extend_from_slice(&pen);
+            recs.extend_from_slice(&emf_rec(37, &u32s(&[1]))); // SELECTOBJECT
+            recs.extend_from_slice(&emf_rec(27, &i32s(&[0, 1]))); // MOVETOEX
+            recs.extend_from_slice(&emf_rec(54, &i32s(&[4, 1]))); // LINETO
+            decode_to_rgb24(&wrap_emf(&recs))
+        };
+        let bk_green = emf_rec(25, &u32s(&[0x0000_FF00])); // SETBKCOLOR
+        let org = |x: i32, y: i32| emf_rec(13, &i32s(&[x, y])); // SETBRUSHORGEX
+        let geo = 0x1_0000; // PS_GEOMETRIC
+
+        // Hatched geometric, HS_VERTICAL red, width 3, brush
+        // origin (-4,0) puts the hatch column on x == 0:
+        // every row is red then the bk colour (OPAQUE), and
+        // only the hatch column paints under TRANSPARENT.
+        let pen = ext_pen(geo, 3, 2, 0x0000_00FF, 1, &[], None);
+        let mut setup = bk_green.clone();
+        setup.extend_from_slice(&org(-4, 0));
+        let img = line(&setup, pen.clone()).unwrap();
+        assert_eq!(img.rgb24, [[red, green, green, green]; 3].concat().concat());
+        let mut setup = emf_rec(18, &u32s(&[1])); // SETBKMODE TRANSPARENT
+        setup.extend_from_slice(&bk_green);
+        setup.extend_from_slice(&org(-4, 0));
+        let img = line(&setup, pen).unwrap();
+        assert_eq!(img.rgb24, [[red, black, black, black]; 3].concat().concat());
+
+        // HS_HORIZONTAL width 3, origin (0,-3): the hatch
+        // row lands on y == 1, bk rows above and below.
+        let mut setup = bk_green.clone();
+        setup.extend_from_slice(&org(0, -3));
+        let img = line(&setup, ext_pen(geo, 3, 2, 0x0000_00FF, 0, &[], None)).unwrap();
+        assert_eq!(
+            img.rgb24,
+            [[green; 4], [red; 4], [green; 4]].concat().concat()
+        );
+
+        // Dashed (PS_USERSTYLE {2,2} logical) hatched pen:
+        // dash-on pixels take the hatch (red column, bk
+        // between), gap pixels the bk colour under OPAQUE
+        // and nothing under TRANSPARENT.
+        let pen = ext_pen(geo | 7, 1, 2, 0x0000_00FF, 1, &[2, 2], None);
+        let mut setup = bk_green.clone();
+        setup.extend_from_slice(&org(-4, 0));
+        let img = line(&setup, pen.clone()).unwrap();
+        assert_eq!(
+            img.rgb24,
+            [[black; 4], [red, green, green, green], [black; 4]]
+                .concat()
+                .concat()
+        );
+        let mut setup = emf_rec(18, &u32s(&[1]));
+        setup.extend_from_slice(&bk_green);
+        setup.extend_from_slice(&org(-4, 0));
+        let img = line(&setup, pen).unwrap();
+        assert_eq!(
+            img.rgb24,
+            [[black; 4], [red, black, black, black], [black; 4]]
+                .concat()
+                .concat()
+        );
+
+        // Pattern geometric pen: the 2x1 DIB tiles from the
+        // brush origin (phase shifted by (1,0)); BS_PATTERN
+        // ignores the ColorRef/usage word.
+        let dib = dib_2x1();
+        let img = line(&org(1, 0), ext_pen(geo, 1, 6, 0, 0, &[], Some(&dib))).unwrap();
+        assert_eq!(
+            img.rgb24,
+            [[black; 4], [b, a, b, a], [black; 4]].concat().concat()
+        );
+        let img = line(&[], ext_pen(geo, 1, 3, 0xFFFF_FFFF, 0, &[], Some(&dib))).unwrap();
+        assert_eq!(
+            img.rgb24,
+            [[black; 4], [a, b, a, b], [black; 4]].concat().concat()
+        );
+
+        // BS_MONOPATTERN: 1bpp 2x1, the set bit takes the bk
+        // colour and the clear bit the text colour.
+        let mut mono = Vec::new();
+        for n in [40u32, 2, 1] {
+            mono.extend_from_slice(&n.to_le_bytes());
+        }
+        mono.extend_from_slice(&1u16.to_le_bytes()); // planes
+        mono.extend_from_slice(&1u16.to_le_bytes()); // bpp
+        mono.extend_from_slice(&[0u8; 24]); // compression..important
+        mono.extend_from_slice(&[0b1000_0000, 0, 0, 0]); // bits
+        let mut setup = emf_rec(24, &u32s(&[0x0000_00FF])); // SETTEXTCOLOR red
+        setup.extend_from_slice(&bk_green);
+        let img = line(&setup, ext_pen(geo, 1, 9, 0, 0, &[], Some(&mono))).unwrap();
+        assert_eq!(
+            img.rgb24,
+            [[black; 4], [green, red, green, red], [black; 4]]
+                .concat()
+                .concat()
+        );
+
+        // Cosmetic BS_HATCHED HS_SOLIDTEXTCLR/HS_SOLIDBKCLR:
+        // a solid pen in the DC text / bk colour, the
+        // recorded ColorRef not consulted.
+        let mut setup = emf_rec(24, &u32s(&[0x00FF_0000])); // text blue
+        setup.extend_from_slice(&bk_green);
+        let img = line(&setup, ext_pen(0, 1, 2, 0x0000_00FF, 8, &[], None)).unwrap();
+        assert_eq!(
+            img.rgb24,
+            [[black; 4], [blue; 4], [black; 4]].concat().concat()
+        );
+        let img = line(&setup, ext_pen(0, 1, 2, 0x0000_00FF, 10, &[], None)).unwrap();
+        assert_eq!(
+            img.rgb24,
+            [[black; 4], [green; 4], [black; 4]].concat().concat()
+        );
+
+        // PS_NULL with a valid hatched brush draws nothing.
+        let img = line(&bk_green, ext_pen(geo | 5, 3, 2, 0x0000_00FF, 1, &[], None)).unwrap();
+        assert_eq!(img.rgb24, [black; 12].concat());
+
+        // Rectangle outline (null fill) with the hatched
+        // pen: the ring takes the hatch per pixel.
+        let mut recs = bk_green.clone();
+        recs.extend_from_slice(&org(-4, 0));
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[0x8000_0005]))); // stock NULL_BRUSH
+        recs.extend_from_slice(&ext_pen(geo, 1, 2, 0x0000_00FF, 1, &[], None));
+        recs.extend_from_slice(&emf_rec(37, &u32s(&[1])));
+        recs.extend_from_slice(&emf_rec(43, &i32s(&[0, 0, 4, 3]))); // RECTANGLE
+        let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(
+            img.rgb24,
+            [
+                [red, green, green, green],
+                [red, black, black, green],
+                [red, green, green, green],
+            ]
+            .concat()
+            .concat()
+        );
+
+        // Brushes ExtCreatePen would refuse: undrawn
+        // playback continues, drawing fails cleanly.
+        for pen in [
+            ext_pen(0, 1, 2, 0x0000_00FF, 1, &[], None), // cosmetic hatched
+            ext_pen(geo, 1, 2, 0x0000_00FF, 6, &[], None), // hatch past HS_DIAGCROSS
+            ext_pen(geo, 1, 4, 0, 0, &[], Some(&dib)),   // BS_INDEXED
+            ext_pen(0, 1, 6, 0, 0, &[], Some(&dib)),     // cosmetic pattern
+            ext_pen(geo, 1, 6, 2, 0, &[], Some(&dib)),   // ColorUsage past DIB_PAL_COLORS
+            ext_pen(geo, 1, 6, 0, 0, &[], None),         // pattern without a DIB
+        ] {
+            let mut recs = pen.clone();
+            recs.extend_from_slice(&emf_rec(15, &u32s(&[3, 0, 0x0000_00FF]))); // SETPIXELV
+            let img = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+            assert_eq!(
+                img.rgb24,
+                [[black, black, black, red], [black; 4], [black; 4]]
+                    .concat()
+                    .concat()
+            );
+            assert!(line(&bk_green, pen).is_none());
+        }
     }
 
     /// Poly-record Bounds (MS-EMF 2.3.5: every
