@@ -11603,7 +11603,7 @@ impl EmfPlusState {
             if flags & 0x2000 != 0 || rd_u32(body, 24)? != 3 {
                 return None; // effect, or not three points
             }
-            let points = Self::points(flags, body.get(28..)?, 3, 0xFFFF)?;
+            let points = Self::points(flags, body.get(28..)?, 3)?;
             let (p0, p1, p2) = (points[0], points[1], points[2]);
             let e1 = (p1.0 - p0.0, p1.1 - p0.1);
             let e2 = (p2.0 - p0.0, p2.1 - p0.1);
@@ -11698,14 +11698,15 @@ impl EmfPlusState {
     /// Points of a point-array record. The form is taken
     /// from the data size (8 bytes float, 4 compressed i16,
     /// 2 relative i8 per point) and cross-checked against
-    /// the C (0x4000) / P (0x0800) flags; any flag bit
-    /// outside the record's `known` mask is outside the
-    /// subset and fails cleanly.
-    fn points(flags: u16, data: &[u8], count: usize, known: u16) -> Option<Vec<(f64, f64)>> {
+    /// the C (0x4000) / P (0x0800) flags. Every other flag
+    /// bit is either an X bit, which MS-EMFPLUS says MUST
+    /// be ignored, or a semantic bit the caller handles
+    /// (S/W brush and winding, L close, E effect, the
+    /// ObjectId byte), so no mask is checked here; a
+    /// caller whose record has no P form clears that bit
+    /// position, where it is X, before calling.
+    fn points(flags: u16, data: &[u8], count: usize) -> Option<Vec<(f64, f64)>> {
         if count == 0 || count > 0x10000 {
-            return None;
-        }
-        if flags & !known != 0 {
             return None;
         }
         let per = data.len() / count;
@@ -13950,21 +13951,26 @@ impl EmfPlusState {
                     }
                     let m = self.xform()?;
                     let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
-                    let poly = Self::points(flags, body.get(8..)?, count, 0xFFFF)?
+                    let poly = Self::points(flags, body.get(8..)?, count)?
                         .into_iter()
                         .map(|(x, y)| Self::point(m, x, y))
                         .collect::<Option<Vec<_>>>()?;
                     draws.push(self.shape(MetafileGeom::Polygons(vec![poly]), Some(brush), None));
                 }
-                // EmfPlusDrawLines: Count, PointData; pen in flags.
+                // EmfPlusDrawLines (MS-EMFPLUS 2.3.4.10):
+                // Count, PointData; pen in the low flag
+                // byte, C/P point form. The X bits MUST be
+                // ignored; the L bit (0x2000, close the
+                // shape) is semantics this subset does not
+                // reproduce, so it fails cleanly.
                 0x400D => {
                     let count = rd_u32(body, 0)? as usize;
-                    if count < 2 {
+                    if count < 2 || flags & 0x2000 != 0 {
                         return None;
                     }
                     let m = self.xform()?;
                     let pen = self.pen(flags, m)?;
-                    let line = Self::points(flags, body.get(4..)?, count, 0x48FF)?
+                    let line = Self::points(flags, body.get(4..)?, count)?
                         .into_iter()
                         .map(|(x, y)| Self::point(m, x, y))
                         .collect::<Option<Vec<_>>>()?;
@@ -13987,18 +13993,21 @@ impl EmfPlusState {
                         draws.push(self.shape(Self::rect_geom(m, rect, true)?, None, Some(pen)));
                     }
                 }
-                // EmfPlusFillPie: BrushId, StartAngle,
-                // SweepAngle, RectData (S inline brush, C
-                // compressed rect). EmfPlusDrawPie /
-                // EmfPlusDrawArc: StartAngle, SweepAngle,
-                // RectData, pen in the low flag byte. The
-                // DataSize is fixed per form; anything else
-                // is malformed.
+                // EmfPlusFillPie (MS-EMFPLUS 2.3.4.18):
+                // BrushId, StartAngle, SweepAngle,
+                // RectData (S inline brush, C compressed
+                // rect, fourteen X bits). EmfPlusDrawPie
+                // (2.3.4.12) / EmfPlusDrawArc (2.3.4.2):
+                // StartAngle, SweepAngle, RectData, pen in
+                // the low flag byte (C compressed rect,
+                // the other high-byte bits X). X bits MUST
+                // be ignored; the DataSize is fixed per
+                // form and anything else is malformed.
                 0x4010..=0x4012 => {
                     let m = self.xform()?;
                     let rect_size = if flags & 0x4000 != 0 { 8 } else { 16 };
                     if kind == 0x4010 {
-                        if flags & !0xC000 != 0 || body.len() != 12 + rect_size {
+                        if body.len() != 12 + rect_size {
                             return None;
                         }
                         let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
@@ -14012,7 +14021,7 @@ impl EmfPlusState {
                         )?;
                         draws.push(self.shape(geom, Some(brush), None));
                     } else {
-                        if flags & !0x40FF != 0 || body.len() != 8 + rect_size {
+                        if body.len() != 8 + rect_size {
                             return None;
                         }
                         // An anisotropic tip is reproduced
@@ -14098,10 +14107,12 @@ impl EmfPlusState {
                     let (figures, _) = self.path_figures(flags, m)?;
                     draws.push(self.shape(MetafileGeom::Path(figures), None, Some(pen)));
                 }
-                // EmfPlusFillClosedCurve: BrushId, Tension,
-                // Count, PointData. Flags: S inline brush,
-                // C compressed, F (0x2000) winding fill,
-                // P relative points.
+                // EmfPlusFillClosedCurve (MS-EMFPLUS
+                // 2.3.4.15): BrushId, Tension, Count,
+                // PointData. Flags: S inline brush, C
+                // compressed, W (0x2000) winding fill, P
+                // relative points; the X bits MUST be
+                // ignored.
                 0x4016 => {
                     let tension = emf_plus_f32(body, 4)?;
                     let count = rd_u32(body, 8)? as usize;
@@ -14110,10 +14121,8 @@ impl EmfPlusState {
                     }
                     let m = self.xform()?;
                     let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
-                    let points = Self::device_points(
-                        m,
-                        Self::points(flags, body.get(12..)?, count, 0xE800)?,
-                    )?;
+                    let points =
+                        Self::device_points(m, Self::points(flags, body.get(12..)?, count)?)?;
                     let mut poly = Self::cardinal_line(&points, tension, true, 0, count)?;
                     // The closing segment ends back at the
                     // start; the polygon fill closes itself.
@@ -14142,10 +14151,8 @@ impl EmfPlusState {
                     // flattened curve segment by segment
                     // at each segment's support width.
                     let pen = self.pen(flags, m)?;
-                    let points = Self::device_points(
-                        m,
-                        Self::points(flags, body.get(8..)?, count, 0x48FF)?,
-                    )?;
+                    let points =
+                        Self::device_points(m, Self::points(flags, body.get(8..)?, count)?)?;
                     let mut line = Self::cardinal_line(&points, tension, true, 0, count)?;
                     // A closed figure, not an open line
                     // returning to its start: stroke it
@@ -14186,7 +14193,11 @@ impl EmfPlusState {
                     let pen = self.pen(flags, m)?;
                     let points = Self::device_points(
                         m,
-                        Self::points(flags, body.get(16..)?, count, 0x40FF)?,
+                        // DrawCurve has no P form
+                        // (2.3.4.5): the P position is
+                        // an X bit there, so clear it
+                        // before the form check.
+                        Self::points(flags & !0x0800, body.get(16..)?, count)?,
                     )?;
                     let line = Self::cardinal_line(
                         &points,
@@ -14210,10 +14221,8 @@ impl EmfPlusState {
                     // flattened curve segment by segment
                     // at each segment's support width.
                     let pen = self.pen(flags, m)?;
-                    let points = Self::device_points(
-                        m,
-                        Self::points(flags, body.get(4..)?, count, 0x48FF)?,
-                    )?;
+                    let points =
+                        Self::device_points(m, Self::points(flags, body.get(4..)?, count)?)?;
                     let segments: Vec<[(f64, f64); 4]> = (0..count - 1)
                         .step_by(3)
                         .map(|i| [points[i], points[i + 1], points[i + 2], points[i + 3]])
@@ -30515,8 +30524,9 @@ mod tests {
         assert_eq!(px(&decoded, 0, 2), white);
         // Outside the subset / malformed: a Bezier count that
         // is not 3n+1, negative tension, a DrawCurve range
-        // past the points, a closed curve of two points, and
-        // an unknown flag bit all fail cleanly.
+        // past the points, and a closed curve of two points
+        // all fail cleanly. (The 0x2000 flag bit here is X,
+        // reserved and ignored; see the reserved-X fixture.)
         let mut bad_beziers = dwords(&[5]);
         bad_beziers.extend_from_slice(&floats(&[0.0; 10]));
         let mut bad_tension = dwords(&[0xFF00_00C8]);
@@ -30529,14 +30539,11 @@ mod tests {
         let mut bad_closed = floats(&[0.0]);
         bad_closed.extend_from_slice(&dwords(&[2]));
         bad_closed.extend_from_slice(&floats(&[0.0, 0.0, 3.0, 0.0]));
-        let mut bad_flag = dwords(&[4]);
-        bad_flag.extend_from_slice(&floats(&[0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 0.0]));
         for bad in [
             plus(0x4019, 0x0001, &bad_beziers),
             plus(0x4016, 0x8000, &bad_tension),
             plus(0x4018, 0x0001, &bad_range),
             plus(0x4017, 0x0001, &bad_closed),
-            plus(0x4019, 0x2001, &bad_flag),
         ] {
             let mut stream = base();
             stream.extend_from_slice(&bad);
@@ -30674,16 +30681,14 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
         assert_eq!(px(&decoded, 2, 2), blue);
         assert_eq!(px(&decoded, 0, 0), white);
-        // Malformed: an unknown FillPie flag bit, a DrawArc
-        // body short of the rect, and a negative-width rect
-        // all fail cleanly.
-        let mut bad_flag = dwords(&[0xFF00_00C8]);
-        bad_flag.extend_from_slice(&floats(&[0.0, 90.0, 0.0, 0.0, 4.0, 3.0]));
+        // Malformed: a DrawArc body short of the rect and a
+        // negative-width rect fail cleanly. (Flag bits past
+        // S/C are X, reserved and ignored; see the
+        // reserved-X fixture.)
         let bad_size = floats(&[0.0, 90.0, 0.0, 0.0]);
         let mut bad_rect = dwords(&[0xFF00_00C8]);
         bad_rect.extend_from_slice(&floats(&[0.0, 90.0, 4.0, 0.0, -4.0, 3.0]));
         for bad in [
-            plus(0x4010, 0xA000, &bad_flag),
             plus(0x4012, 0x0001, &bad_size),
             plus(0x4010, 0x8000, &bad_rect),
         ] {
@@ -31596,6 +31601,372 @@ mod tests {
             plus(0x4015, 0xFF40, &dwords(&[1])),
         ])
         .is_none());
+    }
+
+    /// EMF+ reserved X flag bits, pie/arc and point-array
+    /// records (ENG-4): MS-EMFPLUS lays Flags out as
+    /// EmfPlusFillPie (2.3.4.18) S/C then fourteen X bits;
+    /// EmfPlusDrawPie (2.3.4.12) and EmfPlusDrawArc
+    /// (2.3.4.2) X/C, six X bits, ObjectId byte;
+    /// EmfPlusDrawLines (2.3.4.10) X/C/L/X/P, three X
+    /// bits, ObjectId; EmfPlusFillPolygon (2.3.4.19)
+    /// S/C, two X, P, eleven X; EmfPlusFillClosedCurve
+    /// (2.3.4.15) S/C/W/X/P, eleven X;
+    /// EmfPlusDrawClosedCurve (2.3.4.4) and
+    /// EmfPlusDrawBeziers (2.3.4.3) X/C, two X, P, three
+    /// X, ObjectId; EmfPlusDrawCurve (2.3.4.5) X/C, six
+    /// X (no P form: the P position is itself X),
+    /// ObjectId; EmfPlusDrawImage (2.3.4.8) X/C, six X,
+    /// ObjectId; EmfPlusDrawImagePoints (2.3.4.9)
+    /// X/C/E/X/P, three X, ObjectId. X is "Reserved and
+    /// MUST be ignored" in every one, so any X subset
+    /// paints exactly as the same record with X clear.
+    /// The semantic bits keep their meaning with X set:
+    /// S/C/P/W still select the brush/point/winding form,
+    /// an ObjectId or BrushId past 63 still fails, the
+    /// DrawLines L (close) and DrawImagePoints E
+    /// (effect) bits are not X and still fail cleanly
+    /// (neither is reproduced), and a C bit that
+    /// disagrees with the body size still fails.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_reserved_x_bits_pie_points() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, blue, white) = ([200, 0, 0], [0, 200, 0], [0, 0, 200], [255, 255, 255]);
+        // Brush object 0 (solid green), pen object 1 (red,
+        // width 1), image object 2 (2x2: red, green /
+        // blue, white in stored BGRA).
+        let base = || {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+            pen_data.extend_from_slice(&floats(&[1.0]));
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut image_data = dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]);
+            image_data.extend_from_slice(&dwords(&[
+                0xFFFF_0000,
+                0xFF00_FF00,
+                0xFF00_00FF,
+                0xFFFF_FFFF,
+            ]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0100,
+                &dwords(&[0xDBC0_1002, 0, 0xFF00_C800]),
+            ));
+            stream.extend_from_slice(&plus(0x4008, 0x0201, &pen_data));
+            stream.extend_from_slice(&plus(0x4008, 0x0502, &image_data));
+            stream
+        };
+        let scene = |record: &[u8]| {
+            let mut stream = base();
+            stream.extend_from_slice(record);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // One asymmetric record per type, built from its
+        // flags, with the X mask that type reserves and a
+        // pixel the plain form paints (so the baseline is
+        // never a blank canvas that any failure could
+        // match).
+        let tri = [0.0f32, 0.0, 3.0, 0.0, 0.0, 2.0];
+        let cases: Vec<(
+            &str,
+            u16,
+            Box<dyn Fn(u16) -> Vec<u8>>,
+            (usize, usize),
+            [u8; 3],
+        )> = vec![
+            (
+                "FillPie inline",
+                0x3FFF,
+                Box::new(move |flags| {
+                    let mut data = dwords(&[0xFF00_00C8]);
+                    data.extend_from_slice(&floats(&[0.0, 90.0, 0.0, 0.0, 4.0, 3.0]));
+                    plus(0x4010, 0x8000 | flags, &data)
+                }),
+                (3, 1),
+                blue,
+            ),
+            (
+                "FillPie object brush",
+                0x3FFF,
+                Box::new(move |flags| {
+                    let mut data = dwords(&[0]);
+                    data.extend_from_slice(&floats(&[0.0, 90.0, 0.0, 0.0, 4.0, 3.0]));
+                    plus(0x4010, flags, &data)
+                }),
+                (3, 1),
+                green,
+            ),
+            (
+                "DrawPie",
+                0xB700,
+                Box::new(move |flags| {
+                    plus(
+                        0x4011,
+                        flags | 1,
+                        &floats(&[90.0, 90.0, 0.0, 0.0, 4.0, 3.0]),
+                    )
+                }),
+                (0, 1),
+                red,
+            ),
+            (
+                "DrawArc",
+                0xB700,
+                Box::new(move |flags| {
+                    plus(
+                        0x4012,
+                        flags | 1,
+                        &floats(&[0.0, 180.0, 0.0, 0.0, 4.0, 3.0]),
+                    )
+                }),
+                (3, 1),
+                red,
+            ),
+            (
+                "DrawLines",
+                0x9700,
+                Box::new(move |flags| {
+                    let mut data = dwords(&[3]);
+                    data.extend_from_slice(&floats(&tri));
+                    plus(0x400D, flags | 1, &data)
+                }),
+                (1, 0),
+                red,
+            ),
+            (
+                "FillPolygon",
+                0x37FF,
+                Box::new(move |flags| {
+                    let mut data = dwords(&[0xFF00_00C8, 3]);
+                    data.extend_from_slice(&floats(&tri));
+                    plus(0x400C, 0x8000 | flags, &data)
+                }),
+                (0, 0),
+                blue,
+            ),
+            (
+                "FillClosedCurve",
+                0x17FF,
+                Box::new(move |flags| {
+                    let mut data = dwords(&[0xFF00_00C8]);
+                    data.extend_from_slice(&floats(&[0.0]));
+                    data.extend_from_slice(&dwords(&[3]));
+                    data.extend_from_slice(&floats(&tri));
+                    plus(0x4016, 0x8000 | flags, &data)
+                }),
+                (0, 0),
+                blue,
+            ),
+            (
+                "DrawClosedCurve",
+                0xB700,
+                Box::new(move |flags| {
+                    let mut data = floats(&[0.0]);
+                    data.extend_from_slice(&dwords(&[3]));
+                    data.extend_from_slice(&floats(&tri));
+                    plus(0x4017, flags | 1, &data)
+                }),
+                (1, 0),
+                red,
+            ),
+            (
+                "DrawCurve",
+                0xBF00,
+                Box::new(move |flags| {
+                    let mut data = floats(&[0.0]);
+                    data.extend_from_slice(&dwords(&[0, 2, 3]));
+                    data.extend_from_slice(&floats(&tri));
+                    plus(0x4018, flags | 1, &data)
+                }),
+                (1, 0),
+                red,
+            ),
+            (
+                "DrawBeziers",
+                0xB700,
+                Box::new(move |flags| {
+                    let mut data = dwords(&[4]);
+                    data.extend_from_slice(&floats(&[0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 2.0]));
+                    plus(0x4019, flags | 1, &data)
+                }),
+                (0, 0),
+                red,
+            ),
+            (
+                "DrawImage",
+                0xB700,
+                Box::new(move |flags| {
+                    let mut data = dwords(&[0, 2]);
+                    data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0, 1.0, 0.0, 2.0, 2.0]));
+                    plus(0x401A, flags | 2, &data)
+                }),
+                (1, 0),
+                [255, 0, 0],
+            ),
+            (
+                "DrawImagePoints",
+                0x9700,
+                Box::new(move |flags| {
+                    let mut data = dwords(&[0, 2]);
+                    data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+                    data.extend_from_slice(&dwords(&[3]));
+                    data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 0.0, 1.0, 2.0]));
+                    plus(0x401B, flags | 2, &data)
+                }),
+                (0, 0),
+                [255, 0, 0],
+            ),
+        ];
+        for (name, x_mask, build, (x, y), want) in &cases {
+            let baseline = scene(&build(0)).unwrap();
+            assert_eq!(px(&baseline, *x, *y), *want, "{name} baseline");
+            assert_eq!(px(&baseline, 3, 2), white, "{name} baseline corner");
+            // Every single X bit, the all-X word, and an
+            // alternating subset all paint the baseline.
+            let mut subsets = vec![*x_mask, x_mask & 0xAAAA];
+            for bit in 0..16 {
+                if x_mask & (1 << bit) != 0 {
+                    subsets.push(1 << bit);
+                }
+            }
+            for subset in subsets {
+                let img = scene(&build(subset)).unwrap();
+                assert_eq!(img.rgb24, baseline.rgb24, "{name} x {subset:#06x}");
+            }
+        }
+        // The compressed (C) forms keep C's meaning with X
+        // set: a compressed FillPie rect and compressed
+        // DrawLines points paint as their plain C forms.
+        let fill_pie_c = |flags: u16| {
+            let mut data = dwords(&[0xFF00_00C8]);
+            data.extend_from_slice(&floats(&[0.0, 90.0]));
+            for n in [0i16, 0, 4, 3] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x4010, flags, &data)
+        };
+        let baseline = scene(&fill_pie_c(0xC000)).unwrap();
+        assert_eq!(px(&baseline, 3, 1), blue);
+        assert_eq!(scene(&fill_pie_c(0xFFFF)).unwrap().rgb24, baseline.rgb24);
+        let lines_c = |flags: u16| {
+            let mut data = dwords(&[3]);
+            for n in [0i16, 0, 3, 0, 0, 2] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400D, flags, &data)
+        };
+        let baseline = scene(&lines_c(0x4001)).unwrap();
+        assert_eq!(px(&baseline, 1, 0), red);
+        assert_eq!(scene(&lines_c(0xD701)).unwrap().rgb24, baseline.rgb24);
+        // Relative (P) points keep P's meaning with X set,
+        // and C is undefined under P: the same relative
+        // DrawLines with C also set paints identically.
+        let lines_p = |flags: u16| {
+            let mut data = dwords(&[3]);
+            data.extend_from_slice(&[0u8, 0, 3, 0, 0xFD, 2, 0, 0]);
+            plus(0x400D, flags, &data)
+        };
+        let baseline = scene(&lines_p(0x0801)).unwrap();
+        assert_eq!(px(&baseline, 1, 0), red);
+        for flags in [0x9F01u16, 0xCF01, 0x4F01] {
+            assert_eq!(
+                scene(&lines_p(flags)).unwrap().rgb24,
+                baseline.rgb24,
+                "DrawLines relative flags {flags:#06x}"
+            );
+        }
+        // Winding (W) on FillClosedCurve keeps its meaning
+        // with X set.
+        let closed_w = |flags: u16| {
+            let mut data = dwords(&[0xFF00_00C8]);
+            data.extend_from_slice(&floats(&[0.0]));
+            data.extend_from_slice(&dwords(&[3]));
+            data.extend_from_slice(&floats(&tri));
+            plus(0x4016, flags, &data)
+        };
+        let baseline = scene(&closed_w(0xA000)).unwrap();
+        assert_eq!(px(&baseline, 0, 0), blue);
+        assert_eq!(scene(&closed_w(0xB7FF)).unwrap().rgb24, baseline.rgb24);
+        // Semantic fields still bite with X set: pen,
+        // image and brush ids past 63, a wrong-type pen
+        // (brush 0), the DrawLines L bit and the
+        // DrawImagePoints E bit (semantics, not X), a
+        // FillPie C bit over a float-sized body, and
+        // DrawCurve relative-sized points (it has no P
+        // form, so the size cannot agree) all fail
+        // cleanly.
+        let mut draw_pie_bad = floats(&[90.0, 90.0, 0.0, 0.0, 4.0, 3.0]);
+        draw_pie_bad.truncate(24);
+        let mut fill_pie_bad_brush = dwords(&[64]);
+        fill_pie_bad_brush.extend_from_slice(&floats(&[0.0, 90.0, 0.0, 0.0, 4.0, 3.0]));
+        let mut lines = dwords(&[3]);
+        lines.extend_from_slice(&floats(&tri));
+        let mut curve_relative = floats(&[0.0]);
+        curve_relative.extend_from_slice(&dwords(&[0, 2, 3]));
+        curve_relative.extend_from_slice(&[0u8, 0, 3, 0, 0xFD, 2, 0, 0]);
+        let mut image_points = dwords(&[0, 2]);
+        image_points.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+        image_points.extend_from_slice(&dwords(&[3]));
+        image_points.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 0.0, 1.0, 2.0]));
+        let mut image = dwords(&[0, 2]);
+        image.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0, 1.0, 0.0, 2.0, 2.0]));
+        for bad in [
+            plus(0x4011, 0xB740, &draw_pie_bad),
+            plus(0x4012, 0xB700, &draw_pie_bad),
+            plus(0x4010, 0x3FFF, &fill_pie_bad_brush),
+            plus(0x400D, 0x9740, &lines),
+            plus(0x400D, 0x2701, &lines),
+            plus(0x401B, 0xB702, &image_points),
+            plus(0x401B, 0x9740, &image_points),
+            plus(0x401A, 0xB740, &image),
+            plus(0x4010, 0xFFFF, &{
+                let mut data = dwords(&[0xFF00_00C8]);
+                data.extend_from_slice(&floats(&[0.0, 90.0, 0.0, 0.0, 4.0, 3.0]));
+                data
+            }),
+            plus(0x4018, 0xBF01, &curve_relative),
+        ] {
+            assert!(scene(&bad).is_none());
+        }
     }
 
     /// WMF RecordType inventory (ENG-4): MS-WMF 2.1.1.1
