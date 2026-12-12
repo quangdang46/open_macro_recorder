@@ -11663,14 +11663,20 @@ impl EmfPlusState {
 
     /// Rectangles of a FillRects/DrawRects record (data after
     /// the fixed fields): compressed EmfPlusRect (i16) when
-    /// the C flag (0x4000) is set, else EmfPlusRectF.
+    /// the C flag (0x4000) is set, else EmfPlusRectF. The
+    /// DataSize formulas in MS-EMFPLUS 2.3.4.20/2.3.4.13
+    /// (and the fixed sizes of the ellipse, pie/arc and
+    /// DrawImage records that share this helper) leave no
+    /// trailing field, so the data must be exactly Count
+    /// rectangles -- a longer body, or a C bit that
+    /// disagrees with the byte count, is malformed.
     fn rects(flags: u16, data: &[u8], count: usize) -> Option<Vec<(f64, f64, f64, f64)>> {
         if count == 0 || count > 0x10000 {
             return None;
         }
         let compressed = flags & 0x4000 != 0;
         let size = if compressed { 8 } else { 16 };
-        if data.len() < count.checked_mul(size)? {
+        if data.len() != count.checked_mul(size)? {
             return None;
         }
         (0..count)
@@ -13895,7 +13901,9 @@ impl EmfPlusState {
                 }
                 // EmfPlusClear (MS-EMFPLUS 2.3.4.1): fill
                 // the whole canvas; Flags are not used and
-                // MUST be ignored.
+                // MUST be ignored. DataSize MUST be 4 (the
+                // Color alone), so a longer or shorter body
+                // is malformed.
                 // ignoring clip/transform/compositing mode.
                 // Clear sets every pixel to the ARGB colour;
                 // the raster here is opaque, so the RGB is
@@ -13903,6 +13911,9 @@ impl EmfPlusState {
                 // tracked (a later source-over draw blends
                 // against the cleared RGB).
                 0x4009 => {
+                    if body.len() != 4 {
+                        return None;
+                    }
                     let (color, _alpha) = emf_plus_argb(rd_u32(body, 0)?);
                     let (cx, cy, cw, ch) = self.canvas;
                     let mut draw = self.shape(
@@ -32757,6 +32768,227 @@ mod tests {
             recs.extend_from_slice(&wmf_record(0xFF00 | low, &words(&[0, 0, 0, 0])));
             assert!(decode(&recs).is_none(), "low byte {low:#x}");
         }
+    }
+
+    /// Exact DataSize of the EMF+ Clear/rect/ellipse
+    /// records (ENG-4): MS-EMFPLUS fixes DataSize per
+    /// record -- Clear (2.3.4.1) MUST be 4, FillRects
+    /// (2.3.4.20) 8 + Count * (8 compressed / 16 float),
+    /// DrawRects (2.3.4.13) 4 + Count * (8 / 16),
+    /// FillEllipse (2.3.4.16) 12 / 20 and DrawEllipse
+    /// (2.3.4.7) 8 / 16 by the C bit -- with no trailing
+    /// field, so bytes past the formula (or a C bit that
+    /// disagrees with the byte count) are malformed and
+    /// fail the decode cleanly, as the pie/arc records
+    /// already do. The compressed and float forms of one
+    /// asymmetric scene paint pixel-identically.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_rect_datasize() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            // Size is 32-bit aligned; DataSize is the exact
+            // byte count handed to the record handler.
+            v.extend_from_slice(&(((12 + data.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v.resize((v.len() + 3) & !3, 0xA5);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let shorts = |ns: &[i16]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, blue, white) = ([200, 0, 0], [0, 0, 200], [255, 255, 255]);
+        // Pen object 1 (red, width 1); fills use an inline
+        // blue brush (S bit) so no brush object is needed.
+        let base = || {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+            pen_data.extend_from_slice(&floats(&[1.0]));
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&plus(0x4008, 0x0201, &pen_data));
+            stream
+        };
+        let scene = |record: &[u8]| {
+            let mut stream = base();
+            stream.extend_from_slice(record);
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // (name, float-form record, compressed-form record
+        // or None for Clear, painted pixel, its colour).
+        // Geometries are asymmetric on the 4x3 canvas and
+        // leave the south-east corner white (Clear paints
+        // it blue like every other pixel).
+        let fill_rects_f = {
+            let mut data = dwords(&[0xFF00_00C8, 2]);
+            data.extend_from_slice(&floats(&[2.0, 0.0, 1.0, 2.0, 0.0, 2.0, 2.0, 1.0]));
+            data
+        };
+        let fill_rects_c = {
+            let mut data = dwords(&[0xFF00_00C8, 2]);
+            data.extend_from_slice(&shorts(&[2, 0, 1, 2, 0, 2, 2, 1]));
+            data
+        };
+        let draw_rects_f = {
+            let mut data = dwords(&[2]);
+            data.extend_from_slice(&floats(&[1.0, 0.0, 2.0, 2.0, 0.0, 2.0, 1.0, 1.0]));
+            data
+        };
+        let draw_rects_c = {
+            let mut data = dwords(&[2]);
+            data.extend_from_slice(&shorts(&[1, 0, 2, 2, 0, 2, 1, 1]));
+            data
+        };
+        let fill_ellipse_f = {
+            let mut data = dwords(&[0xFF00_00C8]);
+            data.extend_from_slice(&floats(&[0.0, 1.0, 3.0, 2.0]));
+            data
+        };
+        let fill_ellipse_c = {
+            let mut data = dwords(&[0xFF00_00C8]);
+            data.extend_from_slice(&shorts(&[0, 1, 3, 2]));
+            data
+        };
+        let cases: Vec<(
+            &str,
+            u16,
+            u16,
+            Vec<u8>,
+            Option<(u16, Vec<u8>)>,
+            (usize, usize),
+            [u8; 3],
+        )> = vec![
+            (
+                "Clear",
+                0x4009,
+                0,
+                dwords(&[0xFF00_00C8]),
+                None,
+                (0, 0),
+                blue,
+            ),
+            (
+                "FillRects",
+                0x400A,
+                0x8000,
+                fill_rects_f,
+                Some((0xC000, fill_rects_c)),
+                (2, 1),
+                blue,
+            ),
+            (
+                "DrawRects",
+                0x400B,
+                0x0001,
+                draw_rects_f,
+                Some((0x4001, draw_rects_c)),
+                (1, 0),
+                red,
+            ),
+            (
+                "FillEllipse",
+                0x400E,
+                0x8000,
+                fill_ellipse_f,
+                Some((0xC000, fill_ellipse_c)),
+                (1, 1),
+                blue,
+            ),
+            (
+                "DrawEllipse",
+                0x400F,
+                0x0001,
+                floats(&[0.0, 1.0, 3.0, 2.0]),
+                Some((0x4001, shorts(&[0, 1, 3, 2]))),
+                (1, 1),
+                red,
+            ),
+        ];
+        for (name, kind, flags, data, compressed, (x, y), colour) in &cases {
+            let img = scene(&plus(*kind, *flags, data)).unwrap();
+            assert_eq!(px(&img, *x, *y), *colour, "{name} painted");
+            let corner = if *name == "Clear" { blue } else { white };
+            assert_eq!(px(&img, 3, 2), corner, "{name} corner");
+            if let Some((c_flags, c_data)) = compressed {
+                let c_img = scene(&plus(*kind, *c_flags, c_data)).unwrap();
+                assert_eq!(c_img.rgb24, img.rgb24, "{name} compressed == float");
+                // The C bit must agree with the byte count:
+                // float bytes under C (and the reverse) do
+                // not describe the record the flags claim.
+                assert!(
+                    scene(&plus(*kind, *c_flags, data)).is_none(),
+                    "{name} float data under C"
+                );
+                assert!(
+                    scene(&plus(*kind, *flags, c_data)).is_none(),
+                    "{name} compressed data without C"
+                );
+            }
+            // Trailing bytes past the exact DataSize -- a
+            // whole extra dword or a single byte -- and a
+            // truncated body are malformed, never painted.
+            for extra in [&[0xA5; 4][..], &[0xA5; 1][..], &[0xA5; 8][..]] {
+                let mut long = data.clone();
+                long.extend_from_slice(extra);
+                assert!(
+                    scene(&plus(*kind, *flags, &long)).is_none(),
+                    "{name} trailing {} bytes",
+                    extra.len()
+                );
+            }
+            assert!(
+                scene(&plus(*kind, *flags, &data[..data.len() - 4])).is_none(),
+                "{name} truncated"
+            );
+        }
+        // Count must match the RectData actually present:
+        // two rects under Count 1 leave a trailing rect,
+        // and Count 3 over two rects runs off the end.
+        let mut one = dwords(&[0xFF00_00C8, 1]);
+        one.extend_from_slice(&floats(&[2.0, 0.0, 1.0, 2.0, 0.0, 2.0, 2.0, 1.0]));
+        assert!(scene(&plus(0x400A, 0x8000, &one)).is_none());
+        let mut three = dwords(&[0xFF00_00C8, 3]);
+        three.extend_from_slice(&floats(&[2.0, 0.0, 1.0, 2.0, 0.0, 2.0, 2.0, 1.0]));
+        assert!(scene(&plus(0x400A, 0x8000, &three)).is_none());
+        let mut draw_one = dwords(&[1]);
+        draw_one.extend_from_slice(&shorts(&[1, 0, 2, 2, 0, 2, 1, 1]));
+        assert!(scene(&plus(0x400B, 0x4001, &draw_one)).is_none());
     }
 
     /// EMF+ graphics containers (ENG-4): BeginContainer
