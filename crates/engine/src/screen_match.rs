@@ -13108,11 +13108,15 @@ impl EmfPlusState {
             // EmfPlusFont (2.2.1.3): Version, EmSize,
             // SizeUnit, FontStyleFlags, Reserved, Length,
             // then Length UTF-16 family-name characters
-            // (plus alignment padding). A malformed font
-            // stays unsupported and fails cleanly if a text
-            // record names it, inert otherwise.
+            // (plus alignment padding). The Version is an
+            // EmfPlusGraphicsVersion (2.2.2.19):
+            // MetafileSignature 0xDBC01 over GraphicsVersion
+            // 1 or 2 (2.1.1.12). A malformed font stays
+            // unsupported and fails cleanly if a text record
+            // names it, inert otherwise.
             6 => {
                 let well_formed = data.len() >= 24
+                    && matches!(rd_u32(data, 0), Some(0xDBC0_1001 | 0xDBC0_1002))
                     && emf_plus_f32(data, 4).is_some()
                     && rd_u32(data, 8).is_some_and(|unit| unit <= 6)
                     && rd_u32(data, 12).is_some_and(|style| style & !0xF == 0)
@@ -13134,15 +13138,26 @@ impl EmfPlusState {
             // Trimming, TabStopCount, RangeCount), then
             // StringFormatData: TabStopCount float tab stops
             // and RangeCount character ranges (two dwords
-            // each), plus alignment padding. Enum fields
-            // must be in range (StringAlignment 0..=2,
+            // each), plus alignment padding. The Version
+            // is an EmfPlusGraphicsVersion as for the font
+            // above; Language and DigitLanguage are 16-bit
+            // EmfPlusLanguageIdentifier values (2.2.2.23)
+            // in 4-byte fields, so their high halves must
+            // be zero (membership in the vendor-extensible
+            // LanguageIdentifier enumeration itself is not
+            // checked). Enum fields must be in range
+            // (StringAlignment 0..=2,
             // StringDigitSubstitution 0..=3, HotkeyPrefix
-            // 0..=2, StringTrimming 0..=5) and the format
-            // flags composed of the defined bits.
+            // 0..=2, StringTrimming 0..=5), the format
+            // flags composed of the defined bits, and the
+            // tab-stop floats finite like the fixed ones.
             7 => {
                 let dword = |off: usize| rd_u32(data, off);
                 let well_formed = data.len() >= 60
+                    && matches!(dword(0), Some(0xDBC0_1001 | 0xDBC0_1002))
                     && dword(4).is_some_and(|flags| flags & !0x8000_7C27 == 0)
+                    && dword(8).is_some_and(|language| language <= 0xFFFF)
+                    && dword(24).is_some_and(|language| language <= 0xFFFF)
                     && dword(12).is_some_and(|align| align <= 2)
                     && dword(16).is_some_and(|align| align <= 2)
                     && dword(20).is_some_and(|digit| digit <= 3)
@@ -13158,7 +13173,10 @@ impl EmfPlusState {
                             let end = 60usize
                                 .saturating_add(4 * tabs as usize)
                                 .saturating_add(8 * ranges as usize);
-                            end <= data.len() && data.len() - end < 4
+                            end <= data.len()
+                                && data.len() - end < 4
+                                && (0..tabs as usize)
+                                    .all(|i| emf_plus_f32(data, 60 + 4 * i).is_some())
                         }
                         _ => false,
                     };
@@ -27874,6 +27892,78 @@ mod tests {
             stream.extend_from_slice(&fill);
             let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream)));
             assert_eq!(decoded.is_some(), !named);
+        }
+        // The Version of both objects is an
+        // EmfPlusGraphicsVersion (MS-EMFPLUS 2.2.2.19):
+        // MetafileSignature 0xDBC01 over a GraphicsVersion
+        // of 1 or 2 (2.1.1.12), so 0xDBC01001 is as
+        // well-formed as the 0xDBC01002 above, while a
+        // zeroed, wrong-signature or unknown-version
+        // object is malformed. The string format's
+        // Language and DigitLanguage are 16-bit
+        // EmfPlusLanguageIdentifier values (2.2.2.23) in
+        // 4-byte fields, so 0x0409 is well-formed and a
+        // value with the high half set is not. A tab
+        // stop is a float like FirstTabOffset and the
+        // margins, so a non-finite one is malformed too.
+        let with_dword = |data: &[u8], off: usize, value: u32| {
+            let mut data = data.to_vec();
+            data[off..off + 4].copy_from_slice(&value.to_le_bytes());
+            data
+        };
+        for (font_obj, format_obj, well_formed) in [
+            (
+                plus(0x4008, 0x0601, &with_dword(&font_data, 0, 0xDBC0_1001)),
+                plus(0x4008, 0x0702, &with_dword(&format_data, 8, 0x0409)),
+                true,
+            ),
+            (
+                plus(0x4008, 0x0601, &with_dword(&font_data, 0, 0)),
+                format.clone(),
+                false,
+            ),
+            (
+                plus(0x4008, 0x0601, &with_dword(&font_data, 0, 0xDBC0_1003)),
+                format.clone(),
+                false,
+            ),
+            (
+                font.clone(),
+                plus(0x4008, 0x0702, &with_dword(&format_data, 0, 0x1234_1002)),
+                false,
+            ),
+            (
+                font.clone(),
+                plus(0x4008, 0x0702, &with_dword(&format_data, 8, 0x0001_0409)),
+                false,
+            ),
+            (
+                font.clone(),
+                plus(0x4008, 0x0702, &with_dword(&format_data, 24, 0xFFFF_FFFF)),
+                false,
+            ),
+            (
+                font.clone(),
+                plus(
+                    0x4008,
+                    0x0702,
+                    &with_dword(&format_data, 60, f32::NAN.to_bits()),
+                ),
+                false,
+            ),
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&brush);
+            stream.extend_from_slice(&font_obj);
+            stream.extend_from_slice(&format_obj);
+            stream.extend_from_slice(&draw_string);
+            stream.extend_from_slice(&fill);
+            let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream)));
+            assert_eq!(decoded.is_some(), well_formed);
+            if well_formed {
+                assert_eq!(&decoded.unwrap().rgb24[0..3], &[200, 0, 0]);
+            }
         }
     }
 
