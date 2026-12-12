@@ -10934,8 +10934,11 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 enum EmfPlusObject {
     Brush(EmfPlusBrush),
     Pen {
-        /// Embedded solid brush colour and its alpha.
-        color: ([u8; 3], u8),
+        /// Embedded brush (the BrushObject after the
+        /// PenData): solid, hatch, texture, path-gradient
+        /// or linear-gradient, resolved against the world
+        /// transform at each stroke as a fill brush is.
+        brush: EmfPlusBrush,
         width: f64,
         unit: u32,
         /// Dash on/off run lengths as multiples of the pen
@@ -11308,15 +11311,21 @@ impl EmfPlusState {
         &self,
         geom: MetafileGeom,
         fill: Option<MetafileBrush>,
-        pen: Option<(([u8; 3], u8), i64, Arc<[i64]>, MetafilePenStyle)>,
+        pen: Option<(
+            Option<MetafileBrush>,
+            ([u8; 3], u8),
+            i64,
+            Arc<[i64]>,
+            MetafilePenStyle,
+        )>,
     ) -> MetafileDraw {
         MetafileDraw::Shape(MetafileShape {
             geom,
             fill: fill.unwrap_or(MetafileBrush::Null),
             pen: match pen {
-                Some(((color, alpha), width, dash, style)) => MetafilePen::Solid {
+                Some((brush, (color, alpha), width, dash, style)) => MetafilePen::Solid {
                     color,
-                    brush: None,
+                    brush: brush.map(Box::new),
                     alpha,
                     width,
                     dash,
@@ -11339,10 +11348,7 @@ impl EmfPlusState {
     }
 
     /// Brush named by a fill record: inline ARGB when the S
-    /// flag (0x8000) is set, else an object-table brush. A
-    /// linear gradient resolves its rect against the
-    /// transform `m` in effect for the fill, into the
-    /// device-space coefficients `brush_pixel` samples.
+    /// flag (0x8000) is set, else an object-table brush.
     fn brush(&self, flags: u16, brush_id: u32, m: [f64; 6]) -> Option<MetafileBrush> {
         // SourceCopy overwrites the canvas, which on the
         // opaque raster is an alpha-255 fill.
@@ -11358,25 +11364,38 @@ impl EmfPlusState {
             return None;
         }
         match self.objects.get(brush_id as usize)? {
-            Some(EmfPlusObject::Brush(EmfPlusBrush::Solid((color, alpha)))) => {
-                Some(MetafileBrush::Solid {
-                    color: *color,
-                    alpha: if copy { 255 } else { *alpha },
-                })
-            }
+            Some(EmfPlusObject::Brush(brush)) => self.resolve_brush(brush, m),
+            _ => None,
+        }
+    }
+
+    /// One recorded brush resolved into the device-space
+    /// form `brush_pixel` samples, against the world/page
+    /// transform `m` in effect for the fill or stroke: a
+    /// linear gradient resolves its rect against `m`, a
+    /// texture/path gradient inverts it (with the brush
+    /// transform composed inside), and a hatch stays
+    /// device-space against the rendering origin. A pen's
+    /// embedded brush resolves exactly as a fill brush
+    /// does (EmfPlusPen BrushObject, MS-EMFPLUS 2.2.1.7).
+    fn resolve_brush(&self, brush: &EmfPlusBrush, m: [f64; 6]) -> Option<MetafileBrush> {
+        let copy = self.graphics().compositing_copy;
+        match brush {
+            EmfPlusBrush::Solid((color, alpha)) => Some(MetafileBrush::Solid {
+                color: *color,
+                alpha: if copy { 255 } else { *alpha },
+            }),
             // A hatch pattern is device-space: it resolves
             // against the rendering origin at fill time
             // (carried as the shape's brush origin), not
             // the world transform.
-            Some(EmfPlusObject::Brush(EmfPlusBrush::Hatch { style, fore, back })) => {
-                Some(MetafileBrush::HatchPlus {
-                    style: *style,
-                    fore: *fore,
-                    back: *back,
-                    copy,
-                })
-            }
-            Some(EmfPlusObject::Brush(EmfPlusBrush::LinearGradient {
+            EmfPlusBrush::Hatch { style, fore, back } => Some(MetafileBrush::HatchPlus {
+                style: *style,
+                fore: *fore,
+                back: *back,
+                copy,
+            }),
+            EmfPlusBrush::LinearGradient {
                 wrap,
                 rect,
                 start,
@@ -11385,7 +11404,7 @@ impl EmfPlusState {
                 stops,
                 blend,
                 gamma,
-            })) => {
+            } => {
                 let (rx, ry, w, h) = *rect;
                 // The brush transform maps brush-local
                 // coordinates into world space, inside the
@@ -11435,14 +11454,14 @@ impl EmfPlusState {
                     copy,
                 })
             }
-            Some(EmfPlusObject::Brush(EmfPlusBrush::Texture {
+            EmfPlusBrush::Texture {
                 wrap,
                 transform,
                 do_not_transform,
                 pixels,
                 width,
                 height,
-            })) => {
+            } => {
                 // As the gradient: the brush transform maps
                 // image coordinates into world space, inside
                 // the fill's world/page transform; a device
@@ -11479,7 +11498,7 @@ impl EmfPlusState {
                     copy,
                 })
             }
-            Some(EmfPlusObject::Brush(EmfPlusBrush::PathGradient {
+            EmfPlusBrush::PathGradient {
                 center,
                 surround,
                 boundary_colors,
@@ -11491,7 +11510,7 @@ impl EmfPlusState {
                 focus,
                 gamma,
                 wrap,
-            })) => {
+            } => {
                 // As the other brushes: the brush transform
                 // maps brush space into world space, inside
                 // the fill's world/page transform; a device
@@ -11530,18 +11549,26 @@ impl EmfPlusState {
                     copy,
                 })
             }
-            _ => None,
         }
     }
 
-    /// Pen named by a draw record's low flag byte, as a
-    /// device colour/width. A world-unit width scales with
-    /// the transform; other units convert at the header DPI.
+    /// Pen named by a draw record's low flag byte: its
+    /// embedded brush resolved against `m` (a solid
+    /// embedded brush as the plain colour/alpha, a
+    /// non-solid one as the per-pixel brush) and its
+    /// device width. A world-unit width scales with the
+    /// transform; other units convert at the header DPI.
     fn pen(
         &self,
         flags: u16,
         m: [f64; 6],
-    ) -> Option<(([u8; 3], u8), i64, Arc<[i64]>, MetafilePenStyle)> {
+    ) -> Option<(
+        Option<MetafileBrush>,
+        ([u8; 3], u8),
+        i64,
+        Arc<[i64]>,
+        MetafilePenStyle,
+    )> {
         self.pen_by_id((flags & 0xFF) as usize, m)
     }
 
@@ -11549,13 +11576,19 @@ impl EmfPlusState {
         &self,
         id: usize,
         m: [f64; 6],
-    ) -> Option<(([u8; 3], u8), i64, Arc<[i64]>, MetafilePenStyle)> {
+    ) -> Option<(
+        Option<MetafileBrush>,
+        ([u8; 3], u8),
+        i64,
+        Arc<[i64]>,
+        MetafilePenStyle,
+    )> {
         if id > 63 {
             return None;
         }
         match self.objects.get(id)? {
             Some(EmfPlusObject::Pen {
-                color,
+                brush,
                 width,
                 unit,
                 dash,
@@ -11646,14 +11679,29 @@ impl EmfPlusState {
                 };
                 let custom_start = arrow(custom_start)?;
                 let custom_end = arrow(custom_end)?;
-                let (rgb, alpha) = *color;
-                let alpha = if self.graphics().compositing_copy {
-                    255
-                } else {
-                    alpha
+                // A solid embedded brush paints as the
+                // plain colour/alpha (SourceCopy forcing
+                // alpha 255, as for a fill); a non-solid
+                // one resolves per pixel exactly as a
+                // fill brush, its own alpha/copy rule
+                // carried in the resolved form.
+                let (brush, color) = match brush {
+                    EmfPlusBrush::Solid((rgb, alpha)) => (
+                        None,
+                        (
+                            *rgb,
+                            if self.graphics().compositing_copy {
+                                255
+                            } else {
+                                *alpha
+                            },
+                        ),
+                    ),
+                    brush => (Some(self.resolve_brush(brush, m)?), ([0, 0, 0], 255)),
                 };
                 Some((
-                    (rgb, alpha),
+                    brush,
+                    color,
                     (device as i64).max(1),
                     Arc::from(runs),
                     MetafilePenStyle {
@@ -13400,10 +13448,34 @@ impl EmfPlusState {
         })
     }
 
+    /// One EmfPlusBrush (MS-EMFPLUS 2.2.1.1) after its
+    /// version dword, which the caller has validated (a
+    /// standalone brush object) or synthesised (a pen's
+    /// embedded BrushObject, whose recorded framing is
+    /// BrushType+BrushData with no version): BrushType
+    /// (2.1.1.3) then that type's BrushData -- solid (0),
+    /// hatch (1), texture (2), path gradient (3) and
+    /// linear gradient (4) are reproduced, including
+    /// their optional data, each parser requiring the
+    /// data to end exactly. An unknown type, a brush
+    /// truncated before its BrushType, or a malformed
+    /// BrushData returns `None`.
+    fn parse_brush(data: &[u8]) -> Option<EmfPlusBrush> {
+        match rd_u32(data, 4)? {
+            0 if data.len() == 12 => Some(EmfPlusBrush::Solid(emf_plus_argb(rd_u32(data, 8)?))),
+            1 => Self::hatch_brush(data),
+            2 => Self::texture_brush(data),
+            3 => Self::path_gradient_brush(data),
+            4 => Self::linear_gradient_brush(data),
+            _ => None,
+        }
+    }
+
     /// EmfPlusPen: version, type, then EmfPlusPenData
-    /// (PenDataFlags, PenUnit, PenWidth, optional data,
-    /// embedded brush type+data; only a solid embedded
-    /// brush is reproduced). Optional data is walked in
+    /// (PenDataFlags, PenUnit, PenWidth, optional data)
+    /// and the embedded BrushObject (BrushType+BrushData
+    /// of any reproduced brush form; see the tail of
+    /// this fn). Optional data is walked in
     /// the MS-EMFPLUS EmfPlusPenOptionalData order
     /// (transform, start/end cap, join, miter limit, line
     /// style, dashed-line cap, dash offset, dashed-line
@@ -13493,9 +13565,9 @@ impl EmfPlusState {
     /// (round/diamond/arrow, whose size the spec leaves
     /// at SHOULD), NoAnchor, an unknown cap/join/
     /// alignment/dashed-line cap, a non-positive miter
-    /// limit, an odd custom pattern, a non-solid embedded
-    /// brush — returns `None`, stored unsupported and
-    /// failing cleanly if the pen is used.
+    /// limit, an odd custom pattern, an unknown or
+    /// malformed embedded brush — returns `None`, stored
+    /// unsupported and failing cleanly if the pen is used.
     fn pen_object(&self, data: &[u8]) -> Option<EmfPlusObject> {
         // EmfPlusPen Type (MS-EMFPLUS 2.2.1.7) MUST be
         // zero; any other value is unsupported, inert
@@ -13818,11 +13890,25 @@ impl EmfPlusState {
             // arms), as without a tip.
             return None;
         }
-        if rd_u32(data, off)? != 0 || off + 8 != data.len() {
-            return None; // embedded brush must be solid and end the object
-        }
+        // The BrushObject ending the pen (MS-EMFPLUS
+        // 2.2.1.7): a BrushType (2.1.1.3) and that type's
+        // BrushData, in the same framing as the solid
+        // embedded brush -- no second graphics-version
+        // dword, although 2.2.1.7 names the field an
+        // EmfPlusBrush object (2.2.1.1, whose standalone
+        // form carries one); which framing a writer that
+        // follows the spec text literally produces is
+        // unverified (DOC-20). Every BrushType the brush
+        // subset reproduces is accepted here, parsed by
+        // the same code as a standalone brush object
+        // (the dummy version dword the parsers skip is
+        // prepended); an unknown type or a malformed /
+        // trailing BrushData leaves the pen unsupported.
+        let mut embedded = vec![0u8; 4];
+        embedded.extend_from_slice(data.get(off..)?);
+        let brush = Self::parse_brush(&embedded)?;
         Some(EmfPlusObject::Pen {
-            color: emf_plus_argb(rd_u32(data, off + 4)?),
+            brush,
             width,
             unit,
             dash,
@@ -13864,27 +13950,13 @@ impl EmfPlusState {
             // before its BrushType is unsupported like
             // any other brush malformation, inert until
             // used, not a decode failure.
-            1 => match rd_u32(data, 4).unwrap_or(u32::MAX) {
-                0 if data.len() == 12 => {
-                    EmfPlusObject::Brush(EmfPlusBrush::Solid(emf_plus_argb(rd_u32(data, 8)?)))
-                }
-                1 => Self::hatch_brush(data)
-                    .map(EmfPlusObject::Brush)
-                    .unwrap_or(EmfPlusObject::Unsupported),
-                2 => Self::texture_brush(data)
-                    .map(EmfPlusObject::Brush)
-                    .unwrap_or(EmfPlusObject::Unsupported),
-                3 => Self::path_gradient_brush(data)
-                    .map(EmfPlusObject::Brush)
-                    .unwrap_or(EmfPlusObject::Unsupported),
-                4 => Self::linear_gradient_brush(data)
-                    .map(EmfPlusObject::Brush)
-                    .unwrap_or(EmfPlusObject::Unsupported),
-                _ => EmfPlusObject::Unsupported,
-            },
-            // EmfPlusPen (see pen_object): solid embedded
-            // brush, dashed LineStyle / custom dash pattern,
-            // other optional data only at GDI+ defaults.
+            1 => Self::parse_brush(data)
+                .map(EmfPlusObject::Brush)
+                .unwrap_or(EmfPlusObject::Unsupported),
+            // EmfPlusPen (see pen_object): an embedded
+            // brush of any reproduced BrushType, dashed
+            // LineStyle / custom dash pattern, other
+            // optional data only at GDI+ defaults.
             2 => self.pen_object(data).unwrap_or(EmfPlusObject::Unsupported),
             // EmfPlusPath (2.2.1.6, see parse_path): a
             // malformed path is unsupported, inert until a
@@ -25967,6 +26039,227 @@ mod tests {
         }
     }
 
+    /// EMF+ pen embedded non-solid brush (ENG-4):
+    /// EmfPlusPen (MS-EMFPLUS 2.2.1.7) carries a
+    /// BrushObject after the PenData (2.2.2.33) and its
+    /// optional data (2.2.2.34): a BrushType (2.1.1.3)
+    /// and that type's BrushData (the EmfPlusBrush
+    /// forms of 2.2.1.1 -- solid 2.2.2.43, hatch
+    /// 2.2.2.20, texture 2.2.2.45, path gradient
+    /// 2.2.2.29, linear gradient 2.2.2.24), in the same
+    /// BrushType+BrushData framing as the solid
+    /// embedded brush. The stroke paints the brush per
+    /// device pixel, resolved against the world
+    /// transform in effect at the draw exactly as a
+    /// fill naming the same brush resolves (a hatch
+    /// against the rendering origin, a path gradient
+    /// painting only inside its boundary). A malformed
+    /// or unknown embedded brush leaves the pen
+    /// unsupported: inert while unused, failing cleanly
+    /// when drawn with.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_embedded_brush() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800]));
+        // Pen object 0 of the given width embedding the
+        // BrushType+BrushData bytes, over a green ground
+        // on an 8x6 canvas, optionally drawing one line.
+        let scene = |pen_data: &[u8], extra: &[u8], line: Option<[f32; 4]>| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(extra);
+            if let Some(line) = line {
+                let mut data = dwords(&[2]);
+                data.extend_from_slice(&floats(&line));
+                stream.extend_from_slice(&plus(0x400D, 0, &data));
+            }
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&7i32.to_le_bytes());
+            img[20..24].copy_from_slice(&5i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (8, 6));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 8 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let pen = |width: f32, brush: &[u8]| {
+            let mut v = dwords(&[0xDBC0_1002, 0, 0, 0]);
+            v.extend_from_slice(&floats(&[width]));
+            v.extend_from_slice(brush);
+            v
+        };
+        let ground = [0, 200, 0];
+        // Linear gradient (BrushType 4), Clamp, rect
+        // (0,0)-(0,4) red -> blue: a width-3 line at y=2
+        // paints rows 1..3 by their centres' t = 3/8,
+        // 5/8, 7/8, asymmetric top to bottom.
+        let mut linear = dwords(&[4, 0, 4]);
+        linear.extend_from_slice(&floats(&[0.0, 0.0, 0.0, 4.0]));
+        linear.extend_from_slice(&dwords(&[0xFFFF_0000, 0xFF00_00FF, 0, 0]));
+        let img = scene(&pen(3.0, &linear), &[], Some([1.0, 2.0, 7.0, 2.0])).unwrap();
+        assert_eq!(
+            [
+                px(&img, 4, 0),
+                px(&img, 4, 1),
+                px(&img, 4, 2),
+                px(&img, 4, 3),
+                px(&img, 4, 4)
+            ],
+            [ground, [159, 0, 96], [96, 0, 159], [32, 0, 223], ground]
+        );
+        // The same gradient form under a world translate
+        // of x+2, horizontal rect (0,0)-(8,0) black ->
+        // white: device columns 3/4/7 sample world
+        // x = 1.5/2.5/5.5, so the colours follow the
+        // world transform as a fill's would.
+        let mut horiz = dwords(&[4, 0, 4]);
+        horiz.extend_from_slice(&floats(&[0.0, 0.0, 8.0, 0.0]));
+        horiz.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0, 0]));
+        let shift = plus(0x402A, 0, &floats(&[1.0, 0.0, 0.0, 1.0, 2.0, 0.0]));
+        let img = scene(&pen(1.0, &horiz), &shift, Some([1.0, 2.0, 6.0, 2.0])).unwrap();
+        assert_eq!(
+            [
+                px(&img, 3, 2),
+                px(&img, 4, 2),
+                px(&img, 7, 2),
+                px(&img, 4, 1)
+            ],
+            [[48, 48, 48], [80, 80, 80], [175, 175, 175], ground]
+        );
+        // Hatch (BrushType 1), Percent50 black on white:
+        // the width-3 stroke takes the device-space
+        // checkerboard, fore where x+y is even.
+        let hatch = dwords(&[1, 12, 0xFF00_0000, 0xFFFF_FFFF]);
+        let img = scene(&pen(3.0, &hatch), &[], Some([1.0, 2.0, 7.0, 2.0])).unwrap();
+        assert_eq!(
+            [
+                px(&img, 4, 1),
+                px(&img, 5, 1),
+                px(&img, 4, 2),
+                px(&img, 5, 2),
+                px(&img, 4, 3)
+            ],
+            [
+                [255, 255, 255],
+                [0, 0, 0],
+                [0, 0, 0],
+                [255, 255, 255],
+                [255, 255, 255]
+            ]
+        );
+        // Texture (BrushType 2), Tile, a 2x2 image red,
+        // green / blue, half-alpha white: the stroke
+        // samples the tile per device pixel and the
+        // half-alpha texel composites over the ground
+        // once, not once per overlapping stamp.
+        let mut texture = dwords(&[2, 0, 0, 0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]);
+        texture.extend_from_slice(&dwords(&[
+            0xFFFF_0000,
+            0xFF00_FF00,
+            0xFF00_00FF,
+            0x80FF_FFFF,
+        ]));
+        let img = scene(&pen(3.0, &texture), &[], Some([1.0, 2.0, 7.0, 2.0])).unwrap();
+        assert_eq!(
+            [
+                px(&img, 4, 1),
+                px(&img, 5, 1),
+                px(&img, 4, 2),
+                px(&img, 5, 2),
+                px(&img, 4, 3)
+            ],
+            [
+                [0, 0, 255],
+                [128, 228, 128],
+                [255, 0, 0],
+                [0, 255, 0],
+                [0, 0, 255]
+            ]
+        );
+        // Path gradient (BrushType 3), Clamp, boundary
+        // rect (1,0)-(3,2), white centre (2,1), red
+        // surround: a width-1 line at y=1 paints pink
+        // only inside the boundary, ground outside it.
+        let mut path = dwords(&[0xDBC0_1002, 4, 0]);
+        path.extend_from_slice(&floats(&[1.0, 0.0, 3.0, 0.0, 3.0, 2.0, 1.0, 2.0]));
+        path.extend_from_slice(&[0, 1, 1, 0x81]);
+        let mut path_grad = dwords(&[3, 0x01, 4, 0xFFFF_FFFF]);
+        path_grad.extend_from_slice(&floats(&[2.0, 1.0]));
+        path_grad.extend_from_slice(&dwords(&[1, 0xFFFF_0000, path.len() as u32]));
+        path_grad.extend_from_slice(&path);
+        let img = scene(&pen(1.0, &path_grad), &[], Some([0.0, 1.0, 8.0, 1.0])).unwrap();
+        assert_eq!(
+            [
+                px(&img, 0, 1),
+                px(&img, 1, 1),
+                px(&img, 2, 1),
+                px(&img, 3, 1),
+                px(&img, 5, 1)
+            ],
+            [ground, [255, 128, 128], [255, 128, 128], ground, ground]
+        );
+        // Solid embedded brush still paints its colour.
+        let img = scene(
+            &pen(1.0, &dwords(&[0, 0xFFC8_0000])),
+            &[],
+            Some([1.0, 2.0, 7.0, 2.0]),
+        )
+        .unwrap();
+        assert_eq!([px(&img, 4, 2), px(&img, 4, 1)], [[200, 0, 0], ground]);
+        // An unknown BrushType, a truncated linear
+        // gradient, and a hatch with a trailing dword
+        // leave the pen unsupported: inert unused,
+        // failing cleanly drawn.
+        let mut trailing = hatch.clone();
+        trailing.extend_from_slice(&dwords(&[0xA5A5_A5A5]));
+        for bad in [
+            dwords(&[5, 0]),
+            linear[..linear.len() - 4].to_vec(),
+            trailing,
+        ] {
+            let data = pen(1.0, &bad);
+            assert!(scene(&data, &[], Some([1.0, 2.0, 7.0, 2.0])).is_none());
+            let img = scene(&data, &[], None).unwrap();
+            assert_eq!(px(&img, 4, 2), ground);
+        }
+    }
+
     /// EMF+ custom-line-cap exactness (ENG-4): a
     /// standalone EmfPlusCustomLineCap graphics object
     /// (MS-EMFPLUS 2.2.1.2, ObjectType 9 in 2.1.1.21,
@@ -32975,8 +33268,8 @@ mod tests {
     /// winding rule decides which pixels are attempted;
     /// the brush then paints only the boundary interior
     /// among them. A pen whose embedded brush is a path
-    /// gradient stays unsupported (only a solid embedded
-    /// brush is reproduced), inert until used. By
+    /// gradient strokes the same way: only the stroke
+    /// pixels inside the boundary paint. By
     /// contrast a linear gradient's Clamp holds its
     /// start/end colours outside its boundary lines
     /// (2.2.2.24, the same WrapMode field): its boundary
@@ -33378,9 +33671,11 @@ mod tests {
                 "shape flags {flags:#x}"
             );
         }
-        // A pen embedding this brush is unsupported:
-        // inert while unused, failing cleanly when a
-        // stroke names it.
+        // A pen embedding this brush strokes only inside
+        // the boundary: the width-1 line at y=1 paints
+        // pink at columns 1..2 and leaves the ground at
+        // columns 0 and 3, where the stroke runs outside
+        // the boundary rect (1,0)-(3,2).
         let mut pen = dwords(&[0xDBC0_1002, 0, 0, 0]);
         pen.extend_from_slice(&floats(&[1.0]));
         pen.extend_from_slice(&good(4, [2.0, 1.0], &rect)[4..]);
@@ -33395,7 +33690,10 @@ mod tests {
         );
         let mut line = dwords(&[2]);
         line.extend_from_slice(&floats(&[0.0, 1.0, 4.0, 1.0]));
-        assert!(scene(&good(4, [2.0, 1.0], &rect), &extra, &plus(0x400D, 2, &line)).is_none());
+        assert_eq!(
+            rows(&good(4, [2.0, 1.0], &rect), &extra, &plus(0x400D, 2, &line)),
+            [[g; 4], [g, pink, pink, g], [g; 4]]
+        );
         // Contrast: a linear gradient under Clamp holds
         // its start/end colours outside its boundary
         // lines (rect x 1.5..2.5, black -> white).
