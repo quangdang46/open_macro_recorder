@@ -14833,8 +14833,9 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // style, width, brush style, colour, hatch,
             // NumStyleEntries, and that many StyleEntry words,
             // then the optional BitmapBuffer. Only a solid
-            // brush style is reproduced; a hatched/pattern pen
-            // brush stays unsupported. A NumStyleEntries whose
+            // brush style (and BS_NULL with PS_NULL) is
+            // reproduced; a hatched/pattern pen brush stays
+            // unsupported. A NumStyleEntries whose
             // StyleEntry array runs past the record body is
             // structurally malformed -- the declared LogPenEx
             // is not in the record -- whatever the pen style,
@@ -14842,9 +14843,17 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // count past its record; a count the body holds
             // but ExtCreatePen would refuse (zero for
             // PS_USERSTYLE, nonzero without it, over 16) is
-            // an unsupported pen object instead. Words past
-            // the declared entries are BitmapBuffer/extra
-            // data and are ignored.
+            // an unsupported pen object instead. Likewise a
+            // nonzero cbBmi/cbBits whose range (offset from
+            // the record start) runs past the body declares
+            // a BitmapBuffer the record does not hold and is
+            // malformed whatever the brush style or index;
+            // a zero size declares no DIB bytes, so its
+            // offset is not consulted, and a range inside
+            // the body (even overlapping the fixed portion)
+            // is held, the DIB then being ignored for a
+            // solid pen. Words past the declared entries
+            // are BitmapBuffer/extra data and are ignored.
             95 => {
                 let style = rd_u32(rec, 28)?;
                 let brush_style = rd_u32(rec, 36)?;
@@ -14855,6 +14864,18 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     .is_none_or(|end| end > rec.len())
                 {
                     return None;
+                }
+                for (off, cb) in [
+                    (rd_u32(rec, 12)?, rd_u32(rec, 16)?),
+                    (rd_u32(rec, 20)?, rd_u32(rec, 24)?),
+                ] {
+                    if cb > 0
+                        && (off as usize)
+                            .checked_add(cb as usize)
+                            .is_none_or(|end| end > rec.len())
+                    {
+                        return None;
+                    }
                 }
                 // Only the first 17 entries can matter: over
                 // the ExtCreatePen limit of 16 the pen is
@@ -14872,6 +14893,10 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         &entries,
                         state.dc.palette.as_deref(),
                     )
+                } else if brush_style == 1 && style & 0xF == 5 && entries.is_empty() {
+                    // BS_NULL with PS_NULL (LogPenEx 2.2.20:
+                    // BS_NULL only with a PS_NULL line style).
+                    MetafilePen::Null
                 } else {
                     MetafilePen::Unsupported
                 };
@@ -34761,6 +34786,202 @@ mod tests {
                 .collect::<Vec<u8>>(),
         ));
         assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).is_none());
+    }
+
+    /// EMR_EXTCREATEPEN DIB offsets (MS-EMF 2.3.7.9:
+    /// offBmi/cbBmi/offBits/cbBits give the offset from the
+    /// start of the record and the size of the DIB header
+    /// and bits "if the record contains a DIB", elp is the
+    /// LogPenEx, and the optional BitmapBuffer holding the
+    /// packed DIB need not be contiguous with the fixed
+    /// portion, with UndefinedSpace before it ignored;
+    /// LogPenEx 2.2.20: BrushStyle is a BrushStyle value
+    /// ([MS-WMF] 2.1.1.4: BS_SOLID 0, BS_NULL 1,
+    /// BS_HATCHED 2, BS_PATTERN 3, BS_INDEXED 4,
+    /// BS_DIBPATTERN 5, BS_DIBPATTERNPT 6, BS_MONOPATTERN
+    /// 9), geometric pens take BS_SOLID/BS_HATCHED, and
+    /// for the pattern styles ColorRef's low word is the
+    /// ColorUsage): a nonzero cbBmi/cbBits whose range
+    /// runs past the record body is structurally
+    /// malformed -- the declared BitmapBuffer is not in
+    /// the record -- whatever the brush style or index,
+    /// as with a style-entry count past its record. A
+    /// zero size declares no DIB bytes, so its offset is
+    /// not consulted, and a range that lies inside the
+    /// record (even overlapping the fixed portion/elp,
+    /// which the non-contiguity wording does not forbid)
+    /// is held by the body: a solid pen then draws
+    /// ignoring the DIB, while a pattern/hatched pen
+    /// stays an unsupported object (pattern pen brushes
+    /// are not reproduced yet), playing on undrawn and
+    /// failing cleanly only when drawn with. Whether
+    /// real GDI tolerates a past-the-record range on a
+    /// pen whose brush needs no DIB is not spec-pinned
+    /// (DOC-20).
+    #[test]
+    fn decode_to_rgb24_metafile_extcreatepen_dib_offsets() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let u32s = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let i32s = |ns: &[i32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let (red, green, black) = ([255, 0, 0], [0, 255, 0], [0, 0, 0]);
+        let want: Vec<u8> = [
+            black, black, black, red, //
+            black, black, black, black, //
+            green, black, black, black,
+        ]
+        .concat();
+        let emf_px = |x: u32, y: u32, colorref: u32| emf_rec(15, &u32s(&[x, y, colorref]));
+        // EXTCREATEPEN: ihPen, the DIB offsets, PenStyle,
+        // Width 1, BrushStyle, red ColorRef (ColorUsage 0
+        // for a pattern style), BrushHatch 0,
+        // NumStyleEntries, the entries, then the tail the
+        // offsets name (52 fixed bytes precede it).
+        let ext_pen = |ih: u32,
+                       style: u32,
+                       brush_style: u32,
+                       offsets: [u32; 4],
+                       entries: &[u32],
+                       tail: &[u8]| {
+            let mut p = u32s(&[
+                ih,
+                offsets[0],
+                offsets[1],
+                offsets[2],
+                offsets[3],
+                style,
+                1,
+                brush_style,
+                0x0000_00FF,
+                0,
+                entries.len() as u32,
+            ]);
+            p.extend_from_slice(&u32s(entries));
+            p.extend_from_slice(tail);
+            emf_rec(95, &p)
+        };
+        let interleaved = |rec: &[u8]| {
+            let mut recs = emf_px(3, 0, 0x0000_00FF);
+            recs.extend_from_slice(rec);
+            recs.extend_from_slice(&emf_px(0, 2, 0x0000_FF00));
+            recs
+        };
+        // A 56-byte tail holding a 40-byte header at 52 and
+        // 16 bytes of bits at 92.
+        let dib_tail = [0u8; 56];
+        let dib_at_52 = [52, 40, 92, 16];
+        // A declared range past the body: malformed, drawn
+        // or not, whatever the brush style or index.
+        for bad in [
+            ext_pen(1, 0x1_0000, 6, [1000, 40, 0, 0], &[], &[]), // header past
+            ext_pen(1, 0x1_0000, 6, dib_at_52, &[], &[0; 20]),   // header short
+            ext_pen(1, 0x1_0000, 5, [52, 40, 1000, 16], &[], &[0; 40]),
+            ext_pen(1, 0x1_0000, 3, [52, 40, 52, 1000], &[], &[0; 40]),
+            ext_pen(1, 0, 0, [1000, 40, 0, 0], &[], &[]), // solid masks nothing
+            ext_pen(1, 0, 0, [0, 0, 1000, 16], &[], &[]), // bits only
+            ext_pen(1, 0, 2, [52, 100, 0, 0], &[], &[]),  // hatched
+            ext_pen(0, 0, 0, [1000, 40, 0, 0], &[], &[]), // reserved index
+            ext_pen(1, 0, 0, [u32::MAX, 40, 0, 0], &[], &[]),
+            ext_pen(1, 0, 0, [52, u32::MAX, 0, 0], &[], &[]),
+            ext_pen(1, 0, 0, [0, 0, u32::MAX, u32::MAX], &[], &[]),
+            ext_pen(1, 7, 0, [1000, 40, 0, 0], &[1, 1], &[]), // entries held
+            ext_pen(1, 0, 0, [52, 1, 0, 0], &[], &[]),        // one byte past the end
+        ] {
+            assert!(decode_to_rgb24(&wrap_emf(&interleaved(&bad))).is_none());
+        }
+        // Ranges the body holds (or zero sizes, whose
+        // offsets are not consulted) on a pen whose brush
+        // is not reproduced: an unsupported pen object, so
+        // undrawn playback continues between the pixels
+        // and drawing with it fails cleanly.
+        for unsupported in [
+            ext_pen(1, 0x1_0000, 6, dib_at_52, &[], &dib_tail), // pattern DIB
+            ext_pen(1, 0x1_0000, 6, [1000, 0, 2000, 0], &[], &[]), // no DIB bytes
+            ext_pen(1, 0x1_0000, 5, [0, 52, 28, 24], &[], &[]), // overlaps elp
+            ext_pen(1, 0x1_0000, 6, [52, 40, 1000, 0], &[], &[0; 40]),
+            ext_pen(1, 0x1_0000, 4, dib_at_52, &[], &dib_tail), // BS_INDEXED
+            ext_pen(1, 0x1_0000, 9, dib_at_52, &[], &dib_tail), // BS_MONOPATTERN
+            ext_pen(1, 0x1_0000, 2, [0, 0, 0, 0], &[], &[]),    // hatched
+        ] {
+            let img = decode_to_rgb24(&wrap_emf(&interleaved(&unsupported))).unwrap();
+            assert_eq!((img.width, img.height), (4, 3));
+            assert_eq!(img.rgb24, want);
+            let mut recs = unsupported;
+            recs.extend_from_slice(&emf_rec(37, &u32s(&[1]))); // SELECTOBJECT
+            recs.extend_from_slice(&emf_rec(27, &i32s(&[0, 1]))); // MOVETOEX
+            recs.extend_from_slice(&emf_rec(54, &i32s(&[4, 1]))); // LINETO
+            assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        }
+        // The same ranges on a solid pen draw on row 1 of
+        // the 4x3 canvas, bk green in the gaps: the DIB
+        // is ignored, a zero size's offset is not
+        // consulted, and the DIB may follow the style
+        // entries.
+        let line = |pen: Vec<u8>| {
+            let mut recs = emf_rec(25, &u32s(&[0x0000_FF00])); // SETBKCOLOR
+            recs.extend_from_slice(&pen);
+            recs.extend_from_slice(&emf_rec(37, &u32s(&[1])));
+            recs.extend_from_slice(&emf_rec(27, &i32s(&[0, 1])));
+            recs.extend_from_slice(&emf_rec(54, &i32s(&[4, 1])));
+            decode_to_rgb24(&wrap_emf(&recs))
+        };
+        for (case, (pen, row)) in [
+            (ext_pen(1, 0, 0, [1000, 0, 2000, 0], &[], &[]), [red; 4]),
+            (ext_pen(1, 0, 0, dib_at_52, &[], &dib_tail), [red; 4]),
+            (ext_pen(1, 0, 0, [0, 52, 28, 24], &[], &[]), [red; 4]),
+            (ext_pen(1, 0, 0, [48, 4, 52, 0], &[], &[]), [red; 4]),
+            (
+                ext_pen(1, 7, 0, [60, 40, 100, 16], &[1, 1], &dib_tail),
+                [red, red, red, green],
+            ),
+            (ext_pen(1, 5, 1, [1000, 0, 2000, 0], &[], &[]), [black; 4]), // PS_NULL/BS_NULL draws nothing
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let img = line(pen).unwrap_or_else(|| panic!("case {case} failed to decode"));
+            assert_eq!((img.width, img.height), (4, 3), "case {case}");
+            let want: Vec<u8> = [[black; 4], row, [black; 4]].concat().concat();
+            assert_eq!(img.rgb24, want, "case {case}");
+        }
+        // WMF has no EXTCREATEPEN; its DIB pattern brush
+        // (META_DIBCREATEPATTERNBRUSH, Style + ColorUsage +
+        // Target) with a Target too short to decode is an
+        // unsupported brush object, undrawn playback
+        // continuing between the pixels.
+        let wmf_px = |x: i16, y: i16, colorref: u32| {
+            let mut p = colorref.to_le_bytes().to_vec();
+            p.extend_from_slice(&y.to_le_bytes());
+            p.extend_from_slice(&x.to_le_bytes());
+            wmf_record(0x041F, &p)
+        };
+        let mut p = Vec::new();
+        p.extend_from_slice(&6u16.to_le_bytes()); // BS_DIBPATTERNPT
+        p.extend_from_slice(&0u16.to_le_bytes()); // DIB_RGB_COLORS
+        p.extend_from_slice(&[0u8; 4]); // truncated Target
+        let mut recs = wmf_px(3, 0, 0x0000_00FF);
+        recs.extend_from_slice(&wmf_record(0x0142, &p));
+        recs.extend_from_slice(&wmf_px(0, 2, 0x0000_FF00));
+        let img = decode_to_rgb24(&wrap_wmf_frame((0, 0, 4, 3), 96, &recs)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.rgb24, want);
     }
 
     /// Delete-object semantics (MS-EMF 2.3.8.3 + 3.1.1.1,
