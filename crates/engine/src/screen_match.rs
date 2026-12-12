@@ -2174,10 +2174,12 @@ enum MetafileBrush {
     /// likewise), and its colour interpolates between
     /// the surrounding colour at the boundary polygon
     /// and the centre colour by the distance along the
-    /// ray from `center_point` through the pixel to the
-    /// boundary (position 0 at the boundary, 1 at the
-    /// centre; outside the boundary Clamp holds the
-    /// boundary colour, while a tiling WrapMode first
+    /// ray from `center_point` through the pixel to
+    /// where it leaves the boundary (position 0 at
+    /// that exit crossing, 1 at the centre, which may
+    /// sit on or outside the boundary; past the far
+    /// boundary Clamp holds the boundary colour, while
+    /// a tiling WrapMode first
     /// maps the brush-space point into the boundary's
     /// bounding rectangle — the smallest rectangle
     /// enclosing the boundary path, Microsoft Learn
@@ -2615,13 +2617,22 @@ fn brush_pixel(
             if !point.0.is_finite() || !point.1.is_finite() {
                 return None;
             }
-            // Smallest positive s where center + s*dir
-            // meets the boundary polygon (the pixel itself
-            // is s = 1 for dir = point - center), with the
-            // edge met and the fraction along it. A ray
-            // through a vertex meets both adjoining edges
-            // at that vertex, whose colour is the same
-            // either way.
+            // Where center + s*dir meets the boundary
+            // polygon (the pixel itself is s = 1 for
+            // dir = point - center), with the edge met
+            // and the fraction along it: the first
+            // crossing at or past the pixel (s >= 1), so
+            // a centre outside the boundary -- which the
+            // ray enters before reaching the pixel --
+            // still measures the pixel against the far
+            // (exit) crossing, the colours positioned as
+            // if the fill reached the centre point. With
+            // no crossing ahead (the pixel past the far
+            // boundary), the last crossing behind it
+            // holds the boundary colour. A ray through a
+            // vertex meets both adjoining edges at that
+            // vertex, whose colour is the same either
+            // way, so ties keep the first edge met.
             let ray = |dir: (f64, f64)| -> Option<(f64, usize, f64)> {
                 let mut best: Option<(f64, usize, f64)> = None;
                 for i in 0..boundary.len() {
@@ -2635,10 +2646,18 @@ fn brush_pixel(
                     let rel = (a.0 - center_point.0, a.1 - center_point.1);
                     let s = (rel.0 * edge.1 - rel.1 * edge.0) / det;
                     let t = (rel.0 * dir.1 - rel.1 * dir.0) / det;
-                    if s > 0.0
-                        && (0.0..=1.0).contains(&t)
-                        && best.is_none_or(|(prev, _, _)| s < prev)
-                    {
+                    let better = best.is_none_or(|(prev, _, _)| {
+                        if s >= 1.0 && prev >= 1.0 {
+                            s < prev
+                        } else if s >= 1.0 {
+                            true
+                        } else if prev >= 1.0 {
+                            false
+                        } else {
+                            s > prev
+                        }
+                    });
+                    if s > 0.0 && (0.0..=1.0).contains(&t) && better {
                         best = Some((s, i, t));
                     }
                 }
@@ -10784,7 +10803,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// header, solid, hatch, linear-gradient, texture and
 /// path-gradient (every WrapMode, one surrounding
 /// colour or one per vertex of a straight-edged
-/// boundary, centre inside the boundary) brush, solid
+/// boundary, centre anywhere) brush, solid
 /// and dashed pen (LineStyle / custom dash pattern, dash
 /// offset, join/miter limit, pen alignment, flat/square/
 /// round/triangle line caps and flat/round/triangle
@@ -13010,7 +13029,8 @@ impl EmfPlusState {
     /// edge interpolating linearly between its vertex
     /// colours. Every WrapMode (0..=4; the tiling modes
     /// repeat the gradient over the boundary's bounding
-    /// rectangle) and a centre inside the boundary are
+    /// rectangle) and a centre on or outside the
+    /// boundary (CenterPointF may be any location) are
     /// reproduced; an unknown WrapMode, differing
     /// surrounding colours on a
     /// spline or Bezier boundary or numbering other
@@ -13174,29 +13194,11 @@ impl EmfPlusState {
         {
             return None;
         }
-        // The centre must lie strictly inside the boundary
-        // (even-odd); on or outside it the radial mapping
-        // is not reproduced.
-        let mut inside = false;
-        for i in 0..boundary.len() {
-            let a = boundary[i];
-            let b = boundary[(i + 1) % boundary.len()];
-            let cross = (center_point.0 - a.0) * (b.1 - a.1) - (center_point.1 - a.1) * (b.0 - a.0);
-            if cross == 0.0
-                && center_point.0 >= a.0.min(b.0)
-                && center_point.0 <= a.0.max(b.0)
-                && center_point.1 >= a.1.min(b.1)
-                && center_point.1 <= a.1.max(b.1)
-            {
-                return None;
-            }
-            if (a.1 > center_point.1) != (b.1 > center_point.1)
-                && center_point.0 < a.0 + (center_point.1 - a.1) / (b.1 - a.1) * (b.0 - a.0)
-            {
-                inside = !inside;
-            }
-        }
-        if !inside {
+        // The centre may sit anywhere inside or outside
+        // the boundary (MS-EMFPLUS 2.2.2.29 CenterPointF);
+        // only its magnitude caps, like the boundary
+        // points, against hostile values.
+        if center_point.0.abs() > 1.0e7 || center_point.1.abs() > 1.0e7 {
             return None;
         }
         // Differing surrounding colours name the boundary
@@ -31464,7 +31466,7 @@ mod tests {
     /// exactly the vertices of a straight-edged boundary
     /// path, each naming its vertex), a single-figure
     /// boundary path or closed-cardinal-spline boundary
-    /// points, centre inside the boundary, and the
+    /// points, a centre anywhere, and the
     /// optional transform / preset colours / blend
     /// factors / focus scales / gamma correction, with
     /// alpha interpolated and composited source-over.
@@ -31476,8 +31478,8 @@ mod tests {
     /// between that edge's vertex colours. An unknown
     /// WrapMode, differing surrounding colours on a
     /// spline/Bezier boundary or numbering other than
-    /// the boundary vertices, a centre outside the
-    /// boundary, preset colours with blend factors, an
+    /// the boundary vertices, preset colours with
+    /// blend factors, an
     /// unknown flag, a malformed focus scale, or trailing
     /// optional bytes fails cleanly (AC27).
     #[test]
@@ -31873,16 +31875,6 @@ mod tests {
                 &bezier_boundary,
                 &[],
             ),
-            // Centre outside the boundary.
-            brush(
-                0x01,
-                4,
-                0xFFFF_FFFF,
-                [9.0, 1.5],
-                &[0xFF00_0000],
-                &boundary_path,
-                &[],
-            ),
             // No surrounding colour.
             brush(0x01, 4, 0xFFFF_FFFF, [2.0, 1.5], &[], &boundary_path, &[]),
             // Unknown flag (BlendFactorsV is linear-only).
@@ -32129,11 +32121,12 @@ mod tests {
     /// to its end colours, a one-colour preset is solid,
     /// and a decreasing position table resolves through
     /// its first matching segment. Counts cap at 1024
-    /// against hostile allocations. A centre outside the
-    /// boundary (2.2.2.29 allows any location), differing
+    /// against hostile allocations. Differing
     /// surrounding colours not numbering the boundary
-    /// vertices, and a zero surrounding-colour count
-    /// stay unsupported (DOC-20). Malformed optional
+    /// vertices and a zero surrounding-colour count
+    /// stay unsupported (DOC-20); a centre outside the
+    /// boundary (2.2.2.29 allows any location) has its
+    /// own fixture. Malformed optional
     /// data is inert until the brush is used.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_path_gradient_blend_exactness() {
@@ -32459,6 +32452,470 @@ mod tests {
             ),
             brush(0x08, 4, 0xFFFF_FFFF, &corners, &boundary_points, &identity),
             nan_center,
+        ];
+        for brush_data in &bad {
+            let img = scene(brush_data, false).unwrap();
+            assert_eq!(px(&img, 0, 1), [0x11, 0x22, 0x33], "unused");
+            assert!(scene(brush_data, true).is_none(), "used");
+        }
+    }
+
+    /// EMF+ path-gradient centre on or outside the
+    /// boundary (ENG-4). Spec: MS-EMFPLUS
+    /// PathGradientBrushData 2.2.2.29 -- CenterPointF
+    /// "can be any location inside or outside the
+    /// boundary", the colour changing gradually from
+    /// the boundary colour to the centre colour moving
+    /// from the boundary to the centre point; WrapMode
+    /// 2.1.1.33 / the WrapMode field of 2.2.2.29 --
+    /// whether to paint outside the boundary, and how
+    /// the gradient repeats there (Tile/TileFlipX/
+    /// TileFlipY/TileFlipXY tile, Clamp fixes the
+    /// gradient to the boundary). Microsoft Learn
+    /// (Creating a Path Gradient, Setting the Center
+    /// Point): the centre may sit outside the path, the
+    /// colours are positioned as if the fill had been
+    /// allowed to reach the centre point (pure centre
+    /// colour there), and a path gradient paints only
+    /// inside its path. The ray model pinned here: for
+    /// a pixel inside the boundary, the ray from the
+    /// centre through the pixel meets the boundary
+    /// again on the far side of the pixel (the exit
+    /// crossing, not the entry crossing between an
+    /// outside centre and the pixel), and the gradient
+    /// position is the pixel's fraction along that ray
+    /// -- 0 at the exit boundary, 1 at the centre -- so
+    /// the side nearest an outside centre is closest
+    /// to the centre colour without reaching it, and
+    /// the far side approaches the boundary colour.
+    /// Differing per-vertex surrounding colours name
+    /// the exit edge the ray leaves through. Focus
+    /// scales scale the boundary about the centre
+    /// point wherever it sits, the scaled (inner)
+    /// boundary's exit crossing remapping the position
+    /// the same way. Not pinned (DOC-20): painting
+    /// outside the boundary under Clamp (the existing
+    /// boundary-colour model is unchanged by this
+    /// fixture, whose fills stay inside the boundary
+    /// or tile), a non-convex boundary whose ray
+    /// crosses it more than twice, and focus scales
+    /// with an outside centre on a real GDI+ surface.
+    /// Centre coordinates cap at 1e7 in magnitude, like
+    /// the boundary points, against hostile values;
+    /// malformed forms stay inert until used.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_path_gradient_center_outside() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Boundary path: the 4x3 canvas rectangle.
+        let boundary_path = {
+            let mut path = dwords(&[0xDBC0_1002, 4, 0]);
+            path.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 4.0, 3.0, 0.0, 3.0]));
+            path.extend_from_slice(&[0, 1, 1, 0x81]);
+            let mut v = dwords(&[path.len() as u32]);
+            v.extend_from_slice(&path);
+            v
+        };
+        // Boundary points: a diamond through the edge
+        // midpoints (closed cardinal spline).
+        let boundary_points = {
+            let mut v = dwords(&[4]);
+            v.extend_from_slice(&floats(&[2.0, 0.0, 4.0, 1.5, 2.0, 3.0, 0.0, 1.5]));
+            v
+        };
+        // A 2x3 boundary for the tiling cases.
+        let boundary_narrow = {
+            let mut path = dwords(&[0xDBC0_1002, 4, 0]);
+            path.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 0.0, 2.0, 3.0, 0.0, 3.0]));
+            path.extend_from_slice(&[0, 1, 1, 0x81]);
+            let mut v = dwords(&[path.len() as u32]);
+            v.extend_from_slice(&path);
+            v
+        };
+        // Brush object data with a chosen centre point;
+        // white centre, black surrounding colour unless
+        // the caller overrides them.
+        let brush = |flags: u32,
+                     wrap: u32,
+                     center: u32,
+                     center_point: [f32; 2],
+                     surround: &[u32],
+                     boundary: &[u8],
+                     optional: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 3, flags, wrap, center]);
+            data.extend_from_slice(&floats(&center_point));
+            data.extend_from_slice(&dwords(&[surround.len() as u32]));
+            data.extend_from_slice(&dwords(surround));
+            data.extend_from_slice(boundary);
+            data.extend_from_slice(optional);
+            data
+        };
+        let good = |center_point: [f32; 2]| {
+            brush(
+                0x01,
+                4,
+                0xFFFF_FFFF,
+                center_point,
+                &[0xFF00_0000],
+                &boundary_path,
+                &[],
+            )
+        };
+        let fill = |id: u32| {
+            let mut data = dwords(&[id, 1]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+            plus(0x400A, 0, &data)
+        };
+        // The brush under test is object 0 over a black
+        // ground (object 2); a solid object 1 fills
+        // instead when it stays unused.
+        let scene = |brush_data: &[u8], used: bool| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0100, brush_data));
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0101,
+                &dwords(&[0xDBC0_1002, 0, 0xFF11_2233]),
+            ));
+            stream.extend_from_slice(&plus(
+                0x4008,
+                0x0102,
+                &dwords(&[0xDBC0_1002, 0, 0xFF00_0000]),
+            ));
+            stream.extend_from_slice(&fill(2));
+            stream.extend_from_slice(&fill(if used { 0 } else { 1 }));
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let gray_rows = |brush_data: &[u8]| {
+            let img = scene(brush_data, true).unwrap();
+            [0usize, 1, 2].map(|y| [0usize, 1, 2, 3].map(|x| img.rgb24[(y * 4 + x) * 3]))
+        };
+        // Centre outside to the right, (6, 1.5): the
+        // middle row's rays leave through the left edge,
+        // positions 1/12, 1/4, 5/12, 7/12 left to right
+        // -- nearest the centre is brightest, neither
+        // side pure. The top row leaves through the
+        // left edge twice and the top edge twice.
+        assert_eq!(
+            gray_rows(&good([6.0, 1.5])),
+            [[21, 64, 85, 85], [21, 64, 106, 149], [21, 64, 85, 85]]
+        );
+        // Further out, (14, 1.5), every ray leaves
+        // through the left edge and the whole fill sits
+        // closer to the boundary colour.
+        assert_eq!(
+            gray_rows(&good([14.0, 1.5])),
+            [[9, 27, 46, 64], [9, 27, 46, 64], [9, 27, 46, 64]]
+        );
+        // Centre on the right edge, (4, 1.5): positions
+        // 1/8, 3/8, 5/8, 7/8 along the middle row.
+        assert_eq!(
+            gray_rows(&good([4.0, 1.5])),
+            [[32, 85, 85, 85], [32, 96, 159, 223], [32, 85, 85, 85]]
+        );
+        // Centre on the top edge, (2, 0), and on the
+        // bottom-right vertex, (4, 3).
+        assert_eq!(
+            gray_rows(&good([2.0, 0.0])),
+            [[64, 191, 191, 64], [64, 128, 128, 64], [43, 43, 43, 43]]
+        );
+        assert_eq!(
+            gray_rows(&good([4.0, 3.0])),
+            [[32, 43, 43, 43], [32, 96, 128, 128], [32, 96, 159, 212]]
+        );
+        // Centre outside diagonally, past the
+        // bottom-right corner (6, 4.5) and past the
+        // bottom-left (-2, 4.5): the bright corner
+        // follows the centre.
+        assert_eq!(
+            gray_rows(&good([6.0, 4.5])),
+            [[21, 28, 28, 28], [21, 64, 85, 85], [21, 64, 106, 142]]
+        );
+        assert_eq!(
+            gray_rows(&good([-2.0, 4.5])),
+            [[28, 28, 28, 21], [85, 85, 64, 21], [142, 106, 64, 21]]
+        );
+        // Differing per-vertex surrounding colours name
+        // the exit edge: with the centre at (6, 1.5),
+        // pixel (3, 1) leaves through the left edge's
+        // midpoint (yellow/red) 7/12 of the way to the
+        // white centre, and pixel (3, 0) leaves through
+        // the top edge 9/16 across (red/green) a third
+        // of the way in -- not through the entry edge
+        // beside the centre.
+        let corners = [0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FF00];
+        let img = scene(
+            &brush(
+                0x01,
+                4,
+                0xFFFF_FFFF,
+                [6.0, 1.5],
+                &corners,
+                &boundary_path,
+                &[],
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), [255, 53, 21]);
+        assert_eq!(px(&img, 3, 0), [159, 181, 85]);
+        assert_eq!(px(&img, 0, 1), [255, 138, 21]);
+        assert_eq!(px(&img, 3, 1), [255, 202, 149]);
+        // The same on the boundary itself, centre
+        // (4, 1.5) on the right edge.
+        let img = scene(
+            &brush(
+                0x01,
+                4,
+                0xFFFF_FFFF,
+                [4.0, 1.5],
+                &corners,
+                &boundary_path,
+                &[],
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(px(&img, 0, 1), [255, 143, 32]);
+        assert_eq!(px(&img, 3, 1), [255, 239, 223]);
+        // Preset colours and blend factors remap the
+        // outside-centre position (middle row 1/12, 1/4,
+        // 5/12, 7/12) exactly as an inside centre's.
+        let mut preset = dwords(&[3]);
+        preset.extend_from_slice(&floats(&[0.0, 0.5, 1.0]));
+        preset.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_0000, 0xFFFF_FFFF]));
+        let img = scene(
+            &brush(
+                0x01 | 0x04,
+                4,
+                0xFFFF_FFFF,
+                [6.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_path,
+                &preset,
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            [0usize, 1, 2, 3].map(|x| px(&img, x, 1)),
+            [[42, 0, 0], [128, 0, 0], [213, 0, 0], [255, 42, 42]]
+        );
+        let mut blend = dwords(&[3]);
+        blend.extend_from_slice(&floats(&[0.0, 0.5, 1.0, 0.0, 1.0, 1.0]));
+        assert_eq!(
+            gray_rows(&brush(
+                0x01 | 0x08,
+                4,
+                0xFFFF_FFFF,
+                [6.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_path,
+                &blend,
+            ))[1],
+            [42, 128, 213, 255]
+        );
+        // Focus scales 0.5 scale the boundary about the
+        // outside centre: the inner rectangle (3, 0.75)
+        // to (5, 2.25) makes pixel (3, 1) solid centre
+        // colour and remaps the rest; an anisotropic
+        // 0.5/0.25 focus remaps the top row further.
+        let mut focus = dwords(&[2]);
+        focus.extend_from_slice(&floats(&[0.5, 0.5]));
+        assert_eq!(
+            gray_rows(&brush(
+                0x01 | 0x40,
+                4,
+                0xFFFF_FFFF,
+                [6.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_path,
+                &focus,
+            )),
+            [
+                [43, 128, 170, 170],
+                [43, 128, 212, 255],
+                [43, 128, 170, 170]
+            ]
+        );
+        let mut focus = dwords(&[2]);
+        focus.extend_from_slice(&floats(&[0.5, 0.25]));
+        assert_eq!(
+            gray_rows(&brush(
+                0x01 | 0x40,
+                4,
+                0xFFFF_FFFF,
+                [6.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_path,
+                &focus,
+            )),
+            [[32, 89, 113, 85], [43, 128, 212, 255], [32, 89, 113, 85]]
+        );
+        // Gamma correction and a half-alpha centre
+        // colour follow the same position.
+        assert_eq!(
+            gray_rows(&brush(
+                0x01 | 0x80,
+                4,
+                0xFFFF_FFFF,
+                [6.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_path,
+                &[],
+            ))[1],
+            [82, 136, 171, 200]
+        );
+        assert_eq!(
+            gray_rows(&brush(
+                0x01,
+                4,
+                0x80FF_FFFF,
+                [6.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_path,
+                &[],
+            ))[1],
+            [20, 56, 84, 106]
+        );
+        // A brush transform translating x by 1 shifts
+        // the sampled points, so the middle row reads
+        // the gradient one pixel further from the
+        // centre and the left column falls outside.
+        assert_eq!(
+            gray_rows(&brush(
+                0x01 | 0x02,
+                4,
+                0xFFFF_FFFF,
+                [6.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_path,
+                &floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0]),
+            ))[1],
+            [0, 21, 64, 106]
+        );
+        // Spline boundary (diamond): the middle row
+        // leaves through the (0, 1.5) spline point, so
+        // an outside centre (6, 1.5) and a centre on
+        // the spline at (4, 1.5) read like the rectangle.
+        assert_eq!(
+            gray_rows(&brush(
+                0,
+                4,
+                0xFFFF_FFFF,
+                [6.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_points,
+                &[],
+            ))[1],
+            [21, 64, 106, 149]
+        );
+        assert_eq!(
+            gray_rows(&brush(
+                0,
+                4,
+                0xFFFF_FFFF,
+                [4.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_points,
+                &[],
+            ))[1],
+            [32, 96, 159, 223]
+        );
+        // Tiling WrapModes with the centre outside the
+        // boundary's bounding rectangle: a 2x3 boundary
+        // with centre (3, 1.5) tiles over the canvas,
+        // TileFlipX mirroring the second tile.
+        assert_eq!(
+            gray_rows(&brush(
+                0x01,
+                0,
+                0xFFFF_FFFF,
+                [3.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_narrow,
+                &[],
+            ))[1],
+            [43, 128, 43, 128]
+        );
+        assert_eq!(
+            gray_rows(&brush(
+                0x01,
+                1,
+                0xFFFF_FFFF,
+                [3.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_narrow,
+                &[],
+            ))[1],
+            [43, 128, 128, 43]
+        );
+        // Malformed forms with an outside centre stay
+        // inert until used: a centre past the hostile
+        // cap or NaN, no surrounding colour, differing
+        // colours not numbering the boundary vertices,
+        // and a malformed focus scale.
+        let mut bad_focus = dwords(&[2]);
+        bad_focus.extend_from_slice(&floats(&[0.0, 0.5]));
+        let bad: Vec<Vec<u8>> = vec![
+            good([2.0e7, 1.5]),
+            good([f32::NAN, 1.5]),
+            good([6.0, f32::INFINITY]),
+            brush(0x01, 4, 0xFFFF_FFFF, [6.0, 1.5], &[], &boundary_path, &[]),
+            brush(
+                0x01,
+                4,
+                0xFFFF_FFFF,
+                [6.0, 1.5],
+                &[0xFF00_0000, 0xFFFF_0000],
+                &boundary_path,
+                &[],
+            ),
+            brush(
+                0x01 | 0x40,
+                4,
+                0xFFFF_FFFF,
+                [6.0, 1.5],
+                &[0xFF00_0000],
+                &boundary_path,
+                &bad_focus,
+            ),
         ];
         for brush_data in &bad {
             let img = scene(brush_data, false).unwrap();
